@@ -1,0 +1,73 @@
+namespace bake_fracture
+
+// Dimensions and site coordinates are in metres about the centre of the box.
+// Site order is part of the asset. Each index identifies one fragment.
+@derive(Copy, std.Json) priv struct Point { x: f32, y: f32, z: f32 }
+@derive(std.Json) priv struct Recipe { size: Point, sites: Vec<Point> }
+
+priv fn Point.vector(point: Point) -> math.Vec3 { math.Vec3.new(point.x, point.y, point.z) }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 || std.path.normalize(args[0]) == std.path.normalize(args[1]) {
+        std.sys.Stdio.eprintln("Usage: bake_fracture INPUT.json OUTPUT.json")
+        return 2
+    }
+    try { bake(args[0], args[1])? } catch {
+        std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return 1 }
+        data_tables.DataError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    0
+}
+
+priv fn bake(input: str, output: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    if std.sys.Fs.exists(output)? && std.sys.Fs.resolve(input)? == std.sys.Fs.resolve(output)? {
+        fail data_tables.make_error("The output must be separate from the fracture recipe.")
+    }
+    let bytes = std.sys.Fs.read(input)?
+    let recipe = std.json.decode_bytes<Recipe>(bytes) catch {
+        std.json.Bad { field, expected, .. } => fail data_tables.make_error("$input: ${field ?? "recipe"} must be $expected")
+    }
+    let size = recipe.size.vector()
+    if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
+        fail data_tables.make_error("$input: box dimensions must be finite and positive")
+    }
+    let limit = rigid_bodies.MAX_FRACTURE_PIECES
+    if recipe.sites.len() < 2 || recipe.sites.len() > limit { fail data_tables.make_error("$input: expected 2 to $limit sites") }
+    let sites = [site.vector() for site in recipe.sites]
+    let box = collision.ConvexHull.box(size)
+    if !(box.mass.volume > 0.0 && box.mass.volume.is_finite()) { fail data_tables.make_error("$input: invalid box volume") }
+    let .Some(asset) = rigid_bodies.FractureAsset.bake(box, sites, limit) else {
+        fail data_tables.make_error("$input: cannot cut the box into cells. Use distinct sites strictly inside the box.")
+    }
+    let text = "${std.json.encode(asset)}\n"
+    let decoded = std.json.decode_bytes<rigid_bodies.FractureAsset>(std.bytes.of_str(text)) catch {
+        std.json.Bad { .. } => fail data_tables.make_error("$input: cannot read the baked fracture")
+    }
+    if decoded.cells.len() != sites.len() || !same_asset(asset, decoded) {
+        fail data_tables.make_error("$input: fracture geometry or bonds changed during JSON encoding")
+    }
+    // Unit mass and strength leave the actual body settings to the game.
+    let bodies = rigid_bodies.RigidBodies.new()
+    let config = rigid_bodies.FractureConfig { object: 0, mass: 1.0, strength: 1.0, position: math.Vec3.ZERO, limit: sites.len() }
+    let .Some(fracture) = bodies.add_fracture(decoded, config) else { fail data_tables.make_error("$input: invalid hulls or disconnected cells") }
+    if !fracture.is_valid(bodies) { fail data_tables.make_error("$input: invalid cell attachments") }
+    if (try std.path.parent(output)).ok() is .Some(folder) && !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write_atomic(output, std.bytes.of_str(text))?
+    std.sys.Stdio.write_out(std.bytes.of_str("$output  ${decoded.cells.len()} cells  ${decoded.faces.len()} bonds\n"))?
+}
+
+priv fn same_asset(original: rigid_bodies.FractureAsset, decoded: rigid_bodies.FractureAsset) -> bool {
+    if decoded.cells.len() != original.cells.len() || decoded.faces.len() != original.faces.len() { return false }
+    for i in 0..original.cells.len() {
+        let a: view rigid_bodies.HullSaveState = original.cells[i]
+        let b: view rigid_bodies.HullSaveState = decoded.cells[i]
+        if a.corners != b.corners || a.loops != b.loops || a.loop_sizes != b.loop_sizes { return false }
+    }
+    for i in 0..original.faces.len() {
+        let a = original.faces[i]
+        let b = decoded.faces[i]
+        if a.first != b.first || a.second != b.second || a.area != b.area { return false }
+    }
+    true
+}

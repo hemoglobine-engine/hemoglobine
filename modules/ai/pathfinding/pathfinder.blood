@@ -7,7 +7,10 @@ namespace pathfinding
     pub start_radius: i64 = 6
     pub goal_radius: i64 = 16
     pub cost_slack: f32 = 0.75
+    // For an agent that takes a partial path. The path then ends at the nearest cell so far.
     pub max_cells: u64 = 1_000_000
+    // For every other agent. Its search ends as `Unreachable`, also when there is a way, so only a game that wants that sets a limit.
+    pub max_complete_cells: u64 = std.u64.MAX
     pub max_seek_cells: u64 = 200_000
 }
 
@@ -23,6 +26,7 @@ pub struct Pathfinder {
     priv config: SearchConfig
     priv grid: interfaces.Grid
     priv agent: NavAgent = NavAgent {}
+    priv reach_by_row: Vec<u64> = []
     priv has_impassable_terrain: bool = false
     priv min_terrain_cost: f32 = 1.0
     priv regions: Regions
@@ -57,6 +61,7 @@ pub fn Pathfinder.with_regions<G: interfaces.BlockedCells + NavGrid>(ground: G, 
     }
     let links = ground.links()
     for k in 0..links.list.len() {
+        if !links.list[k].fits(count) { continue }
         let (a, b) = (search.regions.region_at(links.list[k].from_cell.to_u64()), search.regions.region_at(links.list[k].to_cell.to_u64()))
         if a != b || a == 0 { search.region_links.push(k.to_u32()) }
     }
@@ -116,6 +121,7 @@ priv fn Pathfinder.can_use_link<G: interfaces.BlockedCells + NavGrid>(pathfinder
 
 priv fn Pathfinder.begin<G: interfaces.BlockedCells + NavGrid, B: interfaces.Shape2D>(mut pathfinder: Pathfinder, ground: G, agent: NavAgent, blocks: [B], extra: [Link]) {
     pathfinder.agent = agent
+    pathfinder.measure_reach(agent.half_width)
     pathfinder.has_impassable_terrain = false
     pathfinder.min_terrain_cost = 1.0
     for price in agent.terrain_costs {
@@ -123,7 +129,7 @@ priv fn Pathfinder.begin<G: interfaces.BlockedCells + NavGrid, B: interfaces.Sha
         pathfinder.min_terrain_cost = std.f32.min(pathfinder.min_terrain_cost, price)
     }
     pathfinder.extra_links.clear()
-    for link in extra { pathfinder.extra_links.push(link) }
+    for link in extra { if link.fits(pathfinder.costs.len()) { pathfinder.extra_links.push(link) } }
     for k in 0..pathfinder.obstacle_cells.len() { pathfinder.set_blocked(pathfinder.obstacle_cells[k].to_u64(), false) }
     pathfinder.obstacle_cells.clear()
     pathfinder.apply_changes(ground, false)
@@ -139,6 +145,17 @@ priv fn Pathfinder.begin<G: interfaces.BlockedCells + NavGrid, B: interfaces.Sha
                 pathfinder.obstacle_cells.push(i.to_u32())
             }
         }
+    }
+}
+
+// A wide agent covers a disc of cells, the same one as in `CellRect.blocks_cell`. Otherwise a finished path could lead through cells that the next change beside it calls blocked.
+priv fn Pathfinder.measure_reach(mut pathfinder: Pathfinder, half_width: u64) {
+    pathfinder.reach_by_row.clear()
+    if half_width >= std.num.min(pathfinder.grid.cols, pathfinder.grid.rows) { return }
+    let reach = half_width
+    for d in 0..half_width + 1 {
+        while reach * reach + d * d > half_width * half_width { reach -= 1 }
+        pathfinder.reach_by_row.push(reach)
     }
 }
 
@@ -180,12 +197,21 @@ priv fn Pathfinder.connect_regions(mut pathfinder: Pathfinder, a: u32, b: u32) -
     let c = i % cols
     let r = i / cols
     if c < k || r < k || c + k >= cols || r + k >= rows { return true }
-    for n in [k, (k + 1) / 2] {
-        let d = n * 7 / 10
-        for j in [i - n, i + n, i - n * cols, i + n * cols, i - d - d * cols, i + d - d * cols, i - d + d * cols, i + d + d * cols] {
-            if pathfinder.is_blocked(j) { return !pathfinder.is_near_endpoint(c, r, k) }
-        }
+    for d in 0..k + 1 {
+        let reach = pathfinder.reach_by_row[d]
+        let (above, below) = (i - d * cols, i + d * cols)
+        if pathfinder.has_blocked_between(above - reach, above + reach) || pathfinder.has_blocked_between(below - reach, below + reach) { return !pathfinder.is_near_endpoint(c, r, k) }
     }
+    false
+}
+
+@inline priv fn Pathfinder.has_blocked_between(pathfinder: Pathfinder, first: u64, last: u64) -> bool {
+    let (low, high) = (first >> 6, last >> 6)
+    let from_first = std.u64.MAX << (first & 63)
+    let to_last = std.u64.MAX >> (63 - (last & 63))
+    if low == high { return (pathfinder.blocked_bits[low] & from_first & to_last) != 0 }
+    if (pathfinder.blocked_bits[low] & from_first) != 0 || (pathfinder.blocked_bits[high] & to_last) != 0 { return true }
+    for k in low + 1..high { if pathfinder.blocked_bits[k] != 0 { return true } }
     false
 }
 
@@ -247,7 +273,7 @@ priv fn Pathfinder.open_cell<G: interfaces.BlockedCells + NavGrid>(mut pathfinde
 priv fn Pathfinder.follow_link<G: interfaces.BlockedCells + NavGrid>(mut pathfinder: Pathfinder, ground: G, link: Link, n: u64, b: u64, here: f32) {
     let j = link.to_cell.to_u64()
     let g = here + link.cost
-    if pathfinder.is_blocked(j) || pathfinder.is_visited(j) && ((pathfinder.step_flags(j) & CLOSED_FLAG) != 0 || g >= pathfinder.costs[j]) { return }
+    if !link.fits(pathfinder.costs.len()) || pathfinder.is_impassable(ground, j) || pathfinder.is_visited(j) && ((pathfinder.step_flags(j) & CLOSED_FLAG) != 0 || g >= pathfinder.costs[j]) { return }
     pathfinder.link_steps.push((j.to_u32(), n.to_u32()))
     pathfinder.open_cell(ground, j, b, g, LINK_FLAG)
 }
@@ -255,6 +281,7 @@ priv fn Pathfinder.follow_link<G: interfaces.BlockedCells + NavGrid>(mut pathfin
 priv fn Pathfinder.run_search<G: interfaces.BlockedCells + NavGrid>(mut pathfinder: Pathfinder, ground: G, a: u64, b: u64, stale: () -> bool, ends: u64 -> bool) -> PathStatus {
     let cols = pathfinder.grid.cols
     let goer = pathfinder.agent
+    let max_cells = if goer.allow_partial { pathfinder.config.max_cells } else { pathfinder.config.max_complete_cells }
     let best = std.f32.INFINITY
     pathfinder.nearest_cell = a
     if pathfinder.run_id >= MAX_RUNS {
@@ -285,8 +312,8 @@ priv fn Pathfinder.run_search<G: interfaces.BlockedCells + NavGrid>(mut pathfind
                 best = left
                 pathfinder.nearest_cell = i
             }
-            if pathfinder.cells_opened > pathfinder.config.max_cells { return .Partial }
         }
+        if pathfinder.cells_opened > max_cells { return .Partial }
         if pathfinder.cells_opened % STALE_CHECK_INTERVAL == 0 { if stale() { return .Stale } }
         let open: [bool; 8] = [false; 8]
         let near: [u64; 8] = [0; 8]
@@ -330,6 +357,7 @@ pub fn line_cost<G: interfaces.BlockedCells + NavGrid>(ground: G, agent: NavAgen
 
 priv fn trace_line_cost<G: interfaces.BlockedCells + NavGrid>(ground: G, agent: NavAgent, a: math.Vec2, b: math.Vec2, shut: u64 -> bool) -> Option<f32> {
     let grid = ground.grid()
+    if !grid.contains(a) || !grid.contains(b) { return .None }
     let cell = grid.cell_size
     let d = b.sub(a)
     let length = d.length() / cell
@@ -342,40 +370,46 @@ priv fn trace_line_cost<G: interfaces.BlockedCells + NavGrid>(ground: G, agent: 
     let dx = d.x.abs() / cell
     let dz = d.y.abs() / cell
     let start = a.sub(grid.origin).scale(1.0 / cell)
-    let tx = if dx > 1.0e-6 { (if d.x > 0.0 { (c + 1).to_f32() - start.x } else { start.x - c.to_f32() }) / dx } else { std.f32.INFINITY }
-    let tz = if dz > 1.0e-6 { (if d.y > 0.0 { (r + 1).to_f32() - start.y } else { start.y - r.to_f32() }) / dz } else { std.f32.INFINITY }
-    let sx = if dx > 1.0e-6 { 1.0 / dx } else { std.f32.INFINITY }
-    let sz = if dz > 1.0e-6 { 1.0 / dz } else { std.f32.INFINITY }
+    let tx = if dx > 0.0 { (if d.x > 0.0 { (c + 1).to_f32() - start.x } else { start.x - c.to_f32() }) / dx } else { std.f32.INFINITY }
+    let tz = if dz > 0.0 { (if d.y > 0.0 { (r + 1).to_f32() - start.y } else { start.y - r.to_f32() }) / dz } else { std.f32.INFINITY }
+    let sx = if dx > 0.0 { 1.0 / dx } else { std.f32.INFINITY }
+    let sz = if dz > 0.0 { 1.0 / dz } else { std.f32.INFINITY }
     let t: f32 = 0.0
     let price: f32 = 0.0
-    let left = std.num.max(c, end % grid.cols) - std.num.min(c, end % grid.cols) + std.num.max(r, end / grid.cols) - std.num.min(r, end / grid.cols)
+    // Tiny steps can cross an edge. Count each axis separately so a
+    // corner tie at the goal cannot walk past the final row or column.
+    let cols_left = std.num.max(c, end % grid.cols) - std.num.min(c, end % grid.cols)
+    let rows_left = std.num.max(r, end / grid.cols) - std.num.min(r, end / grid.cols)
     let h = ground.height_at(i)
     let t_h: f32 = 0.0
-    while left > 0 {
+    while cols_left > 0 || rows_left > 0 {
+        if cols_left == 0 { tx = std.f32.INFINITY }
+        if rows_left == 0 { tz = std.f32.INFINITY }
         let was = i
         let to = std.f32.min(tx, tz)
         price += scaled_terrain_cost(ground, agent, i, (std.f32.min(to, 1.0) - t) * length)
         t = std.f32.min(to, 1.0)
-        if (tx - tz).abs() < 1.0e-6 && left >= 2 {
+        if cols_left > 0 && rows_left > 0 && (tx - tz).abs() < 1.0e-6 {
             let x = if d.x > 0.0 { i + 1 } else { i - 1 }
             let z = if d.y > 0.0 { i + grid.cols } else { i - grid.cols }
             if shut(x) || shut(z) { return .None }
             i = if d.y > 0.0 { x + grid.cols } else { x - grid.cols }
             tx += sx
             tz += sz
-            left -= 2
-        } else if tx < tz {
+            cols_left -= 1
+            rows_left -= 1
+        } else if rows_left == 0 || tx < tz {
             i = if d.x > 0.0 { i + 1 } else { i - 1 }
             tx += sx
-            left -= 1
+            cols_left -= 1
         } else {
             i = if d.y > 0.0 { i + grid.cols } else { i - grid.cols }
             tz += sz
-            left -= 1
+            rows_left -= 1
         }
         if shut(i) { return .None }
         price += ground.step_cost(was, i)
-        if (t - t_h) * length >= 1.0 || left == 0 {
+        if (t - t_h) * length >= 1.0 || i == end {
             if agent.max_slope > 0.0 && (ground.height_at(i) - h).abs() > agent.max_slope * std.f32.max((t - t_h) * length, 1.0) * cell + 0.1 { return .None }
             h = ground.height_at(i)
             t_h = t

@@ -1,0 +1,265 @@
+namespace navigation_mesh
+
+// A convex piece of floor with one terrain kind. Its corners go around it so that `side_of` is above zero inside.
+@derive(Copy) pub struct Polygon {
+    pub terrain_kind: u8 = 0
+    pub corner_count: u8 = 0
+    pub area: f32 = 0.0
+    pub bounds: math.Aabb
+    corners: [u16; 6] = [0; 6]
+    neighbors: [u16; 6] = [0xFFFF; 6]
+    has_heights: bool = false
+}
+
+// A part of an edge that leads into the next tile. `start` and `end` are shares of the edge.
+@derive(Copy) struct TileLink { polygon: u16, edge: u8, side: u8, to_polygon: u16, start: f32, end: f32 }
+
+@derive(Copy) struct LinkEnd { polygon: u16, is_start: bool, link: u32 }
+
+// One square of the mesh. It is built alone, and then joined to its neighbours.
+struct Tile {
+    index: u64 = 0
+    generation: u16 = 0
+    corner: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    vertices: Vec<math.Vec3> = []
+    polygons: Vec<Polygon> = []
+    tile_links: Vec<TileLink> = []
+    link_ends: Vec<LinkEnd> = []
+    // The floors in the middle of each cell, with one ring of cells around the tile. Both lists are empty where all polygons lie flat on the floor.
+    priv first_height: Vec<u16> = []
+    priv heights: Vec<f32> = []
+}
+
+@inline fn side_of(a: math.Vec3, b: math.Vec3, p: math.Vec2) -> f32 { (p.x - a.x) * (b.z - a.z) - (b.x - a.x) * (p.y - a.z) }
+
+@inline fn Tile.corner_at(tile: Tile, polygon: Polygon, k: u64) -> math.Vec3 { tile.vertices[polygon.corners[k].to_u64()] }
+
+fn Tile.edge(tile: Tile, polygon: Polygon, k: u64) -> (math.Vec3, math.Vec3) { (tile.corner_at(polygon, k), tile.corner_at(polygon, next_corner(polygon.corner_count, k))) }
+
+// A long border may meet several shorter polygons and an exposed ledge.
+// Use just the open intervals of its portals for both steering and jumps.
+// The tile links follow the order of the other tile's polygons, so the
+// next interval on this edge can come before or after the previous one.
+fn Tile.next_border(tile: Tile, index: u64, edge: u64, mut cursor: f32) -> Option<(math.Vec3, math.Vec3, bool)> {
+    if cursor >= 1.0 { return .None }
+    let polygon = tile.polygons[index]
+    let (a, b) = tile.edge(polygon, edge)
+    let (from, next, open_until) = (cursor, 1.0f32, cursor)
+    if polygon.neighbors[edge] != WALL_EDGE {
+        for link in tile.tile_links {
+            if link.polygon.to_u64() != index || link.edge.to_u64() != edge || link.end <= from { continue }
+            if link.start <= from { open_until = std.f32.max(open_until, link.end) }
+            else { next = std.f32.min(next, link.start) }
+        }
+    }
+    let open = open_until > from
+    cursor = if open { open_until } else { next }
+    .Some((a.lerp(b, from), a.lerp(b, cursor), open))
+}
+
+fn Tile.is_inside(tile: Tile, polygon: Polygon, at: math.Vec2) -> bool {
+    for k in 0..polygon.corner_count.to_u64() {
+        let (a, b) = tile.edge(polygon, k)
+        if side_of(a, b, at) < 0.0 { return false }
+    }
+    true
+}
+
+fn Tile.closest_point(tile: Tile, polygon: Polygon, at: math.Vec2) -> math.Vec2 {
+    if tile.is_inside(polygon, at) { return at }
+    let best = at
+    let least = std.f32.INFINITY
+    for k in 0..polygon.corner_count.to_u64() {
+        let (a, b) = tile.edge(polygon, k)
+        let point = closest_on_line(geometry.xz(a), geometry.xz(b), at)
+        let distance = point.distance_sq(at)
+        if distance >= least { continue }
+        least = distance
+        best = point
+    }
+    best
+}
+
+fn closest_on_line(a: math.Vec2, b: math.Vec2, at: math.Vec2) -> math.Vec2 {
+    let along = b.sub(a)
+    let length_sq = along.length_sq()
+    if length_sq <= 0.0 { return a }
+    a.add(along.scale(std.f32.clamp(at.sub(a).dot(along) / length_sq, 0.0, 1.0)))
+}
+
+// The height of the flat triangles between the corners. Beside the polygon the nearest triangle counts.
+priv fn Tile.flat_height(tile: Tile, polygon: Polygon, at: math.Vec2) -> f32 {
+    let a = tile.corner_at(polygon, 0)
+    let height = a.y
+    let deepest = std.f32.NEG_INFINITY
+    for k in 1..polygon.corner_count.to_u64() - 1 {
+        let (b, c) = (tile.corner_at(polygon, k), tile.corner_at(polygon, k + 1))
+        let whole = side_of(a, b, geometry.xz(c))
+        if whole <= 1.0e-9 { continue }
+        let (to_c, to_a, to_b) = (side_of(a, b, at) / whole, side_of(b, c, at) / whole, side_of(c, a, at) / whole)
+        let depth = std.f32.min(to_a, std.f32.min(to_b, to_c))
+        if depth <= deepest { continue }
+        deepest = depth
+        let (share_a, share_b, share_c) = (std.f32.max(to_a, 0.0), std.f32.max(to_b, 0.0), std.f32.max(to_c, 0.0))
+        height = (a.y * share_a + b.y * share_b + c.y * share_c) / (share_a + share_b + share_c)
+    }
+    height
+}
+
+// The floor under a point of the polygon.
+fn Tile.height_at(tile: Tile, polygon: Polygon, at: math.Vec2, config: MeshConfig) -> f32 {
+    let flat = tile.flat_height(polygon, at)
+    if !polygon.has_heights { return flat }
+    let place = at.sub(tile.corner).scale(1.0 / config.cell_size)
+    let last = (config.tile_cells + 1).to_f32()
+    let own = tile.floor_near(std.f32.clamp(place.x.floor() + 1.0, 0.0, last), std.f32.clamp(place.y.floor() + 1.0, 0.0, last), flat, std.f32.INFINITY, config) ?? flat
+    let (x, z) = (std.f32.clamp(place.x + 0.5, 0.0, last), std.f32.clamp(place.y + 0.5, 0.0, last))
+    let (col, row) = (std.f32.min(x.floor(), last - 1.0), std.f32.min(z.floor(), last - 1.0))
+    let (right, down) = (x - col, z - row)
+    let (total, weights) = (0.0f32, 0.0f32)
+    for (c, r, weight) in [(col, row, (1.0 - right) * (1.0 - down)), (col + 1.0, row, right * (1.0 - down)), (col, row + 1.0, (1.0 - right) * down), (col + 1.0, row + 1.0, right * down)] {
+        let .Some(height) = tile.floor_near(c, r, own, config.body.step_height, config) else { continue }
+        total += height * weight
+        weights += weight
+    }
+    if weights > 1.0e-4 { total / weights } else { own }
+}
+
+// The floor of a cell that is nearest to a height.
+priv fn Tile.floor_near(tile: Tile, col: f32, row: f32, height: f32, reach: f32, config: MeshConfig) -> Option<f32> {
+    let cell = row.to_u64() * (config.tile_cells + 2) + col.to_u64()
+    let best: Option<f32> = .None
+    let least = reach
+    for k in tile.first_height[cell].to_u64()..tile.first_height[cell + 1].to_u64() {
+        let gap = (tile.heights[k] - height).abs()
+        if gap > least { continue }
+        least = gap
+        best = .Some(tile.heights[k])
+    }
+    best
+}
+
+// All that a worker needs to build tiles. It keeps its lists, so later tiles allocate nothing.
+struct TileBuilder {
+    priv voxels: Voxels = Voxels {}
+    priv floors: Floors = Floors {}
+    priv layers: LayerBuilder = LayerBuilder {}
+    priv contours: ContourBuilder = ContourBuilder {}
+    priv polygons: PolygonBuilder = PolygonBuilder {}
+}
+
+fn Tile.clear(mut tile: Tile) {
+    tile.vertices.clear()
+    tile.polygons.clear()
+    tile.tile_links.clear()
+    tile.link_ends.clear()
+    tile.first_height.clear()
+    tile.heights.clear()
+}
+
+fn TileBuilder.build<G: interfaces.Terrain + interfaces.SurfaceKinds>(mut builder: TileBuilder, config: MeshConfig, grid: interfaces.Grid, index: u64, sources: Sources, ground: G, mut tile: Tile) {
+    tile.clear()
+    tile.index = index
+    let (col, row) = (index % grid.cols * config.tile_cells, index / grid.cols * config.tile_cells)
+    tile.corner = grid.origin.add(math.Vec2.new(col.to_f32(), row.to_f32()).scale(config.cell_size))
+    let margin = config.border_cells().to_f32() * config.cell_size
+    builder.voxels.begin(config, tile.corner.sub(math.Vec2.splat(margin)))
+    let low = tile.corner.sub(math.Vec2.splat(margin))
+    let high = tile.corner.add(math.Vec2.splat(config.tile_size() + margin))
+    builder.voxels.add_ground(ground, config)
+    for slot in sources.solids { if slot.is_used && slot.is_enabled && overlaps(slot.bounds, low, high) { builder.voxels.add_solid(slot.solid, config.body.max_slope) } }
+    for block in sources.triangle_blocks {
+        let group = sources.triangle_groups[block.group.to_u64()]
+        if !group.is_enabled || !overlaps(block.bounds, low, high) { continue }
+        for k in block.first.to_u64()..block.end.to_u64() {
+            let triangle = sources.triangles[k]
+            if overlaps(math.Aabb.EMPTY.expand(triangle.a).expand(triangle.b).expand(triangle.c), low, high) { builder.voxels.add_triangle(triangle, group.terrain_kind, config.body.max_slope) }
+        }
+    }
+    builder.voxels.add_water(ground, config)
+    builder.voxels.filter(config)
+    builder.floors.build(builder.voxels, config)
+    builder.floors.mark_areas(builder.voxels, sources, true)
+    builder.floors.erode(config.radius_cells())
+    builder.floors.mark_areas(builder.voxels, sources, false)
+    builder.layers.build(mut builder.floors, config.min_island_cells)
+    builder.contours.begin(builder.floors)
+    builder.polygons.begin(config)
+    for layer in 1..builder.layers.layer_areas.len() {
+        builder.contours.trace_layer(builder.floors, layer.to_u32(), config)
+        if builder.contours.outline.len() >= 3 { builder.polygons.add_outline(builder.contours.outline, layer.to_u32()) }
+    }
+    builder.polygons.finish()
+    builder.write_polygons(config, col, row, grid.origin, mut tile)
+    builder.write_heights(config, mut tile)
+}
+
+fn overlaps(bounds: math.Aabb, low: math.Vec2, high: math.Vec2) -> bool { bounds.min.x <= high.x && bounds.max.x >= low.x && bounds.min.z <= high.y && bounds.max.z >= low.y }
+
+// A place on the border of two tiles is counted in cells from the corner of the mesh, so both tiles get exactly the same one.
+priv fn TileBuilder.write_polygons(builder: TileBuilder, config: MeshConfig, first_col: u64, first_row: u64, origin: math.Vec2, mut tile: Tile) {
+    for vertex in builder.polygons.vertices {
+        let (x, z) = (first_col + vertex.x.to_u64(), first_row + vertex.z.to_u64())
+        tile.vertices.push(math.Vec3.new(origin.x + x.to_f32() * config.cell_size, vertex.height, origin.y + z.to_f32() * config.cell_size))
+    }
+    for shape in builder.polygons.shapes {
+        let polygon = Polygon { terrain_kind: builder.layers.layer_areas[shape.layer.to_u64()] - 1, corner_count: shape.count, bounds: math.Aabb.EMPTY, corners: shape.corners, neighbors: shape.neighbors }
+        let start = tile.corner_at(polygon, 0)
+        for k in 0..shape.count.to_u64() {
+            let corner = tile.corner_at(polygon, k)
+            polygon.bounds = polygon.bounds.expand(corner)
+            if k > 1 { polygon.area += side_of(start, tile.corner_at(polygon, k - 1), geometry.xz(corner)) * 0.5 }
+        }
+        tile.polygons.push(polygon)
+    }
+}
+
+// The height detail. Recast adds triangles to each polygon until they lie on the cells. Here the tile keeps the exact heights of the cells instead, if a polygon lies too far from them:
+// that needs no triangles, and between two cells of a slope it is as exact as the slope.
+priv fn TileBuilder.write_heights(builder: TileBuilder, config: MeshConfig, mut tile: Tile) {
+    let max_error = config.max_height_error * config.cell_height
+    let needs_heights = false
+    for index in 0..tile.polygons.len() {
+        let polygon = tile.polygons[index]
+        let layer = builder.polygons.shapes[index].layer
+        let low = math.Vec2.new(polygon.bounds.min.x, polygon.bounds.min.z).sub(tile.corner).scale(1.0 / config.cell_size)
+        let high = math.Vec2.new(polygon.bounds.max.x, polygon.bounds.max.z).sub(tile.corner).scale(1.0 / config.cell_size)
+        for row in std.f32.max(low.y + 0.5, 0.0).to_u64()..std.num.min((high.y + 0.5).to_u64(), config.tile_cells) { for col in std.f32.max(low.x + 0.5, 0.0).to_u64()..std.num.min((high.x + 0.5).to_u64(), config.tile_cells) {
+            let center = tile.corner.add(math.Vec2.new(col.to_f32() + 0.5, row.to_f32() + 0.5).scale(config.cell_size))
+            let (first, end) = builder.floors.floors_in(col + builder.floors.border, row + builder.floors.border)
+            for floor in first..end {
+                if builder.floors.layers[floor] != layer || !tile.is_inside(polygon, center) { continue }
+                let height = builder.floors.surfaces[floor]
+                polygon.bounds = polygon.bounds.expand(math.Vec3.new(center.x, height, center.y))
+                if (tile.flat_height(polygon, center) - height).abs() > max_error { polygon.has_heights = true }
+            }
+        } }
+        tile.polygons[index] = polygon
+        needs_heights = needs_heights || polygon.has_heights
+    }
+    if !needs_heights { return }
+    let start = builder.floors.border - 1
+    for row in start..start + config.tile_cells + 2 { for col in start..start + config.tile_cells + 2 {
+        tile.first_height.push(tile.heights.len().to_u16())
+        let (first, end) = builder.floors.floors_in(col, row)
+        // A tile of 64 cells has room for 15 storeys that fill it. The floors of the cells behind them count as flat.
+        for floor in first..end { if tile.heights.len() < MAX_HEIGHTS { tile.heights.push(builder.floors.surfaces[floor]) } }
+    } }
+    tile.first_height.push(tile.heights.len().to_u16())
+}
+
+priv const MAX_HEIGHTS: u64 = 65535
+
+// A worker takes one tile after the other, until none is left. Which worker builds a tile changes nothing in it.
+struct TileJob { priv builder: TileBuilder = TileBuilder {}, results: Vec<Tile> = [], result_count: u64 = 0 }
+
+fn TileJob.run<G: interfaces.Terrain + interfaces.SurfaceKinds>(mut job: TileJob, config: MeshConfig, grid: interfaces.Grid, sources: Sources, ground: G, batch: [u32], next: std.sync.Atomic<u64>) {
+    job.result_count = 0
+    loop {
+        let k = next.fetch_add(1, .Relaxed)
+        if k >= batch.len() { break }
+        if job.result_count == job.results.len() { job.results.push(Tile {}) }
+        job.builder.build(config, grid, batch[k].to_u64(), sources, ground, mut job.results[job.result_count])
+        job.result_count += 1
+    }
+}

@@ -1,0 +1,86 @@
+namespace environment_light
+
+// No source for the local probe budget. Five roughness levels end at an
+// 8 by 8 face, one compute group on both backends.
+pub const ROOM_SIDE: u64 = 128
+pub const MAX_ROOMS: u64 = 8
+
+@derive(Copy) pub struct RoomBox {
+    pub low: math.Vec3
+    pub high: math.Vec3
+    pub eye: math.Vec3
+    pub blend: f32 = 0.15
+}
+
+pub fn RoomBox.valid(room: RoomBox) -> bool {
+    for value in [room.low, room.high, room.eye] {
+        if !value.x.is_finite() || !value.y.is_finite() || !value.z.is_finite() { return false }
+    }
+    room.low.x < room.eye.x && room.eye.x < room.high.x &&
+    room.low.y < room.eye.y && room.eye.y < room.high.y &&
+    room.low.z < room.eye.z && room.eye.z < room.high.z &&
+    room.blend.is_finite() && room.blend >= 0.0
+}
+
+// Linear HDR captures, including a complete mip chain. A capture from the
+// renderer mirrors X to preserve face winding. Ordinary cube maps do not.
+@derive(Copy) pub struct RoomProbe {
+    pub room: RoomBox
+    pub cube: platform.TextureRef
+    pub mirror_x: bool = false
+}
+
+pub struct RoomProbes {
+    priv rooms: Vec<RoomBox>
+    priv mirrored: Vec<bool>
+    priv filtered: platform.Texture
+}
+
+pub fn RoomProbes.count(probes: RoomProbes) -> u64 { probes.rooms.len() }
+pub fn RoomProbes.room(probes: RoomProbes, index: u64) -> RoomBox { probes.rooms[index] }
+pub fn RoomProbes.mirror_x(probes: RoomProbes, index: u64) -> bool { probes.mirrored[index] }
+pub fn RoomProbes.texture(probes: RoomProbes) -> platform.TextureRef { probes.filtered.as_ref() }
+pub fn RoomProbes.free(move probes: RoomProbes) needs { platform.Rt } { probes.filtered.free() }
+
+// Bind a real cube array even when only screen and sky reflections are used.
+pub fn RoomProbes.empty(gpu: platform.Gpu) -> RoomProbes needs { platform.Rt } {
+    RoomProbes { rooms: [], mirrored: [], filtered: gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: 1, h: 1, shape: .CubeArray(1) }) }
+}
+
+// Filter once when a level is loaded or its lighting changes. Each level of
+// each room is a six-layer view, so the split-sum filter used for the sky
+// writes into the right portion of the array without a shader variant.
+pub fn EnvironmentLight.filter_rooms(light: EnvironmentLight, gpu: platform.Gpu, frame: platform.Frame, probes: [RoomProbe]) -> RoomProbes needs { platform.Rt } fails { platform.GpuError } {
+    if probes.len() == 0 { return RoomProbes.empty(gpu) }
+    if probes.len() > MAX_ROOMS { fail platform.GpuError { message: "too many room probes" } }
+    for probe in probes {
+        if !probe.room.valid() { fail platform.GpuError { message: "room probe eye must lie inside its box and blend must be nonnegative" } }
+        let cube = probe.cube
+        if cube.shape != .Cube || cube.format != .Rgba16F || cube.samples != 1 || cube.levels != platform.full_level_count(cube.w, cube.h) {
+            fail platform.GpuError { message: "room probes need single-sample RGBA16F cube maps with complete mip chains" }
+        }
+    }
+    let filtered = gpu.create_texture_with(platform.TextureDescriptor {
+        format: .Rgba16F, w: ROOM_SIDE, h: ROOM_SIDE, shape: .CubeArray(probes.len()), levels: LEVEL_COUNT, shader_write: true
+    })
+    let rooms: Vec<RoomBox> = []
+    let mirrored: Vec<bool> = []
+    let pass = frame.begin_compute_pass("room probe filter")
+    pass.set_pipeline(light.mirrored_pipeline)
+    for index in 0..probes.len() {
+        let probe = probes[index]
+        rooms.push(probe.room)
+        mirrored.push(probe.mirror_x)
+        pass.set_texture(SKY_SLOT, probe.cube)
+        for level in 0..LEVEL_COUNT {
+            let first = platform.TexturePlace { level, slice: FACE_COUNT * index }
+            let faces = filtered.create_view(platform.TextureRange { shape: .Array(FACE_COUNT), first })
+            pass.set_texture(WRITTEN_SLOT, faces)
+            pass.set_value(FILTER_SLOT, FilterData { first_face: 0, side: faces.w.to_f32(), sky_side: probe.cube.w.to_f32(), roughness: roughness_of(level) })
+            pass.dispatch_threads(platform.Extent { w: faces.w, h: faces.h, d: FACE_COUNT }, PIXEL_GROUP)
+            faces.free()
+        }
+    }
+    pass.end()
+    RoomProbes { rooms: move rooms, mirrored: move mirrored, filtered: move filtered }
+}

@@ -1,0 +1,226 @@
+namespace workbench
+
+// The paths start in the project. Do not follow links to libraries outside it.
+@derive(Eq) pub struct Asset { pub version: i64, pub stamp: str = "", pub path: str, pub folder: str, pub name: str, pub stem: str, pub kind: str }
+@derive(Eq) pub struct AssetList { pub rows: Vec<Asset> = [], pub sources: Vec<str> = [], pub folders: Vec<str> = [] }
+
+priv fn asset_kind(path: str, name: str, ext: str) -> str {
+    match ext {
+        "body" | "glb" | "gltf" | "forma" | "obj" | "model" => "Models"
+        "dds" | "png" | "jpg" | "jpeg" | "exr" | "hdr" | "webp" => "Textures"
+        "material" | "mat" => "Materials"
+        "particles" => "Particles"
+        "wav" | "ogg" | "m4a" | "mp3" | "flac" => "Sounds"
+        "prefab" => "Prefabs"
+        "level" => "Levels"
+        "json" => {
+            if name.ends_with(".particles.json") { return "Particles" }
+            if path.starts_with("levels/") || path.contains("/levels/") || name == "level.json" || name.ends_with(".level.json") { return "Levels" }
+            if path.contains("materials/") || name == "materials.json" || name.ends_with(".material.json") { return "Materials" }
+            "Tables"
+        }
+        "csv" | "tsv" => "Tables"
+        _ => ""
+    }
+}
+
+pub fn Project.assets(project: Project) -> AssetList needs { std.sys.Fs } {
+    let list = AssetList {}
+    let folders: Vec<str> = [""]
+    while folders.try_pop() is .Some(folder) {
+        let entries = std.sys.Fs.list("${project.folder}/$folder") catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if entry.name.starts_with(".") { continue }
+            let path = if folder == "" { entry.name.clone() } else { "$folder/${entry.name}" }
+            if entry.kind == .Dir {
+                if !["out", "engine", "node_modules", "tools", "target"].any({ ignored => entry.name == ignored }) { folders.push(move path) }
+                continue
+            }
+            if entry.kind != .File { continue }
+            let parts = entry.name.split(".")
+            if parts.len() < 2 { continue }
+            let ext = std.text.lower(parts[parts.len() - 1])
+            if ["blood", "json", "prefab", "level", "material", "mat", "gltf", "csv", "tsv"].any({ wanted => ext == wanted }) { list.sources.push(path.clone()) }
+            let kind = asset_kind(std.text.lower(path), std.text.lower(entry.name), ext)
+            if kind == "" { continue }
+            let stem = entry.name[..entry.name.len() - ext.len() - 1].clone()
+            // Copies can restore the old modification time. Include the same
+            // inode, status change and size used by the scene checker.
+            let (version, stamp) = if (try { std.sys.Fs.stat("${project.folder}/$path")? }).ok() is .Some(stat) {
+                (stat.modified.ns, "${stat.changed.ns}/${stat.inode}/${stat.len}")
+            } else { (0i64, "") }
+            list.rows.push(Asset { version, stamp, path, folder: folder.clone(), name: entry.name.clone(), stem, kind })
+            if folder != "" && !list.folders.contains(folder) { list.folders.push(folder.clone()) }
+        }
+    }
+    list.folders.sort()
+    list.sources.sort()
+    list.rows.sort_by({ a, b => a.path.cmp(b.path) })
+    list
+}
+
+// Quoted names are what the game and its data tables use. Prefab instances name the file without its ending.
+pub fn Asset.references(asset: Asset, text: str) -> bool {
+    text.contains(std.json.encode(asset.path)) || text.contains(std.json.encode(asset.name)) || text.contains("/${asset.name}\"") || asset.kind == "Prefabs" && text.contains(std.json.encode(asset.stem))
+}
+
+// Kinds may omit the model extension. A packed terrain height map also
+// implies the matching roughness map. A text substitution cannot move these safely.
+priv fn Asset.indirect_use(asset: Asset, source: str, text: str) -> Option<str> {
+    if asset.path.ends_with(".body") && (source == "kinds.json" || source.ends_with("/kinds.json")) {
+        let .Some(table) = (try { std.json.Value.parse(text)? }).ok() else { return .None }
+        let .Some(kinds) = table.get_view("kinds") else { return .None }
+        if !kinds.is_object() { return .None }
+        let base = source[..source.len() - "kinds.json".len()]
+        for name in data_tables.object_keys(kinds) {
+            let .Some(kind) = kinds.get_view(name) else { continue }
+            let model = data_tables.text_or(kind, "model", "")
+            if model == "" || model == asset.path { continue }
+            let file = if model.ends_with(".body") { model.clone() } else { "$model.body" }
+            if std.path.normalize("$base$file") == asset.path { return .Some("$source uses ${asset.name} through the model of $name. Update that kind first.") }
+        }
+    }
+    if (asset.path.ends_with("_roughness.dds") || asset.path.ends_with("_height.dds")) && (source.ends_with(".material") || source.ends_with(".mat") || source.ends_with(".material.json")) {
+        let .Some(value) = (try { std.json.Value.parse(text)? }).ok() else { return .None }
+        let height = data_tables.text_or(value, "height_map", "")
+        if (try height.strip_suffix("_height.dds")).ok() is .Some(stem) {
+            if asset.path == height || asset.path == "${stem}_roughness.dds" {
+                return .Some("$source uses ${asset.name} in a terrain texture pair. Change its height map first.")
+            }
+        }
+    }
+    .None
+}
+
+pub fn Project.asset_uses(project: Project, list: AssetList, asset: Asset) -> Vec<str> needs { std.sys.Fs } {
+    let uses: Vec<str> = []
+    for source in list.sources {
+        if source == asset.path { continue }
+        let .Some(text) = read_text("${project.folder}/$source") else { continue }
+        if asset.references(text) || asset.indirect_use(source, text).is_some() { uses.push(source.clone()) }
+    }
+    uses
+}
+
+// A plan contains the exact files the person reviews. Applying it checks this content again.
+@derive(Eq) pub struct AssetPlan { pub root: str, pub label: str, pub changes: Vec<saved_files.FileChange> = [] }
+
+pub fn AssetPlan.apply(plan: AssetPlan) -> Option<str> needs { std.sys.Fs } { saved_files.apply_files(plan.root, plan.changes) }
+
+fn Workbench.asset_prefix(bench: Workbench, project: Project) -> Option<str> {
+    let root: view str = bench.workspace.root
+    if project.folder == root { return .Some("") }
+    if !project.folder.starts_with("$root/") { return .None }
+    .Some("${project.folder[root.len() + 1..]}/")
+}
+
+priv fn Asset.new_text(asset: Asset, text: str, new_name: str) -> str {
+    let path = if asset.folder == "" { new_name.clone() } else { "${asset.folder}/$new_name" }
+    let next = text.replace(std.json.encode(asset.path), std.json.encode(path)).replace(std.json.encode(asset.name), std.json.encode(new_name))
+    if asset.kind == "Prefabs" {
+        let stem = new_name[..new_name.len() - ".prefab".len()]
+        // Exact keys only. A separate object with the same display name keeps its name.
+        for space in ["", " ", "  ", "\t"] {
+            let key = "\"prefab\":$space"
+            next = next.replace("$key${std.json.encode(asset.stem)}", "$key${std.json.encode(stem)}")
+        }
+    }
+    next
+}
+
+// Model references are compressed and relative to each model, unlike material paths.
+// The editor supplies the model reader. Check again at confirmation in case a new model appeared.
+priv fn Asset.check_model_maps(asset: Asset, project: Project, list: AssetList, decode: Option<fn(str, [u8]) -> Option<Vec<str>>>) -> Option<str> needs { std.sys.Fs } {
+    if asset.kind != "Textures" { return .None }
+    let wanted = std.text.lower(asset.path)
+    for model in list.rows {
+        if !std.text.lower(model.name).ends_with(".body") { continue }
+        let .Some(read) = decode else { return .Some("Cannot check textures in ${model.path} without a model reader.") }
+        let bytes = std.sys.Fs.read("${project.folder}/${model.path}") catch { std.sys.IoError { .. } => return .Some("Cannot read ${model.path} to check its textures.") }
+        let .Some(maps) = read(model.stem, bytes) else { return .Some("Cannot check the textures of ${model.path}.") }
+        let prefix = if model.folder == "" { "" } else { "${model.folder}/" }
+        for file in maps {
+            let path = std.path.normalize("$prefix$file").replace("\\", "/")
+            if std.text.lower(path) == wanted { return .Some("${model.path} uses ${asset.path}. Rebuild the model without this texture first.") }
+        }
+    }
+    .None
+}
+
+// An empty new name means removal. Never leave a known reference pointing at a missing file.
+pub fn Workbench.plan_asset(bench: Workbench, project: Project, asset: Asset, new_name: str, model_maps: Option<fn(str, [u8]) -> Option<Vec<str>>> = .None) -> Result<AssetPlan, str> needs { std.sys.Fs } {
+    let .Some(prefix) = bench.asset_prefix(project) else { return .Err("This project is outside the workspace.") }
+    let list = project.assets()
+    if !list.rows.contains(asset) { return .Err("The asset has moved. Choose it again.") }
+    // These root paths are implicit inputs of rules_game, so looking for
+    // references in the project's text misses them.
+    if project.is_game && list.sources.contains("level.json") && list.sources.contains("kinds.json") && list.sources.contains(NUMBERS_FILE) {
+        if asset.path == "level.json" || asset.path == "kinds.json" || asset.path == NUMBERS_FILE {
+            return .Err("The game reads ${asset.path} by name. Keep it in the project root.")
+        }
+    }
+    if asset.check_model_maps(project, list, model_maps) is .Some(problem) { return .Err(move problem) }
+    let plan = AssetPlan { root: bench.workspace.root.clone(), label: if new_name == "" { "Delete ${asset.name}" } else { "Rename ${asset.name} to $new_name" } }
+    let old = std.sys.Fs.read("${project.folder}/${asset.path}") catch { std.sys.IoError { .. } => return .Err("Cannot read ${asset.path}.") }
+    if new_name != "" {
+        let ending = if asset.name.ends_with(".material.json") { ".material.json" }
+            else if asset.name.ends_with(".particles.json") { ".particles.json" }
+            else { asset.name[asset.stem.len()..].clone() }
+        if new_name.trim() != new_name || new_name.starts_with(".") || !new_name.ends_with(ending) || new_name.contains("/") || new_name.contains("\\") || new_name.contains(":") || new_name.contains("\"") || new_name.contains("\n") { return .Err("Use a file name in this folder ending in $ending.") }
+        let path = if asset.folder == "" { new_name.clone() } else { "${asset.folder}/$new_name" }
+        if exists("${project.folder}/$path") { return .Err("There is already a $path.") }
+        plan.changes.push(saved_files.FileChange { path: "$prefix$path", before: .None, after: .Some(old.clone()) })
+    }
+    for source in list.sources {
+        if source == asset.path { continue }
+        let .Some(text) = read_text("${project.folder}/$source") else { return .Err("Cannot check uses in $source.") }
+        if asset.indirect_use(source, text) is .Some(problem) { return .Err(move problem) }
+        if !asset.references(text) { continue }
+        if new_name == "" { return .Err("$source still uses ${asset.name}. Remove that use first.") }
+        if list.rows.any({ other => other.path != asset.path && other.name == asset.name }) && text.contains(std.json.encode(asset.name)) { return .Err("More than one file has this name. Check $source first.") }
+        let changed = asset.new_text(text, new_name)
+        if changed == text || changed.contains("/${asset.name}\"") { return .Err("Check the reference in $source by hand before renaming this asset.") }
+        plan.changes.push(saved_files.FileChange { path: "$prefix$source", before: .Some(std.bytes.of_str(text)), after: .Some(std.bytes.of_str(changed)) })
+    }
+    plan.changes.push(saved_files.FileChange { path: "$prefix${asset.path}", before: .Some(move old), after: .None })
+    .Ok(move plan)
+}
+
+// The converter runs outside the editor. Its only output is a new folder for review.
+pub struct AssetImport { pub number: u64, pub stage: str, pub project: str, pub label: str }
+
+pub fn Workbench.import_asset(mut bench: Workbench, project: Project, source: str) -> AssetImport needs { std.sys.Process, std.sys.Clock } {
+    let stage = "${project.folder}/out/import-${std.sys.Clock.now()}"
+    let label = "Import ${format.last_part(source)}"
+    let command: Vec<str> = ["python3", "${bench.workspace.engine}/tools/import_asset.py", source.clone(), stage.clone()]
+    let number = bench.start_job(label, command)
+    AssetImport { number, stage, project: project.folder.clone(), label }
+}
+
+pub fn Workbench.import_plan(bench: Workbench, project: Project, job: AssetImport) -> Result<AssetPlan, str> needs { std.sys.Fs } {
+    let .Some(prefix) = bench.asset_prefix(project) else { return .Err("This project is outside the workspace.") }
+    if job.project != project.folder { return .Err("The project has changed. Import the asset again.") }
+    let plan = AssetPlan { root: bench.workspace.root.clone(), label: job.label.clone() }
+    let stage = project.clone()
+    stage.folder = job.stage.clone()
+    for asset in stage.assets().rows {
+        let staged = "${stage.folder}/${asset.path}"
+        let final = "${project.folder}/${asset.path}"
+        try {
+            let after = std.sys.Fs.read(staged)?
+            let before: Option<Vec<u8>> = if std.sys.Fs.exists(final)? { .Some(std.sys.Fs.read(final)?) } else { .None }
+            if before != .Some(after.clone()) { plan.changes.push(saved_files.FileChange { path: "$prefix${asset.path}", before, after: .Some(move after) }) }
+        } catch { std.sys.IoError { path, kind } => return .Err("$path: ${kind.message()}") }
+    }
+    if plan.changes.len() == 0 { return .Err("No new or changed files to import.") }
+    .Ok(move plan)
+}
+
+// A data editor can create a new file or replace exactly the version it opened.
+// The workspace record and the project get the same change, as on an asset rename.
+pub fn Workbench.write_asset(bench: Workbench, project: Project, path: str, before: Option<Vec<u8>>, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let .Some(prefix) = bench.asset_prefix(project) else { return .Some("This project is outside the workspace.") }
+    if path == "" || path.split("/").any({ part => part == "" || part.starts_with(".") }) { return .Some("Use a file inside the project.") }
+    let change = saved_files.FileChange { path: "$prefix$path", before: before.clone(), after: .Some(bytes.to_vec()) }
+    saved_files.apply_files(bench.workspace.root, [move change])
+}

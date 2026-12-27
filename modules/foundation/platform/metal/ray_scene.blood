@@ -1,0 +1,114 @@
+namespace platform
+
+// Retain static geometry for a scene. The next moving mesh and instance
+// table are published together. Already encoded frames keep their resources.
+pub struct RayScene {
+    priv still: Option<Id> = .None
+    priv moving: Option<Id> = .None
+    priv root: Option<Id> = .None
+}
+
+pub fn Gpu.supports_ray_queries(gpu: Gpu) -> bool needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return false }
+    Rt.b(gpu.device, Rt.sel(c"supportsRaytracing")) != 0
+}
+
+pub fn RayScene.new() -> RayScene { RayScene {} }
+
+priv fn release_structure(item: Option<Id>) needs { Rt } {
+    if item is .Some(id) { Rt.v(id, Rt.sel(c"release")) }
+}
+
+pub fn RayScene.free(move scene: RayScene) needs { Rt } {
+    release_structure(scene.root)
+    release_structure(scene.moving)
+    release_structure(scene.still)
+}
+
+// The caller reserves its render-graph parts after these build commands.
+// Frame.reserve enqueues them before the parts that dispatch the trace.
+priv fn Gpu.build_structure(gpu: Gpu, frame: Frame, descriptor: Id) -> Option<Id> needs { Rt } {
+    let sizes = Rt.structure_sizes(gpu.device, Rt.sel(c"accelerationStructureSizesWithDescriptor:"), descriptor)
+    if sizes.storage == 0 { return .None }
+    let .Some(target) = Rt.new_structure(gpu.device, Rt.sel(c"newAccelerationStructureWithSize:"), sizes.storage) else { return .None }
+    let scratch = Rt.o_uu(gpu.device, Rt.sel(c"newBufferWithLength:options:"), std.num.max(sizes.build, 256), 32)
+    if scratch.address() == 0 {
+        Rt.v(target, Rt.sel(c"release"))
+        return .None
+    }
+    defer Rt.v(scratch, Rt.sel(c"release"))
+    let .Some(encoder) = Rt.maybe(frame.command_buffer(), Rt.sel(c"accelerationStructureCommandEncoder")) else {
+        Rt.v(target, Rt.sel(c"release"))
+        return .None
+    }
+    Rt.build_structure(encoder, Rt.sel(c"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"), target, descriptor, scratch, 0)
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+    .Some(target)
+}
+
+priv fn Gpu.build_triangles(gpu: Gpu, frame: Frame, vertices: [f32]) -> Option<Id> needs { Rt } {
+    if vertices.is_empty() || vertices.len() % 9 != 0 { return .None }
+    let data = Rt.o_f32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), vertices, vertices.len() * 4, 0)
+    if data.address() == 0 { return .None }
+    defer Rt.v(data, Rt.sel(c"release"))
+    let geometry = Rt.o(Rt.cls(c"MTLAccelerationStructureTriangleGeometryDescriptor"), Rt.sel(c"descriptor"))
+    Rt.v_o(geometry, Rt.sel(c"setVertexBuffer:"), .Some(data))
+    Rt.v_u(geometry, Rt.sel(c"setVertexStride:"), 12)
+    Rt.v_u(geometry, Rt.sel(c"setTriangleCount:"), vertices.len() / 9)
+    let list = Rt.o_o(Rt.cls(c"NSArray"), Rt.sel(c"arrayWithObject:"), geometry)
+    let description = Rt.o(Rt.cls(c"MTLPrimitiveAccelerationStructureDescriptor"), Rt.sel(c"descriptor"))
+    Rt.v_o(description, Rt.sel(c"setGeometryDescriptors:"), .Some(list))
+    gpu.build_structure(frame, description)
+}
+
+priv fn Gpu.build_instances(gpu: Gpu, frame: Frame, still: Id, moving: Option<Id>) -> Option<Id> needs { Rt } {
+    let list = Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"array"))
+    Rt.v_o(list, Rt.sel(c"addObject:"), .Some(still))
+    if moving.is_some() { Rt.v_o(list, Rt.sel(c"addObject:"), moving) }
+    let count: u64 = if moving.is_some() { 2 } else { 1 }
+    // MTLAccelerationStructureInstanceDescriptor starts with a packed
+    // column-major float4x3 identity. Options, mask, table offset and
+    // geometry index follow, giving a 64-byte instance record.
+    let words: [u32; 32] = [0; 32]
+    for i in 0..count {
+        let at = 16 * i
+        for axis in 0..3 { words[at + axis * 4] = 0x3f800000 }
+        words[at + 13] = 255
+        words[at + 15] = i.to_u32()
+    }
+    let data = Rt.o_u32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), words, count * 64, 0)
+    if data.address() == 0 { return .None }
+    defer Rt.v(data, Rt.sel(c"release"))
+    let descriptor = Rt.o(Rt.cls(c"MTLInstanceAccelerationStructureDescriptor"), Rt.sel(c"descriptor"))
+    Rt.v_o(descriptor, Rt.sel(c"setInstancedAccelerationStructures:"), .Some(list))
+    Rt.v_o(descriptor, Rt.sel(c"setInstanceDescriptorBuffer:"), .Some(data))
+    Rt.v_u(descriptor, Rt.sel(c"setInstanceDescriptorStride:"), 64)
+    Rt.v_u(descriptor, Rt.sel(c"setInstanceCount:"), count)
+    gpu.build_structure(frame, descriptor)
+}
+
+pub fn RayScene.update(mut scene: RayScene, gpu: Gpu, frame: Frame, still: [f32], moving: [f32]) -> bool needs { Rt } {
+    if !gpu.supports_ray_queries() { return false }
+    if scene.still.is_none() { scene.still = gpu.build_triangles(frame, still) }
+    let .Some(fixed) = scene.still else { return false }
+    let next: Option<Id> = if moving.is_empty() { .None } else { gpu.build_triangles(frame, moving) }
+    if !moving.is_empty() && next.is_none() { return false }
+    let .Some(root) = gpu.build_instances(frame, fixed, next) else {
+        release_structure(next)
+        return false
+    }
+    release_structure(scene.root)
+    release_structure(scene.moving)
+    scene.root = .Some(root)
+    scene.moving = next
+    true
+}
+
+pub fn RayScene.bind(scene: RayScene, pass: ComputePass, slot: u64) needs { Rt } {
+    let .Some(root) = scene.root else { return }
+    // Declare indirect reads of both primitive structures for residency
+    // and hazard tracking. The top-level table alone does not bind these.
+    if scene.still is .Some(still) { Rt.v_ou(pass.encoder, Rt.sel(c"useResource:usage:"), still, 1) }
+    if scene.moving is .Some(moving) { Rt.v_ou(pass.encoder, Rt.sel(c"useResource:usage:"), moving, 1) }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setAccelerationStructure:atBufferIndex:"), root, slot)
+}

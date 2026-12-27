@@ -57,6 +57,7 @@ app.renderer.unload_models("harbor")
 - `load_models` fails when the group is loaded already.
 - `unload_models` frees the memory of the group. It also removes each instance that shows one of its models.
 - `model_renderer.load_model` only reads and decodes a file, so it can run on another task. `app.renderer.load_models(group, meshes)` then copies the decoded models to the graphics card.
+- For large scenes, [stream level cells](streaming.md) on a worker and set limits for GPU memory and bytes copied per frame.
 - `menus.LoadingTransition` times the change to another level: cover the screen, load, show the new level.
 - `instances.add` gives a handle. It stays valid until the game removes the instance, whatever else the game adds or removes.
 - The program stops when it uses the handle of a removed instance with `get`, `update` or `remove`. `contains` says whether a handle is still valid.
@@ -143,7 +144,7 @@ app.renderer.instances.update(hovered) { mut instance => instance.outline = .Som
 ```
 
 - `emissive_strength` is light that the surface gives off, for a lamp, a screen or a pickup. The light around it does not change it. The exposure, the mist and the fog of war do. White paper in the sun has about 3, and a higher strength glows.
-- An emissive instance does not light other things. Add a `lighting.Light` at the same place for that. Give both the same `owner_id`, so that the lamp casts no shadow in its own light.
+- Diffuse probes can pick up an instance’s emission when they trace its geometry. Add a `lighting.Light` at the same place for direct light. Give both the same `owner_id`, so that the lamp casts no shadow in its own light.
 - `flash_share` moves the surface toward `flash_color`, from 0 to 1. The game moves the share, for example from 1 to 0 in a quarter of a second after a hit. The colour looks the same by day and by night.
 - `outline` draws one line around the visible shape. `width` is in window pixels, so multiply it by `Canvas.scale` for the same size on each screen.
 - With `is_visible_through_walls` the line shows the whole shape, also behind a wall.
@@ -172,7 +173,24 @@ app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting
 
 - `cone_angle` is the angle from the middle of a beam to its rim, in radians. The beam gets weaker toward the rim. An angle of 0 gives light to all sides.
 - `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
-- The nearest 12 lamps count. `app.renderer.lights.dropped_count` says how many were left out.
+- A scene can hold any number of lamps. A frame lights with the 1024 most important ones in view, and `app.renderer.lights.dropped_count` says how many it left out. A pixel only pays for the lamps whose range reaches its part of the view, so keep `range` short.
+- `falloff: .InverseSquare` gives `color / distance²`, as a real lamp does. It is much brighter close to the lamp than the ready lights, which have `.Soft`.
+- `radius` is the size of a round lamp and `tube` the way from one end of a long lamp to the other, in meters. A smooth surface then mirrors the lamp as large as it is. The shadow does not get softer from it:
+
+```blood
+let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2), falloff: .InverseSquare, ..lighting.Light.lamp(position) }
+```
+
+- Every lamp but one with `is_fire` can cast shadows. It gets room in the shadow map by its size on the screen, and none when its shadow would be too small to see. A lamp that gets or loses its room fades its shadow in or out.
+- When a lamp or a still object in its light changes, the renderer redraws the affected shadows. It reserves 12 tiles per frame for ordinary updates, enough for two lamps that shine to all sides or 12 beams. Others keep their old shadows until their turn. Lamps entering the view and lamps near a change to `is_moving` get extra draws immediately. When space is tight, the renderer tries smaller tiles and can keep lighting without shadows until room opens up.
+- Characters and instances with `is_moving` get a new shadow in each frame, from every lamp that they come near. An instance that moves without `is_moving` counts as a changed still thing, so it can meet its own late shadow.
+- An instance that belongs to a lamp takes the `owner_id` of the lamp. With `is_moving` its moves do not count as a change either.
+
+Use `app.renderer.lighting_coverage()` or the `lighting` field of the harness `describe` reply to inspect the last view.
+
+- Compare `lamps.enabled` across the world with `lamps.visible` after camera and light limits and `lamps.clusters.distinct_lamps` in the actual cluster lists. A lamp can appear in many lists. `peak_lamps` is the largest single list.
+- `lamps.bound_tiles` counts the shadow tiles in the view. `resident_units` and `capacity_units` count 128 × 128 blocks across the atlas, including cached shadows outside the view. `reduced` counts lamps using smaller tiles. Check `no_room` for failed allocations, `deferred` for pending updates, and `too_small` and `fire` for lamps that skip shadows by design.
+- During a pan, compare the four `cascades` by blend start, far distance and frames waiting for refresh. `nearby.contact_length` gives the requested length of contact shadows and `nearby.history_frames` counts frames since the last reset. These values describe the work sent to the GPU. Check the picture itself for flicker or seams.
 
 ## Posing a figure of rigid parts
 
@@ -206,6 +224,53 @@ app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut inst
 - `RenderSettings.exposure` multiplies the result. Use it for a fade or a flash.
 - Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
 - Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
+- `metering` says how it measures. `.Samples` is the usual way and looks at 144 places. `.Histogram` counts every pixel, so a small bright thing that moves does not change the exposure by jumps. Then `low_percentile` and `high_percentile` say which pixels count: 50 and 95 take the lighter half without the brightest 5 %.
+
+## Ambient occlusion and contact shadows
+
+`samples/room` enables both. Set `ambient_occlusion` on `flat_renderer.RenderSettings` to `.Some(flat_renderer.AmbientOcclusion {})`. Its `radius` limits the distance in metres at which nearby surfaces darken indirect diffuse light. Its `contact_length` limits a short ray towards the sun. Zero disables that part. Other games keep their existing light until they enable the setting.
+
+Both estimates use only surfaces visible in the depth image. Shadows near the edge of the screen can disappear as their caster leaves the picture. The half-resolution pass uses the horizon integral from [Jimenez et al., Practical Real-Time Strategies for Accurate Indirect Occlusion](https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf). It reprojects earlier results with motion vectors or the last view of a still surface. A camera jump, a changed depth or a new image size discards old samples.
+
+## The lens and the film
+
+`RenderSettings` also holds what a camera does with the light. Everything here is off until a game asks for it, but for the halo, and what is off costs nothing.
+
+```blood
+let render_settings = flat_renderer.RenderSettings {
+    depth_of_field: .Some(flat_renderer.DepthOfField { focus_distance: 4.0, f_stop: 2.8 })
+    motion_blur: .Some(flat_renderer.MotionBlur { shutter_angle: 180.0 })
+    film: flat_renderer.Film { temperature: 15.0, contrast: 1.1, tone_curve: .Agx, vignette: 0.3 }
+}
+```
+
+- `halo_strength` is the share of the light that spreads around bright places. 0 turns it off.
+- `bloom` takes the place of the halo. It spreads the light of bright places over a larger part of the picture, and a small light that moves does not flicker. `strength` is the share of the light: `bloom: .Some(flat_renderer.Bloom {})` gives the usual 0.04.
+- `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
+- `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
+- What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
+- `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx` or `.Aces`.
+- `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
+
+A person can also grade the colours in another program, on a picture of the game, and save a table. `load_color_table` reads a .cube file with a 3D table:
+
+```blood
+let table = app.renderer.load_color_table("assets/evening.cube")?
+let film = flat_renderer.Film { color_table: .Some(table) }
+app.renderer.unload_color_table(table)
+```
+
+The table takes and gives sRGB colours as the screen shows them, after all other changes of `film`.
+
+## Smooth edges
+
+The frames of a window are joined with the ones before them (temporal antialiasing). So edges are smooth, and a picture that `dynamic_resolution` draws with fewer pixels gets sharp again after some frames.
+
+- It is on. `app.renderer.antialiasing.is_enabled = false` turns it off.
+- The renderer checks for cuts before updating motion, ambient occlusion, clouds and fog, including when antialiasing is off. A change of output size, near plane, time moving backwards, a gap of at least a quarter second, a large turn or a jump of at least five metres starts fresh history. A normal scene scale adjustment keeps the joined picture. Call `app.renderer.reset_history()` for smaller teleports and scene switches. Quality changes and successful shader reloads do this automatically.
+- `App.draw`, `Renderer.draw`, the pictures of `look` and the order `shot` of a script draw one complete picture without it. The order `film` shows it as a window does.
+- A thing that `App.begin_surface_pass` draws needs `surface_output` or `moving_surface_output`. Without them it counts as a person: its edges flicker a little, because nobody knows how it moves.
+- What `App.begin_scene_pass` draws has no motion either. The alpha that it writes says how much it covers, and light that is only added shows by itself. There the picture takes up to nine tenths of the new frame. So a spark keeps its light, and an edge that somebody sees through smoke or water flickers a little.
 
 ## Decals
 
@@ -274,29 +339,125 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 - A pipeline of the game needs `SCENE_COLOR_FORMAT` and `SCENE_DEPTH_FORMAT`. The sky, the settings, the sun shadows and the lamps are bound for its fragment shader.
 - `samples/room` draws sparks this way when the lamp goes on or off.
 
-A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`.
+A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
+
+### Volumetric fog
+
+Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. Both samples can combine fog with `--materials` and `--waves`. Add `--trees` in Mountains or `--particles` in Forest.
+
+Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable the two profiler passes `fog lighting` and `fog integration`. The light grid follows the camera. Each cell takes the sun through the cascades and cloud shadows, the lamps of its cluster, the sky and any diffuse probe grid. The integrated light and transmittance apply to solids, the sky and translucent materials. A standalone picture uses the centre of each cell. Continuous frames reproject the previous field and restart on camera cuts, changes to fog settings and grid resize.
+
+- `density` is extinction per metre at and below `base_height`. At one `scale_height` above that it falls to about 37%. `distance` must exceed the camera’s near plane.
+- `albedo` gives the fraction scattered per color channel, from zero to one. `anisotropy` ranges from −0.95 to 0.95. Positive values brighten the glow when looking towards a light.
+- `history` sets the maximum share of the last frame, from zero up to but excluding one. Set it to zero to disable accumulation.
+- `app.renderer.volume_fog.set_regions(regions)` replaces up to eight world-space boxes. Each `volumetric_fog.Region` has corners `low` and `high`, added `density`, `albedo` and an inward `feather` distance. An invalid list returns false and preserves the installed set. Use an empty list to clear the boxes.
+
+### Reflections
+
+Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays against visible opaque depth. Their hits read the mip levels of this frame’s light. The profiler separates `reflection levels` and `reflections`. A hit fades at the screen boundary, distance limit and roughness limit. The remaining reflection comes from the room containing the receiver, then from the sky. Without a room capture the sky is still available.
+
+Use `--reflections` in Room at Scene, High or Highest. The sample takes its first snapshot after positioning the models and lights. It refreshes after a door settles or the geometry, surface appearance, texture detail, lamps, clock, quality or installed shaders change. Rewriting the same transform and playing the idle pose do not restart a capture. It waits for two matching observations and skips pending harness views, sleep transitions and shader reloads. It leaves the player and the player’s shadow out of the cubes. If the initial capture fails, the error propagates to the caller. A failed refresh keeps the last successful maps and logs a warning. Another observed state change permits a retry.
+
+When the harness reads Room values, `reflection_refreshes` counts successful captures starting with the initial set. `reflection_faces` gives the number of faces in a full set. `reflection_last_ns` measures wall time for the latest attempt, including the waits and filtering. Check `reflection_failed` before using a duration. The displayed value follows the attempt by one frame.
+
+With the harness attached, `reflection_profile` describes the most recent successful attempt and clears on failure. Each entry in `faces` identifies the room and cube face, both numbered from zero. `encode_ns` measures CPU time from camera setup through submission. `gpu_ns` covers that face's GPU work including the copy and, on face five, mip generation. `filter_gpu_ns` covers the final shared filtering pass. A missing time means no usable timestamp. CPU and GPU work can overlap.
+
+Each face has its own visibility submission `serial`. Only compare a valid `visibility` record with that serial. `direct_views` holds up to 192 lists. `direct_views_omitted` counts additional lists. These captures are separate from the displayed frame. Never count their submissions as presentations.
+
+In a custom scene call `renderer.capture_room_probes(rooms, sky)?` between frames. Each `environment_light.RoomBox` has world-space corners `low` and `high`, a capture `eye` strictly inside and a `blend` distance in metres. The helper renders six 128-pixel-square faces per room. All faces use the same dynamic lamps. The next game frame keeps any pending lamps. The first face finishes before the remaining faces use the two-frame queue. Filtering and publication finish before the call returns, so a refresh can stall the caller. Keep at most two other renderer submissions in flight. If using the harness, defer the call while `runner.has_pending_look()` is true. The helper includes visible models in their current poses and excludes custom draws in open passes. The game decides when a changed scene needs a new snapshot.
+
+A game with existing maps can call `renderer.set_room_probes(frame, probes)?` before preparing the frame. Supply up to eight `environment_light.RoomProbe` values, each with a box and a linear RGBA16F cube with a full mip chain. The engine filters all levels once. An empty list releases the room maps.
+
+- `distance` sets the maximum ray length in metres. Zero keeps only local and sky probes.
+- `steps` bounds screen samples from 1 to 128, plus five refinements at a crossing. `thickness` must be positive and rejects hits too far behind the opaque surface.
+- `max_roughness` sets the upper limit for screen rays, above zero and at most one. Rough surfaces can still use the filtered cube.
+
+### GPU particles
+
+The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.
+
+For bursts of lit billboards, include `gpu_particles` and `effects_view.gpu_particle_header()` in the app’s shader files and headers. Make one pool per scene with `effects_view.GpuParticles.new(app.renderer.gpu, app.shaders, 4096)?`. The capacity must be a power of two between 256 and 16384.
+
+```blood
+let burst = effects.GpuBurst {
+    origin: position, velocity: math.Vec3.new(0.0, 2.0, 0.0)
+    velocity_jitter: math.Vec3.new(1.0, 1.0, 1.0)
+    acceleration: math.Vec3.new(0.0, -9.81, 0.0), bounce: 0.3
+    curves: effects.ParticleCurves { opacity: effects.LifeCurve { end: 0.0 } }
+}
+let accepted = particles.emit(burst, 64)
+app.renderer.simulate_particles(mut particles, context.dt)
+let scene_pass = app.begin_scene_pass(context.frame, scene)
+app.draw_particles(scene_pass)
+```
+
+Emit as many bursts as needed, then call `simulate_particles` once before preparing shadows or surfaces. Keep the pool alive until the frame is submitted. Draw once in the open scene pass, after water if it should show through the particles. The simulation and sort have separate profiler rows. A custom frame calls `renderer.draw_particles(pass, prepared)`. The shortcut `renderer.draw` draws the scheduled pool automatically.
+
+- The GPU simulates position, velocity and lifetime. A circular pool replaces the oldest slots first. The return value of `emit` counts the births accepted this frame. Invalid inputs accept none.
+- `spread` is the half-width of a birth box. `velocity_jitter` is the range on either side of the base velocity per axis. The three life curves multiply radius, opacity and glow. Color is linear.
+- A negative `bounce` disables collision. Values from zero to one set restitution against this frame’s visible opaque surface. A single depth layer cannot see off-screen obstacles, hidden walls or other particles.
+- `soft_distance` fades the billboard where it meets an opaque surface. Particles share the depth copy with refractive water. Without water they need no extra color copy.
+- The GPU orders all visible particles in the pool from back to front, then draws them indirectly. They take light from the sun, clustered lamps, the environment and any active diffuse probe grid. Other transparent draws retain their position in the scene pass.
+- Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
 
 ## Models from Blender or from a model pack
 
-1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` of a model pack needs no change.
+1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. For a model pack, keep the files that a `.gltf` refers to inside its folder.
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
-3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body` and the pictures in `assets/models/textures`.
+3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. Install `basisu` with `brew install basis_universal`. To keep only mip levels that fit in 1024 by 1024 pixels, run `engine/tools/models.sh --max-texture-size 1024 models assets/models`. This applies to glTF imports.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
 
-The engine reads these parts of the file:
+The model file takes over these parts of the glTF file:
 
-| In the `.glb` | In the game |
+| In the file | In the model |
 |---|---|
-| Triangles with their normals, one or more meshes with their places in the scene | The surface. One unit is one metre, and y is up |
-| Base colour factor and base colour texture, PNG or JPEG | The colour. The texture repeats outside of 0 to 1 |
-| Roughness factor | The shine |
-| Emissive factor | The glow, when the material has no emissive texture |
+| Triangles with their normals, one or more meshes with their places in the scene | The surface, in up to 12 levels of detail. One unit is one metre, and y is up. Without normals each triangle is flat |
+| Normals and tangents | One tangent frame per vertex. With UVs, the importer keeps usable tangents or generates them using [a variant of MikkTSpace](../../tools/tangents.py). Without UVs it stores a fallback tangent |
+| Base colour, metal and roughness, normal map with its scale, occlusion with its strength, emission, each with its factor and its texture, PNG or JPEG | `Model.materials` |
+| `alphaMode` with its cutoff, `doubleSided` | `Material.alpha_mode`, `alpha_cutoff` and `is_double_sided` |
+| `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_specular` and `KHR_materials_volume` | Emission, transmission, index of refraction, specular strength and colour, thickness and attenuation |
+| `KHR_texture_transform`, texture coordinates and wrapping | Each material can use up to two UV sets and two distinct pairs of `wrapS` and `wrapT` across all its maps. The importer rejects a third set or pair |
 | The names of the top nodes | The parts, 128 at most |
 
-- The tool names what it leaves out: normal maps, roughness and emissive textures, transparency, vertex colours, the skeleton.
+- `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. With diffuse probes enabled, the emission factor on an opaque model can also light nearby surfaces through one bounce. The probe trace ignores the emission texture.
+- Metal and smooth materials mirror the sky with its clouds and the ground, and all materials get their light from there. How much of the sky a place sees dims it. With reflections enabled, smooth surfaces can also reflect visible opaque geometry. A local room capture can fill gaps where a screen ray misses.
+- A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
+- The editor draws thumbnails of imported materials in the same lit scene as prefab previews. The standalone `model_picture` API draws only the base colour and skips cutouts.
+- The importer names the material and map when a required UV set is missing or a sampler is invalid. The renderer uses linear magnification and trilinear minification. If a file requests another valid filter, the importer reports the substitution.
+- Vertex colours, the skeleton and unsupported material extensions appear in the list of omissions. A cutout or blended texture with no transparency produces a warning.
+- glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
+- [The model file](../model_format.md) says what each number means.
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
-- Models with the same picture share one texture file, and a group loads it once.
-- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
+- Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
+- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
+
+### From glTF to a packaged material
+
+The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
+
+| glTF input | Shared file fields | Stored data and renderer behavior |
+|---|---|---|
+| Base colour factor and texture | `color`, `opacity`, `base_color_map` | Linear factor times sRGB BC7 colour. Masked and blended maps retain alpha. Shared colours use sRGB hex |
+| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance |
+| Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
+| Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
+| Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |
+| Alpha and face visibility | `alpha_mode`, `alpha_cutoff`, `double_sided` | Opaque, mask or blend. A positive transmission switches to the glass pass |
+| Transmission | `transmission`, `transmission_map` | Factor times linear BC4 red. Default zero |
+| Index of refraction and specular factors | `ior`, `specular`, `specular_color` | Defaults 1.5, 1 and white. Shared colours use sRGB hex |
+| `specularTexture`, `specularColorTexture` | `specular_map`, `specular_color_map` | Source alpha becomes linear BC4 red. The colour map uses sRGB BC7 |
+| `thicknessFactor`, `thicknessTexture` | `thickness`, `thickness_map` | Thickness in metres times a linear BC4 red map extracted from source green. Zero keeps glass thin |
+| `attenuationDistance`, `attenuationColor` | `attenuation_distance`, `attenuation_color` | The distance in metres at which white light reaches the attenuation colour. Omit the distance in glTF or use zero in a shared material to disable absorption |
+
+Imported maps resolve beside the model under `textures/`. Shared maps resolve from the project root. Keep the model and its textures together under `assets/` and the shared file under `materials/` for [automatic packaging](start.md#package-a-game-from-the-editor). A shared material reads the first UV set with repeat wrapping. Its map paths do not carry the source sampler or separate transforms.
+
+### Preparing a model for a shared material
+
+Export UVs on every mesh primitive, even if you plan to add the textures later. When the model has no maps, the importer keeps `TEXCOORD_0` if every primitive supplies it. If only some have UVs, the importer reports the incomplete set and omits it. On a model with both textured and untextured parts, a part without UVs gets zeroes and samples a single point of any replacement texture.
+
+A [shared material](start.md#add-a-model-or-change-its-material) covers the whole model and uses the first stored UV set on each surface. The importer applies the first map’s texture transform to that set. If the original material has no normal map, the importer prepares tangents for the first set. Otherwise it keeps the tangent frame for the original normal map. If that map uses a different UV set or orientation, align it with the first set in the source model before assigning a shared normal map.
+
+To update an older `.body`, reimport the source `.glb` or `.gltf` with `tools/models.sh` or the editor’s **Import…** command. Changing the material alone cannot recover missing UVs or rebuild the tangents.
 
 ## Pixels
 
@@ -331,3 +492,74 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 - Forma makes the models: <https://github.com/wrong-nebula/forma>, version 0.4.6. Give its path in `FORMA`.
 - BoneDry makes the rigs: <https://github.com/wrong-nebula/bonedry>. The engine reads version 2 of `.bdc`. Commit `a2cc208` of BoneDry does not write that version without changes. Give the path of a BoneDry that writes it in `BONEDRY`.
 - `uv` runs the Python scripts.
+
+## Compile the engine shaders offline
+
+Run `tools/pack_shaders.sh` at the root of the engine. It builds the shader packer, reads the same headers as the renderer, and writes both Metal and SPIR-V to a new folder under `out/`. Give the script a new directory name to choose where the files go. It does not open a GPU or start a sample.
+
+The `compiled_shaders` folder holds the generated entries and linked `.metallib` binaries. The `libraries` folder keeps the exact Metal inputs, including layout checks. Each linked filename binds that input to a digest of the binary. Profile builds verify both digests and load the matching library directly. The script also validates each SPIR-V file. For a Mac game with extra Slang files, [declare the sources and headers in the project](start.md#prepare-a-reusable-engine-shader-pack). When a module adds a library, include it in `tools/shader_pack/main.blood` as well.
+
+### Developer shader cache on Mac
+
+Compilers share `~/Library/Caches/hemoglobine/shaders/managed-v1`. The limits are 4,096 files including the lock, 256 MiB of file contents and 512 KiB per entry. Each writer reserves space under the same lock, removes the oldest generated files when necessary and publishes its completed file by renaming it. A later writer can recover interrupted `.part` files. Reads check the payload digest. A damaged entry requires another copy or a working compiler. Cache write errors leave the compiled shader usable for the current invocation.
+
+Run `python3 -I tools/shader_cache.py` with compilers and games closed for a read-only inventory by filename. It reports managed files, the older flat cache and unrelated regular files separately. The Mac compiler can still read the flat cache. Automatic eviction only removes single-link files in `managed-v1` with a matching engine name checksum. To preview manual cleanup of old flat outputs, pass `--keep out/PACK/compiled_shaders` for each current pack. Only an explicit `--apply` removes eligible flat outputs. The tool leaves the managed folder and supplied packs alone.
+
+## Sun, air, stars and moon
+
+Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
+
+Set `AppConfig.night_sky_folder` to `.Some("../../assets/sky")` when launching from a sample folder. Include the two [night sky assets](../../assets/sky/SOURCES.md) at the configured path when packing the app. A game can also call `app.renderer.load_night_sky(folder)?` after startup. Without those files, leave the folder unset to keep the moonlight without drawing the disc and stars.
+
+The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.
+
+### Clouds
+
+With an atmosphere, set the cover from 0 to 1 with `Sky.with_clouds` or `RenderSettings.cloud_cover`. The larger value wins. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. With no atmosphere, both cover controls work as before.
+
+Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with clouds. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
+
+## Inspect model files offline
+
+Build the inspector with `~/.blood/bin/blood build inspect_models.main --release -o out/inspect_models`. Pass the folder of model files and the model names without endings, for example `out/inspect_models samples/room/assets/models parquet windows`. For a scene that names models by instance or `metadata/model`, use `out/inspect_models samples/room/assets/models --scene samples/room/assets/room.tscn`.
+
+The inspector loads the models and decodes each distinct texture with the same readers as `App.load_models`. It reports the mesh sizes, material counts, texture dimensions and mip counts. It also packs the models, releases their original CPU arrays and extracts the opaque triangles for diffuse probes. The triangle and retained byte totals count each distinct mesh once. They exclude scene placements, acceleration structures and allocation overhead. The inspector opens no window or graphics device.
+
+## Graphics quality
+
+A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high` and `highest`. Without a preset it uses `Scene`.
+
+Interactive Room then loads its saved settings, including the quality choice when present. Scripts and `--shot` skip saved settings. Room starts at the smaller of the preset scale and the menu’s resolution limit.
+
+- `--share P` overrides both limits with P percent for this launch. Changing quality or resolution in the menu or cycling resolution with R replaces that override.
+- `--goal MS` lets the game lower the scale and recover up to the chosen limit. The frame time goal remains active across menu changes.
+- `--fps` turns on the counter for this launch. Editing other settings leaves the saved counter preference alone. Changing the counter in the menu or with P saves that choice.
+
+| Preset | Sun cascade side | Sky directions refreshed per frame | Initial render scale | Cloud volume | Diffuse probes and volume fog |
+|---|---:|---:|---:|---|---|
+| Low | 512 px | 1 | 62.5% | Off | Off |
+| Medium | 1024 px | 2 | 75% | Available | Off |
+| High | 1536 px | 3 | 87.5% | Available | Available |
+| Highest | 2048 px | 6 | 100% | Available | Available |
+
+These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Bounced light
+
+Room enables ray-traced diffuse light at Highest, including when selected from the menu. `--bounce` also enables it at Scene or High. The first request builds the grid with `renderer.build_probes` after placing the building. Changing to a lower preset can pause updates while keeping the grid allocated. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. Call `renderer.diffuse.clear()` at teardown.
+
+Highest requests Metal ray queries for this grid. On a compatible GPU the renderer builds the static triangles once and updates the moving triangles when placements or poses change. Both paths use the same opaque surfaces, shadow flags and lamp owners. Scene and High use software traversal. If the device, optional shader pipeline or acceleration structure is unavailable, Highest also uses software. Switching paths refreshes every layer.
+
+In `renderer.diffuse.update_stats()` or the harness `describe` reply under `lighting` → `probes`, check `path` for `metal`, `software` or `disabled`. Compare `hardware_requested` with `hardware_available`, which reports device and pipeline readiness. A failed scene build can still require software. Read `fallback_reason` and check `updated_layers` to see whether this frame scheduled a trace.
+
+The compute pass traces one diffuse bounce from the sun, sky, emission and local lamps. It uses the finest opaque model geometry, vertex tints and material factors. Glass, alpha masks, texture detail and custom geometry stay out of the trace. Load participating meshes with `keep_probe_geometry` enabled and set `is_moving` before building the grid for models such as Room’s door. A moving model can use a different rigid transform for each part. Rebuild after a change to static geometry, static materials or the assignment of a model to the static scene.
+
+The first frame, re-enabling the grid and a change in lamp count refresh all layers. Motion, a lamp adjustment or a changing sky refreshes one layer per continuous frame. The cursor keeps advancing so Room’s six layers reflect a settled door within six frames. Standalone pictures refresh the whole grid. Lamp shadow rays stop at the lamp and exclude its own holder. The wall-light approximation fades out inside the grid.
+
+Use `renderer.diffuse.update_stats()` to read the lamp count, moving triangle count, skipped models, dropped lamps and layers updated or pending. Each grid accepts up to 1,024 lamps, 1,048,576 static triangles and 131,072 moving triangles. The triangle limits count first-level input before transparent surfaces are omitted. A moving model without retained geometry, a complete pose or enough space is skipped and counted.
+
+For every group with static models in the trace, set the final `keep_probe_geometry` argument when loading, for example `app.load_models("house", "assets/models", names, true)?`. The renderer overloads take the flag after the textures. Room retains this data at load time so its menu can enable probes later. The default is off. A selected model without CPU geometry, including a streamed group, causes a build error naming the model. The previous grid survives a failed rebuild.
+
+Groups that opt in keep one array of positions for vertices referenced by the first level, one 32-bit index per corner and, for models without materials, any packed vertex colours. Instances share these arrays. Unloading the group releases them. `renderer.build_probes` regenerates the geometry of built-in shapes on first use. The grid has its own copy of the static scene and must be cleared or rebuilt after unloading. Moving and posed models use a separate set of triangles that follows their current placement.
+
+For opt-in outdoor effects see [the world guide](world.md). For the memory used by incoming models see [streaming](streaming.md).

@@ -1,0 +1,353 @@
+namespace game_editor
+
+// What a pointer that holds a handle does with the chosen things. The game shows it at once, and makes it one step of undo at the end.
+
+// How far a corner takes hold of the pointer. SNAP_MIN_DISTANCE in transform_snap.hh of Blender, there in pixels.
+priv const MAGNET_POINTS: f32 = 30.0
+// The least and the most that one drag makes of a size. No source.
+priv const LEAST_FACTOR: f32 = 0.05
+priv const MOST_FACTOR: f32 = 20.0
+priv const AXIS_NAMES: [str; 3] = ["X", "Y", "Z"]
+
+@derive(Copy) struct Drag {
+    handle: Handle
+    grip: Grip
+    is_item: bool
+    space: level_editor.AxisSpace
+    pivot: level_editor.PivotMode
+    // Where the handles stood when it began, and along which axes.
+    origin: math.Vec3
+    axes: math.Quat
+    // The point that the pointer held then.
+    from: math.Vec3
+    start_y: f32
+    // A change that does nothing, and what has become of it.
+    base: level_editor.Transformation
+    change: level_editor.Transformation
+    // The ray through the pointer, while the game puts the things on what it meets.
+    aim: Option<math.Ray> = .None
+    // The corner of another thing to which one of theirs goes.
+    corner: Option<math.Vec3> = .None
+    // The turn without steps. It goes on after half a round.
+    raw_degrees: f32 = 0.0
+    // True when the game shows a part of it already.
+    is_shown: bool = false
+}
+
+priv fn plane_point(ray: math.Ray, origin: math.Vec3, normal: math.Vec3) -> Option<math.Vec3> {
+    let along = ray.dir.dot(normal)
+    if along.abs() < 0.001 { return .None }
+    let distance = origin.sub(ray.origin).dot(normal) / along
+    if distance <= 0.0 { .None } else { .Some(ray.origin.add(ray.dir.scale(distance))) }
+}
+
+// The point of an axis that is nearest to the ray.
+priv fn axis_point(ray: math.Ray, origin: math.Vec3, axis: math.Vec3) -> Option<math.Vec3> {
+    let between = origin.sub(ray.origin)
+    let along = axis.dot(ray.dir)
+    let bottom = 1.0 - along * along
+    if bottom < 0.0005 { return .None }
+    .Some(origin.add(axis.scale((along * ray.dir.dot(between) - axis.dot(between)) / bottom)))
+}
+
+priv fn Editor.to_eye(editor: Editor, origin: math.Vec3) -> math.Vec3 { editor.stage.view.cam.eye.sub(origin).normalize_or_zero() }
+
+// A ring that one sees from its edge has no inside to point at.
+priv fn Editor.is_from_edge(editor: Editor, origin: math.Vec3, axis: math.Vec3) -> bool { axis.dot(editor.to_eye(origin)).abs() < PLANE_HIDE_THRESHOLD }
+
+// The point under the pointer that belongs to a grip: on an axis, on a plane, or on a level through the middle.
+priv fn Editor.grip_point(editor: Editor, drag: Drag) -> Option<math.Vec3> {
+    let ray = editor.pointer_ray()
+    match drag.grip {
+        .Axis(axis) => {
+            let direction = drag.axes.mul_vec3(unit(axis))
+            if drag.handle != .Turn { return axis_point(ray, drag.origin, direction) }
+            plane_point(ray, drag.origin, if editor.is_from_edge(drag.origin, direction) { editor.to_eye(drag.origin) } else { direction })
+        }
+        .Plane(axis) => plane_point(ray, drag.origin, drag.axes.mul_vec3(unit(axis)))
+        .Middle => plane_point(ray, drag.origin, if editor.stage.options.has_surfaces { math.Vec3.Y } else { editor.to_eye(drag.origin) })
+    }
+}
+
+fn Editor.begin_drag(mut editor: Editor, grip: Grip) {
+    if editor.stage.drag.is_some() { return }
+    let .Some(place) = editor.handle_place() else { return }
+    if place.is_item && !editor.has_command(level_commands.TRANSFORM_COMMAND) {
+        editor.say("This game was built before it knew these handles. Start it again.")
+        return
+    }
+    let movable = editor.movable_things()
+    if movable.is_empty() { return }
+    if place.is_item && editor.discarded == editor.game { editor.discarded = 0 }
+    let turn = movable[movable.len() - 1].turn
+    let options: view HandleOptions = editor.stage.options
+    let base = level_editor.Transformation.new(options.space, options.pivot, turn, level_editor.middle_of([thing.item.position for thing in movable]))
+    let drag = Drag { handle: editor.stage.handle, grip, is_item: place.is_item, space: options.space, pivot: options.pivot, origin: place.center, axes: place.axes, from: place.center, start_y: editor.stage.pointer.y, base, change: base }
+    drag.from = editor.grip_point(drag) ?? place.center
+    editor.stage.things = editor.chosen_things()
+    editor.stage.typed = ""
+    editor.stage.has_news = false
+    editor.stage.drag = .Some(drag)
+}
+
+// The numbers that a person types while they drag, with a comma or a space between them. A half-written one does not count yet.
+fn typed_numbers(text: str) -> Vec<f32> {
+    let numbers: Vec<f32> = []
+    for part in text.replace(",", " ").replace(";", " ").split(" ") {
+        let digits = part.replace("-", "")
+        if digits == "" || digits == "." { continue }
+        let whole = if digits.starts_with(".") { "0$digits" } else if digits.ends_with(".") { "${digits}0" } else { digits.clone() }
+        if number_of(whole) is .Some(number) { numbers.push(if part.starts_with("-") { -number } else { number }) }
+    }
+    numbers
+}
+
+priv fn rounded(value: f32, step: f32) -> f32 { if step > 0.0 { (value / step).round() * step } else { value } }
+
+fn Editor.move_drag(mut editor: Editor) {
+    let .Some(drag) = editor.stage.drag else { return }
+    let typed = typed_numbers(editor.stage.typed)
+    let next = Drag { corner: .None, aim: .None, ..drag }
+    match drag.handle {
+        .Size => editor.size_drag(mut next, typed)
+        .Turn => editor.turn_drag(mut next, typed)
+        _ => editor.shift_drag(mut next, typed, drag.aim.is_some())
+    }
+    editor.stage.drag = .Some(next)
+    editor.stage.has_news = true
+}
+
+priv fn Editor.size_drag(editor: Editor, mut drag: Drag, typed: [f32]) {
+    let factor: f32 = 1.0
+    if typed.len > 0 { if typed[0] > 0.0 { factor = typed[0] } } else {
+        if drag.grip is .Axis(axis) {
+            let direction = drag.axes.mul_vec3(unit(axis))
+            let reach = drag.from.sub(drag.origin).dot(direction)
+            let .Some(place) = editor.grip_point(drag) else { return }
+            if reach.abs() > 0.0001 { factor = place.sub(drag.origin).dot(direction) / reach }
+        } else { factor = std.f32.exp((drag.start_y - editor.stage.pointer.y) * 0.01) }
+        factor = std.f32.clamp(rounded(factor, editor.size_step()), LEAST_FACTOR, MOST_FACTOR)
+    }
+    let scale = if drag.grip is .Axis(axis) { math.Vec3.ONE.add(unit(axis).scale(factor - 1.0)) } else { math.Vec3.splat(factor) }
+    drag.change = level_editor.Transformation { scale, ..drag.base }
+}
+
+priv fn Editor.turn_drag(editor: Editor, mut drag: Drag, typed: [f32]) {
+    let .Axis(axis) = drag.grip else { return }
+    let degrees = if typed.len > 0 { typed[0] } else {
+        let .Some(place) = editor.grip_point(drag) else { return }
+        let direction = drag.axes.mul_vec3(unit(axis))
+        if editor.is_from_edge(drag.origin, direction) {
+            // The part of the ring in front of the eye moves this way when it turns.
+            let way = direction.cross(editor.to_eye(drag.origin)).normalize_or_zero()
+            drag.raw_degrees = place.sub(drag.from).dot(way) / (editor.handle_length(drag.origin) * RING_SIZE) * DEGREES
+        } else {
+            let (before, now) = (drag.from.sub(drag.origin), place.sub(drag.origin))
+            let angle = std.f32.atan2(before.cross(now).dot(direction), before.dot(now)) * DEGREES
+            drag.raw_degrees = angle + ((drag.raw_degrees - angle) / 360.0).round() * 360.0
+        }
+        rounded(drag.raw_degrees, editor.angle_step())
+    }
+    drag.change = level_editor.Transformation { turn_axis: unit(axis), degrees, ..drag.base }
+}
+
+// `was_aimed` is true when the game has said already how far the things go to stand on what lies under the pointer.
+priv fn Editor.shift_drag(editor: Editor, mut drag: Drag, typed: [f32], was_aimed: bool) {
+    let free = match drag.grip { .Axis(axis) => unit(axis), .Plane(axis) => math.Vec3.ONE.sub(unit(axis)), .Middle => math.Vec3.ONE }
+    if typed.len > 0 {
+        let offset = math.Vec3.ZERO
+        let next = 0u64
+        for axis in 0..3u64 {
+            if free.dot(unit(axis)) < 0.5 || next >= typed.len { continue }
+            offset = offset.add(unit(axis).scale(typed[next]))
+            next += 1
+        }
+        drag.change = level_editor.Transformation { offset, ..drag.base }
+        return
+    }
+    let place = editor.grip_point(drag)
+    let way = drag.axes.conjugate().mul_vec3((place ?? drag.from).sub(drag.from)).mul(free)
+    if editor.stage.options.has_corners { if editor.corner_under_pointer() is .Some(target) {
+        drag.corner = .Some(target)
+        drag.change = level_editor.Transformation { offset: drag.axes.conjugate().mul_vec3(target.sub(editor.nearest_own_corner(drag, way, target))).mul(free), axes: .Some(drag.axes), ..drag.base }
+        return
+    } }
+    if drag.grip == .Middle && drag.is_item && editor.stage.options.has_surfaces {
+        drag.aim = .Some(editor.pointer_ray())
+        drag.change = level_editor.Transformation { offset: if was_aimed { drag.change.offset } else { math.Vec3.ZERO }, axes: .Some(math.Quat.IDENTITY), ..drag.base }
+        return
+    }
+    if place.is_none() { return }
+    let step = editor.grid_step()
+    if step > 0.0 {
+        let before = way
+        way = math.Vec3.ZERO
+        for axis in 0..3u64 {
+            if free.dot(unit(axis)) < 0.5 { continue }
+            // Along the axes of the world the grid is that of the world. The axes of a thing have none, so it goes in steps from where it stands.
+            let start = if drag.space == .World { drag.origin.dot(unit(axis)) } else { 0.0 }
+            way = way.add(unit(axis).scale(rounded(start + before.dot(unit(axis)), step) - start))
+        }
+    }
+    drag.change = level_editor.Transformation { offset: way, ..drag.base }
+}
+
+priv fn Editor.look_at_corners(editor: Editor, item: level_editor.ItemBox, mut nearest: f32, mut found: Option<math.Vec3>) {
+    let (x, y) = (editor.stage.pointer.x, editor.stage.pointer.y)
+    let view: view camera.View = editor.stage.view
+    let center = item.turn.mul_vec3(item.bounds.center()).add(item.position)
+    let place = view.world_to_screen(center)
+    // A box that is too far from the pointer needs no look at its corners.
+    if place.z > view.cam.near { if std.f32.hypot(place.x - x, place.y - y) > nearest + item.bounds.max.sub(item.bounds.min).length() * view.pixels_per_meter(std.f32.max(place.z - item.bounds.max.sub(item.bounds.min).length() * 0.5, view.cam.near)) { return } }
+    for corner in item.corners() {
+        let .Some(at) = editor.project(corner) else { continue }
+        let distance = std.f32.hypot(at.0 - x, at.1 - y)
+        if distance >= nearest { continue }
+        nearest = distance
+        found = .Some(corner)
+    }
+}
+
+// The corner of another thing that is nearest to the pointer in the picture.
+priv fn Editor.corner_under_pointer(editor: Editor) -> Option<math.Vec3> {
+    let nearest = MAGNET_POINTS
+    let found: Option<math.Vec3> = .None
+    if editor.level_item().is_some() {
+        let .Some(level) = editor.panels.level.list else { return .None }
+        let chosen: Set<u64> = Set.new()
+        for i in editor.panels.level.chosen_rows { let _ = chosen.insert(i) }
+        for i in 0..level.items.len() { if !chosen.contains(i) && level.items[i].is_hidden != .Some(true) { editor.look_at_corners(row_box(level.items[i]), mut nearest, mut found) } }
+        return found
+    }
+    for object in editor.panels.scene.objects { if object.is_shown && !editor.is_chosen(object.name) { editor.look_at_corners(level_editor.ItemBox { bounds: report_bounds(object) }, mut nearest, mut found) } }
+    found
+}
+
+// Where the corner of the dragged things stood that comes nearest to `target` when they go this way.
+priv fn Editor.nearest_own_corner(editor: Editor, drag: Drag, way: math.Vec3, target: math.Vec3) -> math.Vec3 {
+    let goal = target.sub(drag.axes.mul_vec3(way))
+    let nearest = std.f32.INFINITY
+    let found = drag.origin
+    for thing in editor.stage.things {
+        if thing.is_locked { continue }
+        for corner in thing.item.corners() {
+            let distance = corner.distance_sq(goal)
+            if distance >= nearest { continue }
+            nearest = distance
+            found = corner
+        }
+    }
+    found
+}
+
+fn Editor.drag_text(editor: Editor) -> str {
+    let .Some(drag) = editor.stage.drag else { return "" }
+    let change = drag.change
+    let axis = if drag.grip is .Axis(number) { "${AXIS_NAMES[number]}  " } else { "" }
+    let text = match drag.handle {
+        .Turn => "$axis${format.decimal(change.degrees, 1)}°"
+        .Size => "$axis× ${format.decimal(if drag.grip is .Axis(number) { change.scale.dot(unit(number)) } else { change.scale.x }, 2)}"
+        _ => "${format.decimal(change.offset.x, 2)}  ${format.decimal(change.offset.y, 2)}  ${format.decimal(change.offset.z, 2)} m"
+    }
+    if editor.stage.typed == "" { text } else { "$text     ${editor.stage.typed}_" }
+}
+
+fn row_text(point: math.Vec3) -> str { "[${point.x},${point.y},${point.z}]" }
+
+priv fn Editor.send_drag(mut editor: Editor, drag: Drag, is_preview: bool) {
+    editor.stage.has_news = false
+    let change = drag.change
+    if !drag.is_item {
+        editor.panels.object.drafts.clear()
+        for thing in editor.stage.things.clone() {
+            let pose = thing.pose(change)
+            let words = "\"position\":${row_text(pose.position)}"
+            if change.degrees != 0.0 { words = "$words,\"turn\":${row_text(level_editor.rotation_degrees(pose.turn))}" }
+            if change.scale != math.Vec3.ONE { words = "$words,\"scale\":${pose.scale.x}" }
+            editor.hold_object(thing.name, words, if is_preview { .Preview } else { .Selected })
+        }
+        return
+    }
+    let ids: Vec<u64> = [thing.id for thing in editor.stage.things if !thing.is_locked]
+    let way = if drag.aim is .Some(ray) { "\"aim\":[${ray.origin.x},${ray.origin.y},${ray.origin.z},${ray.dir.x},${ray.dir.y},${ray.dir.z}],\"grid\":${editor.grid_step()}" } else { "\"move_by\":${row_text(change.offset)}" }
+    // Along the ground each thing keeps its height above it.
+    let is_level_way = drag.grip == .Axis(0) || drag.grip == .Axis(2) || drag.grip == .Plane(1)
+    let follows_ground = drag.handle == .Move && drag.space == .World && is_level_way && drag.corner.is_none() && editor.stage.options.has_surfaces
+    // A corner goes along the axes of the handles, also when each thing turns by its own.
+    let (space, about) = (if drag.space == .World { "world" } else { "object" }, if drag.pivot == .Middle || drag.corner.is_some() { "middle" } else { "each" })
+    editor.ask(level_commands.TRANSFORM_COMMAND, "{\"ids\":${std.json.encode(ids)},$way,\"axis\":${row_text(change.turn_axis)},\"turn\":${change.degrees},\"grow\":${row_text(change.scale)},\"space\":\"$space\",\"about\":\"$about\",\"on_ground\":$follows_ground,\"is_preview\":$is_preview}", if is_preview { .Preview } else { .Quiet })
+}
+
+// Shows the drag in the game. The next step waits for the answer to the last one, so that a slow game never falls behind.
+fn Editor.show_drag(mut editor: Editor) {
+    let .Some(drag) = editor.stage.drag else { return }
+    if !editor.stage.has_news || editor.has_asked({ purpose => purpose is .Preview }) { return }
+    editor.stage.drag = .Some(Drag { is_shown: true, ..drag })
+    editor.send_drag(drag, true)
+}
+
+@derive(std.Json) priv struct Shown { offset: Vec<f32> = [] }
+
+fn Editor.take_preview(mut editor: Editor, value: str) {
+    let .Some(drag) = editor.stage.drag else { return }
+    if drag.aim.is_some() { if (try { std.json.decode<Shown>(value)? }).ok() is .Some(shown) { if shown.offset.len() == 3 {
+        editor.stage.drag = .Some(Drag { change: level_editor.Transformation { offset: inspection.to_point(shown.offset), ..drag.change }, ..drag })
+    } } }
+    editor.show_drag()
+}
+
+fn Editor.forget_drag(mut editor: Editor) {
+    editor.stage.drag = .None
+    editor.stage.things = []
+    editor.stage.typed = ""
+    editor.stage.has_news = false
+    // The button of the mouse can still be down. What it does now belongs to no drag.
+    editor.stage.pointer.is_down = false
+}
+
+// Makes the drag one step of undo. A click that has moved nothing makes none.
+fn Editor.finish_drag(mut editor: Editor) {
+    let .Some(drag) = editor.stage.drag else { return }
+    if drag.is_shown || editor.stage.has_news { editor.send_drag(drag, false) }
+    editor.forget_drag()
+    editor.ask_for_level()
+}
+
+// Puts everything back to where it stood when the drag began.
+fn Editor.drop_drag(mut editor: Editor) {
+    let .Some(drag) = editor.stage.drag else { return }
+    let things = std.mem.take(mut editor.stage.things)
+    editor.forget_drag()
+    if !drag.is_shown { return }
+    if drag.is_item {
+        editor.ask(level_commands.TRANSFORM_COMMAND, "{\"ids\":[],\"is_cancelled\":true}", .Quiet)
+        return
+    }
+    for thing in things { if thing.was_held { editor.hold_object(thing.name, "\"position\":${row_text(thing.item.position)},\"turn\":${row_text(level_editor.rotation_degrees(thing.turn))},\"scale\":${thing.scale}", .Quiet) } else { editor.free_object(thing.name) } }
+}
+
+// A number for the drag, Enter to keep it, and Escape to take it back.
+fn Editor.type_into_drag(mut editor: Editor, kind: ui.InputKind) {
+    match kind {
+        .Text { text } => { if "0123456789.,;-".contains(text) { editor.stage.typed = "${editor.stage.typed}$text" } else { return } }
+        .Key { key: .Space, .. } => { editor.stage.typed = "${editor.stage.typed} " }
+        .Key { key: .Backspace, .. } => {
+            let typed = editor.stage.typed.clone()
+            if typed == "" { return }
+            editor.stage.typed = "${typed[0..typed.len() - 1]}"
+        }
+        .Key { key: .Enter, .. } => {
+            editor.finish_drag()
+            return
+        }
+        .Key { key: .Escape, .. } => {
+            editor.drop_drag()
+            return
+        }
+        // Shift turns the steps round at once.
+        .Mods => if !editor.stage.pointer.has_moved && editor.stage.typed == "" { return }
+        _ => return
+    }
+    editor.move_drag()
+    editor.show_drag()
+}

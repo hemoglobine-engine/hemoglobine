@@ -1,0 +1,126 @@
+namespace platform
+
+// Interfaces from mmdeviceapi.h and audioclient.h in COM memory order.
+priv const ENUMERATOR_CLASS: WinGuid = WinGuid { low: 0x467ce52fbcde0395, high: 0x2e69919257c43d8e }
+priv const ENUMERATOR: WinGuid = WinGuid { low: 0x4f359614a95664d2, high: 0xe61736b68dde46a7 }
+priv const AUDIO_CLIENT: WinGuid = WinGuid { low: 0x4c32dbfa1cb9ad4c, high: 0xb203a768f5c278b1 }
+priv const RENDER_CLIENT: WinGuid = WinGuid { low: 0x44833146f294acfc, high: 0xe260c2a7dcadbfa7 }
+
+// WASAPI shared-mode output at the mixer's native rate. The audio engine
+// converts to the default device format. All COM work stays on this thread.
+priv struct WindowsOutput {
+    client: u64 = 0
+    renderer: u64 = 0
+    capacity: u64 = 0
+    latency: f64 = 0.0
+    started: bool = false
+}
+
+priv fn open_windows_output(ole: u64, event: u64) -> Option<WindowsOutput> needs { Rt } {
+    let arguments = Arguments.open(256)
+    defer arguments.close()
+    let answer = arguments.reserve(8)
+    let create = Rt.win_find_in_library(ole, c"CoCreateInstance")
+    let class = arguments.put(ENUMERATOR_CLASS)
+    let iid = arguments.put(ENUMERATOR)
+    if failed_windows(call_windows(create, class, 0, 0x17, iid, answer)) { return .None }
+    let enumerator = word_at(answer)
+    defer release_interface(enumerator)
+    // IMMDeviceEnumerator::GetDefaultAudioEndpoint, eRender, eConsole.
+    if failed_windows(call_interface(enumerator, 4, 0, 0, answer)) { return .None }
+    let device = word_at(answer)
+    defer release_interface(device)
+    if failed_windows(call_interface(device, 3, arguments.put(AUDIO_CLIENT), 0x17, 0, answer)) { return .None }
+    let client = word_at(answer)
+    let format = arguments.reserve(24)
+    // WAVEFORMATEX, WAVE_FORMAT_IEEE_FLOAT, two channels, eight bytes a frame.
+    set_half_word_at(format, 3 | 2 << 16)
+    set_half_word_at(format + 4, AUDIO_SAMPLE_RATE)
+    set_half_word_at(format + 8, AUDIO_SAMPLE_RATE * 8)
+    set_half_word_at(format + 12, 8 | 32 << 16)
+    // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY | EVENTCALLBACK.
+    if failed_windows(call_interface(client, 3, 0, 0x88040000, 0, 0, format, 0)) ||
+       failed_windows(call_interface(client, 13, event)) ||
+       failed_windows(call_interface(client, 4, answer)) {
+        release_interface(client)
+        return .None
+    }
+    let capacity = half_word_at(answer).to_u64()
+    let latency = if failed_windows(call_interface(client, 5, answer)) { 0.0 } else { word_at(answer).to_f64() / 10000000.0 }
+    if failed_windows(call_interface(client, 14, arguments.put(RENDER_CLIENT), answer)) {
+        release_interface(client)
+        return .None
+    }
+    .Some(WindowsOutput { client, renderer: word_at(answer), capacity, latency })
+}
+
+priv fn WindowsOutput.stop(mut output: WindowsOutput) needs { Rt } {
+    if output.started {
+        let _ = call_interface(output.client, 11)
+        let _ = call_interface(output.client, 12)
+        output.started = false
+    }
+}
+
+priv fn WindowsOutput.close(mut output: WindowsOutput) needs { Rt } {
+    output.stop()
+    release_interface(output.renderer)
+    release_interface(output.client)
+    output = WindowsOutput {}
+}
+
+priv fn WindowsOutput.fill(mut output: WindowsOutput, context: u64, scratch: u64) -> bool needs { Rt } {
+    if failed_windows(call_interface(output.client, 6, scratch)) { return false }
+    let queued = half_word_at(scratch).to_u64()
+    if queued >= output.capacity { return true }
+    let available = output.capacity - queued
+    if failed_windows(call_interface(output.renderer, 3, available, scratch)) { return false }
+    let when = win_uptime() + queued.to_f64() / AUDIO_SAMPLE_RATE.to_f64()
+    Rt.render_sound(context, (when * 10000000.0).to_u64(), word_at(scratch), available * 2)
+    if failed_windows(call_interface(output.renderer, 4, available, 0)) { return false }
+    if !output.started {
+        if failed_windows(call_interface(output.client, 10)) { return false }
+        output.started = true
+    }
+    true
+}
+
+fn play_windows_audio(state: std.sync.Shared<OutputState>, event: u64) needs { Rt } {
+    let ole: u64 = 0
+    let initialized = false
+    defer {
+        if initialized { let _ = call_windows(Rt.win_find_in_library(ole, c"CoUninitialize")) }
+        release_windows_library(ole)
+    }
+    let scratch = allocate_memory(8)
+    defer Rt.free_memory(scratch)
+    let output = WindowsOutput {}
+    let playing = false
+    let wait: u32 = 0xffffffff
+    while Rt.win_wait_for(event, wait) != 0xffffffff {
+        let (order, context) = state.with({ shared =>
+            shared.pending.store(1, .Release)
+            (order_of(shared.order.swap(0, .AcqRel)), shared.context.load(.Acquire))
+        })
+        if order == .Rebuild { output.close() }
+        if order == .Start || order == .Rebuild { playing = true }
+        if order == .Stop { playing = false; output.stop() }
+        if (playing || order == .Prepare) && output.client == 0 {
+            // Stay available for Stop and Rebuild even if the first COM
+            // startup fails. A dead worker would leave every order pending.
+            if ole == 0 { ole = windows_system_library("ole32.dll") }
+            if ole != 0 && !initialized { initialized = !failed_windows(call_windows(Rt.win_find_in_library(ole, c"CoInitializeEx"), 0, 0)) }
+            if initialized {
+                if open_windows_output(ole, event) is .Some(opened) {
+                    output = opened
+                    state.with({ shared => shared.latency.store(output.latency.to_bits(), .Relaxed) })
+                }
+            }
+        }
+        state.with({ shared => shared.pending.store(0, .Release) })
+        // Retry a disconnected endpoint without blocking the frame thread.
+        if playing && context != 0 && output.client != 0 && !output.fill(context, scratch) { output.close() }
+        wait = if !playing { 0xffffffff } else if output.client == 0 { 500 } else { 100 }
+    }
+    output.close()
+}

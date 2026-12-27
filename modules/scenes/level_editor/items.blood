@@ -6,12 +6,7 @@ priv const NEW_PATH_LENGTH: f32 = 3.0
 priv const MIN_PATH_POINTS: u64 = 2
 
 fn Editor.is_name_free<K, D>(editor: Editor<K, D>, section: levels.Section, name: str) -> bool {
-    match section {
-        .Objects => true
-        .Points => editor.level.points.find_index({ point => point.name == name }).is_none()
-        .Areas => editor.level.areas.find_index({ area => area.name == name }).is_none()
-        .Paths => editor.level.paths.find_index({ path => path.name == name }).is_none()
-    }
+    !editor.level.has_name(section, name)
 }
 
 priv fn Editor.free_name<K, D>(editor: Editor<K, D>, section: levels.Section, base: str) -> str {
@@ -20,22 +15,23 @@ priv fn Editor.free_name<K, D>(editor: Editor<K, D>, section: levels.Section, ba
     "$base$number"
 }
 
-priv fn Editor.section_length<K, D>(editor: Editor<K, D>, section: levels.Section) -> u64 {
+fn section_length<K, D>(level: levels.Level<K, D>, section: levels.Section) -> u64 {
     match section {
-        .Objects => editor.level.objects.len()
-        .Points => editor.level.points.len()
-        .Areas => editor.level.areas.len()
-        .Paths => editor.level.paths.len()
+        .Objects => level.objects.len()
+        .Points => level.points.len()
+        .Areas => level.areas.len()
+        .Paths => level.paths.len()
+        .Groups => level.groups.len()
     }
 }
 
-priv fn Editor.append_item<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, id: levels.ItemId, section: levels.Section, move item: Item<K, D>) -> ItemChange<K, D> {
-    let index = editor.section_length(section)
+fn Editor.append_item<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, id: levels.ItemId, section: levels.Section, move item: Item<K, D>) -> ItemChange<K, D> {
+    let index = section_length(editor.level, section)
     insert_item(mut editor.level, index, item)
     ItemChange { id, section, index, after: .Some(move item) }
 }
 
-pub fn Editor.add<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, new_item: NewItem, at: math.Vec2, land: T) -> Option<levels.ItemId> {
+pub fn Editor.add<K: Eq + std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, new_item: NewItem, at: math.Vec2, land: T, pivot: Option<math.Vec3> = .None) -> Option<levels.ItemId> {
     if editor.drag.is_some() { return .None }
     let step = if editor.snapping.is_enabled { editor.snapping.move_step } else { 0.0 }
     let (x, z) = (snap(at.x, step), snap(at.y, step))
@@ -43,10 +39,19 @@ pub fn Editor.add<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Clo
     let id = editor.level.take_id()
     let change = match new_item {
         .Object(entry) => {
-            let kind = editor.palette[entry].kind
+            let kind = editor.palette[entry].kind.clone()
             let data = editor.palette[entry].data.clone()
             let standing = math.Vec3.new(position.x, snap(position.y - editor.palette[entry].bounds.min.y, 0.0), position.z)
-            editor.append_item(id, .Objects, .Object(levels.LevelObject { id, kind, position: standing, data: move data }))
+            editor.append_item(id, .Objects, .Object(levels.LevelObject { id, kind: move kind, position: pivot ?? standing, data: move data }))
+        }
+        .Fixture(kind) => {
+            let fixture = kind.new()
+            let name = "${fixture.key()} ${id.number}"
+            // The scale controls the reach and box handles. Starting dimensions in meters, no source.
+            let scale = if kind == .Trigger || kind == .Reverb { math.Vec3.new(4.0, 3.0, 4.0) } else { math.Vec3.ONE }
+            let height = if kind == .Lamp || kind == .Camera { 2.0f32 } else { 0.0f32 }
+            let group = levels.Group { id, name, fixture: .Some(move fixture), position: position.add(math.Vec3.Y.scale(height)), scale }
+            editor.append_item(id, .Groups, .Group(move group))
         }
         .Point => {
             let name = editor.free_name(.Points, "Point")
@@ -78,10 +83,13 @@ priv fn Editor.active_path<K, D>(editor: Editor<K, D>) -> Option<u64> {
     if place.section == .Paths { .Some(place.index) } else { .None }
 }
 
-pub fn Editor.can_add_path_point<K, D>(editor: Editor<K, D>) -> bool { editor.active_path().is_some() && editor.drag.is_none() }
+pub fn Editor.can_add_path_point<K, D>(editor: Editor<K, D>) -> bool {
+    let .Some(id) = editor.active_item() else { return false }
+    editor.active_path().is_some() && editor.drag.is_none() && !editor.is_locked(id)
+}
 
 pub fn Editor.add_path_point<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, at: math.Vec2, land: T) -> bool {
-    if editor.drag.is_some() { return false }
+    if !editor.can_add_path_point() { return false }
     let .Some(index) = editor.active_path() else { return false }
     let step = if editor.snapping.is_enabled { editor.snapping.move_step } else { 0.0 }
     let (x, z) = (snap(at.x, step), snap(at.y, step))
@@ -98,6 +106,29 @@ pub fn Editor.add_path_point<K: std.Json + std.Clone + std.Storable, D: std.Clon
     true
 }
 
+// The object panel numbers the points from one. A new point splits the following segment,
+// or extends the last segment of an open path by its own length.
+pub fn Editor.edit_path<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, id: levels.ItemId, point: u64, remove: bool) -> Option<str> {
+    let .Some(place) = editor.level.find(id) else { return .Some("This path is gone.") }
+    if place.section != .Paths || point == 0 || point > editor.level.paths[place.index].points.len() { return .Some("Choose a point of this path.") }
+    if editor.drag.is_some() || editor.is_locked(id) { return .Some("Finish the drag and unlock this path first.") }
+    let path: view levels.Path = editor.level.paths[place.index]
+    let points = path.points.clone()
+    if remove {
+        if points.len() <= MIN_PATH_POINTS { return .Some("A path needs at least two points.") }
+        let _ = (try { points.remove(point - 1)? }).ok()
+    } else {
+        let here = points[point - 1]
+        let added = if point < points.len() || path.is_closed { here.lerp(points[point % points.len()], 0.5) } else { here.add(here.sub(points[point - 2])) }
+        if !added.x.is_finite() || !added.y.is_finite() || !added.z.is_finite() { return .Some("The new point lies too far away.") }
+        points.push(added)
+        for i in point..points.len() - 1 { points.swap(i, points.len() - 1) }
+    }
+    editor.set_path_points(place.index, move points)
+    editor.select([id], .Replace)
+    .None
+}
+
 priv fn Editor.set_path_points<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, index: u64, move points: Vec<math.Vec3>) {
     let place = levels.ItemPlace { section: .Paths, index }
     let before = copy_item(editor.level, place)
@@ -108,7 +139,8 @@ priv fn Editor.set_path_points<K: std.Json + std.Clone + std.Storable, D: std.Cl
 }
 
 pub fn Editor.delete<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>) -> bool {
-    if editor.drag.is_some() || editor.selection.len() == 0 { return false }
+    let ids: Vec<levels.ItemId> = [id for id in editor.selection if !editor.is_locked(id)]
+    if editor.drag.is_some() || ids.len() == 0 { return false }
     if editor.active_path_point is .Some(point) { if editor.active_path() is .Some(index) {
         if editor.level.paths[index].points.len() <= MIN_PATH_POINTS { return false }
         let points = editor.level.paths[index].points.clone()
@@ -117,61 +149,78 @@ pub fn Editor.delete<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.
         editor.active_path_point = .None
         return true
     } }
+    let roots = editor.level.topmost(ids)
+    ids.append_move(editor.level.descendants(ids))
+    if ids.any({ id => editor.is_locked(id) }) || editor.level.is_needed_aside(ids) { return false }
+    if editor.level.followers(ids).any({ id => editor.is_locked(id) }) { return false }
     let changes: Vec<ItemChange<K, D>> = []
-    editor.hold_followers(mut changes)
-    for i in 0..editor.selection.len() {
-        let id = editor.selection[i]
+    editor.hold_followers(ids, mut changes)
+    for id in ids {
         let .Some(place) = editor.level.find(id) else { continue }
         changes.push(ItemChange { id, section: place.section, index: place.index, before: .Some(copy_item(editor.level, place)) })
         remove_item(mut editor.level, place)
     }
-    editor.record(move changes)
+    editor.record(move changes, roots)
     editor.clear_selection()
     true
 }
 
 // What stands by a deleted item stays where it is, and has no relations any more.
-priv fn Editor.hold_followers<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, mut changes: Vec<ItemChange<K, D>>) {
-    for id in editor.level.followers(editor.selection) {
+priv fn Editor.hold_followers<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, ids: [levels.ItemId], mut changes: Vec<ItemChange<K, D>>) {
+    for id in editor.level.followers(ids) {
         let .Some(place) = editor.level.find(id) else { continue }
         let before = copy_item(editor.level, place)
         editor.level.objects[place.index].relations = .None
+        editor.level.hold(place)
         changes.push(ItemChange { id, section: .Objects, index: place.index, before: .Some(move before), after: .Some(copy_item(editor.level, place)) })
     }
 }
 
-priv fn Editor.copy_for_duplicate<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(editor: Editor<K, D>, place: levels.ItemPlace, id: levels.ItemId, offset: math.Vec3) -> Item<K, D> {
-    match place.section {
-        .Objects => {
-            let object = editor.level.objects[place.index].clone()
-            object.id = id
-            object.position = object.position.add(offset)
-            object.relations = .None
-            .Object(move object)
-        }
-        .Points => {
-            let point = editor.level.points[place.index].clone()
-            point.name = editor.free_name(.Points, name_without_number(point.name))
-            point.id = id
-            point.position = point.position.add(offset)
-            .Point(move point)
-        }
-        .Areas => {
-            let area = editor.level.areas[place.index].clone()
-            area.name = editor.free_name(.Areas, name_without_number(area.name))
-            area.id = id
-            area.position = area.position.add(offset)
-            .Area(move area)
-        }
-        .Paths => {
-            let path = editor.level.paths[place.index].clone()
-            path.name = editor.free_name(.Paths, name_without_number(path.name))
-            path.id = id
-            for i in 0..path.points.len() { path.points[i] = path.points[i].add(offset) }
-            .Path(move path)
-        }
+// Put all copies into the lists before solving relations or selecting their roots.
+fn Editor.append_part<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, move part: levels.Level<K, D>, offset: math.Vec3) -> Vec<levels.ItemId> {
+    part.renumber_into(mut editor.level)
+    let changes: Vec<ItemChange<K, D>> = []
+    let roots: Vec<levels.ItemId> = []
+    for group in move part.groups {
+        let id = group.id
+        if group.parent.is_none() { roots.push(id) }
+        group.position = group.position.add(offset)
+        changes.push(editor.append_item(id, .Groups, .Group(move group)))
     }
+    for object in move part.objects {
+        let id = object.id
+        if object.parent.is_none() { roots.push(id) }
+        object.position = object.position.add(offset)
+        changes.push(editor.append_item(id, .Objects, .Object(move object)))
+    }
+    for point in move part.points {
+        let id = point.id
+        roots.push(id)
+        point.name = editor.copy_name(.Points, point.name)
+        point.position = point.position.add(offset)
+        changes.push(editor.append_item(id, .Points, .Point(move point)))
+    }
+    for area in move part.areas {
+        let id = area.id
+        roots.push(id)
+        area.name = editor.copy_name(.Areas, area.name)
+        area.position = area.position.add(offset)
+        changes.push(editor.append_item(id, .Areas, .Area(move area)))
+    }
+    for path in move part.paths {
+        let id = path.id
+        roots.push(id)
+        path.name = editor.copy_name(.Paths, path.name)
+        for i in 0..path.points.len() { path.points[i] = path.points[i].add(offset) }
+        changes.push(editor.append_item(id, .Paths, .Path(move path)))
+    }
+    let previous = editor.selection.clone()
+    editor.record(move changes, roots, move previous)
+    editor.select(roots, .Replace)
+    roots
 }
+
+priv fn Editor.copy_name<K, D>(editor: Editor<K, D>, section: levels.Section, name: str) -> str { if editor.is_name_free(section, name) { name.clone() } else { editor.free_name(section, name_without_number(name)) } }
 
 priv fn name_without_number(name: str) -> str {
     let end = name.len()
@@ -180,10 +229,12 @@ priv fn name_without_number(name: str) -> str {
 }
 
 // How far to the east the copies of the selected items stand beside all of them.
-priv fn Editor.copy_distance<K: Copy + Eq, D>(editor: Editor<K, D>) -> f32 {
+fn Editor.copy_distance<K: Eq, D>(editor: Editor<K, D>) -> f32 {
     let step = std.f32.max(editor.snapping.move_step, 0.5)
     let (west, east) = (std.f32.INFINITY, -std.f32.INFINITY)
-    for id in editor.selection {
+    let ids = editor.selection.clone()
+    ids.append_move(editor.level.descendants(ids))
+    for id in ids {
         let .Some(i) = editor.level.find_object(id) else { continue }
         let bounds = editor.object_bounds(i)
         let half = bounds.max.sub(bounds.min).scale(0.5)
@@ -196,19 +247,11 @@ priv fn Editor.copy_distance<K: Copy + Eq, D>(editor: Editor<K, D>) -> f32 {
     if east <= west { step } else { std.f32.max(std.f32.ceil((east - west) / step - 0.001) * step, step) }
 }
 
-pub fn Editor.duplicate<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>) -> bool {
+// The copies stand `offset` away from the items, or without it in the east beside all of them.
+pub fn Editor.duplicate<K: Eq + std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, offset: Option<math.Vec3> = .None) -> bool {
     if editor.drag.is_some() || editor.selection.len() == 0 { return false }
-    let offset = math.Vec3.new(editor.copy_distance(), 0.0, 0.0)
-    let changes: Vec<ItemChange<K, D>> = []
-    let copies: Vec<levels.ItemId> = []
-    for i in 0..editor.selection.len() {
-        let .Some(place) = editor.level.find(editor.selection[i]) else { continue }
-        let id = editor.level.take_id()
-        let item = editor.copy_for_duplicate(place, id, offset)
-        changes.push(editor.append_item(id, place.section, move item))
-        copies.push(id)
-    }
-    editor.record(move changes)
-    editor.select(copies, .Replace)
-    true
+    if editor.level.is_needed_aside(editor.selection) { return false }
+    let way = offset ?? math.Vec3.new(editor.copy_distance(), 0.0, 0.0)
+    let part = editor.copy_branch(editor.selection, false)
+    editor.append_part(move part, way).len() > 0
 }

@@ -1,0 +1,676 @@
+namespace application
+
+// Partition the GPU allowance into equal slots. The byte counts cover
+// streamed geometry, image payloads and unfinished replacements. Driver
+// padding is separate from the retirement and CPU payload allowances.
+@derive(Copy, std.Json) pub struct StreamBudget {
+    pub gpu_bytes: u64
+    pub cell_bytes: u64
+    pub bytes_per_frame: u64
+    pub mip_bytes_per_cell: u64 = std.u64.MAX
+    pub decode_bytes: u64 = std.u64.MAX
+    pub geometry_bytes_per_cell: u64 = std.u64.MAX
+    // A finite retirement budget requires record_frame before each submission.
+    pub retiring_gpu_bytes: u64 = std.u64.MAX
+    // Keep one slot inside gpu_bytes free for replacing a complete cell.
+    pub reserve_replacement: bool = false
+}
+// Admission ceilings, separate from measured payload. The single request
+// may be waiting for a worker, decoding, or waiting for the next upload.
+@derive(Copy, std.Json) pub struct StreamReservations {
+    pub requests: u64 = 0
+    pub decode_bytes: u64 = 0
+    pub geometry_bytes: u64 = 0
+    pub mip_bytes: u64 = 0
+    pub gpu_slot_bytes: u64 = 0
+}
+
+@derive(Copy, std.Json) pub struct StreamStats {
+    pub reservations: StreamReservations = StreamReservations {}
+    pub ready: u64 = 0
+    pub failed: u64 = 0
+    pub loading: u64 = 0
+    pub refining: u64 = 0
+    pub waiting_for_gpu: bool = false
+    pub draining: bool = false
+    pub padding_bytes: u64 = 0
+    pub retiring_padding_bytes: u64 = 0
+    pub combined_bytes: u64 = 0
+    pub staging_bytes: u64 = 0
+    pub reserved_bytes: u64 = 0
+    pub retiring_bytes: u64 = 0
+    pub device_bytes: u64 = 0
+    pub uploaded_bytes: u64 = 0
+    pub retained_mip_bytes: u64 = 0
+    pub retained_geometry_bytes: u64 = 0
+}
+
+@derive(Copy, std.Json) pub struct StreamPeaks {
+    pub reservations: StreamReservations = StreamReservations {}
+    pub padding_bytes: u64 = 0
+    pub retiring_padding_bytes: u64 = 0
+    pub combined_bytes: u64 = 0
+    pub cell_decode_bytes: u64 = 0
+    pub cell_geometry_bytes: u64 = 0
+    pub staging_bytes: u64 = 0
+    pub retained_mip_bytes: u64 = 0
+    pub retained_geometry_bytes: u64 = 0
+    pub reserved_bytes: u64 = 0
+    pub retiring_bytes: u64 = 0
+    pub device_bytes: u64 = 0
+    pub uploaded_bytes: u64 = 0
+}
+
+priv struct ResidentCell { stream: model_renderer.ModelStream, placements: Vec<CellPlacement>, base_mip: u64 }
+priv struct CellSlot {
+    source: LevelCell
+    // Keep the issued ticket through acceptance and logical cancellation.
+    ticket: u64 = 0
+    distance: f32 = 0.0
+    selected: bool = false
+    problem: str = ""
+    content: Option<ResidentCell> = .None
+}
+
+// Payload labels live only as long as the queue charge. No resource or
+// command-buffer references are held by the observation path.
+@derive(std.Json) priv struct RetiringCell {
+    slot: u64
+    ticket: u64
+    until_frame: u64
+    bytes: u64
+    padding_bytes: u64
+    mip: Option<model_renderer.MipReplacement>
+}
+
+// Keep the last switch visible even when its reply drained between samples.
+// The published snapshot also lists the old displays still serving as fallback.
+@derive(std.Json) priv struct CellSelection {
+    serial: u64 = 0
+    requested_slot: Option<u64> = .None
+    queued: bool = false
+    cancelled_slot: Option<u64> = .None
+    cancelled_ticket: u64 = 0
+    cancelled_uploads: u64 = 0
+    active_slots: Vec<u64> = []
+}
+
+pub struct LevelStream {
+    priv selection: CellSelection = CellSelection {}
+    priv track_retirements: bool = false
+    priv retiring: Vec<RetiringCell> = []
+    priv slots: Vec<CellSlot>
+    priv budget: StreamBudget
+    priv replies: std.sync.Channel<CellResponse>
+    priv reading: Option<u64> = .None
+    priv draining_slot: Option<u64> = .None
+    priv generation: std.sync.Shared<std.sync.Atomic<u64>>
+    priv first: u64 = 0
+    priv awaiting_frame: bool = false
+    priv new_problem: Option<u64> = .None
+    priv retirement: platform.FrameRetirement = platform.FrameRetirement.new()
+    pub stats: StreamStats = StreamStats {}
+    pub peaks: StreamPeaks = StreamPeaks {}
+}
+
+pub fn LevelStream.new(move cells: Vec<LevelCell>, budget: StreamBudget) -> LevelStream fails { platform.GpuError } {
+    if budget.cell_bytes == 0 || budget.gpu_bytes < budget.cell_bytes || budget.bytes_per_frame < model_renderer.MIN_UPLOAD_BYTES {
+        fail platform.GpuError { message: "The cell stream needs space for a cell and at least one texture row per frame" }
+    }
+    if budget.reserve_replacement && budget.gpu_bytes / budget.cell_bytes < 2 {
+        fail platform.GpuError { message: "A cell replacement reserve needs room for two slots inside the GPU budget." }
+    }
+    let maximum_live = std.num.min(cells.len(), budget.capacity()) * budget.cell_bytes
+    if budget.retiring_gpu_bytes < maximum_live {
+        fail platform.GpuError { message: "Retiring all resident groups together requires at least $maximum_live GPU bytes." }
+    }
+    let slots: Vec<CellSlot> = []
+    for source in move cells {
+        if source.group.is_empty() || slots.any({ slot => slot.source.group == source.group }) || !source.center.is_finite() || !source.elevation.is_finite()
+            || !(source.keep_distance.is_finite() && source.keep_distance >= source.load_distance && source.load_distance > 0.0 && source.detail_distance.is_finite() && source.detail_distance > 0.0) {
+            fail platform.GpuError { message: "Invalid distances or repeated group in the level cell ${source.file}" }
+        }
+        slots.push(CellSlot { source: move source })
+    }
+    LevelStream { slots, budget, replies: std.sync.Channel.new<CellResponse>(1), generation: std.sync.Shared.new(std.sync.Atomic.new<u64>(0)) }
+}
+
+// A bad input must not starve healthy cells or retry on every frame.
+// Leaving the keep radius also clears this cell's failure.
+pub fn LevelStream.retry_failed(mut cells: LevelStream) {
+    for slot in mut cells.slots { slot.problem = "" }
+    // Retry can happen between the last measurement and publication.
+    cells.stats.failed = 0
+}
+
+pub fn LevelStream.problem(cells: LevelStream) -> Option<str> {
+    for slot in cells.slots { if slot.problem != "" { return .Some(slot.problem.clone()) } }
+    .None
+}
+
+priv fn LevelStream.reject(mut cells: LevelStream, index: u64, message: str) {
+    cells.slots[index].selected = false
+    cells.slots[index].problem = "${cells.slots[index].source.group} · $message"
+    cells.new_problem = .Some(index)
+}
+
+// Invalidate the ticket immediately, but retain the reservation until the
+// worker has dropped its decode or handed the result to the old inbox.
+priv fn LevelStream.drop_request(mut cells: LevelStream) {
+    let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
+    cells.draining_slot = cells.reading.take()
+}
+
+// Select a single authored cell regardless of distance. None restores
+// normal travel. Never discard a displayed group to make room for a switch.
+// Queue selection until update has checked the GPU retirement allowance.
+pub fn LevelStream.select_cell(mut cells: LevelStream, slot: Option<u64>) -> bool {
+    if !cells.budget.reserve_replacement || slot == cells.selection.requested_slot { return false }
+    if slot is .Some(i) {
+        if i >= cells.slots.len() { return false }
+    }
+    cells.selection = CellSelection { serial: cells.selection.serial + 1, requested_slot: slot, queued: true }
+    if cells.reading is .Some(i) {
+        cells.selection.cancelled_slot = .Some(i)
+        cells.selection.cancelled_ticket = cells.slots[i].ticket
+        cells.drop_request()
+        // Reading and draining have identical loading and reservation charges.
+        cells.stats.draining = true
+    }
+    true
+}
+
+// A pinned level becomes the owner of gameplay only after its complete
+// group has replaced all fallbacks. A pending or failed request leaves
+// the caller's current world intact. Tickets distinguish reloads of a slot.
+pub fn LevelStream.published_level(cells: LevelStream) -> Option<(u64, u64, math.Vec2)> {
+    if cells.selection.queued || cells.stats.ready != 1 { return .None }
+    let .Some(i) = cells.selection.requested_slot else { return .None }
+    let slot: view CellSlot = cells.slots[i]
+    let .Some(cell) = slot.content else { return .None }
+    if !slot.selected || !cell.stream.is_ready() { return .None }
+    .Some((i, slot.ticket, slot.source.center))
+}
+
+// A dispatched read can already have a reply waiting in its private inbox.
+pub fn LevelStream.reading_slot(cells: LevelStream) -> Option<u64> { cells.reading }
+
+priv fn StreamBudget.capacity(budget: StreamBudget) -> u64 {
+    budget.gpu_bytes / budget.cell_bytes - (if budget.reserve_replacement { 1 } else { 0 })
+}
+
+priv fn LevelStream.occupied(cells: LevelStream) -> u64 {
+    let count: u64 = 0
+    for slot in cells.slots { if slot.content.is_some() { count += 1 } }
+    count
+}
+
+// Enable before the first update to include every pending release.
+pub fn LevelStream.observe_retirements(mut cells: LevelStream) { cells.track_retirements = true }
+
+priv fn LevelStream.prune_retirements(mut cells: LevelStream) {
+    if cells.retiring.is_empty() { return }
+    let done = cells.retirement.completed_frames()
+    cells.retiring.retain({ item => item.until_frame > done })
+}
+
+priv fn LevelStream.retire(mut cells: LevelStream, slot: u64, bytes: u64, padding_bytes: u64, mip: Option<model_renderer.MipReplacement> = .None) {
+    if bytes == 0 && padding_bytes == 0 { return }
+    cells.retirement.retire_with_padding(bytes, padding_bytes)
+    if !cells.track_retirements { return }
+    let until_frame = cells.retirement.recorded_frames()
+    if until_frame > cells.retirement.completed_frames() {
+        cells.retiring.push(RetiringCell { slot, ticket: cells.slots[slot].ticket, until_frame, bytes, padding_bytes, mip })
+    }
+}
+
+// Never remove selected cells. Reclaim the farthest fallback first.
+priv fn LevelStream.reclaim(mut cells: LevelStream, mut renderer: flat_renderer.Renderer) -> bool needs { platform.Rt } {
+    let farthest: f32 = -1.0
+    let candidate: Option<u64> = .None
+    for i in 0..cells.slots.len() {
+        let slot: view CellSlot = cells.slots[i]
+        if slot.selected || slot.content.is_none() || slot.distance <= farthest { continue }
+        farthest = slot.distance
+        candidate = .Some(i)
+    }
+    let .Some(index) = candidate else { return false }
+    let .Some(old) = move cells.slots[index].content.take() else { return false }
+    cells.slots[index].source.use_detail(old.stream, mut renderer.instances, false)
+    cells.retire(index, old.stream.published_bytes(), old.stream.published_padding_bytes())
+    model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances)
+    true
+}
+
+// An incomplete or failed destination may still need the previous display.
+// As soon as a replacement publishes, give back that fallback's slot.
+priv fn LevelStream.trim(mut cells: LevelStream, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    if cells.selection.requested_slot is .Some(i) {
+        // The spare slot holds the entire incoming group. Keep every old
+        // display until the new one is bound, including across a failed read.
+        let .Some(target) = cells.slots[i].content else { return }
+        if !target.stream.is_ready() { return }
+    }
+    let demand: u64 = 0
+    let ready: u64 = 0
+    for slot in cells.slots {
+        if slot.selected || slot.problem != "" { demand += 1 }
+        if slot.content is .Some(cell) && cell.stream.is_ready() { ready += 1 }
+    }
+    let keep = std.num.min(demand, cells.budget.capacity())
+    while ready > keep {
+        if !cells.reclaim(mut renderer) { return }
+        ready -= 1
+    }
+}
+
+// Keep a loaded cell beyond its load distance to avoid repeated reads at
+// an edge. A closer cell gets the slot if there is no more room.
+priv fn LevelStream.select(mut cells: LevelStream, eye: math.Vec2, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    let switching = cells.selection.queued
+    let target = cells.selection.requested_slot
+    let cancelled: u64 = 0
+    for slot in mut cells.slots {
+        slot.distance = eye.sub(slot.source.center).length()
+        slot.selected = false
+        if switching || target.is_none() && slot.distance > slot.source.keep_distance { slot.problem = "" }
+        if switching && slot.cancel_upload(mut renderer) { cancelled += 1 }
+    }
+    if switching {
+        cells.selection.cancelled_uploads = cancelled
+        cells.selection.queued = false
+    }
+    if target is .Some(i) {
+        cells.slots[i].selected = cells.slots[i].problem == ""
+    } else { cells.select_nearby() }
+    if cells.reading is .Some(i) && !cells.slots[i].selected { cells.drop_request() }
+    if !switching {
+        for slot in mut cells.slots {
+            if !slot.selected { let _ = slot.cancel_upload(mut renderer) }
+        }
+    }
+    cells.trim(mut renderer)
+}
+
+// Discard only unbound uploads. Keep a fallback's published image and
+// geometry intact until the replacement has been bound to the renderer.
+priv fn CellSlot.cancel_upload(mut slot: CellSlot, mut renderer: flat_renderer.Renderer) -> bool needs { platform.Rt } {
+    let .Some(old) = move slot.content.take() else { return false }
+    if !old.stream.is_ready() {
+        model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances)
+        return true
+    }
+    let pending = old.stream.pending_mip().is_some()
+    old.stream.cancel_replacement()
+    slot.content = .Some(move old)
+    pending
+}
+
+priv fn LevelStream.select_nearby(mut cells: LevelStream) {
+    let capacity = cells.budget.capacity()
+    for _ in 0..std.num.min(cells.slots.len(), capacity) {
+        let nearest = std.f32.INFINITY
+        let candidate: Option<u64> = .None
+        for i in 0..cells.slots.len() {
+            let slot: view CellSlot = cells.slots[i]
+            if slot.selected || slot.problem != "" || slot.distance >= nearest { continue }
+            let reach = if slot.content.is_some() || cells.reading == .Some(i) { slot.source.keep_distance } else { slot.source.load_distance }
+            if slot.distance <= reach { nearest = slot.distance; candidate = .Some(i) }
+        }
+        let .Some(index) = candidate else { break }
+        cells.slots[index].selected = true
+    }
+}
+
+priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    let .Some(i) = cells.reading.take() else { return }
+    if response.slot != i || response.ticket != cells.generation.with({ value => value.load(.Acquire) }) || !cells.slots[i].selected { return }
+    try {
+        let contents = response.result?
+        if renderer.model_draws.has_group(cells.slots[i].source.group) { fail platform.GpuError { message: "The model group is loaded already." } }
+        let stream = model_renderer.ModelStream.new(move contents.models, renderer.gpu, cells.budget.cell_bytes, cells.slots[i].source.initial_side)?
+        // Without a spare slot, validate the full CPU result before eviction.
+        // With one, admission already reserved a free slot for this result.
+        if cells.occupied() >= cells.budget.gpu_bytes / cells.budget.cell_bytes {
+            if cells.budget.reserve_replacement || !cells.reclaim(mut renderer) {
+                model_renderer.ModelStream.release(move stream, mut renderer.model_draws, mut renderer.instances)
+                return
+            }
+        }
+        let placements = contents.placements.len() * std.mem.size_of<CellPlacement>()
+        cells.peaks.cell_geometry_bytes = std.num.max(cells.peaks.cell_geometry_bytes, stream.work.geometry_bytes + placements)
+        cells.peaks.cell_decode_bytes = std.num.max(cells.peaks.cell_decode_bytes, stream.work.decode_bytes)
+        let base_mip = if cells.slots[i].source.details.is_empty() { 0u64 } else { stream.match_fallback() }
+        cells.slots[i].content = .Some(ResidentCell { stream, placements: move contents.placements, base_mip })
+    } catch { platform.GpuError { message } => cells.reject(i, message) }
+}
+
+priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut renderer: flat_renderer.Renderer, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    if cells.draining_slot.is_some() {
+        // The job owns the only sink. Wait without blocking the frame and
+        // discard a send that won the race with cancellation, even if the
+        // same cell was selected again or the caller switched to inline.
+        if !cells.replies.is_closed() { return }
+        let _ = cells.replies.try_recv()
+        cells.draining_slot = .None
+    }
+    if cells.reading is .Some(i) {
+        // The last sink closes the channel after sending. Sample the closed
+        // bit first so a send between the two observations cannot look lost.
+        let closed = cells.replies.is_closed()
+        if worker.requests.is_closed() {
+            cells.drop_request()
+            cells.reject(i, "The level cell worker stopped. Retry with an active worker or synchronous loading.")
+            return
+        }
+        if move cells.replies.try_recv() is .Ok(response) {
+            cells.accept(move response, mut renderer)
+        } else {
+            if closed {
+                cells.drop_request()
+                cells.reject(i, "The level cell worker stopped before finishing a request.")
+            }
+            return
+        }
+    }
+    // Charge the full slot before issuing a request. A busy replacement
+    // must publish or cancel before another one starts.
+    if cells.budget.reserve_replacement && cells.occupied() >= cells.budget.gpu_bytes / cells.budget.cell_bytes { return }
+    let nearest = std.f32.INFINITY
+    let candidate: Option<u64> = .None
+    for i in 0..cells.slots.len() {
+        let slot: view CellSlot = cells.slots[i]
+        if !slot.selected || slot.content.is_some() || slot.distance >= nearest { continue }
+        nearest = slot.distance
+        candidate = .Some(i)
+    }
+    let .Some(index) = candidate else { return }
+    let ticket = cells.generation.with({ value => value.fetch_add(1, .AcqRel) }) + 1
+    cells.slots[index].ticket = ticket
+    let request = cells.slots[index].source.request(index, cells.budget, ticket)
+    if !background || worker.runs_inline() {
+        cells.reading = .Some(index)
+        // Inline reads release their reservation before the next measurement.
+        cells.measure_reservations()
+        return cells.accept(request.read({ _ => true }), mut renderer)
+    }
+    // Each request owns a single sink. Releasing it closes that reply
+    // channel permanently, including when the request queue was full.
+    std.sync.Channel.release(std.mem.replace(mut cells.replies, std.sync.Channel.new<CellResponse>(1)))
+    let job = CellJob { request, reply: cells.replies.sink(), generation: cells.generation.share() }
+    if move worker.requests.try_send(move job) is .Err(error) {
+        match move error {
+            .Full { item } => item.discard()
+            .Closed { item } => {
+                item.discard()
+                cells.reject(index, "Cannot queue a level cell on a stopped worker.")
+            }
+        }
+    } else { cells.reading = .Some(index) }
+}
+
+priv fn LevelCell.requested_mip(source: LevelCell, distance: f32, base_mip: u64) -> u64 {
+    if !source.details.is_empty() { return source.outdoor_mip(distance, base_mip) }
+    let desired: u64 = 0
+    let range = source.detail_distance
+    while distance > range { desired += 1; range *= 2.0 }
+    desired
+}
+
+priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.Renderer, distance: f32, source: LevelCell, mut bytes: u64) needs { platform.Rt } fails { platform.GpuError } {
+    let desired = source.requested_mip(distance, cell.base_mip)
+    if cell.stream.advance(mut renderer.model_draws, renderer.gpu, desired, mut bytes)? {
+        source.use_detail(cell.stream, mut renderer.instances, true)
+        for place in cell.placements {
+            let model = cell.stream.handles[place.model]
+            let _ = renderer.instances.add(model_renderer.ModelInstance { model, position: place.position, rotation: place.rotation, axis_scale: place.scale })
+        }
+        cell.placements = []
+    }
+}
+
+priv fn LevelStream.measure_reservations(mut cells: LevelStream) {
+    let budget = cells.budget
+    let charge = StreamReservations {}
+    if cells.reading.is_some() || cells.draining_slot.is_some() {
+        charge.requests = 1
+        if budget.decode_bytes != std.u64.MAX { charge.decode_bytes = budget.decode_bytes }
+        if budget.geometry_bytes_per_cell != std.u64.MAX { charge.geometry_bytes = budget.geometry_bytes_per_cell }
+        if budget.mip_bytes_per_cell != std.u64.MAX { charge.mip_bytes = budget.mip_bytes_per_cell }
+    }
+    // A stream without the replacement reserve can read while full. In that
+    // mode the incoming group must reuse a fallback slot before uploading.
+    let slots = std.num.min(cells.occupied() + charge.requests, budget.gpu_bytes / budget.cell_bytes)
+    charge.gpu_slot_bytes = slots * budget.cell_bytes
+    cells.stats.reservations = charge
+    let peak = cells.peaks.reservations
+    peak.requests = std.num.max(peak.requests, charge.requests)
+    peak.decode_bytes = std.num.max(peak.decode_bytes, charge.decode_bytes)
+    peak.geometry_bytes = std.num.max(peak.geometry_bytes, charge.geometry_bytes)
+    peak.mip_bytes = std.num.max(peak.mip_bytes, charge.mip_bytes)
+    peak.gpu_slot_bytes = std.num.max(peak.gpu_slot_bytes, charge.gpu_slot_bytes)
+    cells.peaks.reservations = peak
+}
+
+priv fn LevelStream.measure(mut cells: LevelStream) {
+    cells.stats = StreamStats {
+        draining: cells.draining_slot.is_some()
+        retiring_bytes: cells.retirement.pending_bytes(), retiring_padding_bytes: cells.retirement.pending_padding_bytes()
+    }
+    cells.measure_reservations()
+    cells.peaks.retiring_bytes = std.num.max(cells.peaks.retiring_bytes, cells.stats.retiring_bytes)
+    if cells.reading.is_some() || cells.stats.draining { cells.stats.loading += 1 }
+    for slot in cells.slots {
+        if slot.problem != "" { cells.stats.failed += 1 }
+        let .Some(cell) = slot.content else { continue }
+        cells.stats.reserved_bytes += cell.stream.reserved_bytes()
+        cells.stats.padding_bytes += cell.stream.padding_bytes()
+        cells.stats.retained_mip_bytes += cell.stream.retained_mip_bytes()
+        cells.stats.retained_geometry_bytes += cell.stream.work.retained_geometry_bytes
+        if cell.stream.is_ready() {
+            cells.stats.ready += 1
+            if cell.stream.pending_mip().is_some() { cells.stats.refining += 1 }
+        } else {
+            cells.stats.loading += 1
+            cells.stats.staging_bytes += cell.stream.work.staging_bytes + cell.placements.len() * std.mem.size_of<CellPlacement>()
+        }
+    }
+    cells.peaks.staging_bytes = std.num.max(cells.peaks.staging_bytes, cells.stats.staging_bytes)
+    cells.peaks.retained_mip_bytes = std.num.max(cells.peaks.retained_mip_bytes, cells.stats.retained_mip_bytes)
+    cells.peaks.retained_geometry_bytes = std.num.max(cells.peaks.retained_geometry_bytes, cells.stats.retained_geometry_bytes)
+    cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes)
+    cells.stats.combined_bytes = cells.stats.reserved_bytes + cells.stats.padding_bytes + cells.stats.retiring_bytes + cells.stats.retiring_padding_bytes
+    cells.peaks.combined_bytes = std.num.max(cells.peaks.combined_bytes, cells.stats.combined_bytes)
+    cells.peaks.padding_bytes = std.num.max(cells.peaks.padding_bytes, cells.stats.padding_bytes)
+    cells.peaks.retiring_padding_bytes = std.num.max(cells.peaks.retiring_padding_bytes, cells.stats.retiring_padding_bytes)
+}
+
+// Snapshot only slots that have demand, a request, an error or a payload.
+// A selected slot awaiting admission has no ticket until dispatch.
+@derive(std.Json) priv struct CellSample {
+    slot: u64
+    ticket: u64
+    // The selection that set the target can precede the displayed camera.
+    distance: f32
+    selected: bool
+    reading: bool
+    draining: bool
+    failed: bool
+    ready: bool = false
+    awaiting: bool = false
+    pending_mip: Option<model_renderer.MipReplacement> = .None
+    published_mips: Vec<u64> = []
+    mip_demand: Option<model_renderer.MipDemand> = .None
+    mip_swaps: u64 = 0
+    published_bytes: u64 = 0
+}
+
+priv fn LevelStream.cell_samples(cells: LevelStream) -> Vec<CellSample> {
+    let samples: Vec<CellSample> = []
+    for i in 0..cells.slots.len() {
+        let slot: view CellSlot = cells.slots[i]
+        let reading = cells.reading == .Some(i)
+        let draining = cells.draining_slot == .Some(i)
+        let failed = slot.problem != ""
+        let issued = reading || draining || failed || slot.content.is_some()
+        if !issued && !slot.selected { continue }
+        let sample = CellSample { slot: i, ticket: if issued { slot.ticket } else { 0 }, distance: slot.distance, selected: slot.selected, reading, draining, failed }
+        if slot.content is .Some(cell) {
+            sample.ready = cell.stream.is_ready()
+            sample.pending_mip = cell.stream.pending_mip()
+            sample.published_mips = cell.stream.published_mips()
+            if slot.selected && sample.ready {
+                sample.mip_demand = .Some(cell.stream.mip_demand(slot.source.requested_mip(slot.distance, cell.base_mip)))
+            }
+            sample.mip_swaps = cell.stream.mip_swaps
+            sample.published_bytes = cell.stream.published_bytes()
+        }
+        sample.awaiting = slot.selected && !sample.ready
+        samples.push(move sample)
+    }
+    move samples
+}
+
+priv fn LevelStream.binding_samples(cells: LevelStream, renderer: flat_renderer.Renderer) -> Vec<CellBindings> {
+    let samples: Vec<CellBindings> = []
+    for i in 0..cells.slots.len() {
+        let slot: view CellSlot = cells.slots[i]
+        if slot.source.details.is_empty() { continue }
+        if slot.content is .Some(cell) {
+            samples.push(slot.source.bindings(i, cell.stream.handles, renderer))
+        } else { samples.push(slot.source.bindings(i, [], renderer)) }
+    }
+    move samples
+}
+
+// Use the same fields for authored cells and the two procedural routes.
+pub fn LevelStream.publish_usage(cells: LevelStream, mut app: App) {
+    app.publish("prop_stream_budget", cells.budget)
+    app.publish("prop_stream", cells.stats)
+    app.publish("prop_stream_peaks", cells.peaks)
+    if app.link.wants_values {
+        let samples = cells.cell_samples()
+        if cells.selection.serial > 0 {
+            let selection = cells.selection.clone()
+            for sample in samples { if sample.ready { selection.active_slots.push(sample.slot) } }
+            app.publish("prop_stream_selection", selection)
+        }
+        app.publish("prop_stream_cells", samples)
+        let bindings = cells.binding_samples(app.renderer)
+        if !bindings.is_empty() { app.publish("prop_stream_bindings", bindings) }
+        if cells.track_retirements { app.publish("prop_stream_retiring", cells.retiring) }
+    }
+}
+
+// Record on the issuing thread before presenting a frame that can use the cells.
+// With update_for_frame, record even an empty frame to renew its allowance.
+pub fn LevelStream.record_frame(mut cells: LevelStream, frame: platform.Frame) needs { platform.Rt } {
+    cells.awaiting_frame = false
+    if cells.stats.ready > 0 { cells.retirement.record(frame) }
+    else { cells.retirement.collect() }
+    cells.prune_retirements()
+    // A drawable wait can finish older consumers between update and draw.
+    // Keep the earlier peak but publish the same sample time as terrain.
+    cells.stats.retiring_bytes = cells.retirement.pending_bytes()
+    cells.stats.retiring_padding_bytes = cells.retirement.pending_padding_bytes()
+    cells.stats.combined_bytes = cells.stats.reserved_bytes + cells.stats.padding_bytes + cells.stats.retiring_bytes + cells.stats.retiring_padding_bytes
+}
+
+// At most the previously published groups can retire in one update. A new
+// group, or an unpublished partial upload, has no previous frame consumers.
+priv fn LevelStream.can_retire(cells: LevelStream) -> bool {
+    let available = cells.budget.retiring_gpu_bytes - cells.retirement.pending_bytes()
+    for slot in cells.slots {
+        let .Some(cell) = slot.content else { continue }
+        let bytes = cell.stream.published_bytes()
+        if bytes > available { return false }
+        available -= bytes
+    }
+    true
+}
+
+priv fn LevelStream.sample_device(mut cells: LevelStream, gpu: platform.Gpu) needs { platform.Rt } {
+    if cells.budget.retiring_gpu_bytes == std.u64.MAX { return }
+    cells.stats.device_bytes = gpu.allocated_bytes()
+    cells.peaks.device_bytes = std.num.max(cells.peaks.device_bytes, cells.stats.device_bytes)
+}
+
+// Window and harness loops can request a frame many times before receiving
+// one. Keep the same upload allowance and counters until that frame exists.
+pub fn LevelStream.update_for_frame(mut cells: LevelStream, worker: CellWorker, mut renderer: flat_renderer.Renderer, eye: math.Vec2, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    if cells.awaiting_frame || cells.slots.is_empty() { return }
+    cells.awaiting_frame = true
+    cells.update(worker, mut renderer, eye, background)?
+}
+
+// Call before App.next_frame. Reserve the load worker for interactive use.
+// A single-worker or scripted caller can read synchronously with the same
+// bounded uploads and a repeatable sequence of published cells.
+pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut renderer: flat_renderer.Renderer, eye: math.Vec2, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    if cells.slots.is_empty() { return }
+    cells.retirement.collect()
+    cells.prune_retirements()
+    if !cells.can_retire() {
+        cells.measure()
+        cells.stats.waiting_for_gpu = true
+        cells.sample_device(renderer.gpu)
+        return
+    }
+    cells.select(eye, mut renderer)
+    cells.new_problem = .None
+    cells.fetch(worker, mut renderer, background)
+    let left = cells.budget.bytes_per_frame
+    // Capture the overlap even when a small group can publish in this update.
+    cells.measure()
+    for k in 0..cells.slots.len() {
+        let i = (cells.first + k) % cells.slots.len()
+        if !cells.slots[i].selected { continue }
+        let .Some(loaded) = move cells.slots[i].content.take() else { continue }
+        let cell = move loaded
+        cells.stats.reserved_bytes -= cell.stream.reserved_bytes()
+        cells.stats.padding_bytes -= cell.stream.padding_bytes()
+        let result = try { cell.upload(mut renderer, cells.slots[i].distance, cells.slots[i].source, mut left)? }
+        if move result is .Err(reason) {
+            cells.slots[i].source.use_detail(cell.stream, mut renderer.instances, false)
+            cells.retire(i, cell.stream.published_bytes(), cell.stream.published_padding_bytes())
+            model_renderer.ModelStream.release(move cell.stream, mut renderer.model_draws, mut renderer.instances)
+            cells.reject(i, reason.message)
+            continue
+        }
+        // Before the swap, account for the old image and its replacement
+        // once each. The old image joins retirement only after this sample.
+        let padding = cells.stats.padding_bytes + cell.stream.padding_bytes() + cell.stream.retired_padding_bytes
+        let overlap = cells.stats.reserved_bytes + cell.stream.reserved_bytes() + cell.stream.retired_bytes + padding
+        let pending = cells.retirement.pending_bytes() + cells.retirement.pending_padding_bytes()
+        cells.peaks.combined_bytes = std.num.max(cells.peaks.combined_bytes, overlap + pending)
+        cells.peaks.padding_bytes = std.num.max(cells.peaks.padding_bytes, padding)
+        cells.retire(i, cell.stream.retired_bytes, cell.stream.retired_padding_bytes, cell.stream.retired_mip)
+        // Other cells keep their current payload while this one advances.
+        cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes + cell.stream.transfer_peak)
+        cells.stats.reserved_bytes += cell.stream.reserved_bytes()
+        cells.stats.padding_bytes += cell.stream.padding_bytes()
+        cells.slots[i].content = .Some(move cell)
+    }
+    cells.trim(mut renderer)
+    cells.measure()
+    cells.sample_device(renderer.gpu)
+    cells.first = (cells.first + 1) % cells.slots.len()
+    cells.stats.uploaded_bytes = cells.budget.bytes_per_frame - left
+    cells.peaks.uploaded_bytes = std.num.max(cells.peaks.uploaded_bytes, cells.stats.uploaded_bytes)
+    // Preserve the fallible update contract, but report a new failure only
+    // after advancing healthy uploads and updating their accounting.
+    if cells.new_problem is .Some(index) { fail platform.GpuError { message: cells.slots[index].problem.clone() } }
+}
+
+pub fn LevelStream.release(move cells: LevelStream, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
+    cells.generation.release()
+    std.sync.Channel.release(move cells.replies)
+    platform.FrameRetirement.finish(move cells.retirement)
+    for slot in move cells.slots {
+        if move slot.content is .Some(old) {
+            slot.source.use_detail(old.stream, mut renderer.instances, false)
+            model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances)
+        }
+    }
+}

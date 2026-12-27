@@ -1,0 +1,531 @@
+namespace lighting
+
+// A little wider than the light, so that the soft edge of a shadow finds texels beyond it.
+priv const TILE_PADDING: f32 = 1.02
+// The least texels that a lamp gets tiles for, and those below which it loses them. They are the defaults of `r.Shadow.FadeResolution` and `r.Shadow.MinResolution` in Unreal.
+priv const MIN_TEXELS: f32 = 64.0
+priv const LOST_TEXELS: f32 = 32.0
+// The ordinary refresh budget. New views and switching casters need their
+// own draws immediately and must not starve this queue. No source.
+priv const MAX_DRAWN_TILES: u64 = 12
+// How long the shadow of a lamp takes to come and to go, in seconds, as long as the fog of war takes. No source.
+priv const FADE_SECONDS: f32 = 0.25
+// A mark for a lamp without tiles.
+priv const NO_SHADOW: ShadowId = ShadowId { slot: 0, number: 0 }
+
+// The numbers never repeat, so an old one finds nothing.
+@derive(Copy) struct ShadowId { priv slot: u64, priv number: u64 }
+
+// What the lights keep of a lamp from frame to frame.
+@derive(Copy) struct LampState {
+    shadow: ShadowId = NO_SHADOW
+    // The last frame in which the lamp was in the view.
+    seen_at: u64 = 0
+    // The frames since it needs new tiles.
+    waiting: u64 = 0
+    // A lamp of this frame has taken over the state.
+    is_taken: bool = false
+}
+
+// The tiles of one lamp. Each has the same place in both shadow maps. In the still one it stays as it is until something still in it has changed.
+@derive(Copy) struct ShadowRecord {
+    // 0 for a free slot.
+    number: u64
+    // The lamp as the tiles show it.
+    light: Light
+    // The sides that a cone lights, for a lamp with one.
+    frustum: Option<camera.Frustum> = .None
+    side: u64
+    places: [TilePlace; 6]
+    share: f32
+    // How far away the camera was when the tiles were drawn. The models had the detail for that distance.
+    camera_distance: f32
+    is_stale: bool = false
+    // It may not wait for its turn.
+    is_urgent: bool = false
+    // The shadow fades, and then the tiles are free.
+    is_leaving: bool = false
+    yields_space: bool = false
+    last_seen: u64
+    // A bit for each tile that something moving throws a shadow into in this frame.
+    moving_tiles: u64 = 0
+}
+
+struct ShadowRecords {
+    priv records: Vec<ShadowRecord> = []
+    priv next_number: u64 = 1
+    priv pages: ShadowPages = ShadowPages {}
+    // Without the tiles of the lamps outside of the view. These go when a lamp in the view needs the room.
+    priv pages_in_view: ShadowPages = ShadowPages {}
+    // The widest tiles, in units, for which all lamps in the view have room.
+    priv largest_side: u64 = MAX_SIDE
+    // A lamp in the view found no room in the last frame.
+    priv is_full: bool = false
+    priv last_seconds: f32 = 0.0
+    // The next frame begins with an empty shadow map. It draws all tiles, however many there are, and no shadow fades. The first frame does the same.
+    draws_all: bool = true
+    priv candidates: Vec<u64> = []
+}
+
+// A lamp whose tiles are kept. `frustum` holds all that a cone can light. The rest is for whoever knows what stands in its light: `has_change` says that something still there differs from the last frame, and `is_urgent` that something there has come to rest or has begun to move.
+@derive(Copy) pub struct WatchedLamp { pub position: math.Vec3, pub range: f32, pub frustum: Option<camera.Frustum>, pub has_change: bool = false, pub is_urgent: bool = false, priv slot: u64 }
+
+// A lamp in the view that has tiles, as these show it. Whoever knows what moves in its light sets a bit of `moving_tiles` for each tile that it throws a shadow into.
+@derive(Copy) pub struct ShadowedLamp { pub position: math.Vec3, pub range: f32, pub owner_id: u32, pub tile_count: u64, pub moving_tiles: u64 = 0, priv light: Light, priv slot: u64 }
+
+// One view of a lamp that this frame draws. `x`, `y` and `size` are its tile in the page, in texels.
+pub struct ShadowCell { pub view: camera.View, pub position: math.Vec3, pub range: f32, pub owner_id: u32, pub x: u64, pub y: u64, pub size: u64 }
+
+// The cells of a page follow each other. If `keeps_tiles`, the page holds other tiles that stay as they are.
+@derive(Copy) pub struct DrawnPage { pub page: u64, pub first_cell: u64, pub cell_count: u64, pub keeps_tiles: bool, priv drawn_units: u64 }
+
+// What this frame draws into one of the two shadow maps. Only the first `used_cells` count, because the list keeps its memory.
+pub struct DrawnTiles { pub cells: Vec<ShadowCell> = [], pub used_cells: u64 = 0, pub pages: Vec<DrawnPage> = [], priv order: Vec<u64> = [] }
+
+// The next frame draws the shadows of all lamps again at once.
+pub fn Lights.renew_shadows(mut lights: Lights) { lights.shadows.draws_all = true }
+
+// The lamps outside of the view are among them, because their tiles must be right when they come back.
+fn Lights.watch_shadows(mut lights: Lights) {
+    lights.watched.clear()
+    for slot in 0..lights.shadows.records.len() {
+        let record = lights.shadows.records[slot]
+        if record.number == 0 || record.is_urgent { continue }
+        lights.watched.push(WatchedLamp { position: record.light.position, range: record.light.range, frustum: record.frustum, slot })
+    }
+}
+
+// Gives the lamps in the view their tiles, and lists those that this frame draws into the still map. Whoever calls it has filled in `watched`.
+pub fn Lights.update_shadows(mut lights: Lights, view: camera.View) {
+    for lamp in lights.watched {
+        if lamp.has_change || lamp.is_urgent { lights.shadows.records[lamp.slot].is_stale = true }
+        if lamp.is_urgent { lights.shadows.records[lamp.slot].is_urgent = true }
+    }
+    let draws_all = lights.shadows.draws_all
+    if draws_all { for slot in 0..lights.shadows.records.len() { if lights.shadows.records[slot].number != 0 { lights.shadows.remove(slot) } } }
+    let leaving_count = lights.find_shadows(view)
+    lights.find_largest_side()
+    lights.find_candidates()
+    let scheduled_tiles: u64 = 0
+    lights.still_tiles.order.clear()
+    for k in 0..lights.shadows.candidates.len() {
+        let row = lights.shadows.candidates[k] & 0xffff_ffff
+        let lamp = lights.visible[row]
+        let count = lamp.light.tile_count()
+        // A lamp without tiles shines through walls, so one that has just come into the view gets them at once.
+        let may_wait = !draws_all && lamp.was_visible && !lights.shadows.is_urgent(lamp.shadow)
+        if may_wait && scheduled_tiles + count > MAX_DRAWN_TILES { continue }
+        let .Some(slot) = lights.shadows.place(lamp, lights.frame_number, draws_all) else {
+            lights.visible[row].has_no_room = true
+            continue
+        }
+        if may_wait { scheduled_tiles += count }
+        for tile in 0..count { lights.still_tiles.order.push(lights.shadows.records[slot].tile_key(slot, tile)) }
+        lights.visible[row].shadow = .Some(slot)
+        let state = lights.lamp_state(lamp.number)
+        lights.set_lamp_state(lamp.number, LampState { shadow: ShadowId { slot, number: lights.shadows.records[slot].number }, waiting: 0, ..state })
+    }
+    if !lights.has_too_large() { lights.make_room(leaving_count) }
+    lights.shadows.is_full = false
+    for lamp in lights.visible { if lamp.has_no_room { lights.shadows.is_full = true } }
+    lights.fade_shadows(view.time, draws_all)
+    lights.still_tiles.list_cells(lights.shadows.records, view)
+    for i in 0..lights.still_tiles.pages.len() {
+        let page = lights.still_tiles.pages[i]
+        lights.still_tiles.pages[i].keeps_tiles = page.drawn_units < lights.shadows.pages.used_units(page.page)
+    }
+    lights.list_shadowed()
+    lights.shadows.draws_all = false
+}
+
+priv fn Lights.list_shadowed(mut lights: Lights) {
+    lights.shadowed.clear()
+    for lamp in lights.visible {
+        let .Some(slot) = lamp.shadow else { continue }
+        let light = lights.shadows.records[slot].light
+        lights.shadowed.push(ShadowedLamp { position: light.position, range: light.range, owner_id: light.owner_id, tile_count: light.tile_count(), light, slot })
+    }
+}
+
+// All that one tile of the lamp can show.
+pub fn ShadowedLamp.tile_frustum(lamp: ShadowedLamp, tile: u64) -> camera.Frustum { lamp.light.tile_camera(tile).frustum(lamp.light.tan_half()) }
+
+// Lists the tiles that this frame draws into the moving map. They are drawn new in each frame, so nothing that moves meets its own shadow of an older one. Whoever calls it has filled in `shadowed`. After it comes `upload`.
+pub fn Lights.list_moving_tiles(mut lights: Lights, view: camera.View) {
+    lights.moving_tiles.order.clear()
+    for lamp in lights.shadowed {
+        lights.shadows.records[lamp.slot].moving_tiles = lamp.moving_tiles
+        for tile in 0..lamp.tile_count { if lamp.moving_tiles >> tile & 1 == 1 { lights.moving_tiles.order.push(lights.shadows.records[lamp.slot].tile_key(lamp.slot, tile)) } }
+    }
+    lights.moving_tiles.list_cells(lights.shadows.records, view)
+}
+
+// Gives back how many lamps in the view are about to lose their tiles.
+priv fn Lights.find_shadows(mut lights: Lights, view: camera.View) -> u64 {
+    let leaving_count: u64 = 0
+    for row in 0..lights.visible.len() {
+        let light = lights.visible[row].light
+        if light.is_fire { continue }
+        let distance = std.f32.max(light.position.sub(view.cam.eye).length(), 1.0)
+        // One texel for each pixel in the middle between the lamp and the end of its light.
+        let texels = light.range * light.tan_half() * view.pixels_per_meter(distance)
+        let shadow = lights.shadows.find(lights.lamp_state(lights.visible[row].number).shadow)
+        lights.visible[row].camera_distance = distance
+        lights.visible[row].texels = texels
+        lights.visible[row].shadow = shadow
+        let .Some(slot) = shadow else { continue }
+        let record = lights.shadows.records[slot]
+        // Nobody sees how the shadow of a lamp comes that has just come into the view itself.
+        if !lights.visible[row].was_visible { record.share = 1.0 }
+        if texels < LOST_TEXELS { record.is_leaving = true }
+        // A pan can reverse during a fade. Keep the original tiles when the
+        // light is large enough again unless another lamp needs their space.
+        if texels >= MIN_TEXELS && !record.yields_space { record.is_leaving = false }
+        if record.is_leaving { leaving_count += 1 }
+        record.last_seen = lights.frame_number
+        lights.shadows.records[slot] = record
+    }
+    lights.shadows.pages_in_view = ShadowPages {}
+    for record in lights.shadows.records {
+        if record.number == 0 || record.last_seen != lights.frame_number { continue }
+        for i in 0..record.light.tile_count() { lights.shadows.pages_in_view.hold(record.places[i], record.side) }
+    }
+    leaving_count
+}
+
+// With many lamps in the view all large tiles get smaller, so that each lamp finds room. A lamp that is far away and needs little takes nothing from the others.
+priv fn Lights.find_largest_side(mut lights: Lights) {
+    let room = PAGE_COUNT * MAX_SIDE * MAX_SIDE
+    let largest = MAX_SIDE
+    while largest > 1 {
+        let units: u64 = 0
+        for lamp in lights.visible {
+            if lamp.light.is_fire || lamp.shadow.is_none() && lamp.texels < MIN_TEXELS { continue }
+            let side = std.num.min(lamp.wanted_side(), largest)
+            units += lamp.light.tile_count() * side * side
+        }
+        if units <= room { break }
+        largest /= 2
+    }
+    lights.shadows.largest_side = largest
+}
+
+// The lamps that need new tiles. First come those with the most texels and those that have waited for many frames.
+priv fn Lights.find_candidates(mut lights: Lights) {
+    lights.shadows.candidates.clear()
+    for row in 0..lights.visible.len() {
+        let lamp = lights.visible[row]
+        if lamp.light.is_fire { continue }
+        let is_needed = if lamp.shadow is .Some(slot) { lights.shadows.is_out_of_date(slot, lamp) } else { lamp.texels >= MIN_TEXELS }
+        if !is_needed { continue }
+        let state = lights.lamp_state(lamp.number)
+        state.waiting += 1
+        lights.set_lamp_state(lamp.number, state)
+        let score = std.f32.min(lamp.texels, PAGE_SIZE.to_f32()) * state.waiting.to_f32()
+        lights.shadows.candidates.push((0xffff_ffff - score.to_bits().to_u64()) << 32 | row)
+    }
+    lights.shadows.candidates.sort_u64()
+}
+
+// There are too many lamps even for the smallest tiles. Each lamp without room lets the least important one go, if that matters less than itself. It gets its tiles when the other shadow has faded.
+priv fn Lights.make_room(mut lights: Lights, leaving_count: u64) {
+    // So many lamps already wait for a shadow that fades.
+    let served = leaving_count
+    let last = lights.visible.len()
+    for row in 0..lights.visible.len() {
+        if !lights.visible[row].has_no_room { continue }
+        if served > 0 {
+            served -= 1
+            continue
+        }
+        while last > row + 1 {
+            last -= 1
+            let .Some(slot) = lights.visible[last].shadow else { continue }
+            if lights.shadows.records[slot].is_leaving { continue }
+            lights.shadows.records[slot].is_leaving = true
+            lights.shadows.records[slot].yields_space = true
+            break
+        }
+    }
+}
+
+priv fn Lights.fade_shadows(mut lights: Lights, seconds: f32, draws_all: bool) {
+    let passed = seconds - lights.shadows.last_seconds
+    // While the clock stands still, nothing can fade.
+    let step = if draws_all || passed <= 0.0 { 1.0 } else { std.f32.min(passed / FADE_SECONDS, 1.0) }
+    lights.shadows.last_seconds = seconds
+    for slot in 0..lights.shadows.records.len() {
+        let record = lights.shadows.records[slot]
+        if record.number == 0 { continue }
+        let is_seen = record.last_seen == lights.frame_number
+        record.share = if !record.is_leaving { std.f32.min(record.share + step, 1.0) } else if is_seen { std.f32.max(record.share - step, 0.0) } else { 0.0 }
+        lights.shadows.records[slot] = record
+        if record.is_leaving && record.share <= 0.0 { lights.shadows.remove(slot) }
+    }
+    for row in 0..lights.visible.len() { if lights.visible[row].shadow is .Some(slot) && lights.shadows.records[slot].number == 0 { lights.visible[row].shadow = .None } }
+}
+
+// The cells in the order of the pages, because each page has a pass of its own.
+priv fn DrawnTiles.list_cells(mut tiles: DrawnTiles, records: [ShadowRecord], view: camera.View) {
+    tiles.order.sort_u64()
+    tiles.pages.clear()
+    tiles.used_cells = 0
+    for k in 0..tiles.order.len() {
+        let key = tiles.order[k]
+        let (page, slot, face) = (key >> 32, key >> 8 & 0xff_ffff, key & 0xff)
+        let record = records[slot]
+        // `make_room` can take new tiles away in the same frame. They must not count, or the page seems to hold nothing else and is cleared.
+        if record.number == 0 { continue }
+        let i = tiles.used_cells
+        tiles.used_cells += 1
+        if tiles.cells.len() == i { tiles.cells.push(ShadowCell { view: camera.View.new(), position: math.Vec3.ZERO, range: 0.0, owner_id: 0, x: 0, y: 0, size: 0 }) }
+        let light = record.light
+        let (x, y) = record.places[face].corner()
+        let size = record.side * UNIT_SIZE
+        tiles.cells[i].position = light.position
+        tiles.cells[i].range = light.range
+        tiles.cells[i].owner_id = light.owner_id
+        tiles.cells[i].x = x
+        tiles.cells[i].y = y
+        tiles.cells[i].size = size
+        tiles.cells[i].view.set_shadow_camera(light.tile_camera(face), view, size)
+        if tiles.pages.is_empty() || tiles.pages[tiles.pages.len() - 1].page != page { tiles.pages.push(DrawnPage { page, first_cell: i, cell_count: 0, keeps_tiles: false, drawn_units: 0 }) }
+        let last = tiles.pages.len() - 1
+        tiles.pages[last].cell_count += 1
+        tiles.pages[last].drawn_units += record.side * record.side
+    }
+}
+
+// It sorts the tiles by their pages.
+priv fn ShadowRecord.tile_key(record: ShadowRecord, slot: u64, tile: u64) -> u64 { record.places[tile].page << 32 | slot << 8 | tile }
+
+fn ShadowRecords.find(shadows: ShadowRecords, id: ShadowId) -> Option<u64> { if id.number != 0 && shadows.records[id.slot].number == id.number { .Some(id.slot) } else { .None } }
+
+fn ShadowRecords.remove(mut shadows: ShadowRecords, slot: u64) {
+    let record = shadows.records[slot]
+    for i in 0..record.light.tile_count() { shadows.pages.give_back(record.places[i], record.side) }
+    shadows.records[slot].number = 0
+}
+
+priv fn ShadowRecords.is_out_of_date(shadows: ShadowRecords, slot: u64, lamp: VisibleLamp) -> bool {
+    let record = shadows.records[slot]
+    // Until the last fade sample this tile is still read. A caster that
+    // switches between still and moving must not appear in both maps.
+    if record.is_leaving { return record.is_urgent }
+    // At half of the distance the models can show twice the detail.
+    record.is_stale || !lamp.light.has_same_shadow(record.light) || lamp.camera_distance <= 0.5 * record.camera_distance || shadows.fitting_side(lamp) != record.side
+}
+
+priv fn ShadowRecords.is_urgent(shadows: ShadowRecords, slot: Option<u64>) -> bool { if slot is .Some(found) { shadows.records[found].is_urgent } else { false } }
+
+// Some lamp in the view can give room to others with smaller tiles, so no lamp has to lose its shadow.
+priv fn Lights.has_too_large(lights: Lights) -> bool {
+    for lamp in lights.visible {
+        let .Some(slot) = lamp.shadow else { continue }
+        let record = lights.shadows.records[slot]
+        if !record.is_leaving && record.side > std.num.min(lamp.wanted_side(), lights.shadows.largest_side) { return true }
+    }
+    false
+}
+
+priv fn VisibleLamp.wanted_side(lamp: VisibleLamp) -> u64 {
+    let side: u64 = 1
+    while side < MAX_SIDE && (side * UNIT_SIZE).to_f32() < lamp.texels { side *= 2 }
+    side
+}
+
+// How wide the tiles of a lamp should be now, in units, or 0 if there is no room for them.
+// A lamp gets larger tiles as soon as it has too few texels, but smaller ones only when it has four times too many or another lamp needs the room. So it does not change its tiles all the time. No source for the four.
+priv fn ShadowRecords.fitting_side(shadows: ShadowRecords, lamp: VisibleLamp) -> u64 {
+    let wanted = std.num.min(lamp.wanted_side(), shadows.largest_side)
+    let count = lamp.light.tile_count()
+    let own_side: u64 = 0
+    let pages = shadows.pages_in_view
+    if lamp.shadow is .Some(slot) {
+        let record = shadows.records[slot]
+        own_side = record.side
+        if wanted < own_side { return if shadows.is_full || lamp.texels * 4.0 <= (own_side * UNIT_SIZE).to_f32() { wanted } else { own_side } }
+        if wanted == own_side { return own_side }
+        for i in 0..count { pages.give_back(record.places[i], own_side) }
+    }
+    let room = pages.free_units()
+    let side = wanted
+    while side > own_side {
+        if count * side * side <= room {
+            let trial = pages
+            if trial.take_tiles(side, count).is_some() { return side }
+        }
+        side /= 2
+    }
+    own_side
+}
+
+// Gives a lamp tiles of the size that fits now, and lists them for this frame. Nothing if there is no room.
+priv fn ShadowRecords.place(mut shadows: ShadowRecords, lamp: VisibleLamp, frame_number: u64, draws_all: bool) -> Option<u64> {
+    let side = shadows.fitting_side(lamp)
+    if side == 0 { return .None }
+    let count = lamp.light.tile_count()
+    let record = ShadowRecord {
+        number: shadows.next_number, light: lamp.light, frustum: if lamp.light.cone_angle > 0.0 { .Some(lamp.light.tile_camera(0).frustum(lamp.light.tan_half())) } else { .None }
+        side, places: [NO_PLACE; 6], share: if draws_all || !lamp.was_visible { 1.0 } else { 0.0 }, camera_distance: lamp.camera_distance, last_seen: frame_number
+    }
+    let slot = lamp.shadow ?? shadows.free_slot()
+    if lamp.shadow.is_some() {
+        let last = shadows.records[slot]
+        record = ShadowRecord {
+            number: last.number, share: last.share, places: last.places
+            is_leaving: last.is_leaving, yields_space: last.yields_space, ..record
+        }
+        if last.side != side { for i in 0..count {
+            shadows.pages.give_back(last.places[i], last.side)
+            shadows.pages_in_view.give_back(last.places[i], last.side)
+        } }
+        if last.side == side {
+            shadows.records[slot] = record
+            return .Some(slot)
+        }
+    }
+    shadows.next_number += 1
+    // `fitting_side` has found room without the lamps outside of the view, so this ends.
+    while true {
+        if shadows.pages.take_tiles(side, count) is .Some(places) {
+            record.places = places
+            break
+        }
+        if shadows.remove_unseen(frame_number) { continue }
+        // The allocator commits all sides together. If a larger allocation
+        // fails, refresh the old footprint. A new lamp can still light the
+        // scene without a shadow until its next allocation attempt.
+        if lamp.shadow.is_none() { return .None }
+        record.side = shadows.records[slot].side
+        for i in 0..count {
+            shadows.pages.hold(record.places[i], record.side)
+            shadows.pages_in_view.hold(record.places[i], record.side)
+        }
+        shadows.records[slot] = record
+        return .Some(slot)
+    }
+    for i in 0..count { shadows.pages_in_view.hold(record.places[i], side) }
+    shadows.records[slot] = record
+    .Some(slot)
+}
+
+priv fn ShadowRecords.free_slot(mut shadows: ShadowRecords) -> u64 {
+    for slot in 0..shadows.records.len() { if shadows.records[slot].number == 0 { return slot } }
+    shadows.records.push(ShadowRecord { number: 0, light: Light.lamp(math.Vec3.ZERO), side: 1, places: [NO_PLACE; 6], share: 0.0, camera_distance: 0.0, last_seen: 0 })
+    shadows.records.len() - 1
+}
+
+// Takes the tiles of the lamp that was out of the view for the longest time.
+priv fn ShadowRecords.remove_unseen(mut shadows: ShadowRecords, frame_number: u64) -> bool {
+    let oldest: Option<u64> = .None
+    let oldest_frame = frame_number
+    for slot in 0..shadows.records.len() {
+        let record: view ShadowRecord = shadows.records[slot]
+        if record.number == 0 || record.last_seen >= oldest_frame { continue }
+        oldest = .Some(slot)
+        oldest_frame = record.last_seen
+    }
+    let .Some(slot) = oldest else { return false }
+    shadows.remove(slot)
+    true
+}
+
+// Says in the row of a lamp where its tiles are, and adds a row for each of them.
+fn ShadowRecords.add_tiles(shadows: ShadowRecords, slot: u64, mut data: LightData, mut tile_rows: Vec<ShadowTile>) {
+    let record = shadows.records[slot]
+    let light = record.light
+    data.shadow_position = platform.float4_from(light.position, record.share)
+    data.first_tile = tile_rows.len().to_f32()
+    data.shadow_tan_half = light.tan_half()
+    data.shadow_texel = 1.0 / (record.side * UNIT_SIZE).to_f32()
+    let scale = 0.5 / light.tan_half()
+    for face in 0..light.tile_count() {
+        let (right, back) = light.tile_axes(face)
+        let (x, y) = record.places[face].corner()
+        let moving_mark = if record.moving_tiles >> face & 1 == 1 { MOVING_MARK } else { 0.0 }
+        tile_rows.push(ShadowTile {
+            right: platform.float4_from(right.scale(scale), x.to_f32() / PAGE_SIZE.to_f32()), down: platform.float4_from(back.cross(right).scale(-scale), y.to_f32() / PAGE_SIZE.to_f32())
+            forward: platform.float4_from(back.scale(-1.0), record.places[face].page.to_f32() + moving_mark)
+        })
+    }
+}
+
+// A cone needs one tile. A lamp for all directions has the six of a cube, and one that lights nothing above it has five. Two paraboloids would need fewer, but they bend straight edges between the corners of a triangle, and the models and characters are drawn with a plain matrix.
+priv fn Light.tile_count(light: Light) -> u64 { if light.cone_angle > 0.0 { 1 } else if light.is_omnidirectional { 6 } else { 5 } }
+
+priv fn Light.tan_half(light: Light) -> f32 { if light.cone_angle > 0.0 { std.f32.tan(light.cone_angle) * TILE_PADDING } else { TILE_PADDING } }
+
+priv fn Light.tile_camera(light: Light, face: u64) -> camera.Camera {
+    let (right, back) = light.tile_axes(face)
+    camera.Camera { eye: light.position, right, up: back.cross(right), back, tan_half_fov: light.tan_half(), near: SHADOW_NEAR }
+}
+
+// The directions to the right and back out of the picture. shaders/lighting.slang knows the order of the faces.
+priv fn Light.tile_axes(light: Light, face: u64) -> (math.Vec3, math.Vec3) {
+    if light.cone_angle > 0.0 {
+        let back = light.direction.scale(-1.0)
+        let up = if std.f32.abs(light.direction.y) > 0.98 { math.Vec3.Z } else { math.Vec3.Y }
+        return (up.cross(back).normalize_or_zero(), back)
+    }
+    match face {
+        0 => (math.Vec3.X, math.Vec3.Y)
+        1 => (math.Vec3.Z, math.Vec3.NEG_X)
+        2 => (math.Vec3.NEG_Z, math.Vec3.X)
+        3 => (math.Vec3.NEG_X, math.Vec3.NEG_Z)
+        4 => (math.Vec3.X, math.Vec3.Z)
+        _ => (math.Vec3.X, math.Vec3.NEG_Y)
+    }
+}
+
+// The color, the size and the falloff change nothing in the tiles. Those of a longer range hold all that a shorter one needs, so a flame with a restless range soon keeps its tiles.
+priv fn Light.has_same_shadow(light: Light, drawn: Light) -> bool {
+    light.position == drawn.position && light.direction == drawn.direction && light.range <= drawn.range && light.cone_angle == drawn.cone_angle
+        && light.is_omnidirectional == drawn.is_omnidirectional && light.owner_id == drawn.owner_id
+}
+
+// Current view bindings and work submitted. Resident units also include
+// off-screen allocations, which may be reclaimed for visible lights.
+@derive(Copy, std.Json) pub struct LampCoverage {
+    pub enabled: u64, pub visible: u64, pub dropped: u64, pub clusters: ClusterCoverage
+    pub shadowed: u64 = 0, pub reduced: u64 = 0, pub fading: u64 = 0
+    pub no_room: u64 = 0, pub deferred: u64 = 0, pub too_small: u64 = 0, pub fire: u64 = 0
+    pub moving_lamps: u64 = 0, pub bound_tiles: u64 = 0
+    pub still_tiles_drawn: u64, pub moving_tiles_drawn: u64
+    pub still_pages_drawn: u64, pub moving_pages_drawn: u64
+    pub resident_pages: u64 = 0, pub resident_units: u64 = 0, pub capacity_units: u64
+}
+
+pub fn Lights.lacks_shadow_space(lights: Lights) -> bool { lights.shadows.is_full }
+
+pub fn Lights.coverage(lights: Lights) -> LampCoverage {
+    let stats = LampCoverage {
+        enabled: lights.enabled_count(), visible: lights.visible.len(), dropped: lights.dropped_count
+        clusters: lights.clusters.coverage(lights.visible.len())
+        still_tiles_drawn: lights.still_tiles.used_cells, moving_tiles_drawn: lights.moving_tiles.used_cells
+        still_pages_drawn: lights.still_tiles.pages.len(), moving_pages_drawn: lights.moving_tiles.pages.len()
+        capacity_units: PAGE_COUNT * MAX_SIDE * MAX_SIDE
+    }
+    for page in 0..PAGE_COUNT {
+        let units = lights.shadows.pages.used_units(page)
+        stats.resident_units += units
+        if units > 0 { stats.resident_pages += 1 }
+    }
+    for lamp in lights.visible {
+        if lamp.light.is_fire { stats.fire += 1; continue }
+        if lamp.has_no_room { stats.no_room += 1 }
+        let .Some(slot) = lamp.shadow else {
+            if lamp.texels < MIN_TEXELS { stats.too_small += 1 }
+            else if !lamp.has_no_room { stats.deferred += 1 }
+            continue
+        }
+        let record = lights.shadows.records[slot]
+        stats.bound_tiles += record.light.tile_count()
+        if record.share > 0.0 { stats.shadowed += 1 }
+        if record.side < lamp.wanted_side() { stats.reduced += 1 }
+        if record.share < 1.0 || record.is_leaving { stats.fading += 1 }
+        if record.moving_tiles != 0 { stats.moving_lamps += 1 }
+        if record.is_stale || !lamp.light.has_same_shadow(record.light) { stats.deferred += 1 }
+    }
+    stats
+}

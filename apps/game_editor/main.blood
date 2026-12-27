@@ -13,7 +13,7 @@ priv const ENGINE_FILE: str = "engine_folder"
 priv struct Start { root: Option<str> = .None, project: str = "", is_headless: bool = false, makes_app: bool = false, orders: Vec<str> = [], model: str = "", starter: u64 = 0 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    provide { platform.Rt, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Live } { return run() }
+    provide { platform.Rt, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Live, std.tasks.PoolTasks } { return run() }
 }
 
 priv fn read_start() -> Start needs { std.sys.Env } {
@@ -82,7 +82,7 @@ priv fn make_app(move bench: workbench.Workbench) -> u8 needs { platform.Rt, std
     code
 }
 
-priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host } {
+priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, std.tasks.Tasks } {
     let start = read_start()
     let folders = folders_to_open(start)
     let .Some(bench) = open_first(start, folders) else {
@@ -94,6 +94,7 @@ priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env,
     let editor = Editor.new(bench.workspace)
     editor.is_headless = start.is_headless
     editor.recent = read_recent()
+    if !editor.is_headless { editor.level_choices.saved = read_level_choices() }
     editor.window = ui.WindowInfo { w: FIRST_SIZE.w, h: FIRST_SIZE.h, scale: 2.0 }
     // A person who opens the app chooses a project first. A folder on the command line is that choice.
     let first = if start.project != "" { editor.find_project(start.project) } else if start.root is .Some(root) { editor.project_at(root) } else { Option<u64>.None }
@@ -104,24 +105,44 @@ priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env,
     let sessions: Vec<EditorSession> = []
     if EditorSession.open(bench.workspace.root, start.is_headless) is .Some(session) { sessions.push(move session) }
     let orders: Vec<str> = [order.clone() for order in start.orders]
-    editor.agent.model = start.model.clone()
-    while runner.next(mut editor, { editor, mut shell => editor.declare(mut shell) }, { _, editor, mut v => editor.draw(mut v) }, { mut editor, move msg, mut commands => editor.receive(mut bench, move msg, mut commands) }) {
-        editor.show_new_frame(mut runner)
-        if editor.wanted_folder.is_some() {
-            editor.ask_for_folder(mut bench)
-            runner.invalidate(.Main)
+    editor.panels.agents.model = start.model.clone()
+    let previews = PreviewWorker.new()
+    let terrain = TerrainWorker.new()
+    let files = ProjectWorker.new()
+    scope {
+        let task = fork { previews.run() }
+        let terrain_task = fork { terrain.run() }
+        let files_task = fork { files.run() }
+        while runner.next(mut editor, { editor, mut shell => editor.declare(mut shell) }, { _, editor, mut v => editor.draw(mut v) }, { mut editor, move msg, mut commands => editor.receive(mut bench, move msg, mut commands) }) {
+            editor.show_new_frame(mut runner)
+            editor.update_previews(bench, previews, mut runner)
+            editor.update_terrain(terrain, mut runner)
+            editor.update_files(files, mut runner)
+            if editor.wanted_folder.is_some() {
+                editor.ask_for_folder(mut bench)
+                runner.invalidate(.Main)
+            }
+            if editor.pass_orders(mut bench, mut orders, start.is_headless) {
+                runner.invalidate(.Main)
+                if start.is_headless && start.orders.len() > 0 && orders.len() == 0 && editor.panels.agents.state != .Preparing && editor.panels.agents.state != .Working { runner.request_quit() }
+            }
+            if start.is_headless && start.starter != 0 && !platform.is_process_running(start.starter) { runner.request_quit() }
+            editor.session_files.clear()
+            for session in mut sessions {
+                session.serve(mut editor, mut bench, mut runner)
+                editor.session_files = session.server.wait_files()
+            }
         }
-        if editor.pass_orders(mut bench, mut orders, start.is_headless) {
-            runner.invalidate(.Main)
-            if start.is_headless && start.orders.len() > 0 && orders.len() == 0 && editor.agent.state != .Preparing && editor.agent.state != .Working { runner.request_quit() }
-        }
-        if start.is_headless && start.starter != 0 && !platform.is_process_running(start.starter) { runner.request_quit() }
-        editor.session_files.clear()
-        for session in mut sessions {
-            session.serve(mut editor, mut bench, mut runner)
-            editor.session_files = session.server.wait_files()
-        }
+        previews.stop()
+        terrain.stop()
+        files.stop()
+        let _ = std.tasks.Task.join(move files_task)
+        let _ = std.tasks.Task.join(move terrain_task)
+        let _ = std.tasks.Task.join(move task)
     }
+    PreviewWorker.release(move previews)
+    TerrainWorker.release(move terrain)
+    ProjectWorker.release(move files)
     for session in move sessions { session.close() }
     editor.free_pictures()
     // The agent ends its own games when it has the time for it.
@@ -129,6 +150,11 @@ priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env,
     while bench.agents.any({ agent => agent.is_there() }) {
         bench.update()
         bench.wait([])
+    }
+    if !editor.is_headless {
+        let _ = editor.finish_typing(mut bench)
+        editor.remember_level_choice()
+        editor.level_choices.save()
     }
     // A game that this editor started ends with it. The games of others go on.
     let ending = [game.number for game in bench.games if game.is_own && game.is_offscreen]
@@ -143,24 +169,24 @@ priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env,
 
 // Sends the next order of the command line when the agent has answered the one before. True when the agent has said something new.
 priv fn Editor.pass_orders(mut editor: Editor, mut bench: workbench.Workbench, mut orders: Vec<str>, speaks: bool) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    let before = editor.agent.revision
-    let is_free = editor.agent.state == .Waiting || editor.agent.state == .Ended
+    let before = editor.panels.agents.revision
+    let is_free = editor.panels.agents.state == .Waiting || editor.panels.agents.state == .Ended
     if is_free && orders.len() > 0 {
-        editor.agent.order = (try { orders.remove(0)? }).ok() ?? ""
+        editor.panels.agents.order = (try { orders.remove(0)? }).ok() ?? ""
         editor.send_order(mut bench)
         if editor.refusal != "" { std.sys.Stdio.eprintln("editor: ${editor.refusal}") }
     }
     editor.look_at_agent(bench)
     // The page keeps only the newest notes, so their number says nothing about what is new.
-    let fresh = std.num.min(editor.agent.note_count - editor.told_notes, editor.agent.notes.len())
-    if speaks { for said in editor.agent.notes[editor.agent.notes.len() - fresh..] { std.sys.Stdio.eprintln("${said.voice.name()}: ${said.text}") } }
-    editor.told_notes = editor.agent.note_count
-    editor.agent.revision != before || is_free
+    let fresh = std.num.min(editor.panels.agents.note_count - editor.panels.agents.told_notes, editor.panels.agents.notes.len())
+    if speaks { for said in editor.panels.agents.notes[editor.panels.agents.notes.len() - fresh..] { std.sys.Stdio.eprintln("${said.voice.name()}: ${said.text}") } }
+    editor.panels.agents.told_notes = editor.panels.agents.note_count
+    editor.panels.agents.revision != before || is_free
 }
 
 priv fn Editor.declare(editor: Editor, mut shell: ui.app.Shell<Pane, Msg>) {
     shell.window_with(.Main, "Hemoglobine", ui.app.WindowSpec { kind: .Standard { initial_size: FIRST_SIZE, min: .Some(ui.app.Size { w: 960.0, h: 600.0 }), toolbar: .Unified {} }, theme: .Dark, capacity: 4096 })
-    shell.on_change({ info => .Resized(info) })
+    shell.on_change({ info => .Window(.Resized(info)) })
     for file in editor.wake_files { shell.fd(file, .Wake) }
     for file in editor.session_files { shell.fd(file, .Wake) }
     shell.every("tick", std.time.millis(100), .Tick)
@@ -168,13 +194,13 @@ priv fn Editor.declare(editor: Editor, mut shell: ui.app.Shell<Pane, Msg>) {
 
 // Puts the newest picture of the game into the window. The game and the window share its memory.
 priv fn Editor.show_new_frame(mut editor: Editor, mut runner: ui.app.Runner<Pane, Msg>) needs { platform.Rt, ui.WindowHost, ui.MacUnsafeHost } {
-    if !editor.is_new_frame { return }
-    editor.is_new_frame = false
+    if !editor.stage.is_new_frame { return }
+    editor.stage.is_new_frame = false
     let found: Vec<platform.SharedSurface> = []
-    if editor.frame is .Some(frame) { if platform.SharedSurface.find(frame.surface) is .Some(surface) { found.push(move surface) } }
-    let old = std.mem.replace(mut editor.surface, move found)
-    if editor.surface.len() > 0 {
-        let address = editor.surface[0].address()
+    if editor.stage.frame is .Some(frame) { if platform.SharedSurface.find(frame.surface) is .Some(surface) { found.push(move surface) } }
+    let old = std.mem.replace(mut editor.stage.surface, move found)
+    if editor.stage.surface.len() > 0 {
+        let address = editor.stage.surface[0].address()
         runner.with_window(.Main) { mut window =>
             let _ = window.bind_external(picture_slot(), .Surface, address, true)
         }
@@ -183,4 +209,4 @@ priv fn Editor.show_new_frame(mut editor: Editor, mut runner: ui.app.Runner<Pane
     runner.invalidate(.Main)
 }
 
-priv fn Editor.free_pictures(mut editor: Editor) needs { platform.Rt } { for surface in std.mem.take(mut editor.surface) { surface.free() } }
+priv fn Editor.free_pictures(mut editor: Editor) needs { platform.Rt } { for surface in std.mem.take(mut editor.stage.surface) { surface.free() } }

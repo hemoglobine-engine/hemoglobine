@@ -1,0 +1,198 @@
+namespace navigation_mesh
+
+// `segment` says how one gets here from the point before. `cost` is that of the way from the start, and `link` the id of the link that ends here.
+// `polygon` is the one in which the way goes on.
+@derive(Copy) pub struct PathPoint { pub position: math.Vec3, pub polygon: PolygonId, pub cost: f32 = 0.0, pub segment: pathfinding.SegmentKind = .Walk, pub link: Option<u64> = .None }
+
+// The first point is the start.
+pub struct Path { pub points: Vec<PathPoint> = [] }
+
+pub fn Path.total_cost(path: Path) -> f32 { if path.points.len() == 0 { 0.0 } else { path.points[path.points.len() - 1].cost } }
+
+pub fn Path.length(path: Path) -> f32 {
+    let length: f32 = 0.0
+    for k in 1..path.points.len() { length += path.points[k - 1].position.distance(path.points[k].position) }
+    length
+}
+
+// The same path for the modules that know the grids. Its lists stay.
+pub fn Path.write_planned(path: Path, mut out: pathfinding.PlannedPath) {
+    out.points.clear()
+    out.costs.clear()
+    out.segments.clear()
+    for point in path.points {
+        out.points.push(geometry.xz(point.position))
+        out.costs.push(point.cost)
+        out.segments.push(point.segment)
+    }
+}
+
+// `start` and `end` of the edge that leads into `polygon`, as in `Passage`.
+@derive(Copy) priv struct Portal { start: math.Vec3, end: math.Vec3, polygon: PolygonId }
+
+// Writes the path of the last search. It is empty if there is none.
+pub fn Search.write_path(mut search: Search, mesh: NavigationMesh, mut path: Path) {
+    path.points.clear()
+    let status = search.status ?? return
+    if status != .Complete && status != .Partial || search.is_stale(mesh) { return }
+    search.chain.clear()
+    let at = search.last
+    while at != NONE {
+        search.chain.push(at)
+        at = search.nodes[at.to_u64()].parent
+    }
+    search.chain.reverse()
+    let first = search.nodes[search.chain[0].to_u64()]
+    path.points.push(PathPoint { position: first.position, polygon: first.polygon })
+    search.portals.clear()
+    for k in 1..search.chain.len() {
+        let node = search.nodes[search.chain[k].to_u64()]
+        let before = search.nodes[search.chain[k - 1].to_u64()]
+        let .Some(id) = node.link else {
+            search.portals.push(mesh.portal_between(before.polygon, node.polygon, node.position))
+            continue
+        }
+        let link = mesh.links[id & 0xFFFF_FFFF]
+        let enter = (if node.is_forward { link.start } else { link.end }) ?? continue
+        search.finish_walk(mesh, enter, mut path)
+        path.points.push(PathPoint { position: node.position, polygon: node.polygon, cost: path.total_cost() + link.link.cost(), segment: .Link(link.link.kind), link: .Some(id) })
+    }
+    let last = search.nodes[search.last.to_u64()]
+    let end = Location { polygon: last.polygon, position: last.position }
+    if status == .Complete { end = search.goal ?? end } else if search.target is .Some(target) { end = mesh.location_at(last.polygon, mesh.closest_point_of(last.polygon, target)) }
+    search.finish_walk(mesh, end, mut path)
+}
+
+// Two polygons can share more than one passage only over the border of a tile. The search has gone through the middle of the right one.
+priv fn NavigationMesh.portal_between(mesh: NavigationMesh, from: PolygonId, to: PolygonId, middle: math.Vec3) -> Portal {
+    let found = Portal { start: middle, end: middle, polygon: to }
+    let least = std.f32.INFINITY
+    let cursor = PassageCursor {}
+    while mesh.next_passage(from, mut cursor) is .Some(passage) {
+        let distance = passage.start.lerp(passage.end, 0.5).distance_sq(middle)
+        if passage.to != to || distance >= least { continue }
+        least = distance
+        found = Portal { start: passage.start, end: passage.end, polygon: to }
+    }
+    found
+}
+
+// The walk from the last point of the path through the portals to a place.
+priv fn Search.finish_walk(mut search: Search, mesh: NavigationMesh, end: Location, mut path: Path) {
+    let start = path.points[path.points.len() - 1]
+    search.portals.push(Portal { start: end.position, end: end.position, polygon: end.polygon })
+    search.corners.clear()
+    search.corners.push(start)
+    search.pull_string(start)
+    search.portals.clear()
+    let count = search.corners.len()
+    let at: u64 = 1
+    let cost = path.total_cost()
+    while at < count {
+        let from = path.points[path.points.len() - 1]
+        let (next, added) = search.next_corner(mesh, from, at)
+        cost += added
+        path.points.push(PathPoint { cost, ..search.corners[next] })
+        at = next + 1
+    }
+}
+
+// Mononen, "Simple Stupid Funnel Algorithm", 2010: the view from a corner through the portals gets narrower, until one side would cross the other one. There the string bends.
+priv fn Search.pull_string(mut search: Search, start: PathPoint) {
+    let (apex, start_side, end_side) = (start.position, start.position, start.position)
+    let (start_at, end_at, k) = (0u64, 0u64, 0u64)
+    let count = search.portals.len()
+    while k < count {
+        let portal = search.portals[k]
+        let (next_start, next_end) = (geometry.xz(portal.start), geometry.xz(portal.end))
+        let bend: Option<(u64, math.Vec3)> = .None
+        if side_of(apex, end_side, next_end) <= 0.0 {
+            if side_of(apex, start_side, next_end) >= 0.0 {
+                end_side = portal.end
+                end_at = k
+            } else { bend = .Some((start_at, start_side)) }
+        }
+        if bend.is_none() && side_of(apex, start_side, next_start) >= 0.0 {
+            if side_of(apex, end_side, next_start) <= 0.0 {
+                start_side = portal.start
+                start_at = k
+            } else { bend = .Some((end_at, end_side)) }
+        }
+        let .Some((at, corner)) = bend else {
+            k += 1
+            continue
+        }
+        search.corners.push(PathPoint { position: corner, polygon: search.portals[at].polygon })
+        apex = corner
+        start_side = corner
+        end_side = corner
+        start_at = at
+        end_at = at
+        k = at + 1
+    }
+    let goal = search.portals[count - 1]
+    search.corners.push(PathPoint { position: goal.start, polygon: goal.polygon })
+}
+
+// The search goes through the middles of the edges, so the string can bend around a polygon that a straight way would cross. A corner goes away if the way past it is free and costs no more.
+priv fn Search.next_corner(search: Search, mesh: NavigationMesh, from: PathPoint, at: u64) -> (u64, f32) {
+    let cost = search.walk_cost(mesh, from, search.corners[at])
+    let k = at
+    while k + 1 < search.corners.len() {
+        let straight = mesh.cast_ray(search.agent, Location { polygon: from.polygon, position: from.position }, geometry.xz(search.corners[k + 1].position))
+        let past = cost + search.walk_cost(mesh, search.corners[k], search.corners[k + 1])
+        if !straight.is_free || straight.cost > past + EDGE_TOLERANCE || (straight.location.position.y - search.corners[k + 1].position.y).abs() > mesh.config.body.step_height { break }
+        cost = straight.cost
+        k += 1
+    }
+    (k, cost)
+}
+
+priv fn Search.walk_cost(search: Search, mesh: NavigationMesh, from: PathPoint, to: PathPoint) -> f32 {
+    let end = geometry.xz(to.position)
+    let ray = mesh.cast_ray(search.agent, Location { polygon: from.polygon, position: from.position }, end)
+    if ray.is_free { return ray.cost }
+    ray.cost + ray.location.position.distance(to.position) * search.agent.terrain_costs[mesh.polygon(to.polygon).terrain_kind.to_u64()]
+}
+
+// The path as it lies on the floor, over slopes and stairs, with a point at least every `spacing` meters. A game draws it or slides along it.
+pub fn NavigationMesh.lay_on_floor(mesh: NavigationMesh, path: Path, spacing: f32, mut out: Vec<math.Vec3>) {
+    out.clear()
+    if path.points.len() > 0 { out.push(path.points[0].position) }
+    let anyone = pathfinding.NavAgent {}
+    for k in 1..path.points.len() {
+        let (from, to) = (path.points[k - 1], path.points[k])
+        let at = Location { polygon: from.polygon, position: from.position }
+        let count = if to.segment == .Walk { std.f32.ceil(geometry.xz(from.position).distance(geometry.xz(to.position)) / std.f32.max(spacing, EDGE_TOLERANCE)).to_u64() } else { 1 }
+        for step in 1..count {
+            let ray = mesh.cast_ray(anyone, at, geometry.xz(from.position.lerp(to.position, step.to_f32() / count.to_f32())))
+            if !ray.is_free { break }
+            at = ray.location
+            out.push(at.position)
+        }
+        out.push(to.position)
+    }
+}
+
+// If the rest of a path is still open, seen from a place on it. `next` is the point to which the way goes at the moment.
+pub fn NavigationMesh.is_path_open(mesh: NavigationMesh, agent: pathfinding.NavAgent, path: Path, next: u64, from: math.Vec3) -> bool {
+    let position = from
+    for k in next..path.points.len() {
+        let point = path.points[k]
+        if !mesh.is_valid(point.polygon) { return false }
+        if point.link is .Some(id) {
+            if k == 0 { return false }
+            let .Some(slot) = mesh.find_link(id) else { return false }
+            let from = path.points[k - 1].polygon
+            if !mesh.crosses_link(agent, slot, true, from, point.polygon) && !mesh.crosses_link(agent, slot, false, from, point.polygon) { return false }
+        } else {
+            // A little ahead of a corner only one polygon is near, and it is the one into which the way goes.
+            let ahead = position.lerp(point.position, std.f32.min(EDGE_TOLERANCE * 10.0 / std.f32.max(position.distance(point.position), EDGE_TOLERANCE), 1.0))
+            let .Some(start) = mesh.find_nearest(ahead, mesh.config.body.radius * 2.0, .Some(agent)) else { return false }
+            let ray = mesh.cast_ray(agent, start, geometry.xz(point.position))
+            if !ray.is_free || (ray.location.position.y - point.position.y).abs() > mesh.config.body.height { return false }
+        }
+        position = point.position
+    }
+    true
+}

@@ -1,0 +1,173 @@
+namespace rigid_bodies
+
+// The end quaternions alone discard whole turns. Retain the signed exponential
+// motion that the solver used for every awake body, in substep order.
+const RECORDED_SUBSTEPS: u64 = 64
+priv const MAX_ARC_SLICES: u64 = 32
+priv const ARC_ANGLE: f32 = 0.39269908
+
+@derive(Copy) struct MotionArc { from: Pose, to: Pose, spin: math.Vec3 }
+@derive(Copy) struct MotionPath { length: f32 = 0.0, turn: f32 = 0.0 }
+
+priv fn MotionArc.sample(arc: MotionArc, share: f32) -> Pose {
+    if share >= 1.0 { return arc.to }
+    Pose { position: arc.from.position.lerp(arc.to.position, share), rotation: arc.from.rotation.integrate(arc.spin, share) }
+}
+
+priv fn MotionPath.is_fast(path: MotionPath, body: Body) -> bool {
+    path.length + body.swing_radius * path.turn > body.inner_radius * 0.5
+}
+
+// Sensor parts can swing far outside the solid volume, including a sensor
+// on a sphere whose own rotation would otherwise need no sweep.
+priv fn ShapeStore.path_radius(shapes: ShapeStore, body: Body) -> f32 {
+    let radius = body.swing_radius
+    if body.shape is .Compound(id) {
+        for index in shapes.compounds[id].sensor_parts {
+            let part = shapes.compounds[id].parts[index]
+            radius = std.f32.max(radius, shapes.part_swing_radius(part.shape, part.position.sub(body.mass_center), part.rotation))
+        }
+    }
+    radius
+}
+
+// Keep the single sweep for a simple path. Reversals can be fast even if
+// the body returned almost exactly to the pose it held at the start.
+fn RigidBodies.needs_motion_path(bodies: RigidBodies, mut scratch: Scratch) -> bool {
+    let tolerance = bodies.config.allowed_overlap
+    let complete = bodies.config.substep_count <= RECORDED_SUBSTEPS
+    let replay = false
+    for slot in bodies.slots {
+        if !slot.is_used { continue }
+        if slot.body.is_sensor { scratch.track_visits = true }
+        if slot.body.shape is .Compound(id) && !bodies.shapes.compounds[id].sensor_parts.is_empty() { scratch.track_visits = true }
+        // Finish the sensor inventory even when an early solid already
+        // requires replay. A first visit can also have several crossings.
+        if replay { continue }
+        if !slot.body.is_moving_solid || !slot.body.is_awake || bodies.shapes.path_radius(slot.body) == 0.0 { continue }
+        if turn_between(slot.body.previous_rotation, slot.body.rotation).length() <= ARC_ANGLE { continue }
+        if complete || !slot.body.is_sensor && slot.body.swing_radius > 0.0 { replay = true }
+        else { scratch.sweeps.sensor_limits += 1 }
+    }
+    if replay { return true }
+    for i in 0..bodies.solver.awake.len() {
+        let body = bodies.slots[bodies.solver.awake[i] - 1].body
+        let path = bodies.solver.paths[i]
+        if !scratch.track_visits && !path.is_fast(body) { continue }
+        let radius = bodies.shapes.path_radius(body)
+        let change = path.turn - turn_between(body.previous_rotation, body.rotation).length()
+        let turns = radius > 0.0 && (path.turn > ARC_ANGLE || change * radius > tolerance)
+        let bends = path.length - body.previous_center().distance(body.center_of_mass()) > tolerance
+        if !turns && !bends { continue }
+        let solid_turns = body.swing_radius > 0.0 && (path.turn > ARC_ANGLE || change * body.swing_radius > tolerance)
+        if complete || path.is_fast(body) && (solid_turns || bends) { return true }
+        // A sensor cannot shorten the motion of a body when the recorder
+        // is full. Use the outer endpoints for this observation instead.
+        scratch.sweeps.sensor_limits += 1
+    }
+    false
+}
+
+@derive(Copy) priv struct SweepTrack { initial: Pose, wanted: Pose, stopped: bool = false }
+
+// Everyone shares the same slice boundaries so a fast body and a moving
+// solid meet at the same instant. A clipped body never jumps ahead to the
+// next unchecked solver pose. Other carriers can still push it.
+fn RigidBodies.sweep_motion_path<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, mut scratch: Scratch) {
+    let tracks: Vec<SweepTrack> = []
+    let solid_turn: f32 = 0.0
+    for i in 0..bodies.slots.len() {
+        let body = bodies.slots[i].body
+        let initial = Pose { position: body.previous_position, rotation: body.previous_rotation }
+        tracks.push(SweepTrack { initial, wanted: initial })
+        if !bodies.is_active(i) { continue }
+        if body.is_moving_solid {
+            let turn = turn_between(body.previous_rotation, body.rotation).length()
+            solid_turn = std.f32.max(solid_turn, turn)
+            let travel = body.previous_center().distance(body.center_of_mass()) + turn * body.swing_radius
+            bodies.slots[i].sweep_all = travel > body.inner_radius * 0.5
+        }
+        bodies.slots[i].body.position = initial.position
+        bodies.slots[i].body.rotation = initial.rotation
+    }
+    let width = bodies.solver.awake.len()
+    for k in 0..width {
+        let index = bodies.solver.awake[k] - 1
+        let fast = bodies.solver.paths[k].is_fast(bodies.slots[index].body)
+        bodies.slots[index].sweep_all = fast
+    }
+    let steps = bodies.config.substep_count
+    let recorded = std.num.min(steps, RECORDED_SUBSTEPS)
+    for step in 0..recorded {
+        let slices: u64 = std.num.max(1, std.f32.ceil(solid_turn / (steps.to_f32() * ARC_ANGLE)).to_u64())
+        for k in 0..width {
+            let index = bodies.solver.awake[k] - 1
+            if tracks[index].stopped || bodies.shapes.path_radius(bodies.slots[index].body) == 0.0 { continue }
+            let angle = bodies.solver.arcs[step * width + k].spin.length()
+            if !angle.is_finite() || angle > MAX_ARC_SLICES.to_f32() * ARC_ANGLE {
+                // Only the attached sensor turns on a centred sphere.
+                // Cap its samples without stopping the sphere's translation.
+                if angle.is_finite() && bodies.slots[index].body.swing_radius == 0.0 {
+                    slices = MAX_ARC_SLICES
+                    scratch.sweeps.sensor_limits += 1
+                    continue
+                }
+                tracks[index].stopped = true
+                scratch.sweeps.path_limits += 1
+                continue
+            }
+            slices = std.num.max(slices, std.f32.ceil(angle / ARC_ANGLE).to_u64())
+        }
+        for slice in 0..slices {
+            let share = (slice + 1).to_f32() / slices.to_f32()
+            let time = (step.to_f32() + share) / steps.to_f32()
+            for i in 0..bodies.slots.len() {
+                if !bodies.is_active(i) { continue }
+                let body = bodies.slots[i].body
+                body.previous_position = body.position
+                body.previous_rotation = body.rotation
+                if body.is_moving_solid {
+                    let initial = tracks[i].initial
+                    if time >= 1.0 {
+                        body.position = body.target.position
+                        body.rotation = body.target.rotation
+                    } else {
+                        let from = initial.position.add(initial.rotation.mul_vec3(body.mass_center))
+                        let to = body.target.position.add(body.target.rotation.mul_vec3(body.mass_center))
+                        body.rotation = initial.rotation.slerp(body.target.rotation, time)
+                        body.set_center(from.lerp(to, time))
+                    }
+                }
+                bodies.slots[i].body = body
+            }
+            for k in 0..width {
+                let index = bodies.solver.awake[k] - 1
+                if tracks[index].stopped { continue }
+                let next = bodies.solver.arcs[step * width + k].sample(share)
+                bodies.slots[index].body.rotation = next.rotation
+                bodies.slots[index].body.set_center(next.position)
+                tracks[index].wanted = Pose { position: bodies.slots[index].body.position, rotation: next.rotation }
+            }
+            bodies.sweep_segment(ground, solids, step == 0 && slice == 0, mut scratch)
+            // Accumulate transitions in time order while the tree still covers
+            // this slice. Joining the outer endpoints would erase full turns.
+            bodies.update_sensors(ground, solids, mut scratch)
+            bodies.fit_swept_leaves()
+            scratch.sweeps.path_slices += 1
+            for k in 0..width {
+                let index = bodies.solver.awake[k] - 1
+                let body = bodies.slots[index].body
+                let wanted = tracks[index].wanted
+                if body.position != wanted.position || body.rotation != wanted.rotation { tracks[index].stopped = true }
+            }
+        }
+    }
+    if recorded < steps { scratch.sweeps.path_limits += 1 }
+    // Rendering still interpolates across the original outer step.
+    for i in 0..bodies.slots.len() {
+        bodies.slots[i].body.previous_position = tracks[i].initial.position
+        bodies.slots[i].body.previous_rotation = tracks[i].initial.rotation
+        bodies.slots[i].sweep_all = false
+    }
+    bodies.swept_slots.clear()
+}

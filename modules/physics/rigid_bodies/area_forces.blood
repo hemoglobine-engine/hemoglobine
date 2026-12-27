@@ -1,0 +1,199 @@
+namespace rigid_bodies
+
+// A blast and a wind for all bodies of an area. What stands between keeps them off: the solids of the world that the game gives, and the solids that it moves.
+// Loose bodies do not shelter each other.
+
+// What keeps off a blast or a wind, unless the game says else.
+const SHELTER_LAYERS: u32 = interfaces.GROUND_LAYER | interfaces.MOVEMENT_LAYER
+
+// The push in newton seconds falls evenly from the centre to nothing at the radius. `lift` turns it upwards, because a blast throws things into the air.
+// It reaches the bodies that share a layer with `mask`, and stops at what shares one with `shelter`. The centre should lie a little above the ground, or the ground is in its way.
+@derive(Copy) pub struct Blast {
+    pub center: math.Vec3
+    pub radius: f32
+    pub impulse: f32
+    pub lift: f32 = 0.4
+    pub mask: u32 = interfaces.ALL_LAYERS
+    pub shelter: u32 = SHELTER_LAYERS
+}
+
+// Moving air, everywhere or in a box. `velocity` is that of the air in metres per second.
+@derive(Copy) pub struct Wind {
+    pub velocity: math.Vec3
+    pub area: Option<math.Aabb> = .None
+    pub mask: u32 = interfaces.ALL_LAYERS
+    pub shelter: u32 = SHELTER_LAYERS
+    // How far a wall keeps the wind off. A windbreak does so for about ten times its height (USDA Forest Service, agroforestry note 25), and this is a wall of two metres.
+    pub shelter_distance: f32 = 20.0
+    // Of the standard atmosphere (ISO 2533) at the height of the sea, in kilograms for each cubic metre.
+    pub air_density: f32 = 1.225
+}
+
+// How much air a shape holds up, as a share of what a plate without a wake would. They are for the area that the wind sees, at the Reynolds numbers of things of this size.
+// From the figure after Hoerner, "Fluid-Dynamic Drag", in the notes on drag of the course 16.01 of the MIT: a ball, a cube with a side to the wind, and a long cylinder.
+// A capsule counts as a ball, and a hull as a box. There is no source for these two.
+const ROUND_DRAG: f32 = 0.47
+priv const BOX_DRAG: f32 = 1.05
+priv const CYLINDER_DRAG: f32 = 1.17
+
+// Of seven points in a body, those that are seen tell how much of it is free. No source: they are its middle and the points halfway to each of its sides.
+priv const SAMPLE_COUNT: u64 = 7
+
+// The share of a body that is seen, and the middle of the points that are.
+@derive(Copy) priv struct Exposure { share: f32, middle: math.Vec3 }
+
+priv fn Convex.sample_point(convex: Convex, index: u64) -> math.Vec3 {
+    let up = convex.half_size.y + (if convex.kind == .Round { convex.radius } else { 0.0 })
+    match index {
+        0 => convex.center
+        1 => convex.center.add(convex.axis_x.scale((convex.half_size.x + convex.radius) * 0.5))
+        2 => convex.center.sub(convex.axis_x.scale((convex.half_size.x + convex.radius) * 0.5))
+        3 => convex.center.add(convex.axis_y.scale(up * 0.5))
+        4 => convex.center.sub(convex.axis_y.scale(up * 0.5))
+        5 => convex.center.add(convex.axis_z.scale((convex.half_size.z + convex.radius) * 0.5))
+        _ => convex.center.sub(convex.axis_z.scale((convex.half_size.z + convex.radius) * 0.5))
+    }
+}
+
+priv fn RigidBodies.is_sheltered<W: interfaces.WorldQueries>(bodies: RigidBodies, world: W, from: math.Vec3, direction: math.Vec3, distance: f32, shelter: u32) -> bool {
+    interfaces.WorldQueries.find_ray_hit(world, from, direction, distance, shelter).is_some() || bodies.find_ray(from, direction, distance, shelter, .MovingSolids).is_some()
+}
+
+priv fn Exposure.add(mut exposure: Exposure, point: math.Vec3) {
+    exposure.share += 1.0
+    exposure.middle = exposure.middle.add(point)
+}
+
+priv fn Exposure.finish(exposure: Exposure) -> Exposure {
+    if exposure.share == 0.0 { return exposure }
+    Exposure { share: exposure.share / SAMPLE_COUNT.to_f32(), middle: exposure.middle.scale(1.0 / exposure.share) }
+}
+
+priv fn RigidBodies.exposure_to_blast<W: interfaces.WorldQueries>(bodies: RigidBodies, world: W, blast: Blast, convex: Convex) -> Exposure {
+    let seen = Exposure { share: 0.0, middle: math.Vec3.ZERO }
+    for i in 0..SAMPLE_COUNT {
+        let point = convex.sample_point(i)
+        let way = point.sub(blast.center)
+        let distance = way.length()
+        if distance <= interfaces.TOUCH_TOLERANCE || !bodies.is_sheltered(world, blast.center, way.scale(1.0 / distance), distance, blast.shelter) { seen.add(point) }
+    }
+    seen.finish()
+}
+
+// Pushes all bodies around a point away from it. A body that is seen in part gets its share, and the push then meets the part that is seen.
+pub fn RigidBodies.explode_in<W: interfaces.WorldQueries>(mut bodies: RigidBodies, world: W, blast: Blast) {
+    let Blast { center, radius, impulse, lift, mask, shelter } = blast
+    assert radius > 0.0
+    bodies.find_near(center.sub(math.Vec3.splat(radius)), center.add(math.Vec3.splat(radius)), mask)
+    for i in 0..bodies.nearby_places.len() {
+        let index = slot_in_key(bodies.nearby_places[i])
+        let convex = bodies.convexes[index]
+        let nearest = convex.closest_point(center, false)
+        let surface_radius = if convex.kind == .Round { convex.radius } else { 0.0 }
+        let distance = std.f32.max(nearest.distance(center) - surface_radius, 0.0)
+        if distance >= radius { continue }
+        let direction = convex.center.sub(center).normalize_or_zero().add(math.Vec3.Y.scale(lift)).normalize_or_zero()
+        let (strength, point) = (impulse * (1.0 - distance / radius), nearest)
+        if shelter != 0 {
+            let seen = bodies.exposure_to_blast(world, blast, convex)
+            if seen.share == 0.0 { continue }
+            if seen.share < 1.0 {
+                strength *= seen.share
+                point = seen.middle
+            }
+        }
+        bodies.apply_impulse_to_slot(index, direction.scale(strength), point)
+    }
+}
+
+// The area that a wind along `direction` sees of a part, times its drag.
+priv fn ShapeStore.drag_area(shapes: ShapeStore, part: BodyPart, direction: math.Vec3) -> f32 {
+    let along = part.rotation.conjugate().mul_vec3(direction)
+    let across = std.f32.sqrt(std.f32.max(1.0 - along.y * along.y, 0.0))
+    match part.shape {
+        .Sphere(radius) => ROUND_DRAG * std.f32.PI * radius * radius
+        .Box { width, height, depth } => BOX_DRAG * (along.x.abs() * height * depth + along.y.abs() * width * depth + along.z.abs() * width * height)
+        .Cylinder { radius, height } => CYLINDER_DRAG * (along.y.abs() * std.f32.PI * radius * radius + across * 2.0 * radius * height)
+        .Capsule { radius, height } => ROUND_DRAG * (std.f32.PI * radius * radius + across * 4.0 * radius * capsule_half_line(radius, height))
+        .Hull(id) => BOX_DRAG * seen_area(shapes.hulls[id].hull, along)
+        .Compound(_) => 0.0
+    }
+}
+
+// Half of what all sides together show along the direction, because each line through a hull meets two of them.
+priv fn seen_area(hull: collision.ConvexHull, direction: math.Vec3) -> f32 {
+    let sum: f32 = 0.0
+    for side in 0..hull.side_count {
+        let twice = math.Vec3.ZERO
+        let first = hull.loop_corner(side, 0)
+        for k in 2..hull.loop_size(side) { twice = twice.add(hull.loop_corner(side, k - 1).sub(first).cross(hull.loop_corner(side, k).sub(first))) }
+        sum += twice.dot(direction).abs()
+    }
+    sum * 0.25
+}
+
+// All parts of a body together, and the middle of the areas, where the wind takes hold. A part does not shelter the one behind it.
+priv fn RigidBodies.drag_of(bodies: RigidBodies, index: u64, direction: math.Vec3) -> (f32, math.Vec3) {
+    let body = bodies.slots[index].body
+    let (area, middle) = (0.0f32, math.Vec3.ZERO)
+    for i in 0..bodies.shapes.part_count(body.shape) {
+        let part = bodies.shapes.part(body.as_part(), i)
+        let own = bodies.shapes.drag_area(part, direction)
+        area += own
+        middle = middle.add(bodies.shapes.convex(part.shape, part.position, part.rotation).center.scale(own))
+    }
+    (area, middle.scale(1.0 / area))
+}
+
+// The share of its weight that must pull at a body on level ground before it slides, tips over or rolls.
+fn RigidBodies.hold_of(bodies: RigidBodies, index: u64) -> f32 {
+    let body = bodies.slots[index].body
+    if body.shape.rolling_radius() > 0.0 { return body.material.rolling_resistance }
+    std.f32.min(std.f32.sqrt(body.material.friction * bodies.config.world_friction), body.inner_radius / body.swing_radius)
+}
+
+priv fn RigidBodies.exposure_to_wind<W: interfaces.WorldQueries>(bodies: RigidBodies, world: W, wind: Wind, convex: Convex) -> Exposure {
+    let seen = Exposure { share: 0.0, middle: math.Vec3.ZERO }
+    let upwind = wind.velocity.normalize_or_zero().neg()
+    for i in 0..SAMPLE_COUNT {
+        let point = convex.sample_point(i)
+        if !bodies.is_sheltered(world, point, upwind, wind.shelter_distance, wind.shelter) { seen.add(point) }
+    }
+    seen.finish()
+}
+
+// Lets a wind blow at the bodies for `seconds`. Call it before each step while it blows. The drag grows with the square of the speed between the air and the body,
+// so a body goes no faster than the air, however long the step is. A body that sleeps wakes only if the wind can move it.
+pub fn RigidBodies.blow<W: interfaces.WorldQueries>(mut bodies: RigidBodies, world: W, wind: Wind, seconds: f32) {
+    if wind.area is .Some(area) { bodies.find_near(area.min, area.max, wind.mask) } else {
+        bodies.nearby_places.clear()
+        for i in 0..bodies.slots.len() {
+            if bodies.slots[i].is_used && (bodies.slots[i].body.tree_layers() & wind.mask) != 0 { bodies.nearby_places.push(bodies.place_key(i)) }
+        }
+    }
+    for i in 0..bodies.nearby_places.len() {
+        let index = slot_in_key(bodies.nearby_places[i])
+        let body = bodies.slots[index].body
+        if body.is_moving_solid { continue }
+        let relative = wind.velocity.sub(body.velocity)
+        let speed = relative.length()
+        if speed < interfaces.PARALLEL_LIMIT { continue }
+        let (area, middle) = bodies.drag_of(index, relative.scale(1.0 / speed))
+        // The force over the mass and over the speed.
+        let rate = 0.5 * wind.air_density * area * speed / body.mass
+        let hold = bodies.hold_of(index) * bodies.config.gravity
+        if !body.is_awake && rate * speed <= hold { continue }
+        let seen = Exposure { share: 1.0, middle }
+        if wind.shelter != 0 && wind.velocity != math.Vec3.ZERO {
+            let convex = bodies.convexes[index]
+            let found = bodies.exposure_to_wind(world, wind, convex)
+            if found.share == 0.0 || !body.is_awake && rate * speed * found.share <= hold { continue }
+            if found.share < 1.0 { seen = Exposure { share: found.share, middle: middle.add(found.middle.sub(convex.center)) } }
+        }
+        let gain = rate * seen.share * seconds
+        let impulse = relative.scale(body.mass * gain / (1.0 + gain))
+        if !body.is_awake { bodies.wake_slot(index) }
+        // Awake it keeps the time for which it has lain still, or nothing would fall asleep in a light wind.
+        bodies.add_impulse(index, impulse, seen.middle)
+    }
+}

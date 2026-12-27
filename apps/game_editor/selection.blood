@@ -1,0 +1,165 @@
+namespace game_editor
+
+// What the person has chosen. The stage, the scene, the level and the Object panel all show it. `selected` is the active one, whose axes
+// and values count, and `others` holds the rest.
+
+// What a click with a key means: a new choice, one more or one less, or all up to here.
+@derive(Copy, Eq) enum Choosing { Only, Toggle, Range }
+
+// More objects than this window takes from one answer of the game. A line of the harness has 16 MB, and an object takes about 300 bytes. No source.
+priv const MOST_OBJECTS: u64 = 40_000
+
+// Which objects of the game become the choice: those of a model, or those whose middle lies in a part of the picture.
+struct Wish { model: str = "", area: Option<(f32, f32, f32, f32)> = .None, is_added: bool = false }
+
+fn Editor.select(mut editor: Editor, name: str) { if editor.selected != name || editor.others.len() > 0 { editor.choose(if name == "" { [] } else { ["$name"] }) } }
+
+// Replaces the choice. The last one is the active one.
+fn Editor.choose(mut editor: Editor, move names: Vec<str>) {
+    let active = (try { names.pop()? }).ok() ?? ""
+    if active == editor.selected && names == editor.others { return }
+    if !editor.commit_drafts() { return }
+    editor.drop_drag()
+    let is_same = active == editor.selected
+    editor.selected = active.clone()
+    editor.others = move names
+    if !is_same { editor.object = .None }
+    editor.stage.other_objects = []
+    editor.stage.wants_frame = false
+    for panel in every_panel() { if panel.forget_object is .Some(forget) { forget(mut editor) } }
+    if active == "" { return }
+    editor.open_panel(OBJECT)
+    editor.ask("find", "{\"name\":${std.json.encode(active)},\"limit\":40}", .Selected)
+    editor.ask_for_others()
+    editor.ask_for_level()
+}
+
+// All that is chosen, with the active one last.
+fn Editor.chosen_names(editor: Editor) -> Vec<str> {
+    let names = editor.others.clone()
+    if editor.selected != "" { names.push(editor.selected.clone()) }
+    names
+}
+
+fn Editor.is_chosen(editor: Editor, name: str) -> bool { name != "" && (editor.selected == name || editor.others.any({ other => other == name })) }
+
+// Makes these names the choice, or puts them to it.
+fn Editor.choose_more(mut editor: Editor, move names: Vec<str>, is_added: bool) {
+    if !is_added {
+        editor.choose(move names)
+        return
+    }
+    if names.len() == 0 { return }
+    let new: Set<str> = Set.new()
+    for name in names { let _ = new.insert(name.clone()) }
+    let all: Vec<str> = [name.clone() for name in editor.chosen_names() if !new.contains(name)]
+    for name in names { all.push(name.clone()) }
+    editor.choose(move all)
+}
+
+fn Editor.toggle_choice(mut editor: Editor, name: str) {
+    let names = editor.chosen_names()
+    if editor.is_chosen(name) { names.retain({ other => other != name }) } else { names.push("$name") }
+    editor.choose(move names)
+}
+
+// A click on a row of a list. `names` are its rows in their order.
+fn Editor.choose_row(mut editor: Editor, name: str, how: Choosing, names: [str]) {
+    if how == .Toggle {
+        editor.toggle_choice(name)
+        return
+    }
+    let first = names.find_index({ other => other == editor.selected })
+    let last = names.find_index({ other => other == name })
+    if how == .Range { if first is .Some(from) { if last is .Some(to) {
+        let row: Vec<str> = [names[i].clone() for i in std.num.min(from, to)..std.num.max(from, to) + 1 if i != to]
+        row.push("$name")
+        editor.choose_more(move row, true)
+        return
+    } } }
+    editor.select(name)
+}
+
+fn Editor.poll_selected(mut editor: Editor) {
+    if editor.selected == "" || editor.stage.drag.is_some() { return }
+    if !editor.has_asked({ purpose => purpose is .Selected }) { editor.ask("find", "{\"name\":${std.json.encode(editor.selected)},\"limit\":40}", .Selected) }
+    if editor.ticks % 10 == 0 { editor.ask_for_others() }
+}
+
+// The rows of the level say where its items are. Only for other objects does the window ask the picture.
+priv fn Editor.ask_for_others(mut editor: Editor) { if editor.others.len() > 0 && editor.level_item().is_none() && !editor.has_asked({ purpose => purpose is .Others }) { editor.ask("find", "{\"name\":\"\",\"limit\":$MOST_OBJECTS}", .Others) } }
+
+fn Editor.take_others(mut editor: Editor, value: str) {
+    let .Some(list) = (try { std.json.decode<inspection.ObjectList>(value)? }).ok() else { return }
+    let wanted: Set<str> = Set.new()
+    for name in editor.others { let _ = wanted.insert(name.clone()) }
+    editor.stage.other_objects = [object.clone() for object in list.objects if wanted.contains(object.name)]
+}
+
+// Asks the game which objects a wish means.
+fn Editor.wish(mut editor: Editor, move wish: Wish) {
+    let arguments = "{\"name\":${std.json.encode(wish.model)},\"only_on_screen\":${wish.area.is_some()},\"limit\":$MOST_OBJECTS}"
+    editor.ask("find", arguments, .Wished(move wish))
+}
+
+fn Editor.take_wish(mut editor: Editor, wish: Wish, value: str) {
+    let .Some(list) = (try { std.json.decode<inspection.ObjectList>(value)? }).ok() else { return }
+    let names: Vec<str> = []
+    for object in list.objects {
+        if !object.is_shown || object.position.is_none() || wish.model != "" && object.model != wish.model { continue }
+        if wish.area is .Some(area) { if !editor.is_in_area(inspection.to_point(object.center), area) { continue } }
+        names.push(object.name.clone())
+    }
+    // The object from which the wish came stays the active one.
+    if names.find_index({ name => name == editor.selected }) is .Some(at) { names.swap(at, names.len() - 1) }
+    editor.choose_more(move names, wish.is_added)
+}
+
+// `find` gives a list, and `set_object` the object itself.
+fn Editor.take_selected(mut editor: Editor, value: str) {
+    let one = (try { std.json.decode<inspection.ObjectReport>(value)? }).ok()
+    if one is .Some(report) {
+        if report.name == editor.selected { editor.object = .Some(report.clone()) }
+        if editor.stage.other_objects.find_index({ object => object.name == report.name }) is .Some(index) { editor.stage.other_objects[index] = report.clone() }
+        return
+    }
+    let .Some(list) = (try { std.json.decode<inspection.ObjectList>(value)? }).ok() else { return }
+    editor.object = if list.objects.find_index({ object => object.name == editor.selected }) is .Some(index) { .Some(list.objects[index].clone()) } else { .None }
+}
+
+@derive(std.Json) priv struct Picked { object: Option<str> }
+
+// What lies under the click of the person. What somebody has locked does not take it.
+fn Editor.take_picked(mut editor: Editor, value: str, is_added: bool) {
+    let .Some(picked) = (try { std.json.decode<Picked>(value)? }).ok() else { return }
+    let name = picked.object ?? ""
+    if editor.is_locked_name(name) { name = "" }
+    if !is_added { editor.select(name) } else if name != "" { editor.toggle_choice(name) }
+}
+
+// `change` is the inside of a JSON object. The game holds the object there until it gets it back.
+fn Editor.hold_object(mut editor: Editor, name: str, change: str, move purpose: Use) {
+    if !editor.held.any({ other => other == name }) { editor.held.push("$name") }
+    editor.ask("set_object", "{\"object\":${std.json.encode(name)},$change}", move purpose)
+}
+
+fn Editor.free_object(mut editor: Editor, name: str) {
+    editor.ask("set_object", "{\"object\":${std.json.encode(name)},\"free\":true}", .Selected)
+    editor.held.retain({ other => other != name })
+}
+
+// The reports of all chosen objects, with the active one last.
+fn Editor.chosen_objects(editor: Editor) -> Vec<inspection.ObjectReport> {
+    let objects = editor.stage.other_objects.clone()
+    if editor.object is .Some(object) { objects.push(object.clone()) }
+    objects
+}
+
+fn object_turn(object: inspection.ObjectReport) -> math.Vec3 { if object.turn is .Some(turn) { inspection.to_point(turn) } else { math.Vec3.ZERO } }
+
+// The keys that a chosen row takes after a click on it. They do in a list what they do in the picture, and never while somebody writes in a field.
+fn row_keys(is_chosen: bool) -> Vec<RowKey> {
+    if !is_chosen { return [] }
+    let command = ui.Mods { cmd: true }
+    [RowKey { key: .Backspace, msg: .Level(.Delete) }, RowKey { key: letter("c"), mods: command, msg: .Level(.CopyText) }, RowKey { key: letter("v"), mods: command, msg: .Level(.Paste) }, RowKey { key: letter("a"), mods: command, msg: .Level(.All) }]
+}

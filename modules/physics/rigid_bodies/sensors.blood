@@ -1,0 +1,452 @@
+namespace rigid_bodies
+
+// Bodies and parts of bodies that only sense. Following Box2D v3 (src/sensor.c),
+// removal or a change of pose can end a visit. Reconcile after each checked
+// segment. Extra visitor classes use the opt-in sensor_target_events stream.
+
+// `part` is the place of the sensor in the list of `add_compound`, and 0 for a body that is a sensor as a whole. At the end one of the two can be gone, so ask `contains` first.
+@derive(Copy, std.Json) pub struct SensorEvent { pub kind: EventKind, pub sensor: BodyHandle, pub visitor: BodyHandle, pub part: u64 = 0 }
+
+@derive(Copy, Eq, std.Json) pub struct SensorVisit { pub sensor: BodyHandle, pub part: u64, pub visitor: BodyHandle }
+
+// A place that the game keeps an eye on, or a beam that moves. It stops nothing, falls nowhere, and `move_solid` moves it. `sensor_events` tells which bodies came in and which left.
+// By default it sees the bodies and moving solids that its filter meets.
+pub fn RigidBodies.add_sensor(mut bodies: RigidBodies, shape: Shape, pose: Pose, filter: Filter = Filter {}) -> BodyHandle {
+    let handle = bodies.add_kinematic(shape, pose, Material {}, filter)
+    bodies.slots[handle.index].body.is_sensor = true
+    let leaf = bodies.slots[handle.index].leaf
+    bodies.tree.set_layers(leaf, 0)
+    handle
+}
+
+// Who came into a sensor in the last step and who left. A fly-through has
+// both, the begin first. A confirmed exit and return starts a new visit.
+pub fn RigidBodies.sensor_events(bodies: RigidBodies) -> [SensorEvent] { bodies.sensor_events }
+
+// Who is in a sensor after the last step.
+pub fn RigidBodies.find_visitors(bodies: RigidBodies, sensor: BodyHandle, part: u64, mut out: Vec<BodyHandle>) {
+    out.clear()
+    for visit in bodies.visits { if visit.sensor == sensor && visit.part == part { out.push(visit.visitor) } }
+}
+
+fn BodyHandle.order(handle: BodyHandle, other: BodyHandle) -> std.Ordering {
+    if handle.index == other.index { std.Ord.cmp(handle.generation, other.generation) } else { std.Ord.cmp(handle.index, other.index) }
+}
+
+priv fn SensorVisit.order(visit: SensorVisit, other: SensorVisit) -> std.Ordering {
+    if visit.sensor != other.sensor { return visit.sensor.order(other.sensor) }
+    if visit.part != other.part { return std.Ord.cmp(visit.part, other.part) }
+    visit.visitor.order(other.visitor)
+}
+
+// Fast bodies have a leaf covering their endpoint sweep. A carrier can
+// take the visitor outside that box between the endpoints. Widen sensor
+// queries by how far the checked legs can extend outside the leaf.
+// Compute this once, on the first sensor, without moving or refitting any leaves.
+priv fn RigidBodies.visitor_margin(bodies: RigidBodies, scratch: Scratch) -> math.Vec3 {
+    let margin = math.Vec3.ZERO
+    if bodies.swept_slots.is_empty() {
+        for i in 0..bodies.slots.len() {
+            if !bodies.is_active(i) || bodies.slots[i].body.is_sensor { continue }
+            let bounds = bodies.bounds[i]
+            let swept = bodies.way_box(i)
+            margin = margin.max(bounds.min.sub(swept.min)).max(swept.max.sub(bounds.max))
+        }
+    }
+    for k in 0..scratch.redirects.len() {
+        let index = scratch.redirects[k].index
+        if k > 0 && scratch.redirects[k - 1].index == index { continue }
+        let body = bodies.slots[index].body
+        let way = bodies.way_of(index)
+        // A lone stop changes timing but stays inside the endpoint sweep.
+        let lone = k + 1 == scratch.redirects.len() || scratch.redirects[k + 1].index != index
+        if lone && scratch.redirects[k].pose.position == way.to.position && scratch.redirects[k].pose.rotation == way.to.rotation { continue }
+        let bounds = bodies.way_box(index)
+        for i in 0..bodies.shapes.part_count(body.shape) {
+            let swept = scratch.visit_box(bodies.shapes, index, bodies.shapes.moving_part(body, way, i))
+            margin = margin.max(bounds.min.sub(swept.min)).max(swept.max.sub(bounds.max))
+        }
+    }
+    margin
+}
+
+fn RigidBodies.update_sensors<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, mut scratch: Scratch) {
+    bodies.sensed.begin()
+    std.mem.swap(mut bodies.visits, mut bodies.last_visits)
+    bodies.visits.clear()
+    bodies.crossings.clear()
+    let margin = math.Vec3.ZERO
+    let have_margin = false
+    for i in 0..bodies.slots.len() {
+        if !bodies.slots[i].is_used { continue }
+        let body = bodies.slots[i].body
+        if !body.is_sensor {
+            let .Compound(id) = body.shape else { continue }
+            if bodies.shapes.compounds[id].sensor_parts.is_empty() { continue }
+        }
+        if !have_margin {
+            margin = bodies.visitor_margin(scratch)
+            have_margin = true
+        }
+        if body.is_sensor {
+            for k in 0..bodies.shapes.part_count(body.shape) {
+                bodies.sense(ground, solids, i, 0, bodies.shapes.moving_part(body, bodies.way_of(i), k), body.filter, margin, mut scratch)
+            }
+        }
+        let .Compound(id) = body.shape else { continue }
+        for k in 0..bodies.shapes.compounds[id].sensor_parts.len() {
+            let part = bodies.shapes.compounds[id].sensor_parts[k]
+            let .Some(filter) = bodies.shapes.compounds[id].parts[part].sensor else { continue }
+            bodies.sense(ground, solids, i, part, bodies.shapes.listed_moving_part(body, bodies.way_of(i), id, part), filter, margin, mut scratch)
+        }
+    }
+    bodies.visits.sort_unstable_by { a, b => a.order(b) }
+    bodies.crossings.sort_unstable_by { a, b => a.order(b) }
+    // A sensor of several parts can see a body with each of them.
+    bodies.visits.dedup()
+    bodies.crossings.dedup()
+    bodies.report_visits(mut scratch)
+    bodies.report_targets(ground, solids, mut scratch)
+}
+
+// Both lists are sorted, so one walk along them finds what only one of them has.
+priv fn RigidBodies.report_visits(mut bodies: RigidBodies, mut scratch: Scratch) {
+    for visit in bodies.crossings {
+        if holds_visit(bodies.visits, visit) || holds_visit(bodies.last_visits, visit) { continue }
+        let gaps = bodies.visit_reentries(visit, mut scratch)
+        for _ in 0..gaps + 1 {
+            bodies.sensor_events.push(visit.event(.Begin))
+            bodies.sensor_events.push(visit.event(.End))
+        }
+    }
+    let (last, now) = (0u64, 0u64)
+    while last < bodies.last_visits.len() || now < bodies.visits.len() {
+        let order = if last == bodies.last_visits.len() { std.Ordering.Greater } else if now == bodies.visits.len() { std.Ordering.Less } else { bodies.last_visits[last].order(bodies.visits[now]) }
+        match order {
+            .Less => {
+                let old = bodies.last_visits[last]
+                // Only inspect a departing pair if the current sweep found
+                // both handles again. A removal still has just one End.
+                if holds_visit(bodies.crossings, old) {
+                    for _ in 0..bodies.visit_reentries(old, mut scratch) {
+                        bodies.sensor_events.push(old.event(.End))
+                        bodies.sensor_events.push(old.event(.Begin))
+                    }
+                }
+                bodies.sensor_events.push(old.event(.End))
+                last += 1
+            }
+            .Greater | .Equal => {
+                let visit = bodies.visits[now]
+                if order is .Greater { bodies.sensor_events.push(visit.event(.Begin)) }
+                else { last += 1 }
+                for _ in 0..bodies.visit_reentries(visit, mut scratch) {
+                    bodies.sensor_events.push(visit.event(.End))
+                    bodies.sensor_events.push(visit.event(.Begin))
+                }
+                now += 1
+            }
+        }
+    }
+}
+
+priv fn RigidBodies.visit_reentries(bodies: RigidBodies, visit: SensorVisit, mut scratch: Scratch) -> u64 {
+    let own = bodies.visit_parts(visit.sensor.index, visit.part, true)
+    let other = bodies.visitor_parts(visit.visitor.index, scratch)
+    let recheck = bodies.recheck_start(scratch) && holds_visit(bodies.last_visits, visit)
+    bodies.pair_reentries(own, other, recheck, mut scratch)
+}
+
+// A teleport or filter change can end an existing visit before motion.
+// Later slices have already reconciled their starting pose.
+fn RigidBodies.recheck_start(bodies: RigidBodies, scratch: Scratch) -> bool {
+    bodies.is_changed && scratch.sweeps.path_slices == 0
+}
+
+priv fn SensorVisit.event(visit: SensorVisit, kind: EventKind) -> SensorEvent { SensorEvent { kind, sensor: visit.sensor, visitor: visit.visitor, part: visit.part } }
+
+// The list is sorted.
+priv fn holds_visit(visits: [SensorVisit], visit: SensorVisit) -> bool {
+    let (from, to) = (0u64, visits.len())
+    while from < to {
+        let middle = (from + to) / 2
+        match visits[middle].order(visit) {
+            .Equal => return true
+            .Less => { from = middle + 1 }
+            .Greater => { to = middle }
+        }
+    }
+    false
+}
+
+priv fn RigidBodies.sense<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, sensor: u64, part: u64, own: MovingPart, filter: Filter, margin: math.Vec3, mut scratch: Scratch) {
+    let options = bodies.slots[sensor].body.sensor_targets
+    if filter.layers == 0 { return }
+    if options.sensors { bodies.sense_others(sensor, part, own, filter, mut scratch) }
+    let watches_ground = options.ground && (filter.mask & interfaces.GROUND_LAYER) != 0
+    if watches_ground || options.scenery {
+        let legs = scratch.visit_times(sensor, sensor)
+        for k in 1..legs.count {
+            let leg = scratch.visit_leg(sensor, own, legs.times[k - 1], legs.times[k])
+            let span = VisitSpan { start: legs.times[k - 1], end: legs.times[k] }
+            if watches_ground { bodies.sense_ground(ground, sensor, part, leg, span, mut scratch) }
+            if options.scenery { bodies.sense_scenery(solids, sensor, part, leg, filter, span, mut scratch) }
+        }
+    }
+    let place = own.at(1.0)
+    let is_awake = bodies.slots[sensor].body.is_awake
+    let own_box = if is_awake { scratch.visit_box(bodies.shapes, sensor, own) } else { bodies.shapes.box_of_part(place) }
+    let box = math.Aabb { min: own_box.min.sub(margin), max: own_box.max.add(margin) }
+    for other in bodies.tree.search(box, filter.search_mask()) {
+        if other == sensor || !filter.meets(bodies.slots[other].body.filter) { continue }
+        let visit = SensorVisit { sensor: bodies.handle_at(sensor), part, visitor: bodies.handle_at(other) }
+        let can_move = is_awake || bodies.slots[other].body.is_awake
+        let was_inside = holds_visit(bodies.last_visits, visit)
+        if !can_move && !bodies.is_changed {
+            if was_inside { bodies.visits.push(visit) }
+            continue
+        }
+        scratch.first.set_part(bodies.shapes, place)
+        if bodies.overlaps_first(other, mut scratch) {
+            bodies.visits.push(visit)
+        } else if can_move && (was_inside && !bodies.recheck_start(scratch) || bodies.passes(sensor, own, other, mut scratch)) {
+            // A sensor far from its pivot can pass through a visitor even
+            // when every solid stays below the fast-body threshold.
+            bodies.crossings.push(visit)
+        }
+    }
+}
+
+// Reconstruct the union for one deduplicated visit. A whole sensor's
+// solid members and a listed sensor at index zero can share the same key.
+// A regular visitor contributes only its solid members.
+struct VisitParts { index: u64, part: u64, way: Way, solids: u64, count: u64, sensing: bool, straight: bool = false }
+
+fn RigidBodies.visit_parts(bodies: RigidBodies, index: u64, part: u64, sensing: bool) -> VisitParts {
+    let body = bodies.slots[index].body
+    let solids = if !sensing || body.is_sensor && part == 0 { bodies.shapes.part_count(body.shape) } else { 0u64 }
+    let count = solids
+    if sensing && body.shape is .Compound(id) && bodies.shapes.compounds[id].parts[part].sensor.is_some() { count += 1 }
+    VisitParts { index, part, way: bodies.way_of(index), solids, count, sensing }
+}
+
+priv fn RigidBodies.visitor_parts(bodies: RigidBodies, index: u64, scratch: Scratch) -> VisitParts {
+    let parts = bodies.visit_parts(index, 0, false)
+    parts.straight = parts.way.from.rotation == parts.way.to.rotation && !scratch.redirects.any({ point => point.index == index })
+    parts
+}
+
+fn RigidBodies.visit_member(bodies: RigidBodies, parts: VisitParts, k: u64) -> (MovingPart, Filter) {
+    let body = bodies.slots[parts.index].body
+    // A translating visitor can sweep its exact part endpoints. Adding
+    // and subtracting the center of mass can erase a small initial gap,
+    // turning a clean departure into an immediate false re-entry.
+    if parts.straight {
+        let root = body.as_part()
+        let first = bodies.shapes.part(BodyPart { position: body.previous_position, ..root }, k)
+        let last = bodies.shapes.part(root, k)
+        let way = Way { from: Pose { position: first.position, rotation: math.Quat.IDENTITY }, to: Pose { position: last.position, rotation: math.Quat.IDENTITY } }
+        return (MovingPart { way, shape: first.shape, offset: math.Vec3.ZERO, rotation: first.rotation, swing_radius: 0.0, turn: 0.0 }, body.filter)
+    }
+    if k == parts.solids && body.shape is .Compound(id) && bodies.shapes.compounds[id].parts[parts.part].sensor is .Some(filter) {
+        return (bodies.shapes.listed_moving_part(body, parts.way, id, parts.part), filter)
+    }
+    (bodies.shapes.moving_part(body, parts.way, k), body.filter)
+}
+
+fn RigidBodies.visit_turns(bodies: RigidBodies, parts: VisitParts) -> bool {
+    if parts.way.from.rotation == parts.way.to.rotation { return false }
+    if parts.count > 1 { return true }
+    let (member, _) = bodies.visit_member(parts, 0)
+    member.turn > 0.0 && member.swing_radius > 0.0
+}
+
+// One pair has at most 16 redirects (eight impact passes per body).
+// Keep both endpoints, the redirects, seven interior samples and at most
+// 49 midpoints from the 17 legs and 32 extra contact boundaries.
+struct VisitTimes { times: [f32; 80] = [0.0; 80], count: u64 = 1 }
+
+fn VisitTimes.add(mut samples: VisitTimes, time: f32) {
+    if !(time > 0.0 && time <= 1.0) { return }
+    let k = samples.count
+    while k > 0 && samples.times[k - 1] > time { k -= 1 }
+    if k > 0 && samples.times[k - 1] == time { return }
+    let place = samples.count
+    while place > k {
+        samples.times[place] = samples.times[place - 1]
+        place -= 1
+    }
+    samples.times[k] = time
+    samples.count += 1
+}
+
+fn Scratch.visit_times(scratch: Scratch, first: u64, second: u64) -> VisitTimes {
+    let samples = VisitTimes {}
+    samples.add(1.0)
+    for point in scratch.redirects {
+        if point.index == first || point.index == second { samples.add(point.time) }
+    }
+    samples
+}
+
+// A carried body can turn a corner. Interpolate the checked legs, because
+// their endpoint chord can pass through an entirely different region.
+priv fn Scratch.visit_center(scratch: Scratch, index: u64, original: Way, time: f32) -> Pose {
+    if time <= 0.0 { return original.from }
+    if time >= 1.0 { return original.to }
+    let way = original
+    for point in scratch.redirects {
+        if point.index != index { continue }
+        if time <= point.time && point.time > way.start {
+            let leg = Way { from: way.from, to: point.pose }
+            return leg.at((time - way.start) / (point.time - way.start))
+        }
+        way.from = point.pose
+        way.start = point.time
+    }
+    way.at(time)
+}
+
+fn Scratch.visit_leg(scratch: Scratch, index: u64, member: MovingPart, start: f32, end: f32) -> MovingPart {
+    if start == 0.0 && end == 1.0 { return member }
+    let way = Way { from: scratch.visit_center(index, member.way, start), to: scratch.visit_center(index, member.way, end) }
+    MovingPart { way, turn: turn_between(way.from.rotation, way.to.rotation).length(), ..member }
+}
+
+fn Scratch.visit_pose(scratch: Scratch, index: u64, member: MovingPart, time: f32) -> BodyPart {
+    if time <= 0.0 {
+        let start = MovingPart { way: Way { from: member.way.from, to: member.way.from }, ..member }
+        return start.at(1.0)
+    }
+    if scratch.redirects.is_empty() || time >= 1.0 { return member.at(time) }
+    let center = scratch.visit_center(index, member.way, time)
+    let placed = MovingPart { way: Way { from: center, to: center }, ..member }
+    placed.at(1.0)
+}
+
+fn Scratch.visit_box(scratch: Scratch, shapes: ShapeStore, index: u64, member: MovingPart) -> math.Aabb {
+    if !scratch.redirects.any({ point => point.index == index }) { return shapes.box_of_way(member) }
+    let legs = scratch.visit_times(index, index)
+    let box = math.Aabb.EMPTY
+    for k in 1..legs.count {
+        let part = scratch.visit_leg(index, member, legs.times[k - 1], legs.times[k])
+        let bounds = shapes.box_of_way(part)
+        box = math.Aabb { min: box.min.min(bounds.min), max: box.max.max(bounds.max) }
+    }
+    box
+}
+
+// Recheck the endpoints after teleports and filter changes. Count each
+// observed departure and return in time order. A gap narrower than a
+// probe interval can be missed, but adjacent clear samples are one gap.
+fn visit_samples() -> [f32; 9] { [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] }
+
+// Count only gaps bracketed by observed contact. The original swept
+// crossing supplies the first pass even if the samples miss it entirely.
+@derive(Copy) struct VisitGaps { seen: bool = false, left: bool = false, count: u64 = 0 }
+
+fn VisitGaps.observe(mut gaps: VisitGaps, inside: bool) {
+    if inside && gaps.left { gaps.count += 1 }
+    if inside { gaps.seen = true }
+    gaps.left = gaps.seen && !inside
+}
+
+// Two translating convex members overlap on one interval. A sweep from
+// each end gives the boundaries, even if both fall between regular probes.
+// For a turning member these are hints only. Never count a boundary as a
+// contact or a gap: check the union of eligible members between boundaries.
+priv fn MovingPart.reversed_leg(member: MovingPart) -> MovingPart {
+    MovingPart { way: Way { from: member.way.to, to: member.way.from }, ..member }
+}
+
+priv fn RigidBodies.visit_boundaries(bodies: RigidBodies, own: VisitParts, other: VisitParts, legs: VisitTimes, mut edges: VisitTimes, mut scratch: Scratch) {
+    let remaining = 16u64
+    for leg in 1..legs.count {
+        let (start, end) = (legs.times[leg - 1], legs.times[leg])
+        for i in 0..own.count {
+            let (member, filter) = bodies.visit_member(own, i)
+            let first = scratch.visit_leg(own.index, member, start, end)
+            let box = bodies.shapes.box_of_way(first)
+            for k in 0..other.count {
+                let (visitor, candidate) = bodies.visit_member(other, k)
+                if !filter.meets(candidate) { continue }
+                let second = scratch.visit_leg(other.index, visitor, start, end)
+                if !box.intersects(bodies.shapes.box_of_way(second)) { continue }
+                if remaining == 0 { scratch.sweeps.sensor_limits += 1; return }
+                remaining -= 1
+                if bodies.shapes.time_of_touch(first, second, 0.0, 1.0, 0.0, mut scratch) is .At(hit) {
+                    edges.add(start + (end - start) * hit)
+                }
+                if bodies.shapes.time_of_touch(first.reversed_leg(), second.reversed_leg(), 0.0, 1.0, 0.0, mut scratch) is .At(hit) {
+                    edges.add(end - (end - start) * hit)
+                }
+            }
+        }
+    }
+}
+
+fn RigidBodies.pair_reentries(bodies: RigidBodies, own: VisitParts, other: VisitParts, recheck: bool, mut scratch: Scratch) -> u64 {
+    if !bodies.slots[own.index].body.is_awake && !bodies.slots[other.index].body.is_awake { return 0 }
+    // We have either an active endpoint or a confirmed sweep. If the
+    // previous visit was already clear at the new start, this contact
+    // begins another visit even when the entire pass falls between probes.
+    let returns: u64 = if recheck && !bodies.pair_inside(own, other, 0.0, mut scratch) { 1 } else { 0 }
+    // Straight translation of two convex shapes has a single overlap interval.
+    let carried = scratch.redirects.any({ point => point.index == own.index || point.index == other.index })
+    if !carried && !bodies.visit_turns(own) && !bodies.visit_turns(other) {
+        if own.count == 1 && other.count == 1 { return returns }
+        if own.way.to.position.sub(own.way.from.position) == other.way.to.position.sub(other.way.from.position) { return returns }
+    }
+    let samples = scratch.visit_times(own.index, other.index)
+    if carried || own.count > 1 || other.count > 1 {
+        let edges = samples.clone()
+        bodies.visit_boundaries(own, other, samples, mut edges, mut scratch)
+        for i in 1..edges.count { samples.add((edges.times[i - 1] + edges.times[i]) * 0.5) }
+    }
+    for time in visit_samples() { samples.add(time) }
+    let gaps = VisitGaps {}
+    for sample in 0..samples.count {
+        gaps.observe(bodies.pair_inside(own, other, samples.times[sample], mut scratch))
+    }
+    returns + gaps.count
+}
+
+priv fn RigidBodies.pair_inside(bodies: RigidBodies, own: VisitParts, other: VisitParts, time: f32, mut scratch: Scratch) -> bool {
+    for i in 0..own.count {
+        let (first, filter) = bodies.visit_member(own, i)
+        let place = scratch.visit_pose(own.index, first, time)
+        scratch.first.set_part(bodies.shapes, place)
+        for k in 0..other.count {
+            let (second, candidate) = bodies.visit_member(other, k)
+            if !filter.meets(candidate) { continue }
+            // Match overlaps_first at the exact root pose, before a center
+            // of mass conversion can shift a tangent contact by one ulp.
+            let visitor = if time == 0.0 && !other.sensing {
+                let body = bodies.slots[other.index].body
+                bodies.shapes.part(BodyPart { position: body.previous_position, rotation: body.previous_rotation, ..body.as_part() }, k)
+            } else { scratch.visit_pose(other.index, second, time) }
+            scratch.second.set_part(bodies.shapes, visitor)
+            if find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0 { return true }
+        }
+    }
+    false
+}
+
+// If the first form of the scratch overlaps a body.
+priv fn RigidBodies.overlaps_first(bodies: RigidBodies, index: u64, mut scratch: Scratch) -> bool {
+    for i in 0..bodies.shapes.part_count(bodies.slots[index].body.shape) {
+        bodies.set_form(index, i, mut scratch.second)
+        if find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0 { return true }
+    }
+    false
+}
+
+// If a body met the sensor on its way through the last step, although it is not in it at the end.
+priv fn RigidBodies.passes(bodies: RigidBodies, owner: u64, sensor: MovingPart, index: u64, mut scratch: Scratch) -> bool {
+    let parts = bodies.visitor_parts(index, scratch)
+    for i in 0..parts.count {
+        let (visitor, _) = bodies.visit_member(parts, i)
+        if bodies.shapes.crossed_sensor(owner, sensor, index, visitor, mut scratch) { return true }
+    }
+    false
+}

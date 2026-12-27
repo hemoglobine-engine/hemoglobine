@@ -1,0 +1,217 @@
+namespace platform
+
+// A pipeline as a recorder reads it. The `Id` in a `Pipeline` or a `ComputePipeline` is that of a slot: one word with the address of the newest one, so new shaders reach every pass that begins after them.
+
+@repr(C) @derive(VulkanData, Copy) struct VulkanPipeline {
+    object: VulkanObject
+    // A recorder reads these four at once.
+    pipeline: u64 = 0
+    layout: u64 = 0
+    // The addresses of the functions. The one of a compute pipeline stands in the place of the vertex function.
+    vertex_function: u64
+    fragment_function: u64 = 0
+    is_compute: u32 = 0
+    color_count: u32 = 0
+    // Eight formats in the words of two structs, because a pass has at most eight targets ("Metal Feature Set Tables").
+    first_formats: FourWords = FourWords {}
+    last_formats: FourWords = FourWords {}
+    depth_format: u32 = VK_FORMAT_UNDEFINED
+    source_color: u32 = 0
+    target_color: u32 = 0
+    source_alpha: u32 = 0
+    target_alpha: u32 = 0
+    // A bit for each target.
+    blended_targets: u32 = 0
+    samples: u32 = 1
+}
+const PIPELINE_HANDLES_AT: u64 = std.mem.size_of<VulkanObject>()
+const PIPELINE_HANDLE_WORDS: u64 = 4
+
+const MAX_TARGETS: u64 = 8
+
+fn create_vulkan_pipeline(gpu: Gpu, library: ShaderLibrary, descriptor: PipelineDescriptor) -> Id needs { Rt } fails { GpuError } {
+    let device = VulkanDevice.of(gpu.device)
+    assert descriptor.color_formats.len() <= MAX_TARGETS
+    let codes: [u32; 8] = [VK_FORMAT_UNDEFINED; 8]
+    for i in 0..descriptor.color_formats.len() { codes[i] = descriptor.color_formats[i].vulkan_code() }
+    // The same factors as in `Gpu.create_pipeline`.
+    let (source_color, target_color): (u32, u32) = match descriptor.blend {
+        .PremultipliedAlpha | .PremultipliedRgb => (VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+        .Additive => (VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE)
+        .Multiply => (VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO)
+        _ => (VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+    }
+    let (source_alpha, target_alpha): (u32, u32) = if descriptor.blend is .Multiply | .PremultipliedRgb { (VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE) } else { (VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) }
+    let made = VulkanPipeline {
+        object: VulkanObject { device: device.address, kind: PIPELINE_OBJECT }, vertex_function: find_vulkan_function(library.id, descriptor.vertex_function)?
+        fragment_function: if descriptor.fragment_function.is_empty() { 0 } else { find_vulkan_function(library.id, descriptor.fragment_function)? }
+        color_count: descriptor.color_formats.len().to_u32(), first_formats: FourWords { first: codes[0], second: codes[1], third: codes[2], fourth: codes[3] }
+        last_formats: FourWords { first: codes[4], second: codes[5], third: codes[6], fourth: codes[7] }, depth_format: if descriptor.depth_format is .Some(depth) { depth.vulkan_code() } else { VK_FORMAT_UNDEFINED }
+        source_color, target_color, source_alpha, target_alpha, blended_targets: if descriptor.blend is .Off { 0 } else { descriptor.blend_mask }, samples: descriptor.samples.to_u32()
+    }
+    device.add_pipeline(library, made)?
+}
+
+fn create_vulkan_compute_pipeline(gpu: Gpu, library: ShaderLibrary, function: str) -> Id needs { Rt } fails { GpuError } {
+    let device = VulkanDevice.of(gpu.device)
+    let made = VulkanPipeline { object: VulkanObject { device: device.address, kind: PIPELINE_OBJECT }, vertex_function: find_vulkan_function(library.id, function)?, is_compute: 1 }
+    device.add_pipeline(library, made)?
+}
+
+priv fn VulkanDevice.add_pipeline(device: VulkanDevice, library: ShaderLibrary, pipeline: VulkanPipeline) -> Id needs { Rt } fails { GpuError } {
+    let address = device.build_pipeline(pipeline)?
+    let slot = allocate_memory(8)
+    set_word_at(slot, address)
+    let library_at = library.id.memory_address()
+    lock_vulkan(library_at + LIBRARY_LOCK_AT)
+    let object = load_struct<VulkanLibraryObject>(library_at)
+    object.slots.push(slot)
+    store_library(library_at, object)
+    unlock_vulkan(library_at + LIBRARY_LOCK_AT)
+    vulkan_id(slot)
+}
+
+// All but the lock, which other threads wait for.
+priv fn store_library(address: u64, library: VulkanLibraryObject) needs { Rt } {
+    store_struct(address + LIBRARY_LOCK_AT + 8, library.functions)
+    store_struct(address + LIBRARY_LOCK_AT + 8 + std.mem.size_of<WordList>(), library.slots)
+}
+
+// Makes what `pipeline` describes, and gives the address of a new `VulkanPipeline`.
+priv fn VulkanDevice.build_pipeline(device: VulkanDevice, pipeline: VulkanPipeline) -> u64 needs { Rt } fails { GpuError } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let vertex = load_struct<VulkanFunction>(pipeline.vertex_function)
+    let fragment: Option<VulkanFunction> = if pipeline.fragment_function == 0 { .None } else { .Some(load_struct(pipeline.fragment_function)) }
+    let name = if fragment is .Some(function) { "${c_text_at(vertex.name)}/${c_text_at(function.name)}" } else { c_text_at(vertex.name) }
+    let is_right = if pipeline.is_compute != 0 { vertex.stage == VK_SHADER_STAGE_COMPUTE_BIT } else { vertex.stage == VK_SHADER_STAGE_VERTEX_BIT && (fragment is .Some(function) && function.stage != VK_SHADER_STAGE_FRAGMENT_BIT) == false }
+    if !is_right { fail GpuError { message: "pipeline $name: a function belongs to another stage" } }
+    let made = VulkanPipeline { layout: device.create_pipeline_layout(mut arguments, vertex, fragment, pipeline.is_compute != 0), ..pipeline }
+    let made_at = arguments.reserve(8)
+    let result = if pipeline.is_compute != 0 {
+        let info = arguments.put(VkComputePipelineCreateInfo { stage: vertex.stage_info(), layout: made.layout, base_pipeline_index: -1 })
+        call_vulkan_once(device.calls.create_compute_pipelines, device.device, device.pipeline_cache(), 1, info, 0, made_at)
+    } else {
+        call_vulkan_once(device.calls.create_graphics_pipelines, device.device, device.pipeline_cache(), 1, made.graphics_info(mut arguments, vertex, fragment), 0, made_at)
+    }
+    if result != VK_SUCCESS {
+        let _ = call_vulkan_once(device.calls.destroy_pipeline_layout, device.device, made.layout, 0)
+        fail GpuError { message: "pipeline $name: ${vulkan_result_name(result)}" }
+    }
+    made.pipeline = word_at(made_at)
+    device.count_new_pipeline()
+    let address = allocate_memory(std.mem.size_of<VulkanPipeline>())
+    store_struct(address, made)
+    address
+}
+
+// Every layout has the same push constants. So a set stays bound when the next pipeline has the same function for it (Vulkan specification, "Pipeline Layout Compatibility").
+priv fn VulkanDevice.create_pipeline_layout(device: VulkanDevice, mut arguments: Arguments, first: VulkanFunction, second: Option<VulkanFunction>, is_compute: bool) -> u64 needs { Rt } {
+    let layouts: Vec<u64> = [first.binding.set_layout]
+    if second is .Some(function) { layouts.push(function.binding.set_layout) }
+    let bytes = (MAX_BASES * 4).to_u32()
+    let ranges: Vec<VkPushConstantRange> = if is_compute {
+        [VkPushConstantRange { stage_flags: VK_SHADER_STAGE_COMPUTE_BIT, size: bytes }]
+    } else {
+        [VkPushConstantRange { stage_flags: VK_SHADER_STAGE_VERTEX_BIT, size: bytes }, VkPushConstantRange { stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT, offset: FRAGMENT_BASES_AT, size: bytes }]
+    }
+    let info = arguments.put(VkPipelineLayoutCreateInfo {
+        set_layout_count: layouts.len().to_u32(), p_set_layouts: arguments.put_all(layouts), push_constant_range_count: ranges.len().to_u32(), p_push_constant_ranges: arguments.put_all(ranges)
+    })
+    let made_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.create_pipeline_layout, device.device, info, 0, made_at), "vkCreatePipelineLayout")
+    word_at(made_at)
+}
+
+priv fn VulkanFunction.stage_info(function: VulkanFunction) -> VkPipelineShaderStageCreateInfo { VkPipelineShaderStageCreateInfo { stage: function.stage, module: function.module, p_name: function.entry_point } }
+
+// What a pass can change without a new pipeline, as in Metal.
+priv const DYNAMIC_STATES: [u32; 8] = [
+    VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY
+    VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP
+]
+priv const ALL_CHANNELS: u32 = 15
+
+priv fn VulkanPipeline.graphics_info(pipeline: VulkanPipeline, mut arguments: Arguments, vertex: VulkanFunction, fragment: Option<VulkanFunction>) -> u64 needs { Rt } {
+    let stages: Vec<VkPipelineShaderStageCreateInfo> = [vertex.stage_info()]
+    if fragment is .Some(function) { stages.push(function.stage_info()) }
+    // A target that the shader does not name keeps its pixels, as in Metal. Vulkan would leave them undefined.
+    let written = if fragment is .Some(function) { function.written_targets } else { 0 }
+    let targets: Vec<VkPipelineColorBlendAttachmentState> = []
+    for i in 0..pipeline.color_count {
+        targets.push(VkPipelineColorBlendAttachmentState {
+            blend_enable: (pipeline.blended_targets >> i) & (written >> i) & 1, src_color_blend_factor: pipeline.source_color, dst_color_blend_factor: pipeline.target_color, color_blend_op: VK_BLEND_OP_ADD
+            src_alpha_blend_factor: pipeline.source_alpha, dst_alpha_blend_factor: pipeline.target_alpha, alpha_blend_op: VK_BLEND_OP_ADD, color_write_mask: if (written >> i) & 1 != 0 { ALL_CHANNELS } else { 0 }
+        })
+    }
+    let formats = arguments.put(pipeline.first_formats)
+    let _ = arguments.put(pipeline.last_formats)
+    let rendering = arguments.put(VkPipelineRenderingCreateInfo { color_attachment_count: pipeline.color_count, p_color_attachment_formats: formats, depth_attachment_format: pipeline.depth_format })
+    arguments.put(VkGraphicsPipelineCreateInfo {
+        p_next: rendering, stage_count: stages.len().to_u32(), p_stages: arguments.put_all(stages)
+        // The shaders fetch their vertices from storage buffers.
+        p_vertex_input_state: arguments.put(VkPipelineVertexInputStateCreateInfo {})
+        p_input_assembly_state: arguments.put(VkPipelineInputAssemblyStateCreateInfo { topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST })
+        p_viewport_state: arguments.put(VkPipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 })
+        // The bias is always on, and a pass begins with one of 0.
+        p_rasterization_state: arguments.put(VkPipelineRasterizationStateCreateInfo { polygon_mode: VK_POLYGON_MODE_FILL, depth_bias_enable: VK_TRUE, line_width: 1.0 })
+        p_multisample_state: arguments.put(VkPipelineMultisampleStateCreateInfo { rasterization_samples: pipeline.samples })
+        // The test is always on, because Vulkan writes no depth without it. A pass begins with one that lets everything through.
+        p_depth_stencil_state: arguments.put(VkPipelineDepthStencilStateCreateInfo { depth_test_enable: if pipeline.depth_format == VK_FORMAT_UNDEFINED { VK_FALSE } else { VK_TRUE }, max_depth_bounds: 1.0 })
+        p_color_blend_state: arguments.put(VkPipelineColorBlendStateCreateInfo { attachment_count: targets.len().to_u32(), p_attachments: arguments.put_all(targets) })
+        p_dynamic_state: arguments.put(VkPipelineDynamicStateCreateInfo { dynamic_state_count: DYNAMIC_STATES.len().to_u32(), p_dynamic_states: arguments.put_all(DYNAMIC_STATES) }), layout: pipeline.layout
+        base_pipeline_index: -1
+    })
+}
+
+// Builds every pipeline of the library again before it changes one, so a fault leaves all of them as they are.
+fn replace_vulkan_library(gpu: Gpu, library: ShaderLibrary, new_library: ShaderLibrary) needs { Rt } fails { GpuError } {
+    let device = VulkanDevice.of(gpu.device)
+    let (address, new_address) = (library.id.memory_address(), new_library.id.memory_address())
+    lock_vulkan(address + LIBRARY_LOCK_AT)
+    defer unlock_vulkan(address + LIBRARY_LOCK_AT)
+    let old = load_struct<VulkanLibraryObject>(address)
+    let new = load_struct<VulkanLibraryObject>(new_address)
+    let made: Vec<u64> = []
+    errdefer { for i in 0..made.len() { retire_vulkan_object(vulkan_id(made[i])) } }
+    for i in 0..old.slots.count {
+        let pipeline = load_struct<VulkanPipeline>(word_at(old.slots.at(i)))
+        let vertex_function = find_vulkan_function(new_library.id, c_text_at(load_struct<VulkanFunction>(pipeline.vertex_function).name))?
+        let fragment_function = if pipeline.fragment_function == 0 { 0 } else { find_vulkan_function(new_library.id, c_text_at(load_struct<VulkanFunction>(pipeline.fragment_function).name))? }
+        made.push(device.build_pipeline(VulkanPipeline { vertex_function, fragment_function, ..pipeline })?)
+    }
+    for i in 0..old.slots.count {
+        let slot = old.slots.at(i)
+        let before = word_at(slot)
+        set_word_at(slot, made[i])
+        retire_vulkan_object(vulkan_id(before))
+    }
+    for i in 0..old.functions.count { retire_vulkan_object(vulkan_id(old.functions.at(i))) }
+    Rt.free_memory(old.functions.address)
+    store_library(address, VulkanLibraryObject { functions: new.functions, ..old })
+    for part in [new.slots.address, new_address] { Rt.free_memory(part) }
+}
+
+// The pipelines stay, and so do the functions if there is one.
+fn free_vulkan_library(id: Id) needs { Rt } {
+    let address = id.memory_address()
+    let library = load_struct<VulkanLibraryObject>(address)
+    if library.slots.count == 0 { for i in 0..library.functions.count { retire_vulkan_object(vulkan_id(library.functions.at(i))) } }
+    for part in [library.functions.address, library.slots.address, address] { Rt.free_memory(part) }
+}
+
+fn VulkanDevice.destroy_pipeline(device: VulkanDevice, address: u64) needs { Rt } {
+    let pipeline = load_struct<VulkanPipeline>(address)
+    let _ = call_vulkan_once(device.calls.destroy_pipeline, device.device, pipeline.pipeline, 0)
+    let _ = call_vulkan_once(device.calls.destroy_pipeline_layout, device.device, pipeline.layout, 0)
+    Rt.free_memory(address)
+}
+
+// The group that the shader itself has. Vulkan takes no other one.
+fn vulkan_threads_per_group(slot: Id) -> Extent needs { Rt } {
+    let function = load_struct<VulkanFunction>(load_struct<VulkanPipeline>(word_at(slot.memory_address())).vertex_function)
+    Extent { w: function.group_w, h: function.group_h, d: function.group_d }
+}
+
+// Two numbers that a recorder sets are all of a depth state, so they stand in the `Id` itself.
+fn vulkan_depth_state(compare: CompareFunction, write: bool) -> Id { Id { raw: compare.vulkan_code().to_u64() << 2 | (if write { 2 } else { 0 }) | 1 } }

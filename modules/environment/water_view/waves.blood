@@ -1,0 +1,81 @@
+namespace water_view
+
+priv const WAVE_BITS: u32 = water.WAVE_BITS
+priv const WAVE_SIZE: u64 = water.WAVE_SIZE
+priv const SPECTRUM_SLOT: u64 = 0
+priv const WAVE_OUTPUT: u64 = 0
+priv const WAVE_INPUT: u64 = 1
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct WaveSpectrum { wind: simd<f32, 2>, seconds: f32, size: f32, strength: f32, seed: u32, reserved: simd<f32, 2> }
+
+pub fn wave_shader_header() -> platform.ShaderHeader {
+    let settings = platform.slang_constants("WaveSpectrum", "waves", SPECTRUM_SLOT)
+    let images = "[[vk::binding($WAVE_OUTPUT, 1)]] [format(\"rgba16f\")] WTexture2D<float4> wave_out : register(u$WAVE_OUTPUT);\n${platform.slang_texture("Texture2D<float4>", "wave_input", WAVE_INPUT)}"
+    platform.ShaderHeader {
+        shader: "water_waves"
+        slang: "${platform.shader_struct<WaveSpectrum>()}\n$settings\n$images\nstatic const uint WAVE_BITS = $WAVE_BITS, WAVE_SIZE = $WAVE_SIZE;\n"
+    }
+}
+
+pub struct Waves {
+    style: water.WaveStyle
+    priv rows: platform.Texture
+    priv heights: platform.Texture
+    map: platform.Texture
+    surface_pipeline: platform.Pipeline
+    priv row_pipeline: platform.ComputePipeline
+    priv column_pipeline: platform.ComputePipeline
+    priv map_pipeline: platform.ComputePipeline
+}
+
+pub fn Waves.new(gpu: platform.Gpu, shaders: shader_library.Shaders, style: water.WaveStyle = water.WaveStyle {}) -> Waves needs { platform.Rt } fails { platform.GpuError } {
+    if !style.valid() {
+        fail platform.GpuError { message: "waves need a positive tile size, nonnegative strength and wind speed" }
+    }
+    let library = shaders.library("water_waves")?
+    let row_pipeline = gpu.create_compute_pipeline(library, "wave_rows_cs")?
+    let column_pipeline = gpu.create_compute_pipeline(library, "wave_columns_cs")?
+    let map_pipeline = gpu.create_compute_pipeline(library, "wave_slopes_cs")?
+    let surface_pipeline = gpu.create_pipeline(shaders.library("lake")?, platform.PipelineDescriptor {
+        vertex_function: "wave_lake_vs", fragment_function: "wave_lake_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    })?
+    Waves {
+        style, surface_pipeline, row_pipeline, column_pipeline, map_pipeline
+        rows: gpu.create_texture(.Rgba16F, WAVE_SIZE, WAVE_SIZE, false, false, .Private, true)
+        heights: gpu.create_texture(.Rgba16F, WAVE_SIZE, WAVE_SIZE, false, false, .Private, true)
+        map: gpu.create_texture(.Rgba16F, WAVE_SIZE, WAVE_SIZE, false, true, .Private, true)
+    }
+}
+
+// Once before the first scene pass. A shared field can cover several lakes.
+// Each dispatch has a separate profiler row and reads only completed textures.
+pub fn Waves.update(waves: Waves, frame: platform.Frame, mut renderer: flat_renderer.Renderer, wind: math.Vec2) needs { platform.Rt } {
+    renderer.request_refraction()
+    let speed = wind.scale(waves.style.full_wind_speed)
+    let data = WaveSpectrum {
+        wind: platform.float2(speed.x, speed.y), seconds: renderer.view.time, size: waves.style.tile_meters
+        strength: waves.style.strength, seed: waves.style.seed, reserved: platform.float2(0.0, 0.0)
+    }
+    let groups = platform.Extent { w: WAVE_SIZE }
+    let row = frame.begin_compute_pass("wave rows")
+    row.set_pipeline(waves.row_pipeline)
+    row.set_value(SPECTRUM_SLOT, data)
+    row.set_texture(WAVE_OUTPUT, waves.rows)
+    row.dispatch_groups(groups, groups)
+    row.end()
+    let column = frame.begin_compute_pass("wave columns")
+    column.set_pipeline(waves.column_pipeline)
+    column.set_texture(WAVE_INPUT, waves.rows)
+    column.set_texture(WAVE_OUTPUT, waves.heights)
+    column.dispatch_groups(groups, groups)
+    column.end()
+    let slopes = frame.begin_compute_pass("wave slopes")
+    slopes.set_pipeline(waves.map_pipeline)
+    slopes.set_value(SPECTRUM_SLOT, data)
+    slopes.set_texture(WAVE_INPUT, waves.heights)
+    slopes.set_texture(WAVE_OUTPUT, waves.map)
+    slopes.dispatch_threads(platform.Extent { w: WAVE_SIZE, h: WAVE_SIZE }, platform.Extent { w: 8, h: 8 })
+    slopes.end()
+    frame.generate_mipmaps(waves.map)
+}

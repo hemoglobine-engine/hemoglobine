@@ -1,0 +1,132 @@
+namespace application
+
+// A cell uses the level editor's JSON format. Each kind names one model
+// below the given folder. Placements use the resolved prefab, relation and
+// parent transforms from Level.load.
+pub struct LevelCell {
+    pub group: str
+    pub file: str
+    pub models: str
+    pub center: math.Vec2
+    // Height of the local floor in world metres, applied after resolving all parents.
+    pub elevation: f32 = 0.0
+    pub load_distance: f32
+    pub keep_distance: f32
+    pub detail_distance: f32
+    // Generated outdoor cells already have live, coarse instances.
+    names: Vec<str> = []
+    details: Vec<CellDetail> = []
+    initial_side: u64 = 1
+}
+
+@derive(Copy) struct CellPlacement { model: u64, position: math.Vec3, rotation: math.Quat, scale: math.Vec3 }
+struct CellRequest { slot: u64, names: Vec<str>, mip_bytes: u64, limits: model_renderer.StreamLimits, ticket: u64, group: str, file: str, models: str, elevation: f32 }
+struct CellContents { models: model_renderer.PreparedModels, placements: Vec<CellPlacement> }
+struct CellResponse { slot: u64, ticket: u64, result: Result<CellContents, platform.GpuError> }
+
+fn LevelCell.request(cell: LevelCell, slot: u64, budget: StreamBudget, ticket: u64) -> CellRequest {
+    let limits = model_renderer.StreamLimits { decode_bytes: budget.decode_bytes, geometry_bytes: budget.geometry_bytes_per_cell }
+    CellRequest { slot, names: cell.names.clone(), mip_bytes: budget.mip_bytes_per_cell, limits, ticket, group: cell.group.clone(), file: cell.file.clone(), models: cell.models.clone(), elevation: cell.elevation }
+}
+
+// Drop the parsed level before allocating the model decode batch.
+priv fn CellRequest.placements(request: CellRequest, current: |u64| -> bool from {}) -> (Vec<str>, Vec<CellPlacement>) needs { std.sys.Fs } fails { platform.GpuError } {
+    if !current(request.ticket) { fail platform.GpuError { message: "Cell load cancelled" } }
+    if !request.names.is_empty() { return (request.names.clone(), []) }
+    let level: levels.Level<str, std.json.Value> = levels.Level.load(request.file, request.limits.decode_bytes, request.limits.geometry_bytes) catch {
+        data_tables.DataError { message } => fail platform.GpuError { message: message.clone() }
+        std.sys.IoError { path, .. } => fail platform.GpuError { message: "Cannot read the level cell $path" }
+    }
+    if !current(request.ticket) { fail platform.GpuError { message: "Cell load cancelled" } }
+    if level.objects.len() > request.limits.geometry_bytes / std.mem.size_of<CellPlacement>() {
+        fail platform.GpuError { message: "The placements in ${request.file} exceed the cell geometry budget." }
+    }
+    let names: Vec<str> = []
+    let placements: Vec<CellPlacement> = Vec.with_capacity(level.objects.len())
+    for object in level.objects {
+        let name: view str = object.kind
+        if name.is_empty() || name == "." || name == ".." || std.text.contains(name, "/") || std.text.contains(name, "\\") || std.text.contains(name, ":") {
+            fail platform.GpuError { message: "Invalid model name in ${request.file} at object ${object.id.number}" }
+        }
+        let index: u64 = 0
+        while index < names.len() && names[index] != name { index += 1 }
+        if index == names.len() { names.push(object.kind.clone()) }
+        placements.push(CellPlacement { model: index, position: object.position.add(math.Vec3.Y.scale(request.elevation)), rotation: object.orientation(), scale: object.scale })
+    }
+    (move names, move placements)
+}
+
+priv fn CellRequest.load(request: CellRequest, current: |u64| -> bool from {}) -> CellContents needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let (names, placements) = request.placements(current)?
+    let limits = request.limits
+    if limits.geometry_bytes != std.u64.MAX { limits.geometry_bytes -= placements.len() * std.mem.size_of<CellPlacement>() }
+    let models = model_renderer.prepare_streamed_models(request.group, request.models, names, request.mip_bytes, request.ticket, current, limits)?
+    CellContents { models, placements }
+}
+
+fn CellRequest.read(request: CellRequest, current: |u64| -> bool from {}) -> CellResponse needs { std.sys.Fs, std.tasks.Tasks } {
+    CellResponse { slot: request.slot, ticket: request.ticket, result: try { request.load(current)? } }
+}
+
+// A single cell can be in the decoder alongside the ones being uploaded.
+// Model and image jobs inside that cell share the task pool.
+// Replies belong to the requesting stream. A late job can safely finish
+// after its stream releases the channel, or another stream takes the worker.
+struct CellJob { request: CellRequest, reply: std.sync.Sink<CellResponse>, generation: std.sync.Shared<std.sync.Atomic<u64>> }
+
+fn CellJob.discard(move job: CellJob) {
+    let CellJob { reply, generation, .. } = move job
+    generation.release()
+    std.sync.Sink.release(move reply)
+}
+
+priv fn CellJob.cancel(move job: CellJob) {
+    job.reply.close()
+    job.discard()
+}
+
+pub struct CellWorker {
+    requests: std.sync.Channel<CellJob>
+    priv caller: u64
+    inline_run: std.sync.Atomic<u64>
+}
+
+pub fn CellWorker.new() -> CellWorker { CellWorker { requests: std.sync.Channel.new<CellJob>(1), caller: std.perf.thread_id(), inline_run: std.sync.Atomic.new<u64>(0) } }
+
+// A fork may run on the caller. Only a separate worker can leave an
+// asynchronous request available to cancel between display frames.
+pub fn CellWorker.runs_inline(worker: CellWorker) -> bool { worker.inline_run.load(.Acquire) != 0 }
+
+// Keep the response in this scope so a cancelled payload is dropped before
+// releasing the sole reply sink signals that admission can resume.
+priv fn CellJob.process(job: CellJob, worker: CellWorker) needs { std.sys.Fs, std.tasks.Tasks } {
+    let response = job.request.read({ ticket =>
+        !worker.requests.is_closed() && job.generation.with({ value => value.load(.Acquire) }) == ticket
+    })
+    if !worker.requests.is_closed() && job.generation.with({ value => value.load(.Acquire) }) == response.ticket {
+        let _ = job.reply.try_send(move response)
+    }
+}
+
+pub fn CellWorker.run(worker: CellWorker) needs { std.sys.Fs, std.tasks.Tasks } {
+    // Width describes the pool. A fork can still run on the issuing thread.
+    // Finish any already queued job there, but never wait for the frame loop.
+    let inline_run = std.perf.thread_id() == worker.caller
+    if inline_run { worker.inline_run.store(1, .Release) }
+    loop {
+        let job = if inline_run {
+            let .Ok(queued) = worker.requests.try_recv() else { return }
+            move queued
+        } else { worker.requests.recv() catch { std.sync.ChannelClosed {} => return } }
+        if worker.requests.is_closed() { job.cancel(); return }
+        job.process(worker)
+        job.discard()
+    }
+}
+
+pub fn CellWorker.stop(worker: CellWorker) { worker.requests.close() }
+
+pub fn CellWorker.release(move worker: CellWorker) {
+    let CellWorker { requests, .. } = move worker
+    std.sync.Channel.close_drain(move requests, { move job => job.cancel() })
+}

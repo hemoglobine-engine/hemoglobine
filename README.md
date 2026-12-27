@@ -1,6 +1,6 @@
 # Hemoglobine
 
-Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple silicon and draws with Metal. It has no C, C++ or Objective-C source.
+Hemoglobine is a game engine written in Blood. On Apple silicon it draws with Metal. The Windows x64 build uses Vulkan 1.3. Most shaders are written in Slang and compiled for both backends. Character rendering and the editor’s shared game preview still require Metal and macOS respectively. See [build profiles](docs/guide/start.md#package-a-game-from-the-editor), the [current scope review](docs/engine-audit.md) and the [offline checkpoint record](docs/engine-checkpoints.md) for setup and verification.
 
 ## Start
 
@@ -53,7 +53,7 @@ tools/editor.sh                                       # the editor: a native win
 tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
 ```
 
-The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. All its buttons are commands of the engine, and an agent has the same ones. [`docs/harness.md`](docs/harness.md) explains both.
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Project creation, manual placement and approvals stay in the editor. [The harness guide](docs/harness.md) lists the boundaries.
 
 ## Modules
 
@@ -66,11 +66,26 @@ A game chooses one of two ways:
 - It uses `flat_renderer.Renderer`. It loads groups of models, adds instances, and gets a finished picture. It can draw particles, lines and its own things into the scene.
 - It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
+## Sample options
+
+| Sample | Options | What to inspect |
+|---|---|---|
+| Room | `--bounce --reflections` | A static triangle grid for diffuse light and a room capture behind screen reflections |
+| Forest | `--materials --props --waves --fog --particles` | Layered soil, leaf cards, fallen trunks, boulders, lake waves, local mist and GPU pollen |
+| Mountains | `--materials --trees --props --fog --waves` | Painted terrain, over 100,000 trees, rocky slopes, valley mist and a mountain lake |
+| Hills | `HEMOGLOBINE_STREAM_CELLS=1` in the environment | [Streamed level cells](docs/guide/streaming.md), upload and residency budgets |
+| Outpost | Default | The stock platform changes as supplies arrive and leave |
+| AI planning | Default | Navigation tiles, avoidance, squad cover, radio coordination and a behaviour tree |
+
+For a heavier workload, Forest accepts `--dense` for 16,384 small stones and four outcrops. Crates accepts `--yard` for four conveyors with 576 independently driven rollers and 12 cargo crates. The [checkpoint guide](docs/engine-checkpoints.md#analysing-measured-frames) explains how to compare worker settings.
+
+The [picture guide](docs/guide/picture.md#graphics-quality) lists graphics settings. Each example keeps its own gameplay and scene setup.
+
 ## Samples
 
 `samples/starter` is the game that a new game starts from: a ball that rolls, jumps and collects coins. It has the splash screen of the engine, a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
 
-`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. It combines simple models with [brass, parquet and glass](samples/room/assets/MATERIALS.md). The poster is a decal. The door uses [recorded effects](samples/room/assets/sounds/SOURCES.md). Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -135,14 +150,14 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `data_tables`, `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
 | `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
 | `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
-| `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
+| `ai_planning` | A rover chooses a reachable site and plans its route on a tiled mesh. The rovers avoid each other with ORCA and use a behaviour tree to coordinate a survey | `behavior_tree`, `navigation_mesh`, `pathfinding`, `squads`, `utility_ai`, `world_navigation` |
 | `legged_locomotion` | A robot with six legs walks over the moon. Its rig and walk clip are built in code. It prints each footstep with dust or cracks, two portraits before and after a tank is unequipped, and a map of the footprints | `appearance`, `camera`, `effects`, `format`, `geometry`, `interfaces`, `locomotion`, `portrait`, `rand`, `skeleton` |
 | `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `interfaces`, `locomotion`, `skeleton` |
 | `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. With `--sound` it runs in real time, and you hear the tapes, the rain and the keys | `music`, `radio`, `rand` |
 
 ## Models and rigs
 
-- `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` files of Blender or of a model pack. Each file holds all levels of detail. The base colour textures of a `.glb` go into `TO/textures`. Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`.
+- `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` and `.gltf` files of Blender or of a model pack. Each file holds all levels of detail, and that of a `.glb` or a `.gltf` its materials too. Their textures go into `TO/textures`, compressed by `basisu` (`brew install basis_universal`). Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`. [`docs/model_format.md`](docs/model_format.md) describes the files.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
 - [`docs/guide/picture.md`](docs/guide/picture.md) says where to get Forma and BoneDry.
 
@@ -163,6 +178,8 @@ Use Blood 0.0.22. Run this in the top folder:
 blood check
 tools/modules.py
 ```
+
+For a clean engine checkout, `tools/check_offline.py dd4ca6c3 --check-only` also checks the sample and app entry points, shaders, scenes, models and recordings. Omit `--check-only` to link every native program. See the [checkpoint record](docs/engine-checkpoints.md) for Windows links and log locations. Neither form launches games.
 
 An agent that opens a picture must review it before it works on. [`docs/picture_review.md`](docs/picture_review.md) explains this lock.
 

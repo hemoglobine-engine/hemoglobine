@@ -1,0 +1,185 @@
+namespace shader_library
+
+// The version that the shaders of the engine were checked with.
+priv const SLANG_VERSION: str = "2026.24.2"
+// 39001 comes when two entry points of one file share a slot, and each entry point is compiled alone.
+// 38010 says that Metal ignores the slot of a parameter, and 39029 that a slot has no `vk::binding`. Both would bind the wrong thing without a word.
+priv const SLANG_OPTIONS: str = "-warnings-disable 39001 -warnings-as-errors 38010,39029 -enable-machine-readable-diagnostics"
+priv const SIZE_CHECK_START: str = "static_assert(sizeof("
+// slangc looks for files in its working folder too. This one is always empty on macOS, so a file that the library did not put into the source is an error.
+priv fn empty_folder() -> str needs { platform.Rt, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let .Some(folder) = platform.environment_value("LOCALAPPDATA") else { return "" }
+        let empty = "$folder/hemoglobine/shaders/empty"
+        let _ = try std.sys.Fs.make_dir_all(empty)
+        return empty
+    }
+    "/var/empty"
+}
+// Per invocation, including the one in progress when a reload worker stops. No source for the limit.
+priv const MAX_SECONDS: f64 = 10.0
+
+@derive(Copy, Eq) pub enum SlangTarget { Metal, SpirV }
+
+priv fn SlangTarget.options(target: SlangTarget) -> str { match target { .Metal => "-target metal", .SpirV => "-target spirv -fvk-use-scalar-layout -fvk-use-entrypoint-name" } }
+fn SlangTarget.ending(target: SlangTarget) -> str { match target { .Metal => ".metal", .SpirV => ".spv" } }
+
+struct SlangJob { name: str, source: str, entry_point: str, target: SlangTarget }
+
+// Why a shader has no library. `is_judged` is false when no compiler has read the source, so the same source is worth another try.
+struct ShaderFailure { message: str, is_judged: bool = true }
+
+// `path` is the program slangc. Without it only the cache answers, and `problem` says what is missing.
+struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache: DeveloperCache }
+
+fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
+    SlangCompiler.find_while(0, { _ => true })
+}
+
+fn SlangCompiler.find_while(ticket: u64, current: |u64| -> bool from {}) -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
+    let home = platform.environment_value(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" })
+    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache: DeveloperCache.open(home) }
+    let .Some(path) = find_slangc(home) else {
+        compiler.problem = if platform.environment_value("SLANGC") is .Some(path) { "SLANGC names $path, and there is no such file" } else if std.os.target() is .Windows { "put slangc.exe on PATH or set SLANGC to the full executable path" } else { "unpack Slang $SLANG_VERSION for macOS from github.com/shader-slang/slang/releases into ~/.local/slang, put slangc on the PATH, or name it in SLANGC" }
+        return compiler
+    }
+    let .Some(version) = compiler.read_version(path, ticket, current) else {
+        compiler.problem = "$path does not say its version, so it is not slangc"
+        return compiler
+    }
+    compiler.version = version
+    compiler.path = .Some(path)
+    compiler
+}
+
+priv fn find_slangc(home: Option<str>) -> Option<str> needs { platform.Rt, std.sys.Fs } {
+    if platform.environment_value("SLANGC") is .Some(path) { return if is_file(path) { .Some(path) } else { .None } }
+    if std.os.target() is .Windows {
+        for folder in std.text.split(platform.environment_value("PATH") ?? "", ";") {
+            if !folder.is_empty() && is_file("$folder/slangc.exe") { return .Some("$folder/slangc.exe") }
+        }
+        return .None
+    }
+    for folder in std.text.split(platform.environment_value("PATH") ?? "", ":") { if !folder.is_empty() && is_file("$folder/slangc") { return .Some("$folder/slangc") } }
+    // An app that the Finder starts has a short PATH.
+    let .Some(folder) = home else { return .None }
+    let path = "$folder/.local/slang/bin/slangc"
+    if is_file(path) { .Some(path) } else { .None }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if followed(path) is .Some(stat) { stat.kind == .File } else { false } }
+
+// slangc is often a link to the program, and only the program itself changes with a new version.
+priv fn followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }).ok() }
+
+// slangc takes a tenth of a second to say its version. So the cache keeps the answer for the size and the time of the program.
+// A script that starts another slangc keeps its size and time, so its version stays the old one when that slangc changes.
+priv fn SlangCompiler.read_version(compiler: SlangCompiler, path: str, ticket: u64, current: |u64| -> bool from {}) -> Option<str> needs { platform.Rt, std.sys.Fs } {
+    let .Some(stat) = followed(path) else { return .None }
+    let name = "version-${stat.len}-${stat.modified.ns}-"
+    if compiler.cache.read(name, "", "") is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    let .Some(answer) = platform.run_program_while(path, ["-v"], [], empty_folder(), MAX_SECONDS, ticket, current) else { return .None }
+    let version = std.text.from_utf8_lossy(answer.errors).trim()
+    if answer.is_late || !current(ticket) || answer.status != 0 || version.is_empty() || version.contains("/") { return .None }
+    compiler.cache.write(name, "", "", std.bytes.of_str(version))
+    .Some(version)
+}
+
+// Without slangc nobody knows its version, so the output of any version serves.
+priv fn SlangCompiler.find_cached(compiler: SlangCompiler, job: SlangJob) -> Option<Vec<u8>> needs { platform.Rt, std.sys.Fs } {
+    compiler.cache.read(job.key(), compiler.version, job.target.ending())
+}
+
+fn SlangJob.key(job: SlangJob) -> str {
+    let source = without_checks(job.source)
+    let data = std.bytes.Bytes.with_capacity(source.len() + 256)
+    for part in [SLANG_OPTIONS.clone(), job.target.options(), job.entry_point.clone(), move source] {
+        data.push_u64_le(part.len())
+        data.push_str(part)
+    }
+    hash_text(data.view_of())
+}
+
+fn hash_text(bytes: [u8]) -> str {
+    let text = std.bytes.Bytes.with_capacity(64)
+    for byte in std.hash.blake3(bytes) { text.push_hex(byte.to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move text)
+}
+
+// slangc reads the source from a pipe and answers through one, so nothing but the cache needs the disk.
+fn SlangCompiler.compile(compiler: SlangCompiler, job: SlangJob) -> Vec<u8> needs { platform.Rt, std.sys.Fs } fails { ShaderFailure } {
+    compiler.compile_while(job, 0, { _ => true })?
+}
+
+fn SlangCompiler.compile_while(compiler: SlangCompiler, job: SlangJob, ticket: u64, current: |u64| -> bool from {}) -> Vec<u8> needs { platform.Rt, std.sys.Fs } fails { ShaderFailure } {
+    if compiler.find_cached(job) is .Some(bytes) { return bytes }
+    let .Some(path) = compiler.path else { fail ShaderFailure { message: "${job.name}.slang is compiled neither in this app nor in the cache, and there is no slangc to compile it: ${compiler.problem}", is_judged: false } }
+    let arguments: Vec<str> = []
+    for options in [job.target.options(), SLANG_OPTIONS] { for option in options.split(" ") { arguments.push(option.clone()) } }
+    for argument in ["-entry", job.entry_point.clone(), "-lang", "slang", "--", "-"] { arguments.push(argument.clone()) }
+    let .Some(result) = platform.run_program_while(path, arguments, std.bytes.of_str(without_checks(job.source)), empty_folder(), MAX_SECONDS, ticket, current) else { fail ShaderFailure { message: "$path does not start", is_judged: false } }
+    if !current(ticket) { fail ShaderFailure { message: "Shader reload cancelled", is_judged: false } }
+    if result.is_late { fail ShaderFailure { message: "shader: slangc did not finish ${job.entry_point} in ${MAX_SECONDS} seconds" } }
+    if result.status != 0 || result.output.is_empty() { fail ShaderFailure { message: "shader: ${error_rows(std.text.from_utf8_lossy(result.errors))}" } }
+    compiler.cache.write(job.key(), compiler.version, job.target.ending(), result.output)
+    result.output
+}
+
+// slangc writes an error as a row with tabs, and a row `span` after it says the same with the names of the shader:
+// E30015 error area_fill.slang 12 32 12 33 undefined identifier
+fn error_rows(text: str) -> str {
+    let rows: Vec<str> = []
+    let is_waiting = false
+    for row in text.split("\n") {
+        let words = row.split("\t")
+        if words.len() < 8 || words[2].is_empty() { continue }
+        if words[1] == "span" && is_waiting { rows.push("${words[2]}:${words[3]}:${words[4]}: error: ${words[7]}") }
+        is_waiting = words[1].contains("error")
+    }
+    if rows.is_empty() { "slangc: ${text.trim()}" } else { std.text.join(rows, "\n") }
+}
+
+// The checks of a struct are Metal. Their rows stay empty, so that the numbers of the rows do not change.
+fn without_checks(source: str) -> str { std.text.join([if row.starts_with("static_assert(") { "" } else { row.clone() } for row in source.split("\n")], "\n") }
+
+// Names what stands after `[shader("vertex")]` and the other attributes, in front of its parameters.
+fn entry_points(source: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let rows: Vec<str> = [if row.trim().starts_with("//") { "" } else { row.clone() } for row in source.split("\n")]
+    let parts = std.text.join(rows, " ").split("[shader(\"")
+    for part in parts[1..parts.len()] {
+        let rest = part.clone()
+        while rest.trim().starts_with("[") || find_or_end(rest, "]") < find_or_end(rest, "(") { rest = rest[std.num.min(find_or_end(rest, "]") + 1, rest.len())..rest.len()].clone() }
+        let words = rest[0..find_or_end(rest, "(")].trim().split(" ")
+        names.push(words[words.len() - 1].clone())
+    }
+    names
+}
+
+priv fn find_or_end(text: str, sign: str) -> u64 { text.find(sign) ?? text.len() }
+
+// The Metal text of one file from the texts of its entry points. Each has its own copy of the helpers, so each stands in a namespace.
+// `host_name` lets a pipeline find it by its plain name. The structs of Blood come back with their size: none of them has a gap, so an equal size means equal places.
+fn join_metal_texts(source: str, entry_points: [str], texts: [str]) -> str {
+    let includes: Vec<str> = []
+    let parts: Vec<str> = []
+    for i in 0..texts.len() {
+        parts.push("namespace ${entry_points[i]} {")
+        for row in texts[i].split("\n") {
+            if row.starts_with("#include <") {
+                if !includes.contains(row) { includes.push(row.clone()) }
+            } else if row.starts_with("[[") && row.contains(" ${entry_points[i]}(") {
+                parts.push("[[host_name(\"${entry_points[i]}\")]] $row")
+            } else { parts.push(row.clone()) }
+        }
+        for row in source.split("\n") { if row.starts_with(SIZE_CHECK_START) { push_size_check(row, texts[i], mut parts) } }
+        parts.push("}")
+    }
+    "${std.text.join(includes, "\n")}\n${std.text.join(parts, "\n")}\n"
+}
+
+// Slang writes the struct `View` as `View_0`, and as `View_natural_0` in a structured buffer. It leaves out what the entry point does not use.
+priv fn push_size_check(row: str, metal: str, mut parts: Vec<str>) {
+    let name = row[SIZE_CHECK_START.len()..find_or_end(row, ")")]
+    for ending in ["_0", "_natural_0"] { if metal.contains("struct $name$ending\n") { parts.push(row.replace("sizeof($name)", "sizeof($name$ending)")) } }
+}

@@ -9,68 +9,119 @@ priv const TREE_BLOCK_SIZE: u64 = 4
 
 priv struct InstanceList { buffers: platform.RingBuffer, ids: Vec<u32>, count: u64 }
 
+// The trees in the map of one cascade of the sun.
+priv struct ShadowList { trees: InstanceList, mask: LightMask, matrix: [f32; 16], is_current: bool = false }
+
 pub struct TreeRenderer {
     store: TreeStore
     pool: tile_streaming.BufferPool
+    pool_padding_bytes: u64
+    chunk_upload_bytes: u64 = 0
     bounds: TreeBounds
     heights: Vec<f32>
     visible: InstanceList
-    shadow_casters: InstanceList
+    // One list for each cascade.
+    shadow_lists: Vec<ShadowList>
     chunks: Vec<u32> = []
+    // The camera list contains GPU pool IDs, not TreeStore offsets.
+    chunk_by_id: Vec<u32> = []
     block_visible: Vec<bool> = []
     sort_keys: Vec<f32>
     found_ids: Vec<u32>
     bucket_starts: Vec<u32>
     felled: Vec<(u64, f32)> = []
-    shadow_mask: LightMask
-    shadow_matrix: [f32; 16]
-    shadow_map_is_current: bool = false
 }
 
 pub fn TreeRenderer.new(gpu: platform.Gpu, move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds) -> TreeRenderer needs { platform.Rt } {
+    let pool = tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384)
+    TreeRenderer.with_pool(move trees, move highs, tree_bounds, move pool, gpu)
+}
+
+// Routes with a prescribed number of tree positions can cap memory before
+// allocating the camera and shadow lists as well as the shared chunk pool.
+pub fn TreeRenderer.for_route(gpu: platform.Gpu, move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds, max_rows: u64)
+        -> TreeRenderer needs { platform.Rt } fails { platform.GpuError } {
+    let n = trees.trees.len() / FLOATS_PER_TREE
+    if n > max_rows || trees.trees.len() != n * FLOATS_PER_TREE || trees.offsets.is_empty() || trees.offsets[trees.offsets.len() - 1].to_u64() != n {
+        fail platform.GpuError { message: "The planting has invalid chunk ranges or exceeds its $max_rows tree budget." }
+    }
+    for i in 1..trees.offsets.len() {
+        if trees.offsets[i] < trees.offsets[i - 1] { fail platform.GpuError { message: "The cached planting contains an invalid chunk range." } }
+    }
+    let pool = tile_streaming.BufferPool.with_layout(gpu, FLOATS_PER_TREE * 4, trees.offsets)
+    TreeRenderer.with_pool(move trees, move highs, tree_bounds, move pool, gpu)
+}
+
+priv fn TreeRenderer.with_pool(move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds, move pool: tile_streaming.BufferPool, gpu: platform.Gpu) -> TreeRenderer needs { platform.Rt } {
     assert platform.shader_size<TreeData>() == FLOATS_PER_TREE * 4
     let most = std.num.max(trees.trees.len() / FLOATS_PER_TREE, 1)
+    let pool_padding_bytes = tile_streaming.buffer_padding_bytes(pool.buffer)
     TreeRenderer {
-        pool: tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384), store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most), shadow_casters: InstanceList.new(gpu, most)
-        shadow_mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, shadow_matrix: [0.0; 16],
+        pool, pool_padding_bytes, store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most)
+        shadow_lists: [ShadowList { trees: InstanceList.new(gpu, most), mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, matrix: [0.0; 16] } for _ in 0..shadows.CASCADE_COUNT]
         sort_keys: Vec.filled(most, 0.0), found_ids: Vec.filled(most, 0), bucket_starts: Vec.filled(SORT_BUCKETS + 1, 0),
     }
 }
 
 pub fn TreeRenderer.update_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool) needs { platform.Rt } {
     tree_renderer.pool.next_frame()
+    tree_renderer.chunk_upload_bytes = 0
     let n = tree_renderer.collect_visible(gpu, view, hidden)
-    bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids)
+    let _ = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids)
     tree_renderer.visible.upload(n)
 }
 
-pub fn TreeRenderer.update_shadow_casters(
-    mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, light: camera.View, sun: math.Vec3, terrain: landscape.Terrain, redraw: bool, hidden: (math.Vec2, math.Vec2) -> bool
-) needs { platform.Rt } {
-    let needed = LightMask.new(view, light, terrain, tree_renderer.bounds.height)
-    if tree_renderer.shadow_map_is_current && !redraw && tree_renderer.has_shadow_matrix(light) && tree_renderer.shadow_mask.contains(needed) { return }
-    let lit = needed.grown()
-    let n = tree_renderer.collect_shadow_casters(gpu, view.cam.eye, hidden, lit, sun)
-    bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS / 16, mut tree_renderer.shadow_casters.ids)
-    tree_renderer.shadow_casters.upload(n)
-    for i in 0..16 { tree_renderer.shadow_matrix[i] = light.constants[i] }
-    tree_renderer.shadow_mask = move lit
-    tree_renderer.shadow_map_is_current = false
+// The canopy uses world-up cards and one range-sorted list. Near trees use
+// crossed cards, far ones draw only the camera-facing impostor. Preserve the
+// order within a bucket but never split a bucket between the two draws.
+fn TreeRenderer.update_cards(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, cut: f32) -> u64 needs { platform.Rt } {
+    tree_renderer.pool.next_frame()
+    tree_renderer.chunk_upload_bytes = 0
+    let n = tree_renderer.collect_visible(gpu, view, hidden, true)
+    let near = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids, cut)
+    tree_renderer.visible.upload(n)
+    near
 }
 
-priv fn TreeRenderer.has_shadow_matrix(tree_renderer: TreeRenderer, light: camera.View) -> bool {
-    for i in 0..16 { if tree_renderer.shadow_matrix[i] != light.constants[i] { return false } }
+// Once for each cascade whose pass is open. `light` is the view of the sun for the same cascade.
+// The trees fill the whole map, and not only the part that the camera sees now, because the map stays when the camera turns.
+pub fn TreeRenderer.update_shadow_casters(
+    mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, light: camera.View, sun: math.Vec3, terrain: landscape.Terrain, redraw: bool, hidden: (math.Vec2, math.Vec2) -> bool, cascade: u64 = 0
+) needs { platform.Rt } {
+    let needed = LightMask.new(light, light, terrain, tree_renderer.bounds.height)
+    if tree_renderer.shadow_lists[cascade].is_current && !redraw && tree_renderer.shadow_lists[cascade].has_matrix(light) && tree_renderer.shadow_lists[cascade].mask.contains(needed) { return }
+    let lit = needed.grown()
+    let n = tree_renderer.collect_shadow_casters(gpu, view.cam.eye, hidden, lit, sun)
+    let _ = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS / 16, mut tree_renderer.shadow_lists[cascade].trees.ids)
+    tree_renderer.shadow_lists[cascade].trees.upload(n)
+    for i in 0..16 { tree_renderer.shadow_lists[cascade].matrix[i] = light.constants[i] }
+    tree_renderer.shadow_lists[cascade].mask = move lit
+    tree_renderer.shadow_lists[cascade].is_current = false
+}
+
+priv fn ShadowList.has_matrix(list: ShadowList, light: camera.View) -> bool {
+    for i in 0..16 { if list.matrix[i] != light.constants[i] { return false } }
     true
 }
 
-pub fn TreeRenderer.needs_shadow_draw(tree_renderer: TreeRenderer) -> bool { !tree_renderer.shadow_map_is_current }
-pub fn TreeRenderer.mark_shadow_map_drawn(mut tree_renderer: TreeRenderer) { tree_renderer.shadow_map_is_current = true }
+// True after `fell` and `regrow` too. The renderer does not know these trees, so the game calls its `renew_shadows` then.
+pub fn TreeRenderer.needs_shadow_draw(tree_renderer: TreeRenderer, cascade: u64 = 0) -> bool { !tree_renderer.shadow_lists[cascade].is_current }
+pub fn TreeRenderer.mark_shadow_map_drawn(mut tree_renderer: TreeRenderer, cascade: u64 = 0) { tree_renderer.shadow_lists[cascade].is_current = true }
 
-pub fn TreeRenderer.count(tree_renderer: TreeRenderer, tree_pass: TreePass) -> u64 { if tree_pass == .Camera { tree_renderer.visible.count } else { tree_renderer.shadow_casters.count } }
+pub fn TreeRenderer.count(tree_renderer: TreeRenderer, tree_pass: TreePass, cascade: u64 = 0) -> u64 { if tree_pass == .Camera { tree_renderer.visible.count } else { tree_renderer.shadow_lists[cascade].trees.count } }
 pub fn TreeRenderer.usage(tree_renderer: TreeRenderer) -> (u64, u64) { tree_renderer.pool.usage() }
 
-pub fn TreeRenderer.bind_vertex(tree_renderer: TreeRenderer, pass: platform.RenderPass, tree_pass: TreePass, ids: u64, list: u64) needs { platform.Rt } {
-    pass.set_vertex_buffer(ids, if tree_pass == .Camera { tree_renderer.visible.buffers.current_buffer() } else { tree_renderer.shadow_casters.buffers.current_buffer() }, 0)
+pub fn TreeRenderer.residency(tree_renderer: TreeRenderer) -> tile_streaming.Residency {
+    let (used, capacity) = tree_renderer.pool.usage()
+    tile_streaming.Residency {
+        used, capacity, allocated_bytes: tree_renderer.pool.buffer.bytes, padding_bytes: tree_renderer.pool_padding_bytes
+        uploaded_bytes: tree_renderer.chunk_upload_bytes
+        retained_bytes: tree_renderer.store.trees.len() * 4
+    }
+}
+
+pub fn TreeRenderer.bind_vertex(tree_renderer: TreeRenderer, pass: platform.RenderPass, tree_pass: TreePass, ids: u64, list: u64, cascade: u64 = 0) needs { platform.Rt } {
+    pass.set_vertex_buffer(ids, if tree_pass == .Camera { tree_renderer.visible.buffers.current_buffer() } else { tree_renderer.shadow_lists[cascade].trees.buffers.current_buffer() }, 0)
     pass.set_vertex_buffer(list, tree_renderer.pool.buffer, 0)
 }
 
@@ -89,7 +140,12 @@ priv fn TreeRenderer.load_chunk(mut tree_renderer: TreeRenderer, gpu: platform.G
     let first = tree_renderer.store.offsets[q]
     let at = tree_renderer.pool.find(q) ?? {
         let n = tree_renderer.store.offsets[q + 1] - first
+        let before = tree_renderer.pool.buffer.bytes
         let at = tree_renderer.pool.allocate(gpu, q, n)
+        if tree_renderer.pool.buffer.bytes != before {
+            tree_renderer.pool_padding_bytes = tile_streaming.buffer_padding_bytes(tree_renderer.pool.buffer)
+        }
+        tree_renderer.chunk_upload_bytes += n.to_u64() * FLOATS_PER_TREE * 4
         tree_renderer.pool.buffer.write_f32(
             at.to_u64() * FLOATS_PER_TREE * 4,
             tree_renderer.store.trees[first.to_u64() * FLOATS_PER_TREE..(first + n).to_u64() * FLOATS_PER_TREE]
@@ -123,13 +179,31 @@ priv fn TreeRenderer.cull_chunks(mut tree_renderer: TreeRenderer, eye: math.Vec3
     }
 }
 
-priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool) -> u64 needs { platform.Rt } {
+// canopy.slang spans at most 26% of the height on either side. The
+// flexibility cap in tree_sway bounds wind and gust displacement at 1.02 m.
+priv const CARD_SWAY_MARGIN: f32 = 1.25
+fn TreeBounds.card_radius(bounds: TreeBounds) -> f32 { std.f32.max(bounds.half_width, 0.26 * bounds.height) + CARD_SWAY_MARGIN }
+
+fn TreeRenderer.add_cards(trees: TreeRenderer, mut list: model_renderer.OutdoorList) {
+    let count = trees.count(.Camera)
+    let radius = trees.bounds.card_radius()
+    let low = math.Vec3.new(-radius, -1.0, -radius)
+    let top = math.Vec3.new(radius, trees.bounds.height + 1.0, radius)
+    for i in 0..count {
+        let id = trees.visible.ids[i]
+        let (lo, hi) = trees.store.chunk_bounds(trees.chunk_by_id[id.to_u64()].to_u64())
+        list.add(id, lo.add(low), hi.add(top))
+    }
+}
+
+priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, by_range: bool = false) -> u64 needs { platform.Rt } {
     let sight = view.frustum()
-    let up = view.cam.up
+    let up = if by_range { math.Vec3.Y } else { view.cam.up }
     let ahead = math.Vec3.new(-view.cam.back.x, 0.0, -view.cam.back.z).normalize_or_zero()
     let reach = up.scale(tree_renderer.bounds.height)
-    let low = math.Vec3.new(std.f32.min(reach.x, 0.0) - tree_renderer.bounds.half_width, -1.0, std.f32.min(reach.z, 0.0) - tree_renderer.bounds.half_width)
-    let top = math.Vec3.new(std.f32.max(reach.x, 0.0) + tree_renderer.bounds.half_width, reach.y + 1.0, std.f32.max(reach.z, 0.0) + tree_renderer.bounds.half_width)
+    let radius = if by_range { tree_renderer.bounds.card_radius() } else { tree_renderer.bounds.half_width }
+    let low = math.Vec3.new(std.f32.min(reach.x, 0.0) - radius, -1.0, std.f32.min(reach.z, 0.0) - radius)
+    let top = math.Vec3.new(std.f32.max(reach.x, 0.0) + radius, reach.y + 1.0, std.f32.max(reach.z, 0.0) + radius)
     let n: u64 = 0
     tree_renderer.cull_chunks(view.cam.eye, hidden, { lo, hi => sight.intersects_box(lo.add(low), hi.add(top)) })
     for m in 0..tree_renderer.chunks.len() {
@@ -138,11 +212,19 @@ priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platf
         let to = tree_renderer.load_chunk(gpu, q)
         let t = tree_renderer.store.trees.view_of()
         let (first, last) = (tree_renderer.store.offsets[q].to_u64(), tree_renderer.store.offsets[q + 1].to_u64())
+        if by_range {
+            // Slots can be recycled after eviction. Refresh their owner before
+            // the depth sort so it follows the current camera's stream.
+            let base = (first.to_i64() + to).to_u64()
+            let end = base + last - first
+            while tree_renderer.chunk_by_id.len() < end { tree_renderer.chunk_by_id.push(0) }
+            for id in base..end { tree_renderer.chunk_by_id[id] = q.to_u32() }
+        }
         if sight.contains_box(from.add(low), upto.add(top)) {
             for i in first..last {
                 tree_renderer.found_ids[n] = (i.to_i64() + to).to_u32()
                 let foot = tree_renderer.store.foot(i)
-                tree_renderer.sort_keys[n] = foot[0] * ahead.x + foot[2] * ahead.z
+                tree_renderer.sort_keys[n] = if by_range { math.Vec3.new(foot[0], foot[1], foot[2]).distance(view.cam.eye) } else { foot[0] * ahead.x + foot[2] * ahead.z }
                 n += 1
             }
             continue
@@ -154,14 +236,14 @@ priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platf
             let x = foot[0] + up.x * half
             let y = foot[1] + up.y * half
             let z = foot[2] + up.z * half
-            let r = half + 0.6
+            let r = if by_range { half * 1.13 + CARD_SWAY_MARGIN } else { half + 0.6 }
             let out = for k in 0..5 {
                 let m = sight.normals[k]
                 if m.x * x + m.y * y + m.z * z < sight.distances[k] - r { break true }
             } else { false }
             if out { continue }
             tree_renderer.found_ids[n] = (i.to_i64() + to).to_u32()
-            tree_renderer.sort_keys[n] = foot[0] * ahead.x + foot[2] * ahead.z
+            tree_renderer.sort_keys[n] = if by_range { math.Vec3.new(foot[0], foot[1], foot[2]).distance(view.cam.eye) } else { foot[0] * ahead.x + foot[2] * ahead.z }
             n += 1
         }
     }
@@ -210,7 +292,8 @@ priv fn TreeRenderer.collect_shadow_casters(
     n
 }
 
-priv fn bucket_sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, buckets: u64, mut out: [u32]) {
+priv fn bucket_sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, buckets: u64, mut out: [u32], cut: f32 = std.f32.INFINITY) -> u64 {
+    if n == 0 { return 0 }
     let lo = std.f32.INFINITY
     let hi = std.f32.NEG_INFINITY
     for i in 0..n {
@@ -221,11 +304,13 @@ priv fn bucket_sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, bucket
     for i in 0..buckets + 1 { starts[i] = 0 }
     for i in 0..n { starts[((keys[i] - lo) * scale).to_u64() + 1] += 1 }
     for i in 0..buckets { starts[i + 1] += starts[i] }
+    let near = if cut <= lo { 0 } else if cut >= hi { n } else { starts[((cut - lo) * scale).to_u64() + 1].to_u64() }
     for i in 0..n {
         let b = ((keys[i] - lo) * scale).to_u64()
         out[starts[b].to_u64()] = found[i]
         starts[b] += 1
     }
+    near
 }
 
 pub fn TreeRenderer.fell(mut tree_renderer: TreeRenderer, at: math.Vec2) needs { platform.Rt } {
@@ -249,9 +334,17 @@ priv fn TreeRenderer.set_scale(mut tree_renderer: TreeRenderer, i: u64, k: f32) 
     let foot = std.simd.f32x4.to_array(tree.foot)
     let scaled = TreeData { foot: platform.float4(foot[0], foot[1], foot[2], k), ..tree }
     let _ = scaled.write_floats(i * FLOATS_PER_TREE, mut tree_renderer.store.trees)
-    tree_renderer.shadow_map_is_current = false
+    for shadow_list in mut tree_renderer.shadow_lists { shadow_list.is_current = false }
     let q = tree_renderer.store.chunk_at(foot[0], foot[2])
     if tree_renderer.pool.find(q) is .Some(at) {
         tree_renderer.pool.buffer.write_values((at.to_u64() + i - tree_renderer.store.offsets[q].to_u64()) * FLOATS_PER_TREE * 4, [scaled])
     }
+}
+
+// The game can replace a planting while its renderer is running.
+pub fn TreeRenderer.free(move trees: TreeRenderer) needs { platform.Rt } {
+    let TreeRenderer { pool, visible, shadow_lists, .. } = move trees
+    pool.buffer.free()
+    visible.buffers.free()
+    for shadow in move shadow_lists { shadow.trees.buffers.free() }
 }

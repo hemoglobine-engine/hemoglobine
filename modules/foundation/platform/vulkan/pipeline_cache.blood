@@ -1,0 +1,140 @@
+namespace platform
+
+// What the driver has compiled, kept in a file for the next start, and what stands in a slot where a pass has nothing.
+
+// Behind `VulkanDevice.pipelines`. The first word is a lock for the others.
+priv const CACHE_AT: u64 = 8
+priv const BUILT_AT: u64 = 16
+// How many pipelines there were when the file was written.
+priv const SAVED_AT: u64 = 24
+priv const EMPTY_BUFFER_AT: u64 = 32
+priv const EMPTY_SAMPLER_AT: u64 = 40
+priv const EMPTY_TEXTURES_AT: u64 = 48
+priv const EMPTY_SHAPES: u64 = 6
+priv const EMPTY_FORMATS: u64 = 3
+const PIPELINE_STATE_BYTES: u64 = 48 + 6 * 3 * 2 * 8
+
+// Vulkan 1.4 lets every graphics card bind that much as a constant buffer (its specification, "Required Limits", `maxUniformBufferRange`), and Metal no more ("Metal Feature Set Tables").
+const EMPTY_BUFFER_BYTES: u64 = 65536
+
+fn VulkanDevice.pipeline_cache(device: VulkanDevice) -> u64 needs { Rt } { word_at(device.pipelines + CACHE_AT) }
+
+fn VulkanDevice.count_new_pipeline(device: VulkanDevice) needs { Rt } {
+    lock_vulkan(device.pipelines)
+    set_word_at(device.pipelines + BUILT_AT, word_at(device.pipelines + BUILT_AT) + 1)
+    unlock_vulkan(device.pipelines)
+}
+
+// Vulkan specification, `VkPipelineCacheHeaderVersionOne`: the driver writes who it is in front of the data. It should refuse the data of another one, but not every driver does.
+priv fn VulkanDevice.fits_cache(device: VulkanDevice, properties: u64, address: u64, bytes: u64) -> bool needs { Rt } {
+    if bytes < PIPELINE_CACHE_HEADER_BYTES { return false }
+    let is_same_driver = half_word_at(address + CACHE_VENDOR_AT) == half_word_at(properties + VENDOR_ID_AT) && half_word_at(address + CACHE_DEVICE_AT) == half_word_at(properties + DEVICE_ID_AT)
+    is_same_driver && half_word_at(address + CACHE_VERSION_AT) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && word_at(address + CACHE_HEADER_UUID_AT) == word_at(properties + CACHE_UUID_AT)
+        && word_at(address + CACHE_HEADER_UUID_AT + 8) == word_at(properties + CACHE_UUID_AT + 8)
+}
+
+// `properties` is a `VkPhysicalDeviceProperties`.
+fn VulkanDevice.open_pipeline_cache(device: VulkanDevice, mut arguments: Arguments, properties: u64) needs { Rt, std.sys.Fs } {
+    let info = VkPipelineCacheCreateInfo {}
+    let found = if cache_path() is .Some(path) { read_file_of_cache(path) } else { 0 }
+    if found != 0 && device.fits_cache(properties, found + 8, word_at(found)) {
+        info.initial_data_size = word_at(found)
+        info.p_initial_data = found + 8
+    }
+    let made_at = arguments.reserve(8)
+    let result = call_vulkan_once(device.calls.create_pipeline_cache, device.device, arguments.put(info), 0, made_at)
+    // A file that the driver cannot read costs only time.
+    if result != VK_SUCCESS { check_vulkan(call_vulkan_once(device.calls.create_pipeline_cache, device.device, arguments.put(VkPipelineCacheCreateInfo {}), 0, made_at), "vkCreatePipelineCache") }
+    set_word_at(device.pipelines + CACHE_AT, word_at(made_at))
+    Rt.free_memory(found)
+}
+
+// Writes the file if there are new pipelines since the last time. A game makes them before its first frame, so only that frame waits for the disk.
+pub fn Gpu.save_pipeline_cache(gpu: Gpu) needs { Rt, std.sys.Fs } {
+    if !gpu.device.is_vulkan() { return }
+    let device = VulkanDevice.of(gpu.device)
+    lock_vulkan(device.pipelines)
+    defer unlock_vulkan(device.pipelines)
+    let built = word_at(device.pipelines + BUILT_AT)
+    if built == word_at(device.pipelines + SAVED_AT) { return }
+    set_word_at(device.pipelines + SAVED_AT, built)
+    let .Some(path) = cache_path() else { return }
+    let size_at = allocate_memory(8)
+    defer Rt.free_memory(size_at)
+    if call_vulkan_once(device.calls.get_pipeline_cache_data, device.device, device.pipeline_cache(), size_at, 0) != VK_SUCCESS || word_at(size_at) == 0 { return }
+    let data = allocate_memory(word_at(size_at))
+    defer Rt.free_memory(data)
+    // Another thread can add a pipeline in between, and then the answer is no success and the next frame tries again.
+    if call_vulkan_once(device.calls.get_pipeline_cache_data, device.device, device.pipeline_cache(), size_at, data) != VK_SUCCESS {
+        set_word_at(device.pipelines + SAVED_AT, 0)
+        return
+    }
+    let bytes: Vec<u8> = Vec.filled(word_at(size_at), 0)
+    let _ = Rt.bytes_at(mut bytes, data, word_at(size_at))
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        NotFound => write_error_line("No folder for the pipeline cache at $path.")
+        std.sys.IoError { kind, .. } => write_error_line("Could not save the pipeline cache at $path: ${kind.message()}")
+    }
+}
+
+// Each game has a file of its own, in the folder for what can be made again.
+priv fn cache_path() -> Option<str> needs { Rt } {
+    let folder = if std.os.target() is .Windows { environment_value("LOCALAPPDATA")? } else { "${environment_value("HOME")?}/Library/Caches" }
+    .Some("$folder/hemoglobine/${process_name()}.vulkan_pipelines")
+}
+
+// Gives 0, or memory with the number of bytes in its first word and the bytes behind it. Free it.
+priv fn read_file_of_cache(path: str) -> u64 needs { Rt, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    if bytes.is_empty() { return 0 }
+    let address = allocate_memory(bytes.len() + 8)
+    set_word_at(address, bytes.len())
+    let _ = Rt.copy_bytes(address + 8, bytes, bytes.len())
+    address
+}
+
+// The empty things are made when a library needs them first, and live as long as the program.
+fn VulkanDevice.empty_buffer(device: VulkanDevice) -> u64 needs { Rt } {
+    lock_vulkan(device.pipelines)
+    let made = word_at(device.pipelines + EMPTY_BUFFER_AT)
+    if made == 0 {
+        made = VulkanBuffer.of(device.create_vulkan_buffer(EMPTY_BUFFER_BYTES, .Shared, true).id).buffer
+        set_word_at(device.pipelines + EMPTY_BUFFER_AT, made)
+    }
+    unlock_vulkan(device.pipelines)
+    made
+}
+
+fn VulkanDevice.empty_sampler(device: VulkanDevice) -> u64 needs { Rt } {
+    lock_vulkan(device.pipelines)
+    let made = word_at(device.pipelines + EMPTY_SAMPLER_AT)
+    if made == 0 {
+        made = Sampler { id: device.create_vulkan_sampler(SamplerDescriptor {}) }.vulkan_sampler()
+        set_word_at(device.pipelines + EMPTY_SAMPLER_AT, made)
+    }
+    unlock_vulkan(device.pipelines)
+    made
+}
+
+// A black texture of one pixel. Nobody can upload into one with samples, so its color is not defined.
+fn VulkanDevice.empty_view(device: VulkanDevice, input: ShaderInput) -> u64 needs { Rt } {
+    let shape: u64 = if input.samples > 1 { 5 } else { match input.shape { .Flat => 0, .Array(_) => 1, .Cube => 2, .CubeArray(_) => 3, .Volume(_) => 4 } }
+    let format: u64 = match input.format { .Depth32F => 1, .R32U => 2, _ => 0 }
+    let is_storage = input.kind is .StorageTexture
+    let place = device.pipelines + EMPTY_TEXTURES_AT + ((shape * EMPTY_FORMATS + format) * 2 + if is_storage { 1 } else { 0 }) * 8
+    lock_vulkan(device.pipelines)
+    let made = word_at(place)
+    if made == 0 {
+        let id = device.create_vulkan_texture(TextureDescriptor { format: input.format, w: 1, h: 1, shape: input.shape, samples: input.samples, shader_write: is_storage })
+        let zeros: [u8; 4] = [0; 4]
+        let slices = TextureRef { id, w: 1, h: 1, format: input.format, shape: input.shape }.slice_count(0)
+        if input.samples == 1 { for slice in 0..slices { write_vulkan_texture(id, TextureArea { slice, w: 1, h: 1 }, input.format, zeros, 4) } }
+        made = VulkanTexture.of(id).view
+        set_word_at(place, made)
+    }
+    unlock_vulkan(device.pipelines)
+    made
+}

@@ -1,0 +1,386 @@
+namespace flat_renderer
+
+// The passes of the engine, in the order in which the graphics card runs them.
+@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, CompactOutdoor, OutdoorSurfaces, Probe, ProbeCopies, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, DiffuseBounce, NearShadows, SurroundingSky, Surroundings, FogLighting, FogIntegration, Lighting, ReflectionLevels, Reflections, Lights, LightBehindGlass, LightCopy, RefractionDepth, ParticleSimulation, ParticleSort, Scene, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
+
+// No source for the chunk size. Only jobs writing constants allocate chunks.
+const UPLOAD_CHUNK_BYTES: u64 = 65536
+
+priv const NOTHING: platform.ClearColor = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+// Records all passes up to the scene at once. The passes that the game draws into stay open.
+fn Renderer.record_until_scene(mut renderer: Renderer, frame: platform.Frame, data: FrameData) -> PreparedFrame needs { platform.Rt, std.tasks.Tasks } {
+    if data.lists.probed.is_some() { renderer.resize_probe() }
+    if renderer.outdoor.active() { renderer.visibility.resize(renderer.gpu, renderer.targets.depth.as_ref()) }
+    let graph = take_back(mut renderer.graph)
+    let shared: view Renderer = renderer
+    graph.begin_frame(frame)
+    shared.add_shadow_passes(mut graph, data.lists)
+    shared.add_surface_passes(mut graph, data.lists)
+    shared.add_light_passes(mut graph, data)
+    graph.record(frame, { _, mut jobs => render_graph.run_jobs(mut jobs, { recording, mut upload => shared.record_pass(recording, data, mut upload) }) })
+    let open_passes = graph.open_passes()
+    let shadow_passes: [Option<platform.OpenPass>; 4] = [.None; 4]
+    let next: u64 = 0
+    for i in 0..shadows.CASCADE_COUNT {
+        if data.lists.cascades.still[i].is_none() { continue }
+        shadow_passes[i] = .Some(open_passes[next])
+        next += 1
+    }
+    let surface_pass = open_passes[next]
+    next += 1
+    let outdoor_pass: Option<platform.OpenPass> = .None
+    if renderer.outdoor.active() {
+        outdoor_pass = .Some(open_passes[next])
+        next += 1
+    }
+    let prepared = PreparedFrame { data, shadow_passes, surface_pass, outdoor_pass, scene_pass: open_passes[next] }
+    renderer.outdoor.queued = false
+    renderer.graph = .Some(move graph)
+    prepared
+}
+
+// These passes come after `record_until_scene`, because only `draw_output` says where the picture goes.
+fn Renderer.record_output(mut renderer: Renderer, frame: platform.Frame, data: FrameData, to: platform.TextureRef) needs { platform.Rt, std.tasks.Tasks } {
+    if data.lists.outlined.is_some() { renderer.outlines.resize(renderer.gpu, to.w, to.h) }
+    if data.is_smoothed { renderer.antialiasing.begin_picture(renderer.gpu, to.w, to.h) }
+    let light = renderer.finished_light(data)
+    renderer.finishing.prepare(renderer.gpu, data.settings, light.w, light.h)
+    let graph = take_back(mut renderer.graph)
+    let shared: view Renderer = renderer
+    shared.add_output_passes(mut graph, data, to)
+    graph.record(frame, { _, mut jobs => render_graph.run_jobs(mut jobs, { recording, mut upload => shared.record_output_pass(recording, data, to, mut upload) }) })
+    renderer.graph = .Some(move graph)
+}
+
+// For a view that only gives a depth. One part for each draw of the models, and the last one for the characters. A character counts as one draw, because its renderer does not say how many it takes.
+fn Renderer.list_size(renderer: Renderer, list: u64) -> render_graph.PassSize {
+    let model_draws = renderer.model_draws.draw_count(list)
+    render_graph.PassSize { draws: model_draws + renderer.characters.len(), parts: model_draws + 1 }
+}
+
+priv fn Renderer.add_shadow_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, lists: DrawLists) {
+    renderer.add_cascade_passes(mut graph, lists.cascades)
+    renderer.add_sky_shadow_passes(mut graph, lists.skylight)
+    renderer.add_lamp_passes(mut graph, lists.lamps)
+}
+
+priv fn cleared_depth(texture: platform.Texture) -> render_graph.DepthTarget { render_graph.DepthTarget { texture: texture.as_ref(), clear: .Some(0.0) } }
+
+priv fn Renderer.add_surface_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, lists: DrawLists) {
+    let targets: view RenderTargets = renderer.targets
+    let cleared: Option<platform.ClearColor> = .Some(NOTHING)
+    // The pipeline of the characters has only the first two targets, so they need a pass of their own. The rest is drawn over them.
+    let people = renderer.characters.len()
+    if people > 0 {
+        graph.add_render_pass(
+            .People, "people", [platform.ColorTarget { texture: targets.normal.as_ref(), clear_color: cleared }, platform.ColorTarget { texture: targets.tint.as_ref(), clear_color: cleared }],
+            .Some(cleared_depth(targets.depth)), [], render_graph.PassSize { draws: people }
+        )
+    }
+    let first_clear = if people > 0 { Option<platform.ClearColor>.None } else { cleared }
+    let depth = if people > 0 { render_graph.DepthTarget { texture: targets.depth.as_ref() } } else { cleared_depth(targets.depth) }
+    let model_draws = renderer.model_draws.draw_count(lists.camera)
+    graph.add_render_pass(
+        .Surface, "surface"
+        [
+            platform.ColorTarget { texture: targets.normal.as_ref(), clear_color: first_clear }, platform.ColorTarget { texture: targets.tint.as_ref(), clear_color: first_clear }
+            platform.ColorTarget { texture: targets.material.as_ref(), clear_color: cleared }, platform.ColorTarget { texture: targets.motion.as_ref(), clear_color: cleared }
+            platform.ColorTarget { texture: targets.optics.as_ref(), clear_color: cleared }
+        ]
+        .Some(depth), [], render_graph.PassSize { draws: model_draws, parts: std.num.max(model_draws, 1) }
+    )
+    if renderer.visibility.depth_id() is .Some(pyramid) {
+        let indirect = renderer.visibility.output_ids()
+        graph.add_compute_pass(.ReduceDepth, "depth pyramid", [targets.depth.as_ref().resource_id()], [pyramid])
+        graph.add_compute_pass(.CompactRows, "visible instances", [pyramid], indirect)
+        graph.add_render_pass(
+            .VisibleRows, "indirect surfaces"
+            [
+                platform.ColorTarget { texture: targets.normal.as_ref() }, platform.ColorTarget { texture: targets.tint.as_ref() }
+                platform.ColorTarget { texture: targets.material.as_ref() }, platform.ColorTarget { texture: targets.motion.as_ref() }
+                platform.ColorTarget { texture: targets.optics.as_ref() }
+            ]
+            .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }), indirect
+            render_graph.PassSize { draws: model_draws, parts: std.num.max(model_draws, 1) }
+        )
+    }
+    graph.leave_open()
+    // The game's first open pass supplies the nearby terrain occluders.
+    // Rebuild after that prefix, including any compacted model surfaces.
+    if renderer.outdoor.active() && renderer.visibility.depth_id(true) is .Some(pyramid) {
+        let indirect = renderer.outdoor.output_ids()
+        graph.add_compute_pass(.ReduceDepth, "outdoor depth pyramid", [targets.depth.as_ref().resource_id()], [pyramid])
+        graph.add_compute_pass(.CompactOutdoor, "outdoor visibility", [pyramid], indirect)
+        graph.add_render_pass(
+            .OutdoorSurfaces, "outdoor surfaces"
+            [
+                platform.ColorTarget { texture: targets.normal.as_ref() }, platform.ColorTarget { texture: targets.tint.as_ref() }
+                platform.ColorTarget { texture: targets.material.as_ref() }, platform.ColorTarget { texture: targets.motion.as_ref() }
+                platform.ColorTarget { texture: targets.optics.as_ref() }
+            ]
+            .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }), indirect
+            render_graph.PassSize { draws: 0 }
+        )
+        graph.leave_open()
+    }
+    if lists.probed is .Some(probed) && renderer.probe.textures is .Some(textures) {
+        graph.add_render_pass(.Probe, "probe", [], .Some(cleared_depth(textures.drawn)), [], renderer.list_size(probed.models))
+        graph.add_commands(.ProbeCopies, "probe copies", [textures.drawn.as_ref().resource_id(), targets.depth.as_ref().resource_id()], [textures.alone.as_ref().resource_id(), textures.scene.as_ref().resource_id()])
+    }
+}
+
+priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, data: FrameData) {
+    let targets: view RenderTargets = renderer.targets
+    let (depth, normal, tint, sky) = (targets.depth.as_ref().resource_id(), targets.normal.as_ref().resource_id(), targets.tint.as_ref().resource_id(), targets.sky.as_ref().resource_id())
+    let material = targets.material.as_ref().resource_id()
+    let optics = targets.optics.as_ref().resource_id()
+    let decal_draws = renderer.decals.batches.len()
+    if decal_draws > 0 { graph.add_commands(.Decals, "decals", [depth, normal], [tint], render_graph.PassSize { draws: decal_draws }) }
+    let air = renderer.atmosphere.resources()
+    if renderer.atmosphere.is_on() { graph.add_compute_pass(.Atmosphere, "atmosphere", [], air, render_graph.PassSize { draws: renderer.atmosphere.dispatch_count() }) }
+    let cloud_view = renderer.atmosphere.cloud_view().resource_id()
+    let cloud_shadows = renderer.atmosphere.cloud_shadows().resource_id()
+    if renderer.atmosphere.cloud_maps() is .Some(maps) {
+        let noise = maps.noise.as_ref().resource_id()
+        let weather = maps.weather.as_ref().resource_id()
+        if renderer.atmosphere.needs_cloud_noise() {
+            graph.add_compute_pass(.CloudNoise, "cloud noise", [], [noise])
+            graph.add_compute_pass(.CloudWeather, "cloud weather", [], [weather])
+        }
+        graph.add_compute_pass(.CloudShadows, "cloud shadows", [noise, weather], [cloud_shadows])
+        graph.add_compute_pass(.CloudView, "cloud view", [noise, weather, air[0], renderer.atmosphere.last_cloud_view().resource_id()], [cloud_view])
+    }
+    graph.add_commands(.SkyLight, "sky light", [depth, normal, renderer.ambient_sky.visible_depth().resource_id(), air[3]], [sky])
+    let (sun_shadows, moving_shadows) = (renderer.sun_shadows.still_maps.as_ref().resource_id(), renderer.sun_shadows.moving_maps.as_ref().resource_id())
+    let (lamp_shadows, moving_lamp_shadows) = (renderer.lights.still_map.as_ref().resource_id(), renderer.lights.moving_map.as_ref().resource_id())
+    renderer.add_surroundings_passes(mut graph)
+    let around = renderer.surroundings.light.read()
+    let inputs = [depth, normal, tint, material, optics, sky, sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.volume_fog.picture().resource_id(), normal, normal, normal]
+    let used = inputs.len() - 3
+    if renderer.diffuse.images() is .Some(probes) {
+        let outputs = [probes[0].resource_id(), probes[1].resource_id()]
+        if renderer.diffuse.needs_update() { graph.add_compute_pass(.DiffuseBounce, "diffuse bounce", [], outputs) }
+        inputs[used] = outputs[0]
+        inputs[used + 1] = outputs[1]
+        used += 2
+    }
+    if renderer.near_shadows.picture() is .Some(near) {
+        graph.add_commands(.NearShadows, "near shadows", [depth, normal, targets.motion.as_ref().resource_id(), material, renderer.near_shadows.previous().resource_id()], [near.resource_id()])
+        inputs[used] = near.resource_id()
+        used += 1
+    }
+    if renderer.volume_fog.images() is .Some(volume) {
+        let maps = renderer.diffuse.images() ?? [targets.normal.as_ref(), targets.normal.as_ref()]
+        graph.add_compute_pass(.FogLighting, "fog lighting", [
+            sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, cloud_shadows, air[3], around[1]
+            maps[0].resource_id(), maps[1].resource_id(), volume[0].resource_id()
+        ], [volume[1].resource_id()])
+        graph.add_compute_pass(.FogIntegration, "fog integration", [volume[1].resource_id()], [volume[2].resource_id()])
+    }
+    let lit = renderer.reflections.light_target(targets.light.as_ref())
+    graph.add_commands(.Lighting, "lighting", inputs[0..used], [lit.resource_id()])
+    if renderer.reflections.opaque.is_some() {
+        graph.add_commands(.ReflectionLevels, "reflection levels", [], [lit.resource_id()])
+        graph.add_commands(.Reflections, "reflections", [lit.resource_id(), depth, normal, tint, sky, material, optics, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_view, renderer.volume_fog.picture().resource_id(), renderer.reflections.rooms.texture().resource_id()], [targets.light.as_ref().resource_id()])
+    }
+    let lists = data.lists
+    renderer.add_light_details(mut graph, data)
+    if (data.is_smoothed || renderer.refraction.with_light) && renderer.antialiasing.light_below() is .Some(below) { graph.add_commands(.LightCopy, "light copy", [targets.light.as_ref().resource_id()], [below.resource_id()]) }
+    if renderer.refraction.depth is .Some(copy) { graph.add_commands(.RefractionDepth, "refraction depth", [depth], [copy.as_ref().resource_id()]) }
+    if data.particles is .Some(step) {
+        // State and keys are updated in place. A write covers both access
+        // directions and puts the next reader/writer behind a barrier.
+        graph.add_compute_pass(.ParticleSimulation, "particle simulation", [depth, normal, step.bursts.resource_id()], [step.states.resource_id(), step.order.resource_id()])
+        graph.add_compute_pass(.ParticleSort, "particle sort", [], [step.order.resource_id(), step.arguments.resource_id()], render_graph.PassSize { draws: step.sort_dispatch_count() })
+    }
+    let scene_draws = renderer.emissive_draw_count(data) + renderer.model_draws.draw_count(lists.transparent)
+    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), renderer.volume_fog.picture().resource_id(), depth, depth, depth, depth, depth, depth, depth]
+    let count = reads.len() - 7
+    if renderer.refraction.depth is .Some(copy) {
+        reads[count] = copy.as_ref().resource_id()
+        count += 1
+    }
+    if renderer.refraction_view() is .Some(background) {
+        reads[count] = background.color.resource_id()
+        count += 1
+    }
+    if data.particles is .Some(step) {
+        reads[count] = step.states.resource_id()
+        reads[count + 1] = step.order.resource_id()
+        reads[count + 2] = step.arguments.resource_id()
+        count += 3
+        if renderer.diffuse.images() is .Some(probes) {
+            reads[count] = probes[0].resource_id()
+            reads[count + 1] = probes[1].resource_id()
+            count += 2
+        }
+    }
+    graph.add_render_pass(
+        .Scene, "scene", [platform.ColorTarget { texture: targets.light.as_ref() }], .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }),
+        reads[0..count], render_graph.PassSize { draws: scene_draws + renderer.night_draw_count(), parts: std.num.max(scene_draws, 1) }
+    )
+    graph.leave_open()
+}
+
+// How many draws of the scene pass add light. Rough glass and temporal smoothing need these draws before the scene pass.
+priv fn Renderer.emissive_draw_count(renderer: Renderer, data: FrameData) -> u64 { if data.lists.emissive is .Some(list) && !data.lists.has_rough_glass && !data.is_smoothed && !renderer.refraction.with_light { renderer.model_draws.draw_count(list) } else { 0 } }
+
+// The light with everything that is drawn over it, as the exposure and the passes of `Finishing` take it.
+priv fn Renderer.finished_light(renderer: Renderer, data: FrameData) -> platform.TextureRef { if data.is_smoothed { renderer.antialiasing.picture() } else { renderer.targets.light.as_ref() } }
+
+priv fn Renderer.add_output_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, data: FrameData, to: platform.TextureRef) {
+    let targets: view RenderTargets = renderer.targets
+    let light = renderer.finished_light(data)
+    if data.is_smoothed {
+        let from = [targets.depth.as_ref().resource_id(), targets.light.as_ref().resource_id(), targets.motion.as_ref().resource_id(), renderer.antialiasing.last_picture().resource_id(), targets.material.as_ref().resource_id(), (renderer.antialiasing.light_below() ?? targets.light.as_ref()).resource_id()]
+        graph.add_commands(.Antialiasing, "antialiasing", from, [light.resource_id()])
+    }
+    let exposure: view AutoExposure = renderer.auto_exposure
+    if !exposure.counts_pixels() || renderer.finishing.halo.picture().is_some() { graph.add_commands(.Mipmaps, "mipmaps", [], [light.resource_id()]) }
+    if exposure.counts_pixels() {
+        graph.add_compute_pass(.BrightnessCounts, "brightness counts", [light.resource_id()], [exposure.counts_id()], render_graph.PassSize { draws: 2 })
+        graph.add_commands(.Exposure, "exposure", [exposure.counts_id(), exposure.last_exposure().resource_id()], [exposure.current_exposure().resource_id()])
+    } else {
+        graph.add_commands(.Exposure, "exposure", [light.resource_id(), exposure.last_exposure().resource_id()], [exposure.current_exposure().resource_id()])
+    }
+    renderer.add_finishing_passes(mut graph, data, light, to)
+    if data.lists.outlined is .Some(list) {
+        // The mask, and then the lines around it.
+        graph.add_commands(.Outlines, "outlines", [targets.depth.as_ref().resource_id()], [to.resource_id()], render_graph.PassSize { draws: renderer.model_draws.draw_count(list) + 1 })
+    }
+}
+
+priv fn Renderer.record_pass(renderer: Renderer, recording: render_graph.Recording<EnginePass>, data: FrameData, mut upload: platform.UploadArena) needs { platform.Rt } {
+    match recording.commands {
+        .Render(pass) => renderer.record_parts(pass, recording.pass, recording.first_part, recording.end_part, data, mut upload)
+        .Frame(frame) => renderer.record_commands(frame, recording.pass, data, mut upload)
+        .Compute(pass) => match recording.pass {
+            .ParticleSimulation => {
+                if data.particles is .Some(step) { step.simulate(pass, renderer.view, renderer.targets.depth.as_ref(), renderer.targets.normal.as_ref()) }
+            }
+            .ParticleSort => { if data.particles is .Some(step) { step.sort(pass) } }
+            .FogLighting => renderer.light_fog(pass, data, mut upload)
+            .FogIntegration => renderer.volume_fog.integrate(pass, renderer.view)
+            .DiffuseBounce => renderer.diffuse.trace(pass)
+            .ReduceDepth => renderer.visibility.reduce_depth(pass, renderer.targets.depth.as_ref())
+            .CompactRows => renderer.visibility.compact_rows(pass, renderer.view)
+            .CompactOutdoor => renderer.outdoor.compact(renderer.visibility, pass, renderer.view)
+            .Surroundings => renderer.surroundings.light.compute(pass)
+            .Atmosphere => renderer.atmosphere.record(pass, renderer.view)
+            .CloudNoise => renderer.atmosphere.record_cloud_noise(pass)
+            .CloudWeather => renderer.atmosphere.record_cloud_weather(pass)
+            .CloudShadows => renderer.atmosphere.record_cloud_shadows(pass, renderer.view)
+            .CloudView => renderer.atmosphere.record_cloud_view(pass, renderer.view)
+            _ => { assert false }
+        }
+    }
+}
+
+priv fn Renderer.record_parts(renderer: Renderer, pass: platform.RenderPass, engine_pass: EnginePass, first_part: u64, end_part: u64, data: FrameData, mut upload: platform.UploadArena) needs { platform.Rt } {
+    let lists = data.lists
+    match engine_pass {
+        .SunShadows(cascade) => renderer.record_still_cascade(pass, cascade, first_part, end_part, lists.cascades)
+        .MovingShadows(cascade) => renderer.record_moving_cascade(pass, cascade, first_part, end_part, lists.cascades)
+        .SkyShadows => renderer.record_sky_shadows(pass, first_part, end_part, lists.skylight, false)
+        .MovingSkyShadows => renderer.record_sky_shadows(pass, first_part, end_part, lists.skylight, true)
+        .LampShadows(page) => renderer.record_still_lamp_page(pass, page, first_part, end_part, lists.lamps.first_still)
+        .MovingLampShadows(page) => renderer.record_moving_lamp_page(pass, page, first_part, end_part, lists.lamps.first_moving)
+        .People => renderer.character_draws.draw(pass, renderer.view, lists.camera, false)
+        .Surface => renderer.model_draws.draw_surface_group(pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part }, renderer.visibility.active())
+        .VisibleRows => renderer.visibility.draw_remaining(renderer.model_draws, pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part })
+        .Probe => { if lists.probed is .Some(probed) { renderer.draw_view(pass, renderer.view, probed.models, probed.characters, first_part, end_part) } }
+        .Lights | .Scene => {
+            renderer.bind_uploaded_lighting(pass, data, mut upload)
+            pass.set_fragment_texture(LAST_EXPOSURE_SLOT, renderer.auto_exposure.last_exposure())
+            if engine_pass is .Lights { renderer.draw_lights(pass, first_part, end_part, data) }
+            else { renderer.draw_scene_parts(pass, first_part, end_part, data) }
+        }
+        _ => {}
+    }
+}
+
+// The parts of `list_size`.
+fn Renderer.draw_view(renderer: Renderer, pass: platform.RenderPass, view: camera.View, models: u64, characters: u64, first_part: u64, end_part: u64) needs { platform.Rt } {
+    let model_draws = renderer.model_draws.draw_count(models)
+    if first_part < model_draws { renderer.model_draws.draw(pass, view, models, true, model_renderer.DrawRange { first: first_part, end: end_part }) }
+    if end_part > model_draws { renderer.character_draws.draw(pass, view, characters, true) }
+}
+
+// First the stars and the moon, because everything else stands before them. Then the parts that shine, and then the transparent ones from back to front.
+priv fn Renderer.draw_scene_parts(renderer: Renderer, pass: platform.RenderPass, first_part: u64, end_part: u64, data: FrameData) needs { platform.Rt } {
+    if first_part == 0 { renderer.draw_night_sky(pass, data) }
+    let emissive_draws = renderer.emissive_draw_count(data)
+    if first_part < emissive_draws { renderer.draw_lights(pass, first_part, end_part, data) }
+    if end_part <= emissive_draws { return }
+    let range = model_renderer.DrawRange { first: std.num.max(first_part, emissive_draws) - emissive_draws, end: end_part - emissive_draws }
+    renderer.draw_transparent_models(pass, range, data)
+}
+
+priv fn Renderer.record_commands(renderer: Renderer, frame: platform.Frame, engine_pass: EnginePass, data: FrameData, mut upload: platform.UploadArena) needs { platform.Rt } {
+    let targets: view RenderTargets = renderer.targets
+    match engine_pass {
+        .CopySkyShadows => renderer.ambient_sky.copy_still(frame)
+        .ProbeCopies => renderer.copy_probe(frame)
+        .LightBehindGlass => frame.generate_mipmaps(targets.light)
+        .SurroundingSky => renderer.draw_surrounding_sky(frame, data)
+        .RefractionDepth => renderer.refraction.copy_depth(frame, targets.depth)
+        .LightCopy => renderer.antialiasing.keep_light(frame, targets.light)
+        .Decals => {
+            // The graph tracks both views as a single write to tint.
+            let tint = if targets.srgb_tint is .Some(srgb) { srgb.as_ref() } else { targets.tint.as_ref() }
+            renderer.decals.draw(frame, renderer.view, tint, targets.depth.as_ref(), targets.normal.as_ref())
+        }
+        .SkyLight => renderer.ambient_sky.draw(frame, renderer.view, data.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref(), renderer.measured_sky())
+        .ReflectionLevels => { if renderer.reflections.opaque is .Some(source) { frame.generate_mipmaps(source) } }
+        .Reflections => renderer.resolve_reflections(frame, data, mut upload)
+        .NearShadows => renderer.near_shadows.draw(frame, renderer.view, targets)
+        .Lighting => {
+            // The order is that of the slots in shaders/flat_renderer_surface.slang, with the light of the sky from flat_renderer_ambient.slang as number 3.
+            let from = [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref(), targets.material.as_ref(), targets.optics.as_ref()]
+            let pass = shader_library.begin_fullscreen_pass(frame, renderer.lighting_pipeline, renderer.reflections.light_target(targets.light.as_ref()), from, "lighting")
+            renderer.bind_uploaded_lighting(pass, data, mut upload)
+            renderer.diffuse.bind(pass, targets.normal.as_ref())
+            renderer.near_shadows.bind(pass, targets.normal.as_ref())
+            shader_library.draw_fullscreen(move pass)
+        }
+        _ => {}
+    }
+}
+
+priv fn Renderer.record_output_pass(renderer: Renderer, recording: render_graph.Recording<EnginePass>, data: FrameData, to: platform.TextureRef, mut upload: platform.UploadArena) needs { platform.Rt } {
+    let light = renderer.finished_light(data)
+    let frame = match recording.commands {
+        .Frame(frame) => frame
+        .Compute(pass) => {
+            if recording.pass is .BrightnessCounts { renderer.auto_exposure.count_brightness(pass, light) }
+            return
+        }
+        .Render(_) => return
+    }
+    match recording.pass {
+        .Antialiasing => renderer.antialiasing.draw(frame, renderer.view, renderer.targets)
+        .Mipmaps => frame.generate_mipmaps(light)
+        .Exposure => renderer.auto_exposure.draw(frame, light)
+        .Outlines => {
+            // They lie over the finished picture, so they must not move with the jitter.
+            let steady: view camera.View = if data.is_smoothed { renderer.antialiasing.steady_view } else { renderer.view }
+            if data.lists.outlined is .Some(list) { renderer.outlines.draw(frame, renderer.model_draws, steady, list, renderer.targets.depth.as_ref(), to) }
+        }
+        _ => renderer.record_finishing_pass(frame, recording.pass, data, light, to, mut upload)
+    }
+}
+
+priv fn Renderer.light_fog(renderer: Renderer, pass: platform.ComputePass, data: FrameData, mut upload: platform.UploadArena) needs { platform.Rt } {
+    if renderer.measured_sky() is .Some(colors) { pass.set_buffer(skylight.SKY_SLOT, colors, 0) }
+    else {
+        let sky = uploaded_value(mut upload, data.sky)
+        pass.set_buffer(skylight.SKY_SLOT, sky.buffer, sky.offset)
+    }
+    renderer.sun_shadows.bind_compute(pass)
+    renderer.lights.bind_compute(pass)
+    renderer.atmosphere.bind_cloud_light(pass)
+    renderer.surroundings.light.bind_irradiance(pass)
+    renderer.diffuse.bind_compute(pass, renderer.targets.normal.as_ref())
+    renderer.volume_fog.illumination(pass, renderer.view)
+}

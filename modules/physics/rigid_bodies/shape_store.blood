@@ -1,0 +1,178 @@
+namespace rigid_bodies
+
+// One shape of a compound, in the axes of the body. A part is a sphere, a box, a cylinder, a capsule or a hull. The mass of the body spreads over its parts by their volumes and densities,
+// so only the ratio of two densities counts. The damping comes from the material of the body, and all else from the one of the part.
+@derive(Copy) pub struct CompoundPart {
+    pub shape: Shape
+    pub position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub material: Material = Material {}
+    pub density: f32 = 1.0
+    // With a filter the part only senses: it weighs nothing and stops nothing, and `sensor_events` tells which bodies that this filter meets came into it and which left.
+    pub sensor: Option<Filter> = .None
+}
+
+struct StoredHull { hull: collision.ConvexHull, box: math.Aabb, inner_radius: f32 }
+
+// `solid_parts` and `sensor_parts` are places in `parts`, and the box and the radius are those of the solid parts.
+struct Compound { parts: Vec<CompoundPart>, solid_parts: Vec<u64>, sensor_parts: Vec<u64>, mass: collision.MassProperties, box: math.Aabb, inner_radius: f32 }
+
+// The shapes that are too large for a body to carry. Many bodies can share one, and it stays as long as the bodies do.
+struct ShapeStore { hulls: Vec<StoredHull> = [], compounds: Vec<Compound> = [] }
+
+// A convex part of a body at its place in the world, or a whole body.
+@derive(Copy) struct BodyPart { shape: Shape, position: math.Vec3, rotation: math.Quat, material: Material }
+
+// `collision.ConvexHull.new` makes a hull from points. The position of a body with it is the origin of these points, and the body turns about its centre of mass.
+pub fn RigidBodies.add_hull(mut bodies: RigidBodies, move hull: collision.ConvexHull) -> Shape { bodies.shapes.add_hull(move hull) }
+
+// At least one part must not be a sensor.
+pub fn RigidBodies.add_compound(mut bodies: RigidBodies, parts: [CompoundPart]) -> Shape { bodies.shapes.add_compound(parts) }
+
+// For a picture of the body, or for its save.
+pub fn RigidBodies.hull(bodies: RigidBodies, id: u64) -> view collision.ConvexHull { bodies.shapes.hulls[id].hull }
+
+pub fn RigidBodies.compound_parts(bodies: RigidBodies, id: u64) -> [CompoundPart] { bodies.shapes.compounds[id].parts }
+
+fn ShapeStore.add_hull(mut shapes: ShapeStore, move hull: collision.ConvexHull) -> Shape {
+    assert hull.mass.volume > 0.0
+    let (box, inner_radius) = (hull.bounds(), hull.inner_radius())
+    shapes.hulls.push(StoredHull { hull, box, inner_radius })
+    .Hull { id: shapes.hulls.len() - 1 }
+}
+
+fn ShapeStore.add_compound(mut shapes: ShapeStore, parts: [CompoundPart], restored: bool = false) -> Shape {
+    assert parts.len() > 0
+    let placed: Vec<CompoundPart> = []
+    let (solid_parts, sensor_parts): (Vec<u64>, Vec<u64>) = ([], [])
+    let weighted: Vec<collision.WeightedPart> = []
+    let box = math.Aabb.EMPTY
+    let inner_radius = std.f32.INFINITY
+    for part in parts {
+        assert part.density > 0.0 && part.shape.is_valid() && shapes.contains(part.shape) && !(part.shape is .Compound(_))
+        let own = CompoundPart { rotation: body_rotation(part.rotation, restored), ..part }
+        if part.sensor.is_some() {
+            sensor_parts.push(placed.len())
+            placed.push(own)
+            continue
+        }
+        let properties = shapes.mass_properties(part.shape)
+        let own_box = collision.turned_box(shapes.local_box(part.shape), own.position, own.rotation)
+        solid_parts.push(placed.len())
+        placed.push(own)
+        weighted.push(collision.WeightedPart { mass: properties.volume * part.density, properties: properties.placed(own.position, own.rotation) })
+        box = math.Aabb { min: box.min.min(own_box.min), max: box.max.max(own_box.max) }
+        inner_radius = std.f32.min(inner_radius, shapes.inner_radius(part.shape))
+    }
+    assert solid_parts.len() > 0
+    shapes.compounds.push(Compound { parts: placed, solid_parts, sensor_parts, mass: collision.join_masses(weighted), box, inner_radius })
+    .Compound { id: shapes.compounds.len() - 1 }
+}
+
+fn ShapeStore.contains(shapes: ShapeStore, shape: Shape) -> bool {
+    match shape {
+        .Hull(id) => id < shapes.hulls.len()
+        .Compound(id) => id < shapes.compounds.len()
+        _ => true
+    }
+}
+
+// For one kilogram.
+fn ShapeStore.mass_properties(shapes: ShapeStore, shape: Shape) -> collision.MassProperties {
+    match shape {
+        .Hull(id) => shapes.hulls[id].hull.mass
+        .Compound(id) => shapes.compounds[id].mass
+        _ => collision.MassProperties { volume: shape.volume(), moments: shape.unit_inertia() }
+    }
+}
+
+// A thin part of a compound can pass a wall as well as a thin body, so its thinnest part counts.
+fn ShapeStore.inner_radius(shapes: ShapeStore, shape: Shape) -> f32 {
+    match shape {
+        .Hull(id) => shapes.hulls[id].inner_radius
+        .Compound(id) => shapes.compounds[id].inner_radius
+        _ => shape.inner_radius()
+    }
+}
+
+priv fn ShapeStore.local_box(shapes: ShapeStore, shape: Shape) -> math.Aabb {
+    match shape {
+        .Hull(id) => shapes.hulls[id].box
+        .Compound(id) => shapes.compounds[id].box
+        _ => {
+            let half = shape.convex(math.Vec3.ZERO, math.Quat.IDENTITY).half_extents()
+            math.Aabb { min: half.neg(), max: half }
+        }
+    }
+}
+
+// For a hull and a compound it is the box around the shape, turned with the body. The contacts look closer.
+fn ShapeStore.convex(shapes: ShapeStore, shape: Shape, position: math.Vec3, rotation: math.Quat) -> Convex {
+    if shape.is_simple() { return shape.convex(position, rotation) }
+    let box = shapes.local_box(shape)
+    Convex {
+        kind: .Box, center: position.add(rotation.mul_vec3(box.min.add(box.max).scale(0.5))), half_size: box.max.sub(box.min).scale(0.5)
+        axis_x: rotation.mul_vec3(math.Vec3.X), axis_y: rotation.mul_vec3(math.Vec3.Y), axis_z: rotation.mul_vec3(math.Vec3.Z)
+    }
+}
+
+// How far the farthest point that a turn about `center` can move lies from it, in the axes of the body. A ball around its own middle looks the same after each turn.
+fn ShapeStore.swing_radius(shapes: ShapeStore, shape: Shape, center: math.Vec3) -> f32 {
+    let .Compound(id) = shape else { return shapes.part_swing_radius(shape, center.neg(), math.Quat.IDENTITY) }
+    let farthest: f32 = 0.0
+    for index in shapes.compounds[id].solid_parts {
+        let part = shapes.compounds[id].parts[index]
+        farthest = std.f32.max(farthest, shapes.part_swing_radius(part.shape, part.position.sub(center), part.rotation))
+    }
+    farthest
+}
+
+// The same for one convex part, whose origin lies at `offset` from the centre of the turn.
+fn ShapeStore.part_swing_radius(shapes: ShapeStore, shape: Shape, offset: math.Vec3, rotation: math.Quat) -> f32 {
+    match shape {
+        .Sphere(_) => offset.length()
+        .Box { width, height, depth } => offset.length() + math.Vec3.new(width, height, depth).length() * 0.5
+        .Cylinder { radius, height } => offset.length() + std.f32.hypot(radius, height * 0.5)
+        .Capsule { radius, height } => offset.length() + capsule_half_line(radius, height)
+        .Hull(id) => {
+            let farthest: f32 = 0.0
+            for i in 0..shapes.hulls[id].hull.corner_count { farthest = std.f32.max(farthest, offset.add(rotation.mul_vec3(shapes.hulls[id].hull.corners[i])).length()) }
+            farthest
+        }
+        .Compound(_) => 0.0
+    }
+}
+
+// The parts of a shape are counted without its sensors, and `part_index` gives the place in the list that `add_compound` got.
+fn ShapeStore.part_count(shapes: ShapeStore, shape: Shape) -> u64 { if shape is .Compound(id) { shapes.compounds[id].solid_parts.len() } else { 1 } }
+
+fn ShapeStore.part_index(shapes: ShapeStore, shape: Shape, part: u64) -> u64 { if shape is .Compound(id) { shapes.compounds[id].solid_parts[part] } else { 0 } }
+
+fn ShapeStore.part(shapes: ShapeStore, body: BodyPart, part: u64) -> BodyPart {
+    let .Compound(id) = body.shape else { return body }
+    shapes.listed_part(body, id, shapes.compounds[id].solid_parts[part])
+}
+
+fn ShapeStore.listed_part(shapes: ShapeStore, body: BodyPart, id: u64, index: u64) -> BodyPart {
+    let own = shapes.compounds[id].parts[index]
+    BodyPart { shape: own.shape, position: body.position.add(body.rotation.mul_vec3(own.position)), rotation: body.rotation.mul(own.rotation), material: own.material }
+}
+
+// The greatest `direction.dot(p)` over all points of a convex part.
+fn ShapeStore.highest_along(shapes: ShapeStore, part: BodyPart, direction: math.Vec3) -> f32 {
+    let .Hull(id) = part.shape else { return direction.dot(part.shape.convex(part.position, part.rotation).support(direction)) }
+    direction.dot(part.position) - shapes.hulls[id].hull.lowest_along(part.rotation.conjugate().mul_vec3(direction).neg())
+}
+
+fn BodyPart.rolling_resistance(part: BodyPart) -> f32 { part.material.rolling_resistance * part.shape.rolling_radius() }
+
+// The entries xx, yy, zz and xy, xz, yz of the inverse of a symmetric matrix. An inertia is never without an inverse, because each shape has a volume.
+fn inverse_of(moments: math.Vec3, products: math.Vec3) -> (math.Vec3, math.Vec3) {
+    if products == math.Vec3.ZERO { return (math.Vec3.new(1.0 / moments.x, 1.0 / moments.y, 1.0 / moments.z), math.Vec3.ZERO) }
+    let (xx, yy, zz) = (moments.x.to_f64(), moments.y.to_f64(), moments.z.to_f64())
+    let (xy, xz, yz) = (products.x.to_f64(), products.y.to_f64(), products.z.to_f64())
+    let (by_x, by_y, by_z) = (yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy)
+    let scale = 1.0 / (xx * by_x + xy * by_y + xz * by_z)
+    let inverse_moments = math.Vec3.new((by_x * scale).to_f32(), ((xx * zz - xz * xz) * scale).to_f32(), ((xx * yy - xy * xy) * scale).to_f32())
+    (inverse_moments, math.Vec3.new((by_y * scale).to_f32(), (by_z * scale).to_f32(), ((xy * xz - xx * yz) * scale).to_f32()))
+}

@@ -1,5 +1,19 @@
 namespace crates
 
+priv const HELP: str = """
+crates                  move boxes, open a gate and break a wall
+  W A S D               move
+  left mouse button     throw a ball at the pointer
+  E                     trigger an explosion at the pointer
+  --yard                widen the view and add four conveyors carrying 12 crates
+                        on 576 independently driven rollers
+  --script TEXT         run a replay. With --yard the first and last steps
+                        report batches and chunks offered to the task pool.
+                        Several chunks may run on one thread.
+                        Set HEMOGLOBINE_SOLVER_PHASES=1 for step timings
+                        and participating threads in a scripted yard run.
+"""
+
 priv const TITLE: str = "Crates"
 priv const SHADERS: str = "../../shaders"
 priv const FONT: str = "../hello/assets/fonts/IBMPlexSans.ttf"
@@ -8,6 +22,10 @@ priv const MAX_HIT_SOUNDS: u64 = 4
 priv const RAMP_THICKNESS: f32 = 0.1
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if std.os.args().contains("--help") {
+        std.sys.Stdio.eprintln(HELP)
+        return 0
+    }
     provide { platform.Rt, std.tasks.PoolTasks } {
         try { run()? } catch {
             platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | application.ScriptError { message: what } => {
@@ -23,31 +41,65 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     0
 }
 
-struct Display { moving_shapes: model_renderer.InstanceSet }
+struct Display {
+    moving_shapes: model_renderer.InstanceSet
+    fragments: Vec<model_renderer.ModelHandle> = []
+    rollers: Vec<rigid_bodies.BodyHandle> = []
+}
+
+@derive(std.Json) priv struct CratesStep {
+    rigid: rigid_bodies.StepRecord
+    wall: rigid_bodies.Fracture
+    net: cloth.SavedSheet
+}
 
 fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError } {
     let script = application.ScriptConfig.from_arguments()
     let is_script = script.is_some()
+    let with_yard = std.os.args().contains("--yard")
+    let measure_yard = with_yard && is_script && std.sys.Env.var("HEMOGLOBINE_SOLVER_PHASES") == .Some("1")
+    let setting: Option<str> = if is_script { std.sys.Env.var("HEMOGLOBINE_PHYSICS_TRACE") } else { .None }
+    let .Some(physics) = rigid_bodies.StepTrace.read(setting) else {
+        fail application.ScriptError { message: "HEMOGLOBINE_PHYSICS_TRACE needs a positive first step and count, with any restore inside that interval." }
+    }
+    if measure_yard && physics.enabled() { fail application.ScriptError { message: "Capture physics state and solver timings in separate runs." } }
+    if physics.enabled() { std.sys.Stdio.eprintln("physics_config crates yard=$with_yard pool=${std.tasks.Tasks.width()} ${physics.settings()}") }
     let setup = game_audio.Setup.new()
     let hit_sound = setup.add_sound(game_audio.PrototypeSound.sound_effect(.Hit))
     let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: FONT, audio_setup: .Some(move setup), script: move script }
     let app = application.App.new(config)?
     let world = new_world()
     let game = Game.new(world)
+    let trace = YardTrace {}
+    if measure_yard { game.bodies.set_solver_profiling(true) }
     let shapes = app.renderer.shapes
     let display = Display.new(shapes, mut app.renderer.instances)
+    display.fragments = game.load_wall(mut app.renderer)?
+    if with_yard { display.rollers = game.install_yard() }
     let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 10.0, latitude: 47.0 })
     let runner = app.start(config)
-    while !app.input.quit_requested {
-        let .Some(context) = app.next_frame(mut runner) else { continue }
+    app.run_frames(mut runner) { mut app, mut runner =>
+        let .Some(context) = app.next_frame(mut runner) else { return }
         let direction = math.Vec2.new(key_axis(app.input, .A, .D), key_axis(app.input, .W, .S))
         game.hits.clear()
-        for _ in 0..app.steps.count { game.step(world, direction, app.steps.seconds) }
+        for _ in 0..app.steps.count {
+            let first_hit = game.hits.len()
+            if physics.enabled() { physics.begin(mut game.bodies) }
+            game.step(world, direction, app.steps.seconds)
+            if physics.enabled() && physics.record(game.bodies, app.steps.seconds, game.hits[first_hit..]) is .Some(row) {
+                let record = CratesStep { rigid: move row, wall: game.wall.clone(), net: game.net.save() }
+                std.sys.Stdio.eprintln("physics ${std.json.encode(record)}")
+            }
+            if measure_yard { trace.capture(game) }
+            if with_yard && is_script && game.step_count == 1 { std.sys.Stdio.eprintln(display.yard_report(game)) }
+        }
         play_hits(mut app, game.hits, hit_sound)
-        display.update(game, shapes, mut app.renderer.instances, app.steps.fraction)
-        let focus_point = game.figure_position(app.steps.fraction)
-        let _ = app.begin_scene(camera.Camera.orbit(focus_point, 0.0, 38.0, 20.0, 40.0))
-        if aimed_point(app, world) is .Some(target) {
+        display.update(game, shapes, mut app.renderer.instances, app.steps.fraction, app.steps.seconds)
+        let player = game.figure_position(app.steps.fraction)
+        let focus_point = if with_yard { player.scale(0.4) } else { player }
+        let view = if with_yard { camera.Camera.orbit(focus_point, 0.0, 52.0, 26.0, 46.0) } else { camera.Camera.orbit(focus_point, 0.0, 38.0, 20.0, 40.0) }
+        let _ = app.begin_scene(view)
+        if aimed_point(app, world, game.bodies) is .Some(target) {
             if app.input.left_pressed { game.throw_ball(target) }
             if app.input.pressed.contains(.E) { game.blast(target) }
         }
@@ -57,20 +109,26 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         app.present(mut runner, move context, application.Scene { focus_point, sky })
     }
     if is_script {
+        if with_yard && game.step_count > 1 { std.sys.Stdio.eprintln(display.yard_report(game)) }
         if !game.report.is_empty() { std.sys.Stdio.eprintln("$TITLE ${game.report}") }
         std.sys.Stdio.eprintln("$TITLE ${game.describe(app.steps.seconds)}")
     }
     app.stop(move runner)?
+    if !physics.complete() { fail application.ScriptError { message: "The script ended before the requested physics trace was complete." } }
+    if measure_yard { trace.report() }
 }
 
 fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {
     (if input.is_down(positive) { 1.0f32 } else { 0.0 }) - (if input.is_down(negative) { 1.0f32 } else { 0.0 })
 }
 
-fn aimed_point(app: application.App, world: static_world.StaticWorld<interfaces.FlatGround>) -> Option<math.Vec3> {
+fn aimed_point(app: application.App, world: static_world.StaticWorld<interfaces.FlatGround>, bodies: rigid_bodies.RigidBodies) -> Option<math.Vec3> {
     let view: view camera.View = app.renderer.view
     let ray = view.screen_to_ray(app.input.mouse_x.to_f32() * view.render_scale, app.input.mouse_y.to_f32() * view.render_scale)
-    let hit = world.cast_ray(ray.origin, ray.dir, AIM_DISTANCE, 0.0)?
+    let solid = world.cast_ray(ray.origin, ray.dir, AIM_DISTANCE, 0.0)
+    let reach = if solid is .Some(hit) { hit.distance } else { AIM_DISTANCE }
+    if interfaces.WorldQueries.find_ray_hit(bodies, ray.origin, ray.dir, reach, interfaces.ALL_LAYERS) is .Some(hit) { return .Some(hit.point) }
+    let hit = solid?
     .Some(ray.origin.add(ray.dir.scale(hit.distance)))
 }
 
@@ -103,13 +161,18 @@ fn thing_instance(shapes: flat_renderer.Shapes, kind: Kind, pose: rigid_bodies.P
         .Box { width, height, depth } => (shapes.box, math.Vec3.new(width, height, depth))
         .Cylinder { radius, height } => (shapes.cylinder, math.Vec3.new(radius * 2.0, height, radius * 2.0))
         .Capsule { radius, height } => (shapes.cylinder, math.Vec3.new(radius * 2.0, height, radius * 2.0))
+        _ => (shapes.box, math.Vec3.ONE)
     }
     model_renderer.ModelInstance { model, position: pose.position, rotation: pose.rotation, axis_scale, tint: model_renderer.Tint.from_hex(kind.color), is_moving: true }
 }
 
-fn Display.update(mut display: Display, game: Game, shapes: flat_renderer.Shapes, mut instances: model_renderer.Instances, fraction: f32) {
+fn Display.update(mut display: Display, game: Game, shapes: flat_renderer.Shapes, mut instances: model_renderer.Instances, fraction: f32, seconds: f32) {
     display.moving_shapes.begin()
-    for thing in game.things { let _ = display.moving_shapes.show(mut instances, thing_instance(shapes, thing.kind, game.bodies.pose(thing.body, fraction))) }
+    for thing in game.things { display.show_thing(game, thing, shapes, mut instances, fraction) }
+    display.show_wall(game, mut instances, fraction)
+    display.show_rollers(game, shapes, mut instances, fraction)
+    display.show_net(game.net, shapes, mut instances)
+    display.show_tank(game, std.f32.max(0.0, game.step_count.to_f32() - 1.0 + fraction) * seconds, shapes, mut instances)
     let feet = game.figure_position(fraction)
     let body = feet.add(math.Vec3.new(0.0, (FIGURE_HEIGHT - 0.3) * 0.5, 0.0))
     let head = feet.add(math.Vec3.new(0.0, FIGURE_HEIGHT - 0.15, 0.0))

@@ -50,15 +50,19 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Place | What it holds |
 |---|---|
 | Left | Above, the scene: the objects of the game, and its level if it has one. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
-| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses objects, and moves, turns and sizes them with handles |
-| Right | The values of the object, the light and the weather, and a form for each command |
-| Below | The log, the problems of the last build, the published values, what agents ask and get, and the time of each part of a frame |
+| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back |
+| Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles |
+| Below | Build profiles and logs, problems, published values, Goals and Requests, agent activity and the Speed frame history |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
 ⌘K finds everything: buttons, projects, and each command that an agent has. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
 
-Changes of a level live in the running game until Save writes the file. Start, Stop and opening another folder refuse while there are such changes; the same press of the person once more throws them away. An order of an agent through the tool `editor` never does. When a person closes the window, the changes go into the file of the level.
+Save (⌘S) submits unfinished fields together and writes the level after the game accepts them. If a value is invalid, correct it or press Escape to discard the edit. Start, Stop and opening another folder ask before discarding unsaved level changes. Only a person can repeat that action to discard them. Closing the editor window requests a final save for games it started offscreen.
+
+The Level panel pages through filtered results in groups of 300. Selecting an item reveals its page. The editor fetches large levels from current games in batches and waits for a complete revision before replacing the hierarchy.
+
+While a game started by the editor is open, the editor periodically copies its unsaved level to `out/editor-recovery/` in the project. Copies include edits the game has accepted. Unfinished fields and active drags can still be lost. The editor requests a copy at most once every five seconds and keeps a separate file for each level and session. Use **Show recovery copies** in the Level tools to inspect them. After a crash, compare the newest copy with the original level and keep a backup before replacing the original. The editor never loads a recovery copy automatically.
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
@@ -90,7 +94,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game that edits its level takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents
@@ -110,7 +114,7 @@ A game can offer commands of its own:
 app.offer_commands([harness.CommandInfo { name: "jump_to_wave", about: "Starts a wave.", parameters: [harness.Parameter { name: "wave", kind: .Integer, about: "Its number.", is_required: true }] }])
 ```
 
-It takes them once a frame with `app.take_commands()` and answers each with `app.answer` or `app.refuse`. `samples/level_editor` offers the commands of `level_commands` this way.
+It takes them once a frame with `app.take_commands()` and answers each with `app.answer` or `app.refuse`. `samples/level_editor` offers the commands of `level_commands` this way, and `rules_game` does it for each game that it runs: a change of the level counts in the running round at once, and `level_save` writes the file.
 
 ## Without the MCP server
 
@@ -128,3 +132,16 @@ A picture does not go through the socket. The answer of `look` names a shared su
 A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same, but only for a game that the agent started itself. Changes in a game of the editor belong to the person.
 
 A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
+
+## Measuring a Mac window
+
+Use `HEMOGLOBINE_HARNESS=window`, `HEMOGLOBINE_QUALITY=high` and `HEMOGLOBINE_FULL_DISPLAY=1` for a full-scale capture. The last setting requests full screen and fixes the main camera at 100% of drawable pixels after preset and menu changes. It leaves the effect budget alone. Wait for the full-screen transition. Script pictures and offscreen windows cannot measure display performance.
+
+The `profile` command with `{"seconds":1,"history":true}` returns up to 180 recent frames. Check `dropped`, each frame's `omitted`, `render.omitted` and `render.direct_views_omitted` before using it. Treat this short history as a diagnostic sample. A full route also needs a presentation trace counting distinct displayed frames. Queue submissions and the harness frame rate cannot establish that count.
+
+- `render` records drawable and scene dimensions, the display's backing size, full-screen flag, refresh rate, rate reduction and worker pool width. Reject any interval in which the scene is absent, the window leaves full screen or scene pixels differ from drawable pixels. Check the drawable against the active display and account for any screen area the system reserves.
+- `view_parts` identifies the thread, view, cull and sort times in nanoseconds. The CPU sums can overlap. Compare `Views elapsed` for wall time. The merge is included in elapsed time. Instance updates include the first row copies. `slot` and `since_frame` identify the last contents of that ring slot. Only `since_frame == 0` indicates fresh storage. Slot zero recurs normally. `row_copies` counts actual copies, including corrections after bone placement.
+- Queue wait and pass readback, drawable acquisition, frame submit and worker recording have separate rows. GPU timings come from completed frames. Check the matching `window.cpu_serial` and `window.gpu_serial`, the valid and pending flags and `skipped_drawables`. A `had_look` interval includes a separate inspection camera. Repeat the route without inspection requests for clean timing.
+- In history, `render.visibility_serial` identifies the scene submission. The renderer fills `render.camera`, `render.terrain` and `render.canopy` independently when their results arrive. Use only a result with `valid` set and a matching `serial`. A valid zero is measured or direct. A missing result can still be pending when the capture ends. An invalid result carries a `reason` such as a busy readback slot or unavailable Metal counters. `skipped` is cumulative in the order results arrive. A late result for an older frame can carry a higher count, so do not subtract adjacent frame values. Look and probe submissions can create gaps in this sequence. Window serials and history row numbers have separate sequences.
+- `render.direct_views` records the CPU model lists for that same `visibility_serial`. Each `index` identifies a list in this submission, with zero reserved for the camera. Match it to `view_parts[].view` where available. Each list gives the `direct` row count and a `reason`, including shadow passes, transparent ordering and inspection probe selection. The history keeps up to 192 lists independently of worker timings. A positive `direct_views_omitted` means the list is incomplete. Room reports its separate reflection submissions in `reflection_profile.faces` through the `values` command. [Match visibility and timing within each face](guide/picture.md#reflections).
+- In `describe.visibility`, the CPU lists follow `submitted_serial`. Each of `camera`, `terrain` and `canopy` carries its own most recently completed serial. Compare only valid results. Direct and eligible rows partition the submitted set. Indirect and rejected rows partition the eligible set. A row can feed several material draws. `HEMOGLOBINE_GPU_OCCLUSION=0` selects direct drawing for a matched comparison.

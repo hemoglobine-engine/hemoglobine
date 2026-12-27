@@ -1,0 +1,61 @@
+// Depth moments and visibility weighting after Majercik et al., Dynamic
+// Diffuse Global Illumination with Ray-Traced Irradiance Fields (2019).
+// Six signed axes share each probe, in the order +X -X +Y -Y +Z -Z.
+// No source for the bias, visibility floor or lobe resolution.
+struct ProbeGrid {
+    float4 origin_step;
+    float4 size_strength;
+    float4 sun_distance;
+    float4 light_nodes;
+    float4 sky_first;
+};
+[[vk::binding(30, 0)]] ConstantBuffer<ProbeGrid> probe_grid : register(b30);
+[[vk::binding(42, 1)]] Texture2D<float4> probe_colors : register(t42);
+[[vk::binding(43, 1)]] Texture2D<float4> probe_depths : register(t43);
+
+[ForceInline] uint2 probe_corner(uint3 cell) {
+    return uint2(6 * cell.x, cell.z * uint(probe_grid.size_strength.y) + cell.y);
+}
+
+[ForceInline] float3 probe_indirect(float3 world, float3 normal, out float coverage) {
+    coverage = 0;
+    if (probe_grid.size_strength.w <= 0) return float3(0);
+    float3 end = probe_grid.size_strength.xyz - 1;
+    float3 grid = (world - probe_grid.origin_step.xyz) / probe_grid.origin_step.w;
+    float3 margin = saturate(min(grid + 1, end - grid + 1));
+    float fade = margin.x * margin.y * margin.z;
+    if (fade <= 0) return float3(0);
+    coverage = saturate(probe_grid.size_strength.w * fade);
+    float3 cell = min(floor(max(grid, 0)), end - 1);
+    float3 f = saturate(grid - cell);
+    float3 result = 0;
+    float weight = 0;
+    [loop] for (uint i = 0; i < 8; ++i) {
+        float3 offset = float3(i & 1, (i >> 1) & 1, i >> 2);
+        float3 factor = lerp(1 - f, f, offset);
+        float3 delta = grid + 0.12 * normal - cell - offset;
+        float distance = max(length(delta), 1e-5);
+        float3 direction = delta / distance;
+        uint2 corner = probe_corner(uint3(cell + offset));
+        float2 moments = 0;
+        float3 color = 0;
+        [unroll] for (uint j = 0; j < 3; ++j) {
+            uint2 base = corner + uint2(j * 2, 0);
+            color += probe_colors[base + uint2(normal[j] < 0 ? 1 : 0, 0)].rgb * (normal[j] * normal[j]);
+            moments += probe_depths[base + uint2(direction[j] < 0 ? 1 : 0, 0)].xy * (direction[j] * direction[j]);
+        }
+        float variance = max(0.0001, moments.y - moments.x * moments.x);
+        float gap = max(0, distance * probe_grid.origin_step.w - moments.x);
+        float visible = variance / (variance + gap * gap);
+        float facing = saturate(0.5 - 0.5 * dot(direction, normal));
+        float w = factor.x * factor.y * factor.z * (0.05 + facing * facing) * visible * visible * visible;
+        result += color * w;
+        weight += w;
+    }
+    return result * (probe_grid.size_strength.w * fade / max(weight, 0.005));
+}
+
+[ForceInline] float3 probe_indirect(float3 world, float3 normal) {
+    float coverage;
+    return probe_indirect(world, normal, coverage);
+}

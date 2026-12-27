@@ -25,17 +25,34 @@ pub fn Layout.new(table: KindTable, walker: object_relations.Walker, model_bound
 }
 
 // Reads the kinds, the models and the walker beside a level file. A level without relations does without them, so a missing file is only a problem for who wants a relation.
-pub fn Layout.load(level_file: str) -> Layout needs { std.sys.Fs } {
-    // A path without a folder lies in the folder where the program runs.
-    let parent = (try { std.path.parent(level_file)? }).ok() ?? ""
-    let folder = if parent == "" { "." } else { parent }
+pub fn Layout.load(level_file: str, model_decode_bytes: u64 = std.u64.MAX, model_geometry_bytes: u64 = std.u64.MAX) -> Layout needs { std.sys.Fs } {
+    let remaining = std.u64.MAX
+    Layout.load_with_budget(level_file, model_decode_bytes, model_geometry_bytes, mut remaining)
+}
+
+priv fn layout_json(path: str, mut remaining: u64) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if remaining == std.u64.MAX { return data_tables.read_json(path)? }
+    let file = read_level_input(path, mut remaining)?
+    std.json.Value.parse_bytes(file) catch { std.json.Bad { .. } => fail data_tables.make_error("$path is no JSON") }
+}
+
+fn Layout.load_with_budget(level_file: str, model_decode_bytes: u64, model_geometry_bytes: u64, mut remaining: u64) -> Layout needs { std.sys.Fs } {
+    let folder = folder_of(level_file)
     try {
-        let table = KindTable.load("$folder/$KINDS_FILE")?
+        let kinds = "$folder/$KINDS_FILE"
+        let table = KindTable.read(layout_json(kinds, mut remaining)?, kinds)?
         let walker = object_relations.Walker {}
         let rules = "$folder/$RULES_FILE"
-        if std.sys.Fs.exists(rules)? { walker = read_walker(mut data_tables.open_table(rules)?)? }
+        if std.sys.Fs.exists(rules)? {
+            let value = layout_json(rules, mut remaining)?
+            walker = read_walker(mut data_tables.TableReader.new(value, rules, rules)?)?
+        }
         let models: Map<str, math.Aabb> = Map.new()
-        for look in table.looks { if look.body is .Model(file) { if read_model_bounds(std.sys.Fs.read("$folder/$file")?) is .Some(bounds) { models.insert(file.clone(), bounds) } } }
+        for look in table.looks {
+            let .Model(file) = look.body else { continue }
+            if models.contains(file) { continue }
+            if read_model_bounds("$folder/$file", model_decode_bytes, model_geometry_bytes)? is .Some(bounds) { models.insert(file.clone(), bounds) }
+        }
         Layout.new(table, walker, { file => models.get_cloned(file) })
     } catch {
         std.sys.IoError { kind, path } => Layout { problem: "$path: ${kind.message()}" }
@@ -43,8 +60,16 @@ pub fn Layout.load(level_file: str) -> Layout needs { std.sys.Fs } {
     }
 }
 
-priv fn read_model_bounds(file: [u8]) -> Option<math.Aabb> {
-    let mesh = models.RawMesh.decode(file)?
+priv fn read_model_bounds(path: str, decode_bytes: u64, geometry_bytes: u64) -> Option<math.Aabb> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let allowance = decode_bytes
+    let file = read_level_input(path, mut allowance)?
+    if decode_bytes != std.u64.MAX || geometry_bytes != std.u64.MAX {
+        let .Some(inflated) = models.model_inflate_bytes(file) else { return .None }
+        if file.len() > decode_bytes || inflated > decode_bytes - file.len() || inflated > geometry_bytes / 2 {
+            fail data_tables.make_error("Reading bounds for $path exceeds the cell decode or geometry budget.")
+        }
+    }
+    let .Some(mesh) = models.RawMesh.decode(file) else { return .None }
     if mesh.vertex_count() == 0 { return .None }
     let bounds = math.Aabb.EMPTY
     for i in 0..mesh.vertex_count() { bounds = bounds.expand(mesh.point(i)) }
@@ -74,11 +99,30 @@ pub fn kind_name<K: std.Json>(kind: K) -> str {
 // The kind and the number of an object, as relations name it.
 pub fn Level.object_name<K: std.Json, D>(level: Level<K, D>, id: ItemId) -> str { if level.find_object(id) is .Some(i) { "${kind_name(level.objects[i].kind)} ${id.number}" } else { "${id.number}" } }
 
-// Computes the place of each object with relations, always the same for the same level. Call it after each change of the level.
+// Computes the place of each thing with relations or a parent, always the same for the same level. Call it after each change of the level.
+// The relations of a prefab are solved in the prefab alone, so each of its instances looks the same wherever it stands.
 pub fn Level.arrange<K: std.Json, D>(mut level: Level<K, D>) -> Vec<RelationFault> {
     let faults: Vec<RelationFault> = []
-    if !level.has_relations() { return faults }
+    let has_relations = level.has_relations()
+    if !has_relations && !level.has_parents() { return faults }
+    let nodes = level.nodes()
+    if has_relations {
+        for object in level.objects {
+            if object.relations.is_none() { continue }
+            let kind = kind_name(object.kind)
+            if level.layout.sizes.any({ size => size.name == kind }) { continue }
+            faults.push(RelationFault { id: object.id, is_broken: true, message: if level.layout.problem == "" { "$KINDS_FILE gives no size for the kind $kind, so its place cannot be computed" } else { level.layout.problem.clone() } })
+        }
+        if faults.len() == 0 { for space in open_spaces(nodes) { level.solve_space(mut nodes, space, mut faults) } }
+    }
+    level.take_places(nodes)
+    faults
+}
+
+// What a place can depend on beside the things themselves. A prefab knows no field, no area and no point, and its ground is where its place is.
+priv fn Level.new_site<K, D>(level: Level<K, D>, space: Option<u64>) -> object_relations.Site {
     let site = object_relations.Site { walker: level.layout.walker }
+    if space.is_some() { return site }
     if level.layout.field is .Some(field) {
         site.field = .Some(object_relations.Field { min: field.min, max: field.max })
         site.ground_height = field.height
@@ -90,25 +134,74 @@ pub fn Level.arrange<K: std.Json, D>(mut level: Level<K, D>) -> Vec<RelationFaul
         }
     }
     for point in level.points { site.marks.push(object_relations.Mark { name: point.name.clone(), position: point.position }) }
-    for object in level.objects {
-        let kind = kind_name(object.kind)
-        let bounds = math.Aabb.new(math.Vec3.ZERO, math.Vec3.ZERO)
-        let is_round = false
-        if level.layout.sizes.find_index({ size => size.name == kind }) is .Some(i) {
-            bounds = level.layout.sizes[i].bounds
-            is_round = level.layout.sizes[i].is_round
-        } else if object.relations.is_some() { faults.push(RelationFault { id: object.id, is_broken: true, message: if level.layout.problem == "" { "$KINDS_FILE gives no size for the kind $kind, so its place cannot be computed" } else { level.layout.problem.clone() } }) }
-        site.bodies.push(object_relations.Body {
-            id: object.id.number, name: "$kind ${object.id.number}", bounds: math.Aabb.new(bounds.min.mul(object.scale), bounds.max.mul(object.scale)), is_round, position: object.position, rotation: object.rotation
-            relations: object.relations.clone()
-        })
-    }
-    if faults.len() > 0 { return faults }
-    for fault in site.solve() { faults.push(RelationFault { id: ItemId { number: fault.id }, is_broken: fault.is_broken, message: fault.message.clone() }) }
-    for i in 0..level.objects.len() {
-        if level.objects[i].relations.is_none() { continue }
-        level.objects[i].position = site.bodies[i].position
-        level.objects[i].rotation = site.bodies[i].rotation
-    }
-    faults
+    site
 }
+
+priv fn names_of(relations: object_relations.Relations) -> Vec<str> {
+    let names: Vec<str> = [relations.on.clone(), relations.against.clone(), relations.beside.clone(), relations.facing.clone()]
+    for name in relations.between { names.push(name.clone()) }
+    names.retain({ name => name != "" })
+    names
+}
+
+priv fn plain_name(name: str) -> str { std.text.lower(name.trim()) }
+
+// Solves what waits for a place in one space. A thing can stand by one that hangs on another thing with relations, and then that one has to get its place first.
+priv fn Level.solve_space<K: std.Json, D>(level: Level<K, D>, mut nodes: Vec<Node>, space: Option<u64>, mut faults: Vec<RelationFault>) {
+    let group_count = level.groups.len()
+    let members: Vec<u64> = [i for i in 0..level.objects.len() if lies_in(nodes, group_count + i, space)]
+    while members.any({ i => nodes[group_count + i].is_open }) {
+        let frames: Vec<Option<Frame>> = [frame_inside(nodes, group_count + i, space) for i in members]
+        let is_ready: Vec<bool> = [nodes[group_count + i].is_open for i in members]
+        let waiting: Set<str> = Set.new()
+        for k in 0..members.len() { if frames[k].is_none() && !is_ready[k] { let _ = waiting.insert(plain_name(level.name_at(members[k]))) } }
+        let site = level.new_site(space)
+        let is_shrinking = waiting.len() > 0
+        while is_shrinking {
+            is_shrinking = false
+            for k in 0..members.len() {
+                let .Some(relations) = level.objects[members[k]].relations else { continue }
+                if !is_ready[k] || !names_of(relations).any({ name => waiting.contains(plain_name(name)) }) { continue }
+                is_ready[k] = false
+                is_shrinking = true
+                let _ = waiting.insert(plain_name(level.name_at(members[k])))
+            }
+        }
+        if !is_ready.any({ ready => ready }) {
+            for i in members {
+                if !nodes[group_count + i].is_open { continue }
+                nodes[group_count + i].is_open = false
+                faults.push(RelationFault { id: level.objects[i].id, is_broken: true, message: "the relations go round in a circle: it stands by something that hangs on itself, or on a thing that waits for it" })
+            }
+            return
+        }
+        let owners: Vec<u64> = []
+        for k in 0..members.len() {
+            let object: view LevelObject<K, D> = level.objects[members[k]]
+            if frames[k].is_none() && !is_ready[k] { continue }
+            let frame = frames[k] ?? nodes[group_count + members[k]].frame
+            let kind = kind_name(object.kind)
+            let bounds = math.Aabb.new(math.Vec3.ZERO, math.Vec3.ZERO)
+            let is_round = false
+            if level.layout.sizes.find_index({ size => size.name == kind }) is .Some(i) {
+                bounds = level.layout.sizes[i].bounds
+                is_round = level.layout.sizes[i].is_round
+            }
+            site.bodies.push(object_relations.Body {
+                id: object.id.number, name: "$kind ${object.id.number}", bounds: math.Aabb.new(bounds.min.mul(frame.scale), bounds.max.mul(frame.scale)), is_round, position: frame.position, rotation: frame.rotation
+                relations: if is_ready[k] { object.relations.clone() } else { .None }
+            })
+            owners.push(members[k])
+        }
+        for fault in site.solve() { faults.push(RelationFault { id: ItemId { number: fault.id }, is_broken: fault.is_broken, message: fault.message.clone() }) }
+        for k in 0..owners.len() {
+            let node = group_count + owners[k]
+            if !nodes[node].is_open || site.bodies[k].relations.is_none() { continue }
+            nodes[node].frame.position = site.bodies[k].position
+            nodes[node].frame.rotation = site.bodies[k].rotation
+            nodes[node].is_open = false
+        }
+    }
+}
+
+priv fn Level.name_at<K: std.Json, D>(level: Level<K, D>, index: u64) -> str { "${kind_name(level.objects[index].kind)} ${level.objects[index].id.number}" }

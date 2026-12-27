@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks level files by plain computation, without a game, a window or a graphics card: tools/check_scenes.sh [FOLDER or FILE]... [--json] [--all] [--accept]
-# A folder means all levels below it, and a changed level, kinds.json, rules.json or .body file means the levels that it has a part in. Without either it is the current folder.
+# A folder means all levels below it, and a changed level, kinds.json, rules.json, .prefab or .body file means the levels that it has a part in. Without either it is the current folder.
 # --json prints the whole report, and --all also what passed. --accept writes the faults into known_faults.json beside the level, so that only later ones count. It is for persons, never for agents.
 # The exit code is 0 without a fault, 1 with one, and 2 when it could not check, so a build can refuse.
 # --hook [FOLDER] reads the JSON of a hook of Claude Code on stdin, and refuses with 2 and the faults on stderr. Anything else ends with 0.
@@ -14,7 +14,7 @@ for argument in "$@"; do [ "$argument" = --hook ] && is_hook=1; done
 if [ -n "$is_hook" ]; then
 	input=$(</dev/stdin)
 	# Most edits have nothing to do with levels, and they should not wait for a build.
-	case $input in *.json* | *.body* | *Stop* | *SubagentHandback*) ;; *) exit 0 ;; esac
+	case $input in *.json* | *.prefab* | *.body* | *Stop* | *SubagentHandback*) ;; *) exit 0 ;; esac
 fi
 
 give_up() {

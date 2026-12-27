@@ -1,0 +1,116 @@
+namespace navigation_mesh
+
+// The open floors between the solid parts, with the floor beside each one on four sides: 0 is toward -x, 1 toward +z, 2 toward +x, 3 toward -z.
+// It is the compact heightfield of the documentation of Recast (recastnav.com, rcCompactHeightfield).
+struct Floors {
+    size: u64 = 0
+    border: u64 = 0
+    inner: u64 = 0
+    first: Vec<u32> = []
+    heights: Vec<i32> = []
+    ceilings: Vec<i32> = []
+    surfaces: Vec<f32> = []
+    areas: Vec<u8> = []
+    neighbors: Vec<u32> = []
+    layers: Vec<u32> = []
+    priv distances: Vec<u8> = []
+}
+
+fn Floors.floors_in(floors: Floors, col: u64, row: u64) -> (u64, u64) {
+    let column = row * floors.size + col
+    (floors.first[column].to_u64(), floors.first[column + 1].to_u64())
+}
+
+@inline fn Floors.neighbor(floors: Floors, floor: u64, side: u64) -> u32 { floors.neighbors[floor * 4 + side] }
+
+@inline fn Floors.is_open(floors: Floors, floor: u32) -> bool { floor != NONE && floors.areas[floor.to_u64()] != BLOCKED }
+
+fn Floors.build(mut floors: Floors, voxels: Voxels, config: MeshConfig) {
+    floors.size = voxels.size
+    floors.border = config.border_cells()
+    floors.inner = config.tile_cells
+    floors.first.clear()
+    floors.heights.clear()
+    floors.ceilings.clear()
+    floors.surfaces.clear()
+    floors.areas.clear()
+    for column in voxels.columns {
+        floors.first.push(floors.heights.len().to_u32())
+        let at = column
+        while at != NONE {
+            let span = voxels.spans[at.to_u64()]
+            at = span.next
+            if !is_walkable(span.area) { continue }
+            floors.heights.push(span.high)
+            floors.ceilings.push(voxels.ceiling_over(span))
+            floors.surfaces.push(span.surface)
+            floors.areas.push(span.area)
+        }
+    }
+    floors.first.push(floors.heights.len().to_u32())
+    reset(mut floors.neighbors, floors.heights.len() * 4, NONE)
+    reset(mut floors.layers, floors.heights.len(), 0)
+    floors.connect(config.height_cells(), config.step_cells())
+}
+
+priv fn Floors.connect(mut floors: Floors, room: i32, step: i32) {
+    let size = floors.size.to_i64()
+    for row in 0..floors.size { for col in 0..floors.size {
+        let (first, end) = floors.floors_in(col, row)
+        for floor in first..end { for side in 0..4 {
+            let (next_col, next_row) = (col.to_i64() + SIDE_COLS[side], row.to_i64() + SIDE_ROWS[side])
+            if next_col < 0 || next_row < 0 || next_col >= size || next_row >= size { continue }
+            let (next_first, next_end) = floors.floors_in(next_col.to_u64(), next_row.to_u64())
+            for next in next_first..next_end {
+                let gap = std.num.min(floors.ceilings[floor], floors.ceilings[next]) - std.num.max(floors.heights[floor], floors.heights[next])
+                if gap < room || (floors.heights[floor] - floors.heights[next]).abs() > step { continue }
+                floors.neighbors[floor * 4 + side] = next.to_u32()
+                break
+            }
+        } }
+    } }
+}
+
+// Takes away what lies nearer to an edge than the radius. A step to a side counts 2 and a step across a corner 3, the "2-3" distance of Borgefors, "Distance transformations in digital images", 1986.
+fn Floors.erode(mut floors: Floors, radius: u64) {
+    let count = floors.heights.len()
+    reset(mut floors.distances, count, 255)
+    for floor in 0..count { for side in 0..4 { if !floors.is_open(floor.to_u32()) || !floors.is_open(floors.neighbor(floor, side)) { floors.distances[floor] = 0 } } }
+    for floor in 0..count {
+        floors.shorten_distance(floor, 0, 3)
+        floors.shorten_distance(floor, 3, 2)
+    }
+    for k in 0..count {
+        let floor = count - 1 - k
+        floors.shorten_distance(floor, 2, 1)
+        floors.shorten_distance(floor, 1, 0)
+    }
+    for floor in 0..count { if floors.distances[floor].to_u64() < radius * 2 { floors.areas[floor] = BLOCKED } }
+}
+
+priv fn Floors.shorten_distance(mut floors: Floors, floor: u64, side: u64, turned_side: u64) {
+    let beside = floors.neighbor(floor, side)
+    if beside == NONE { return }
+    floors.distances[floor] = std.num.min(floors.distances[floor], add_distance(floors.distances[beside.to_u64()], 2))
+    let across = floors.neighbor(beside.to_u64(), turned_side)
+    if across != NONE { floors.distances[floor] = std.num.min(floors.distances[floor], add_distance(floors.distances[across.to_u64()], 3)) }
+}
+
+priv fn add_distance(distance: u8, step: u8) -> u8 { if distance > 255 - step { 255 } else { distance + step } }
+
+// `blocking` picks the areas on which nobody walks. They count before the radius is cut off, and the others after it.
+fn Floors.mark_areas(mut floors: Floors, voxels: Voxels, sources: Sources, blocking: bool) {
+    for area in sources.areas {
+        if !area.is_enabled || (area.terrain_kind == UNWALKABLE) != blocking { continue }
+        let low = math.Vec2.new(area.bounds.min.x, area.bounds.min.z).sub(voxels.origin).scale(1.0 / voxels.cell_size)
+        let high = math.Vec2.new(area.bounds.max.x, area.bounds.max.z).sub(voxels.origin).scale(1.0 / voxels.cell_size)
+        let count = floors.size.to_f32()
+        if !(high.x >= 0.0 && high.y >= 0.0 && low.x < count && low.y < count) { continue }
+        let outline = sources.area_points.view_of()[area.first.to_u64()..area.end.to_u64()]
+        for row in std.f32.max(low.y, 0.0).to_u64()..std.f32.min(high.y, count - 1.0).to_u64() + 1 { for col in std.f32.max(low.x, 0.0).to_u64()..std.f32.min(high.x, count - 1.0).to_u64() + 1 {
+            if !polygons.contains(outline, voxels.cell_center(col, row)) { continue }
+            let (first, end) = floors.floors_in(col, row)
+            for floor in first..end { if floors.areas[floor] != BLOCKED && floors.surfaces[floor] >= area.bounds.min.y && floors.surfaces[floor] <= area.bounds.max.y { floors.areas[floor] = if blocking { BLOCKED } else { area_of(area.terrain_kind) } } }
+        } }
+    }
+}

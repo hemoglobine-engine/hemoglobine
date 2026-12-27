@@ -1,0 +1,183 @@
+namespace shader_library
+
+// The Mac budget includes one permanent, empty lock file. One writer holds
+// its reservation from the directory listing through the exclusive rename.
+priv const MAX_CACHE_FILES: u64 = 4096
+priv const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_ENTRY_BYTES: u64 = 512 * 1024
+priv const LEGACY_FOLDER: str = "Library/Caches/hemoglobine/shaders"
+priv const MANAGED_FOLDER: str = "Library/Caches/hemoglobine/shaders/managed-v1"
+
+struct DeveloperCache {
+    priv home: str
+    priv legacy: CompiledFolder
+    priv managed: CompiledFolder
+    priv windows_entries: std.sync.Atomic<u64>
+}
+
+fn DeveloperCache.open(home: Option<str>) -> DeveloperCache needs { platform.Rt, std.sys.Fs } {
+    let cache = DeveloperCache { home: home.clone() ?? "", legacy: CompiledFolder {}, managed: CompiledFolder {}, windows_entries: std.sync.Atomic.new<u64>(0) }
+    if cache.home.is_empty() { return cache }
+    if std.os.target() is .Windows {
+        let path = "${cache.home}/hemoglobine/shaders"
+        let _ = try std.sys.Fs.make_dir_all(path)
+        cache.legacy = CompiledFolder.snapshot(path) catch { std.sys.IoError { .. } => CompiledFolder {} }
+        cache.windows_entries.store(cache.legacy.names.len(), .Release)
+        return cache
+    }
+    // These snapshots are only read hints. Admission never uses their sizes.
+    let folder = platform.pin_cache_folder(cache.home, MANAGED_FOLDER, true)
+    if folder >= 0 {
+        cache.managed = CompiledFolder.open("${cache.home}/$MANAGED_FOLDER")
+        let _ = platform.Rt.close_file(folder)
+    }
+    let old = platform.pin_cache_folder(cache.home, LEGACY_FOLDER, false)
+    if old >= 0 {
+        cache.legacy = CompiledFolder.open("${cache.home}/$LEGACY_FOLDER")
+        let _ = platform.Rt.close_file(old)
+    }
+    cache
+}
+
+// The empty ending means the result of slangc -v. Hash free-form version
+// strings so no compiler output participates in a path as literal text.
+priv fn legacy_start(key: str, version: str, ending: str) -> str {
+    if ending.is_empty() { key.clone() } else if version.is_empty() { "$key-" } else { "$key-$version-" }
+}
+
+priv fn managed_start(key: str, version: str, ending: str) -> str {
+    if ending.is_empty() { "hg1-${hash_text(std.bytes.of_str(key))}-${hash_text(std.bytes.of_str(version))}-" }
+    else if version.is_empty() { "hg1-$key-" }
+    else { "hg1-$key-${hash_text(std.bytes.of_str(version))}-" }
+}
+
+priv fn managed_ending(ending: str) -> str { if ending.is_empty() { ".version" } else { ending.clone() } }
+
+// A separate name checksum identifies a reservation even after a torn payload.
+// No payloads are read for the inventory or for eviction.
+priv fn managed_name(stem: str, ending: str) -> str {
+    let check = hash_text(std.bytes.of_str("hemoglobine/managed-v1/$stem$ending"))
+    "$stem-${check[0..32]}$ending"
+}
+
+priv fn managed_shape(name: str) -> bool {
+    if !name.starts_with("hg1-") { return false }
+    let pieces = name.split(".")
+    if pieces.len() != 2 && !(pieces.len() == 3 && pieces[2] == "part") { return false }
+    if pieces[1] != "metal" && pieces[1] != "spv" && pieces[1] != "version" { return false }
+    let fields = pieces[0].split("-")
+    if fields.len() != 5 || fields[1].len() != 64 || fields[2].len() != 64 || fields[3].len() != 64 || fields[4].len() != 32 { return false }
+    for i in 1..5 {
+        for byte in std.bytes.of_str(fields[i]) {
+            if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
+        }
+    }
+    true
+}
+
+// Only called after managed_shape. The checksum binds the source, version,
+// payload digest and target. A lookalike without a valid checksum stays put.
+priv fn managed_owner(name: str) -> bool {
+    let parts = name.split(".")
+    let stem = parts[0].clone()
+    managed_name(stem[0..stem.len() - 33], ".${parts[1]}") == "$stem.${parts[1]}"
+}
+
+fn DeveloperCache.read(cache: DeveloperCache, key: str, version: str, ending: str) -> Option<Vec<u8>> needs { platform.Rt, std.sys.Fs } {
+    let start = legacy_start(key, version, ending)
+    if std.os.target() is .Windows { return cache.legacy.read(start, ending) }
+    let prefix = managed_start(key, version, ending)
+    let suffix = managed_ending(ending)
+    for name in cache.managed.names {
+        if !name.starts_with(prefix) || !name.ends_with(suffix) || !managed_shape(name) || !managed_owner(name) { continue }
+        let folder = platform.pin_cache_folder(cache.home, MANAGED_FOLDER, false)
+        if folder < 0 { break }
+        let found = platform.read_cache_entry(folder, name, MAX_ENTRY_BYTES)
+        let _ = platform.Rt.close_file(folder)
+        if move found is .Some(bytes) {
+            let parts = name.split("-")
+            if parts[3] == hash_text(bytes) { return .Some(move bytes) }
+        }
+    }
+    // The previous flat namespace remains a read-only fallback on Mac.
+    for name in cache.legacy.names {
+        if !name.starts_with(start) || !name.ends_with(ending) { continue }
+        let folder = platform.pin_cache_folder(cache.home, LEGACY_FOLDER, false)
+        if folder < 0 { break }
+        let found = platform.read_cache_entry(folder, name, MAX_ENTRY_BYTES)
+        let _ = platform.Rt.close_file(folder)
+        if move found is .Some(bytes) {
+            let digest = hash_text(bytes)
+            if !ending.is_empty() && version.is_empty() {
+                if name.ends_with("-$digest$ending") { return .Some(move bytes) }
+            } else if name == "$start$digest$ending" { return .Some(move bytes) }
+        }
+    }
+    .None
+}
+
+priv struct CacheCandidate { name: str, info: platform.CacheFileInfo }
+
+fn DeveloperCache.write(cache: DeveloperCache, key: str, version: str, ending: str, bytes: [u8]) needs { platform.Rt, std.sys.Fs } {
+    if bytes.is_empty() || bytes.len() > MAX_ENTRY_BYTES { return }
+    if std.os.target() is .Windows {
+        if cache.legacy.path.is_empty() || cache.windows_entries.fetch_add(1, .AcqRel) >= MAX_CACHE_FILES { return }
+        let _ = try cache.legacy.write(legacy_start(key, version, ending), ending, bytes)
+        return
+    }
+    if cache.managed.path.is_empty() { return }
+    let prefix = managed_start(key, version, ending)
+    let digest = hash_text(bytes)
+    let name = managed_name("$prefix$digest", managed_ending(ending))
+    let folder = platform.pin_cache_folder(cache.home, MANAGED_FOLDER, false)
+    if folder < 0 { return }
+    defer { let _ = platform.Rt.close_file(folder) }
+    let lock = platform.lock_cache_folder(folder)
+    if lock < 0 { return }
+    defer { let _ = platform.Rt.close_file(lock) }
+    if !platform.cache_folder_matches(folder, cache.managed.path) { return }
+    let entries = std.sys.Fs.list(cache.managed.path) catch { std.sys.IoError { .. } => return }
+    if !platform.cache_folder_matches(folder, cache.managed.path) { return }
+
+    let files: u64 = 2 // guard and the incoming .part, which becomes the final file
+    let size = bytes.len()
+    let candidates: Vec<CacheCandidate> = []
+    for entry in entries {
+        if !managed_shape(entry.name) { continue }
+        let .Some(info) = platform.cache_entry_info(folder, entry.name) else { return }
+        if !info.single_file { continue }
+        if entry.name == name {
+            if platform.read_cache_entry(folder, name, MAX_ENTRY_BYTES) is .Some(old) {
+                if hash_text(old) == digest { return }
+            }
+        }
+        // No other compiler can own an active .part while this lock is held.
+        if entry.name == name || entry.name.ends_with(".part") || info.size == 0 || info.size > MAX_ENTRY_BYTES {
+            if managed_owner(entry.name) {
+                if !platform.remove_cache_entry(folder, entry.name, info) { return }
+                continue
+            }
+        }
+        if info.size > MAX_CACHE_BYTES { return }
+        files += 1
+        size += info.size
+        candidates.push(CacheCandidate { name: entry.name.clone(), info })
+    }
+    if files > MAX_CACHE_FILES || size > MAX_CACHE_BYTES {
+        candidates.sort_by({ a, b =>
+            if a.info.modified != b.info.modified { a.info.modified.cmp(b.info.modified) }
+            else if a.info.modified_ns != b.info.modified_ns { a.info.modified_ns.cmp(b.info.modified_ns) }
+            else { a.name.cmp(b.name) }
+        })
+        for candidate in candidates {
+            if files <= MAX_CACHE_FILES && size <= MAX_CACHE_BYTES { break }
+            if !managed_owner(candidate.name) { continue }
+            if !platform.remove_cache_entry(folder, candidate.name, candidate.info) { return }
+            files -= 1
+            size -= candidate.info.size
+        }
+    }
+    if files <= MAX_CACHE_FILES && size <= MAX_CACHE_BYTES {
+        let _ = platform.publish_cache_entry(folder, name, bytes)
+    }
+}

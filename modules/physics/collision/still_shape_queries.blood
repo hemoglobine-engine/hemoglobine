@@ -1,0 +1,188 @@
+namespace collision
+
+// A shape of a question in the axes of one still shape: a line with a radius around it, or a box. The middle of the shape is the origin.
+priv struct LocalShape { is_box: bool = false, half_line: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, radius: f32 = 0.0, half_extents: math.Vec3, box: ConvexHull }
+
+// A touch in the axes of one still shape.
+@derive(Copy) priv struct StillTouch { distance: f32, normal: math.Vec3, point: math.Vec3, material: Option<u8> = .None }
+
+@derive(Copy) priv struct StillWay { from: math.Vec3, direction: math.Vec3, reach: f32 }
+
+priv fn LocalShape.set(mut local: LocalShape, shape: interfaces.QueryShape, inverse: math.Quat) {
+    match shape {
+        .Sphere(radius) => {
+            local.radius = radius
+            local.half_extents = math.Vec3.splat(radius)
+        }
+        .Capsule { radius, height } => {
+            local.half_line = inverse.mul_vec3(math.Vec3.Y.scale(interfaces.capsule_half_line(radius, height)))
+            local.radius = radius
+            local.half_extents = local.half_line.abs().add(math.Vec3.splat(radius))
+        }
+        .Box { half_size, axis } => {
+            let (x, y, z) = (inverse.mul_vec3(math.Vec3.new(axis.x, 0.0, axis.y)), inverse.mul_vec3(math.Vec3.Y), inverse.mul_vec3(math.Vec3.new(-axis.y, 0.0, axis.x)))
+            local.is_box = true
+            local.box.set_box(x, y, z, half_size)
+            local.half_extents = x.abs().scale(half_size.x).add(y.abs().scale(half_size.y)).add(z.abs().scale(half_size.z))
+        }
+    }
+}
+
+priv fn LocalShape.gap_from(local: LocalShape, hull: ConvexHull, at: math.Vec3, front: math.Vec3) -> HullGap {
+    if local.is_box { return find_hull_gap(hull, local.box, at, front, std.f32.INFINITY, 0.0) }
+    let found = hull.gap_to_line(at.sub(local.half_line), at.add(local.half_line), front).gap
+    HullGap { distance: found.distance - local.radius, ..found }
+}
+
+// The point of the hull that is nearest to the shape, for a shape that touches the hull with this normal.
+priv fn LocalShape.touched_point(local: LocalShape, hull: ConvexHull, at: math.Vec3, normal: math.Vec3) -> math.Vec3 {
+    if !local.is_box { return hull.gap_to_line(at.sub(local.half_line), at.add(local.half_line), math.Vec3.ZERO).point }
+    // The middle of the corners that lie nearest is the middle of a side, of an edge, or a corner.
+    let lowest = local.box.lowest_along(normal)
+    let (sum, count) = (math.Vec3.ZERO, 0.0f32)
+    for i in 0..local.box.corner_count {
+        if normal.dot(local.box.corners[i]) > lowest + interfaces.TOUCH_TOLERANCE { continue }
+        sum = sum.add(local.box.corners[i])
+        count += 1.0
+    }
+    let near = at.add(sum.scale(1.0 / count))
+    hull.nearest_point(near.sub(normal.scale(normal.dot(near) + hull.lowest_along(normal.neg()))))
+}
+
+priv fn LocalShape.lowest_along(local: LocalShape, normal: math.Vec3) -> f32 { if local.is_box { local.box.lowest_along(normal) } else { -normal.dot(local.half_line).abs() - local.radius } }
+
+priv fn LocalShape.first_touch_of_hull(local: LocalShape, hull: ConvexHull, way: StillWay) -> Option<StillTouch> {
+    let touch = first_touch(way.direction, way.reach, false, { distance => local.gap_from(hull, way.from.add(way.direction.scale(distance)), math.Vec3.ZERO).as_gap() })?
+    .Some(StillTouch { distance: touch.distance, normal: touch.normal, point: local.touched_point(hull, way.from.add(way.direction.scale(touch.distance)), touch.normal) })
+}
+
+priv fn HullGap.as_gap(found: HullGap) -> Gap { Gap { distance: found.distance, normal: found.normal } }
+
+// A mesh stops only what comes from the front of a triangle, as Jolt Physics does for a moved shape (`BackFaceMode.IgnoreBackFaces`).
+priv fn LocalShape.first_touch_of_mesh(local: LocalShape, mesh: TriangleMesh, way: StillWay, mut hull: ConvexHull) -> Option<StillTouch> {
+    let best: Option<StillTouch> = .None
+    let walk = mesh.sweep(way.from, way.direction, local.half_extents, way.reach)
+    while walk.next() is .Some(i) {
+        let triangle = mesh.triangle(i)
+        let from = way.from.sub(triangle.corners[0])
+        if way.direction.dot(triangle.normal) > 0.0 || from.dot(triangle.normal) < 0.0 { continue }
+        hull.set_triangle(triangle.corners[1].sub(triangle.corners[0]), triangle.corners[2].sub(triangle.corners[0]), triangle.normal)
+        let found = first_touch(way.direction, walk.reach, false, { distance => local.gap_from(hull, from.add(way.direction.scale(distance)), triangle.normal).as_gap() })
+        let .Some(touch) = found else { continue }
+        let answer = triangle.answer_to(touch.normal)
+        if answer == .Skipped { continue }
+        let normal = if answer == .Level { triangle.normal } else { touch.normal }
+        // A shape that starts in a floor and slides along it leaves the edges between its triangles alone.
+        if answer == .Level && normal.dot(way.direction) > -interfaces.PARALLEL_LIMIT { continue }
+        let point = triangle.corners[0].add(local.touched_point(hull, from.add(way.direction.scale(touch.distance)), touch.normal))
+        best = .Some(StillTouch { distance: touch.distance, normal, point, material: mesh.material(i) })
+        walk.reach = touch.distance
+    }
+    best
+}
+
+priv fn TriangleMesh.first_ray_touch(mesh: TriangleMesh, way: StillWay) -> Option<StillTouch> {
+    let best: Option<StillTouch> = .None
+    let walk = mesh.sweep(way.from, way.direction, math.Vec3.ZERO, way.reach)
+    while walk.next() is .Some(i) {
+        let triangle = mesh.triangle(i)
+        let .Some(distance) = triangle.find_ray_distance(way.from, way.direction) else { continue }
+        if distance > walk.reach { continue }
+        best = .Some(StillTouch { distance, normal: triangle.normal, point: way.from.add(way.direction.scale(distance)), material: mesh.material(i) })
+        walk.reach = distance
+    }
+    best
+}
+
+// The triangle that the shape is deepest in. Moved out of this one, the shape can still touch another one.
+priv fn LocalShape.deepest_in_mesh(local: LocalShape, mesh: TriangleMesh, at: math.Vec3, mut hull: ConvexHull) -> Option<StillTouch> {
+    let best: Option<StillTouch> = .None
+    for i in mesh.search(math.Aabb { min: at.sub(local.half_extents), max: at.add(local.half_extents) }) {
+        let triangle = mesh.triangle(i)
+        let from = at.sub(triangle.corners[0])
+        if from.dot(triangle.normal) < 0.0 { continue }
+        hull.set_triangle(triangle.corners[1].sub(triangle.corners[0]), triangle.corners[2].sub(triangle.corners[0]), triangle.normal)
+        let found = local.gap_from(hull, from, triangle.normal)
+        if found.distance > 0.0 || found.is_behind { continue }
+        let answer = triangle.answer_to(found.normal)
+        if answer == .Skipped { continue }
+        let normal = if answer == .Level { triangle.normal } else { found.normal }
+        let distance = if answer == .Level { from.dot(normal) + local.lowest_along(normal) } else { found.distance }
+        if best is .Some(other) { if distance >= other.distance { continue } }
+        best = .Some(StillTouch { distance, normal, point: triangle.corners[0].add(local.touched_point(hull, from, found.normal)), material: mesh.material(i) })
+    }
+    best
+}
+
+priv fn StillShapes.to_world(shapes: StillShapes, slot: u64, touch: StillTouch) -> interfaces.WorldHit {
+    let shape = shapes.slots[slot].shape
+    interfaces.WorldHit {
+        distance: touch.distance, point: shape.position.add(shape.rotation.mul_vec3(touch.point)), normal: shape.rotation.mul_vec3(touch.normal), id: .Some(shapes.id_at(slot))
+        material: if touch.material is .Some(own) { own.to_u64() } else { shape.material }
+    }
+}
+
+priv fn StillShape.to_local(shape: StillShape, from: math.Vec3, direction: math.Vec3, reach: f32) -> StillWay {
+    let inverse = shape.rotation.conjugate()
+    StillWay { from: inverse.mul_vec3(from.sub(shape.position)), direction: inverse.mul_vec3(direction), reach }
+}
+
+// These shapes have no ground of their own. A person who has to walk on them asks this world beside the one with the ground.
+impl interfaces.WorldQueries for StillShapes {
+    fn find_ray_hit(world: StillShapes, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
+        let best: Option<interfaces.WorldHit> = .None
+        let search = world.sweep(from, direction, math.Vec3.ZERO, max_distance, mask)
+        while search.next() is .Some(slot) {
+            let shape = world.slots[slot].shape
+            let way = shape.to_local(from, direction, search.walk.reach)
+            let found: Option<StillTouch> = match shape.form {
+                .Hull(index) => if world.hulls[index].find_ray_touch(way.from, way.direction, way.reach) is .Some(touch) {
+                    .Some(StillTouch { distance: touch.distance, normal: touch.normal, point: way.from.add(way.direction.scale(touch.distance)) })
+                } else { .None }
+                .Mesh(index) => world.meshes[index].first_ray_touch(way)
+            }
+            let .Some(touch) = found else { continue }
+            best = .Some(world.to_world(slot, touch))
+            search.walk.reach = touch.distance
+        }
+        best
+    }
+
+    fn find_shape_hit(world: StillShapes, shape: interfaces.QueryShape, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
+        if shape.is_point() { return interfaces.WorldQueries.find_ray_hit(world, from, direction, max_distance, mask) }
+        let best: Option<interfaces.WorldHit> = .None
+        let (local, triangle) = (LocalShape { half_extents: math.Vec3.ZERO, box: ConvexHull.empty() }, ConvexHull.empty())
+        let search = world.sweep(from, direction, shape.half_extents(), max_distance, mask)
+        while search.next() is .Some(slot) {
+            let still = world.slots[slot].shape
+            let way = still.to_local(from, direction, search.walk.reach)
+            local.set(shape, still.rotation.conjugate())
+            let found = match still.form {
+                .Hull(index) => local.first_touch_of_hull(world.hulls[index], way)
+                .Mesh(index) => local.first_touch_of_mesh(world.meshes[index], way, mut triangle)
+            }
+            let .Some(touch) = found else { continue }
+            best = .Some(world.to_world(slot, touch))
+            search.walk.reach = touch.distance
+        }
+        best
+    }
+
+    fn find_overlaps(world: StillShapes, shape: interfaces.QueryShape, at: math.Vec3, mask: u32, mut out: Vec<interfaces.WorldHit>) {
+        out.clear()
+        let (local, triangle) = (LocalShape { half_extents: math.Vec3.ZERO, box: ConvexHull.empty() }, ConvexHull.empty())
+        for slot in world.sweep(at, math.Vec3.ZERO, shape.half_extents(), 0.0, mask) {
+            let still = world.slots[slot].shape
+            let place = still.to_local(at, math.Vec3.ZERO, 0.0).from
+            local.set(shape, still.rotation.conjugate())
+            let found: Option<StillTouch> = match still.form {
+                .Hull(index) => {
+                    let gap = local.gap_from(world.hulls[index], place, math.Vec3.ZERO)
+                    if gap.distance > 0.0 { .None } else { .Some(StillTouch { distance: gap.distance, normal: gap.normal, point: local.touched_point(world.hulls[index], place, gap.normal) }) }
+                }
+                .Mesh(index) => local.deepest_in_mesh(world.meshes[index], place, mut triangle)
+            }
+            if found is .Some(touch) { out.push(world.to_world(slot, touch)) }
+        }
+    }
+}

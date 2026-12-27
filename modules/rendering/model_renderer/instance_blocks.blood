@@ -1,0 +1,476 @@
+namespace model_renderer
+
+// One bit of a u64 for each row. A type takes no name for a length, so the arrays of `InstanceBlock` repeat the number.
+const ROWS_PER_BLOCK: u64 = 64
+priv const ROW_FLOATS_PER_BLOCK: u64 = 2048
+priv const ROWS_AT_ONCE: u64 = 8
+
+// Must match `Stand` in shaders/models.slang.
+priv const SIZE_FLOAT: u64 = 13
+
+// 64 instances whose slots follow each other. The row of an instance is its slot, as long as it lives, and the graphics card finds it there too.
+// One worker writes a block. All workers read it when they cull.
+struct InstanceBlock {
+    // Only this block's owner increments the count. A corrected row after
+    // bone placement counts as a second copy into the same ring slot.
+    copies: u64 = 0
+    bits: RowBits = RowBits {}
+    // What is visible or casts a shadow, and has a level of detail at its distance from the camera of this frame.
+    drawn: u64 = 0
+    // The box around all rows in use. A view that misses it skips the whole block.
+    box_min: math.Vec3 = math.Vec3.ZERO
+    box_max: math.Vec3 = math.Vec3.ZERO
+    last_change: u64 = 0
+    // The place of the bones of this block in the buffer.
+    first_bone: u64 = 0
+    bone_count: u64 = 0
+    has_new_bone_places: bool = false
+    // The rows whose transform or bones differ from those of the last frame.
+    moved: u64 = 0
+    // Where a still caster came, went or changed in this frame.
+    still_change: ChangedBox = NO_CHANGE
+    // Where a caster came to rest or began to move in this frame.
+    switch_change: ChangedBox = NO_CHANGE
+    // The bounds in the world, one array for each side, because the processor compares eight rows with a plane at once.
+    min_x: [f32; 64] = [0.0; 64]
+    min_y: [f32; 64] = [0.0; 64]
+    min_z: [f32; 64] = [0.0; 64]
+    max_x: [f32; 64] = [0.0; 64]
+    max_y: [f32; 64] = [0.0; 64]
+    max_z: [f32; 64] = [0.0; 64]
+    // Detail selection and transparent sorting keep the original mesh box.
+    priv detail_reach: [math.Vec3; 64] = [math.Vec3.ZERO; 64]
+    lengths: [f32; 64] = [0.0; 64]
+    radii: [f32; 64] = [0.0; 64]
+    distances: [f32; 64] = [0.0; 64]
+    owner_ids: [u32; 64] = [0; 64]
+    generations: [u32; 64] = [0; 64]
+    models: [u32; 64] = [0; 64]
+    lod_keys: [u32; 64] = [0; 64]
+    // The number of the frame that changed the row last, 0 for a row without an instance. A buffer that an older frame wrote needs the row again.
+    changed_at: [u64; 64] = [0; 64]
+    // Changes to camera detail affect instance data alone. Each slot in the
+    // upload ring needs these rows once, independently of the pose buffer.
+    priv pending_details: [u64; 3] = [0; 3]
+    first_bones: [u32; 64] = [0; 64]
+    bone_counts: [u32; 64] = [0; 64]
+    rows: [f32; 2048] = [0.0; 2048]
+    bones: Vec<f32> = []
+    // It takes the place of `bones` when these get new places, and keeps its memory for the next time.
+    priv spare_bones: Vec<f32> = []
+}
+
+// These bits change only with the instance and never with the camera. `lit` says that the instance has a light or a flash of its own, and `emissive` that the instance or a material of its model gives light.
+@derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, lit: u64 = 0, outlined: u64 = 0 }
+
+// `seen_change` is the last change that the renderer has read before. With `measures_all` also the blocks that nobody has changed measure their distances.
+@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, measures_all: bool }
+
+// Must match `Stand` in shaders/models.slang. The transform of the last frame is for the caller.
+fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32) {
+    write_transform(mut row, matrix, center)
+    row[DETAIL_FLOAT] = detail
+    row[SIZE_FLOAT] = size
+    row[FIRST_BONE_FLOAT] = std.f32.from_bits(bone_reference)
+    row[TINT_FLOAT] = std.f32.from_bits(instance.tint.pack_with_share(instance.flash_share))
+    row[16] = instance.opacity
+    row[17] = std.f32.max(instance.emissive_strength, 0.0)
+    row[18] = std.f32.from_bits(instance.emissive_color.pack())
+    row[19] = std.f32.from_bits(instance.flash_color.pack())
+}
+
+priv fn write_transform(mut row: [f32], turn: math.Mat3, at: math.Vec3) {
+    let values = [turn.x_axis.x, turn.y_axis.x, turn.z_axis.x, at.x, turn.x_axis.y, turn.y_axis.y, turn.z_axis.y, at.y, turn.x_axis.z, turn.y_axis.z, turn.z_axis.z, at.z]
+    for i in 0..values.len() { row[i] = values[i] }
+}
+
+// For something that has not moved since the last frame.
+fn copy_transform(mut floats: [f32], from: u64, to: u64) { for i in 0..FLOATS_PER_TRANSFORM { floats[to + i] = floats[from + i] } }
+
+priv fn has_same_transform(floats: [f32], first: u64, second: u64) -> bool {
+    for i in 0..FLOATS_PER_TRANSFORM { if floats[first + i].to_bits() != floats[second + i].to_bits() { return false } }
+    true
+}
+
+fn InstanceBlock.low(block: InstanceBlock, row: u64) -> math.Vec3 { math.Vec3.new(block.min_x[row], block.min_y[row], block.min_z[row]) }
+fn InstanceBlock.high(block: InstanceBlock, row: u64) -> math.Vec3 { math.Vec3.new(block.max_x[row], block.max_y[row], block.max_z[row]) }
+
+fn InstanceBlock.center(block: InstanceBlock, row: u64) -> math.Vec3 {
+    let first = row * models.INSTANCE_STRIDE
+    math.Vec3.new(block.rows[first + 3], block.rows[first + 7], block.rows[first + 11])
+}
+
+fn InstanceBlock.detail_box(block: InstanceBlock, row: u64) -> (math.Vec3, math.Vec3) {
+    let center = block.center(row)
+    let reach = block.detail_reach[row]
+    (center.sub(reach), center.add(reach))
+}
+
+fn InstanceBlock.detail(block: InstanceBlock, row: u64) -> f32 { block.rows[row * models.INSTANCE_STRIDE + DETAIL_FLOAT] }
+
+fn InstanceBlock.update(mut block: InstanceBlock, number: u64, instances: Instances, entries: [ModelEntry], frame: FrameUpdate) {
+    block.end_last_frame(frame.number)
+    block.still_change = NO_CHANGE
+    block.switch_change = NO_CHANGE
+    let has_changes = number < instances.changes.of_blocks.len() && instances.changes.of_blocks[number] > frame.seen_change
+    if has_changes { block.read_changes(number * ROWS_PER_BLOCK, instances, entries, frame) }
+    if has_changes || frame.measures_all { block.measure_distances(entries, frame) }
+}
+
+// What moved in the last frame stands still in this one, unless its instance changes again.
+priv fn InstanceBlock.end_last_frame(mut block: InstanceBlock, frame_number: u64) {
+    let rest = block.moved
+    block.moved = 0
+    while rest != 0 {
+        let row = rest.trailing_zeros()
+        rest &= rest - 1
+        let first = row * models.INSTANCE_STRIDE
+        copy_transform(mut block.rows, first, first + LAST_TRANSFORM_FLOAT)
+        let first_bone = block.first_bones[row].to_u64()
+        for bone in first_bone..first_bone + block.bone_counts[row].to_u64() { copy_transform(mut block.bones, bone * FLOATS_PER_BONE, bone * FLOATS_PER_BONE + FLOATS_PER_TRANSFORM) }
+        block.mark_changed(row, frame_number)
+    }
+}
+
+priv fn InstanceBlock.read_changes(mut block: InstanceBlock, first_slot: u64, instances: Instances, entries: [ModelEntry], frame: FrameUpdate) {
+    let row_count = std.num.min(instances.slots.len() - first_slot, ROWS_PER_BLOCK)
+    let needs_bone_places = false
+    // A newly visible surface has no motion history. A hidden shadow caster still has
+    // a previous pose, so a change to just its tint must not invalidate its shadow.
+    let new_rows: u64 = 0
+    for row in 0..row_count {
+        if instances.changes.of_slots[first_slot + row] <= frame.seen_change { continue }
+        let was_shown = block.bits.shown >> row & 1 == 1
+        let was_used = block.bits.used >> row & 1 == 1
+        let last = block.still_caster(row)
+        let last_mover = block.moving_caster(row)
+        block.bits.clear_row(row)
+        let slot: view InstanceSlot = instances.slots[first_slot + row]
+        if !slot.is_used {
+            // No buffer gets the last changes of a removed row, so the next instance in this slot is new for all of them.
+            block.changed_at[row] = 0
+            block.still_change.add_difference(last, .None)
+            continue
+        }
+        let entry: view ModelEntry = entries[slot.instance.model.index]
+        assert entry.is_loaded && entry.generation == slot.instance.model.generation
+        let appears = !was_shown && slot.instance.is_visible && slot.instance.opacity > 0.0
+        let is_new = !was_used || appears || block.generations[row] != slot.generation || block.models[row].to_u64() != slot.instance.model.index
+        if is_new { new_rows |= 1u64 << row }
+        block.generations[row] = slot.generation
+        block.read_instance(row, slot.instance, entry.model, entry.draw_extent, frame.number, is_new)
+        let now = block.still_caster(row)
+        block.still_change.add_difference(last, now)
+        block.switch_change.add_switch(last, block.moving_caster(row))
+        block.switch_change.add_switch(last_mover, now)
+        if block.bone_counts[row].to_u64() != slot.instance.pose.len() {
+            needs_bone_places = true
+            if slot.instance.pose.is_empty() { block.still_change.add_difference(.None, now) }
+        }
+    }
+    if needs_bone_places { new_rows |= block.place_bones(first_slot, row_count, instances, frame.number) }
+    for row in 0..row_count {
+        if block.changed_at[row] != frame.number || block.bits.used >> row & 1 == 0 { continue }
+        let instance: view ModelInstance = instances.slots[first_slot + row].instance
+        block.read_pose(row, instance.pose, entries[instance.model.index].model.center, new_rows >> row & 1 == 1)
+        if !instance.pose.is_empty() && (block.moved | new_rows) >> row & 1 == 1 { block.still_change.add_difference(.None, block.still_caster(row)) }
+    }
+    block.box_min = math.Vec3.splat(std.f32.INFINITY)
+    block.box_max = math.Vec3.splat(-std.f32.INFINITY)
+    for row in 0..row_count {
+        if block.bits.used >> row & 1 == 0 { continue }
+        block.box_min = block.box_min.min(block.low(row))
+        block.box_max = block.box_max.max(block.high(row))
+    }
+}
+
+priv fn RowBits.clear_row(mut bits: RowBits, row: u64) {
+    let others = ~(1u64 << row)
+    bits.used &= others
+    bits.shown &= others
+    bits.opaque &= others
+    bits.transparent &= others
+    bits.casting &= others
+    bits.moving &= others
+    bits.emissive &= others
+    bits.lit &= others
+    bits.outlined &= others
+}
+
+priv fn transformed_half_size(matrix: math.Mat3, half: math.Vec3) -> math.Vec3 {
+    matrix.x_axis.abs().scale(half.x).add(matrix.y_axis.abs().scale(half.y)).add(matrix.z_axis.abs().scale(half.z))
+}
+
+// The shader moves each vertex with exactly one bone, then with the instance.
+// Enclose the model box under each of those transforms. This costs one box per bone
+// when a row changes, irrespective of vertex count and number of views.
+priv fn posed_reach(matrix: math.Mat3, center: math.Vec3, half: math.Vec3, pose: [skeleton.BoneTransform]) -> math.Vec3 {
+    let reach = math.Vec3.ZERO
+    // At the last level the vertices can also shrink to the model origin.
+    let extent = half.max(center.abs())
+    for bone in pose {
+        let turn = bone.rotation.to_mat3()
+        let shift = bone.position.add(turn.mul_vec3(center)).sub(center)
+        let axes = math.Mat3.from_cols(matrix.mul_vec3(turn.x_axis), matrix.mul_vec3(turn.y_axis), matrix.mul_vec3(turn.z_axis))
+        reach = reach.max(matrix.mul_vec3(shift).abs().add(transformed_half_size(axes, extent)))
+    }
+    reach
+}
+
+priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, instance: ModelInstance, model: models.Model, draw_extent: math.Vec3, frame_number: u64, is_new: bool) {
+    let axis_scale = instance.axis_scale.scale(instance.scale)
+    let size = std.f32.max(axis_scale.x, std.f32.max(axis_scale.y, axis_scale.z))
+    let turn = instance.rotation.to_mat3()
+    let matrix = math.Mat3.from_cols(turn.x_axis.scale(axis_scale.x), turn.y_axis.scale(axis_scale.y), turn.z_axis.scale(axis_scale.z))
+    let center = instance.position.add(matrix.mul_vec3(model.center))
+    let length = model.longest_side() * size
+    let is_posed = instance.pose.len() > 0
+    let half = model.bounds_max.sub(model.center)
+    let detail_reach = if is_posed { posed_reach(matrix, model.center, half, instance.pose) } else { transformed_half_size(matrix, half) }
+    block.detail_reach[row] = detail_reach
+    let reach = if is_posed {
+        let original = half.max(model.center.abs())
+        if original.max(draw_extent) == original { detail_reach } else { posed_reach(matrix, model.center, draw_extent, instance.pose) }
+    } else if draw_extent == half { detail_reach } else { transformed_half_size(matrix, draw_extent) }
+    let low = center.sub(reach)
+    let high = center.add(reach)
+    block.min_x[row] = low.x
+    block.min_y[row] = low.y
+    block.min_z[row] = low.z
+    block.max_x[row] = high.x
+    block.max_y[row] = high.y
+    block.max_z[row] = high.z
+    block.lengths[row] = length
+    block.radii[row] = reach.length()
+    block.owner_ids[row] = instance.owner_id
+    block.models[row] = instance.model.index.to_u32()
+    let first = row * models.INSTANCE_STRIDE
+    let bone_reference: u32 = if is_posed { block.bone_reference(row) } else { 0 }
+    let values: [f32; 32] = [0.0; 32]
+    write_instance_row(mut values, matrix, center, instance, block.rows[first + DETAIL_FLOAT], size, bone_reference)
+    if is_new { copy_transform(mut values, 0, LAST_TRANSFORM_FLOAT) } else {
+        for i in LAST_TRANSFORM_FLOAT..values.len() { values[i] = block.rows[first + i] }
+    }
+    // Many games set all their instances again in each frame. The graphics card gets only those that differ.
+    let differs = is_posed || block.changed_at[row] == 0
+    for i in 0..values.len() {
+        if values[i].to_bits() != block.rows[first + i].to_bits() { differs = true }
+        block.rows[first + i] = values[i]
+    }
+    if differs { block.mark_changed(row, frame_number) }
+    let bit = 1u64 << row
+    if !has_same_transform(values, 0, LAST_TRANSFORM_FLOAT) { block.moved |= bit }
+    block.bits.used |= bit
+    if instance.casts_shadow { block.bits.casting |= bit }
+    if instance.is_moving { block.bits.moving |= bit }
+    if !instance.is_visible || !(instance.opacity > 0.0) { return }
+    block.bits.shown |= bit
+    if instance.opacity >= 1.0 { block.bits.opaque |= bit }
+    if instance.opacity < 1.0 || !model.panes.is_empty() || shows_through(model) { block.bits.transparent |= bit }
+    if instance.emissive_strength > 0.0 || instance.flash_share > 0.0 { block.bits.lit |= bit }
+    if block.bits.lit & bit != 0 || has_emission(model) { block.bits.emissive |= bit }
+    if instance.outline.is_some() { block.bits.outlined |= bit }
+}
+
+priv fn InstanceBlock.mark_changed(mut block: InstanceBlock, row: u64, frame_number: u64) {
+    block.changed_at[row] = frame_number
+    block.last_change = frame_number
+}
+
+// The shader takes 0 for an instance without a pose.
+priv fn InstanceBlock.bone_reference(block: InstanceBlock, row: u64) -> u32 { block.first_bone.to_u32() + block.first_bones[row] + 1 }
+
+// A removed instance leaves its place empty until another pose of the block changes its length.
+// Gives back the rows whose pose has another length than in the last frame, one bit for each. The others take their bones along.
+priv fn InstanceBlock.place_bones(mut block: InstanceBlock, first_slot: u64, row_count: u64, instances: Instances, frame_number: u64) -> u64 {
+    let next: u64 = 0
+    let new_poses: u64 = 0
+    std.mem.swap(mut block.bones, mut block.spare_bones)
+    for row in 0..row_count {
+        let count = if block.bits.used >> row & 1 == 1 { instances.slots[first_slot + row].instance.pose.len() } else { 0 }
+        while block.bones.len() < (next + count) * FLOATS_PER_BONE { block.bones.push(0.0) }
+        if count == block.bone_counts[row].to_u64() {
+            let first = block.first_bones[row].to_u64()
+            for i in 0..count * FLOATS_PER_BONE { block.bones[next * FLOATS_PER_BONE + i] = block.spare_bones[first * FLOATS_PER_BONE + i] }
+        } else { new_poses |= 1u64 << row }
+        block.first_bones[row] = next.to_u32()
+        block.bone_counts[row] = count.to_u32()
+        next += count
+        if count > 0 { block.mark_changed(row, frame_number) }
+    }
+    block.bone_count = next
+    block.has_new_bone_places = true
+    new_poses
+}
+
+priv fn InstanceBlock.read_pose(mut block: InstanceBlock, row: u64, pose: [skeleton.BoneTransform], center: math.Vec3, is_new: bool) {
+    for i in 0..pose.len() {
+        let turn = pose[i].rotation.to_mat3()
+        let first = (block.first_bones[row].to_u64() + i) * FLOATS_PER_BONE
+        write_transform(mut block.bones[first..first + FLOATS_PER_TRANSFORM], turn, pose[i].position.add(turn.mul_vec3(center)).sub(center))
+        if is_new { copy_transform(mut block.bones, first, first + FLOATS_PER_TRANSFORM) }
+        if !has_same_transform(block.bones, first, first + FLOATS_PER_TRANSFORM) { block.moved |= 1u64 << row }
+    }
+}
+
+fn InstanceBlock.move_bones(mut block: InstanceBlock, first_bone: u64, frame_number: u64) {
+    block.first_bone = first_bone
+    block.has_new_bone_places = false
+    for row in 0..ROWS_PER_BLOCK {
+        if block.bits.used >> row & 1 == 0 || block.bone_counts[row] == 0 { continue }
+        block.rows[row * models.INSTANCE_STRIDE + FIRST_BONE_FLOAT] = std.f32.from_bits(block.bone_reference(row))
+        block.mark_changed(row, frame_number)
+    }
+}
+
+priv fn InstanceBlock.measure_distances(mut block: InstanceBlock, entries: [ModelEntry], frame: FrameUpdate) {
+    block.drawn = 0
+    let changed: u64 = 0
+    let rest = block.bits.shown | block.bits.casting
+    while rest != 0 {
+        let row = rest.trailing_zeros()
+        rest &= rest - 1
+        let entry: view ModelEntry = entries[block.models[row].to_u64()]
+        assert entry.is_loaded
+        let (low, high) = block.detail_box(row)
+        let distance = frame.eye.sub(frame.eye.max(low).min(high)).length()
+        let first = row * models.INSTANCE_STRIDE
+        let detail = distance * frame.detail_per_meter / block.rows[first + SIZE_FLOAT]
+        block.distances[row] = distance
+        if detail.to_bits() != block.rows[first + DETAIL_FLOAT].to_bits() { changed |= 1u64 << row }
+        block.rows[first + DETAIL_FLOAT] = detail
+        if !(detail < entry.model.lod_end) { continue }
+        block.lod_keys[row] = entry.first_lod_key + models.find_lod(entry.model.lods, detail).to_u32()
+        block.drawn |= 1u64 << row
+    }
+    if changed != 0 {
+        for pending in mut block.pending_details { pending |= changed }
+    }
+}
+
+// The rows that the view takes, one bit for each.
+fn InstanceBlock.cull(block: InstanceBlock, view: CullView) -> u64 {
+    let rows = block.drawn & block.bits.select(view.draw_filter)
+    if rows == 0 { return 0 }
+    for side in 0..view.frustum.normals.len() {
+        let normal = view.frustum.normals[side]
+        let limit = view.frustum.distances[side]
+        let (min, max) = (block.box_min, block.box_max)
+        let far = math.Vec3.new(if normal.x > 0.0 { max.x } else { min.x }, if normal.y > 0.0 { max.y } else { min.y }, if normal.z > 0.0 { max.z } else { min.z })
+        if normal.x * far.x + normal.y * far.y + normal.z * far.z < limit { return 0 }
+        let near = math.Vec3.new(if normal.x > 0.0 { min.x } else { max.x }, if normal.y > 0.0 { min.y } else { max.y }, if normal.z > 0.0 { min.z } else { max.z })
+        if normal.x * near.x + normal.y * near.y + normal.z * near.z >= limit { continue }
+        rows &= rows_before_plane(
+            if normal.x > 0.0 { block.max_x[0..ROWS_PER_BLOCK] } else { block.min_x[0..ROWS_PER_BLOCK] },
+            if normal.y > 0.0 { block.max_y[0..ROWS_PER_BLOCK] } else { block.min_y[0..ROWS_PER_BLOCK] },
+            if normal.z > 0.0 { block.max_z[0..ROWS_PER_BLOCK] } else { block.min_z[0..ROWS_PER_BLOCK] },
+            normal, limit
+        )
+        if rows == 0 { return 0 }
+    }
+    let rest = rows
+    while rest != 0 {
+        let row = rest.trailing_zeros()
+        rest &= rest - 1
+        if !block.takes(row, view) { rows &= ~(1u64 << row) }
+    }
+    rows
+}
+
+priv fn RowBits.select(bits: RowBits, draw_filter: DrawFilter) -> u64 {
+    match draw_filter {
+        .Visible => bits.opaque
+        .Emissive => bits.opaque & bits.emissive
+        .Outlined => bits.outlined
+        .Transparent(_) => bits.transparent
+        .StaticCaster | .AnyCaster => bits.casting
+        .StaticCasterNear(_, _, _) => bits.casting & ~bits.moving
+        .DynamicCaster | .DynamicCasterNear(_, _, _) => bits.casting & bits.moving
+    }
+}
+
+// The same comparison as in `Frustum.intersects_box`, for eight rows at once.
+priv fn rows_before_plane(x: [f32], y: [f32], z: [f32], normal: math.Vec3, limit: f32) -> u64 {
+    let normal_x = std.simd.f32x8.splat(normal.x)
+    let normal_y = std.simd.f32x8.splat(normal.y)
+    let normal_z = std.simd.f32x8.splat(normal.z)
+    let limits = std.simd.f32x8.splat(limit)
+    let rows: u64 = 0
+    for group in 0..ROWS_PER_BLOCK / ROWS_AT_ONCE {
+        let first = group * ROWS_AT_ONCE
+        let along = normal_x * std.simd.f32x8.load_slice(x, first) + normal_y * std.simd.f32x8.load_slice(y, first) + normal_z * std.simd.f32x8.load_slice(z, first)
+        rows |= (std.simd.boolx8.bitmask(along < limits) ^ 255).to_u64() << first
+    }
+    rows
+}
+
+priv fn InstanceBlock.takes(block: InstanceBlock, row: u64, view: CullView) -> bool {
+    if block.lengths[row] < view.min_size { return false }
+    let is_sharp = block.bits.moving >> row & 1 == 1 && block.distances[row] <= view.within
+    match view.draw_filter {
+        .StaticCaster => !is_sharp
+        .DynamicCaster => is_sharp
+        .StaticCasterNear(at, reach, holder) | .DynamicCasterNear(at, reach, holder) => (block.owner_ids[row] == 0 || block.owner_ids[row] != holder) && at.sub(at.max(block.low(row)).min(block.high(row))).length_sq() <= reach * reach
+        .Visible | .Emissive | .Outlined | .Transparent(_) | .AnyCaster => true
+    }
+}
+
+const NO_HEIGHTS: shadows.HeightRange = shadows.HeightRange { min: std.f32.INFINITY, max: -std.f32.INFINITY }
+
+// Widens the heights that other blocks have already. Most blocks lie within them, and then nobody looks at their rows.
+fn InstanceBlock.widen_heights(block: InstanceBlock, center: math.Vec3, radius: f32, known: shadows.HeightRange) -> shadows.HeightRange {
+    let heights = known
+    // A hidden object can still cast. Fit both the visible receivers and
+    // every static caster which can be submitted to the shadow pass.
+    let rest = block.drawn & (block.bits.shown | block.bits.casting) & ~block.bits.moving
+    let is_within = block.box_min.y >= known.min && block.box_max.y <= known.max
+    if rest == 0 || is_within || flat_distance(center, block.box_min, block.box_max) > radius { return heights }
+    while rest != 0 {
+        let row = rest.trailing_zeros()
+        rest &= rest - 1
+        if flat_distance(center, block.low(row), block.high(row)) > radius { continue }
+        heights = heights.join(shadows.HeightRange { min: block.min_y[row], max: block.max_y[row] })
+    }
+    heights
+}
+
+priv fn flat_distance(center: math.Vec3, low: math.Vec3, high: math.Vec3) -> f32 {
+    let nearest = center.max(low).min(high)
+    math.Vec2.new(nearest.x - center.x, nearest.z - center.z).length()
+}
+
+// Write consecutive changed rows in one copy. A new or resized buffer
+// needs every occupied row. Unchanged instances and holes split a run.
+fn InstanceBlock.write_rows(mut block: InstanceBlock, number: u64, buffer: platform.Buffer, written: u64, slot: u64) needs { platform.Rt } {
+    let dirty = block.pending_details[slot] & block.bits.used
+    block.pending_details[slot] = 0
+    if written == 0 { dirty = block.bits.used }
+    else if block.last_change > written {
+        let rest = block.bits.used
+        while rest != 0 {
+            let row = rest.trailing_zeros()
+            rest &= rest - 1
+            if block.changed_at[row] > written { dirty |= 1u64 << row }
+        }
+    }
+    while dirty != 0 {
+        let first = dirty.trailing_zeros()
+        let end = first + 1
+        while end < ROWS_PER_BLOCK && dirty >> end & 1 == 1 { end += 1 }
+        block.copies += end - first
+        let at = first * models.INSTANCE_STRIDE
+        buffer.write_f32((number * ROW_FLOATS_PER_BLOCK + at) * 4, block.rows[at..end * models.INSTANCE_STRIDE])
+        if end == ROWS_PER_BLOCK { break }
+        dirty &= std.u64.MAX << end
+    }
+}
+
+fn InstanceBlock.write_bones(block: InstanceBlock, buffer: platform.Buffer, written: u64) needs { platform.Rt } {
+    if block.last_change <= written || block.bone_count == 0 { return }
+    for row in 0..ROWS_PER_BLOCK {
+        if block.changed_at[row] <= written || block.bone_counts[row] == 0 || block.bits.used >> row & 1 == 0 { continue }
+        let first = block.first_bones[row].to_u64()
+        let end = first + block.bone_counts[row].to_u64()
+        buffer.write_f32((block.first_bone + first) * FLOATS_PER_BONE * 4, block.bones[first * FLOATS_PER_BONE..end * FLOATS_PER_BONE])
+    }
+}

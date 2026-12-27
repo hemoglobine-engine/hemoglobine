@@ -1,0 +1,138 @@
+namespace mixer
+
+// The kernel is the one of Blood's package `audio` (core/resample.blood): a sinc under a Blackman window with 16 lobes on each side.
+// A faster clip gets a wider kernel that ends at 0.92 of the new band, so nothing folds back into the sound.
+// 256 steps in each lobe with straight lines between them are enough for 16 bits (J. O. Smith, Digital Audio Resampling, Choice of Table Size).
+priv const LOBES: u64 = 16
+priv const TAPS: u64 = 32
+priv const STEPS_PER_LOBE: u64 = 256
+priv const NARROW_BAND: f64 = 0.92
+// No source: it only bounds the work and the memory of a voice, three octaves above the recorded pitch.
+const MAX_STEP: f64 = 8.0
+const WINDOW_FRAMES: u64 = 1312
+
+struct Resampler { priv phases: Vec<f32>, priv kernel: Vec<f32>, priv window: Vec<f32> }
+
+priv fn kernel_at(x: f64, band: f64) -> f64 {
+    let place = x / LOBES.to_f64()
+    if place.abs() >= 1.0 { return 0.0 }
+    let window = 0.42 + 0.5 * std.f64.cos(std.f64.PI * place) + 0.08 * std.f64.cos(std.f64.TAU * place)
+    let angle = std.f64.PI * band * x
+    if angle.abs() < 0.000000001 { band * window } else { band * window * std.f64.sin(angle) / angle }
+}
+
+fn Resampler.new() -> Resampler {
+    let phases: Vec<f32> = Vec.with_capacity((STEPS_PER_LOBE + 1) * TAPS)
+    for phase in 0..=STEPS_PER_LOBE {
+        let part = phase.to_f64() / STEPS_PER_LOBE.to_f64()
+        let sum = 0.0f64
+        for tap in 0..TAPS { sum += kernel_at(tap.to_f64() - 15.0 - part, 1.0) }
+        for tap in 0..TAPS { phases.push((kernel_at(tap.to_f64() - 15.0 - part, 1.0) / sum).to_f32()) }
+    }
+    let kernel = Vec.from_fn(LOBES * STEPS_PER_LOBE + 2, { i => kernel_at(i.to_f64() / STEPS_PER_LOBE.to_f64(), NARROW_BAND).to_f32() })
+    Resampler { phases, kernel, window: Vec.filled(WINDOW_FRAMES, 0.0f32) }
+}
+
+// The frame that a block ends at, when its step goes in a straight line from `first_step` to `last_step`.
+fn end_of_block(position: f64, first_step: f64, last_step: f64) -> f64 { position + BLOCK_FRAMES.to_f64() * 0.5 * (first_step + last_step) }
+
+fn margin_for(step: f64) -> u64 { std.f64.ceil(LOBES.to_f64() * std.f64.max(step, 1.0)).to_u64() }
+
+fn Resampler.read(mut resampler: Resampler, samples: [f32], looped: bool, position: f64, first_step: f64, last_step: f64, mut out: Vec<f32>) {
+    let (first, count) = window_of(position, first_step, last_step)
+    fill_window(mut resampler.window, samples, looped, first, count)
+    resampler.resample(position, first_step, last_step, mut out)
+}
+
+fn Resampler.read_stream(mut resampler: Resampler, stream: Stream, is_right: bool, written: u64, position: f64, first_step: f64, last_step: f64, mut out: Vec<f32>) {
+    let (first, count) = window_of(position, first_step, last_step)
+    stream.fill_window(mut resampler.window, is_right, written, first, count)
+    resampler.resample(position, first_step, last_step, mut out)
+}
+
+// The first frame that a block needs, and how many.
+priv fn window_of(position: f64, first_step: f64, last_step: f64) -> (i64, u64) {
+    let margin = margin_for(std.f64.max(first_step, last_step)).to_i64()
+    let first = std.f64.floor(position).to_i64() - margin
+    (first, (std.f64.floor(end_of_block(position, first_step, last_step)).to_i64() - first + margin + 2).to_u64())
+}
+
+priv fn Resampler.resample(resampler: Resampler, position: f64, first_step: f64, last_step: f64, mut out: Vec<f32>) {
+    let fastest = std.f64.max(first_step, last_step)
+    let margin = margin_for(fastest)
+    let whole = std.f64.floor(position)
+    let start = margin.to_f64() + (position - whole)
+    if first_step == 1.0 && last_step == 1.0 && position == whole {
+        for k in 0..BLOCK_FRAMES { out[k] = resampler.window[margin + k] }
+        return
+    }
+    let growth = (last_step - first_step) / BLOCK_FRAMES.to_f64()
+    for k in 0..BLOCK_FRAMES {
+        let along = k.to_f64()
+        let place = start + along * (first_step + 0.5 * growth * along)
+        out[k] = if fastest <= 1.0 { resampler.read_slow(place) } else { resampler.read_fast(place, std.f64.max(first_step + growth * along, 1.0)) }
+    }
+}
+
+priv fn fill_window(mut window: Vec<f32>, samples: [f32], looped: bool, first: i64, count: u64) {
+    let length = samples.len().to_i64()
+    if looped {
+        let at = ((first % length + length) % length).to_u64()
+        for i in 0..count {
+            window[i] = samples[at]
+            at += 1
+            if at == samples.len() { at = 0 }
+        }
+        return
+    }
+    for i in 0..count {
+        let at = first + i.to_i64()
+        window[i] = if at >= 0 && at < length { samples[at.to_u64()] } else { 0.0 }
+    }
+}
+
+priv fn Resampler.read_slow(resampler: Resampler, place: f64) -> f32 {
+    let whole = std.f64.floor(place)
+    let phase = (place - whole) * STEPS_PER_LOBE.to_f64()
+    let row = std.num.min(phase.to_u64(), STEPS_PER_LOBE - 1)
+    let part = std.simd.f32x8.splat((phase - row.to_f64()).to_f32())
+    let first = whole.to_u64() - 15
+    let (low, high) = (row * TAPS, (row + 1) * TAPS)
+    let sum = std.simd.f32x8.splat(0.0)
+    for group in 0..TAPS / 8 {
+        let near = std.simd.f32x8.load_slice(resampler.phases, low + group * 8)
+        let far = std.simd.f32x8.load_slice(resampler.phases, high + group * 8)
+        let weights = std.simd.f32x8.fma(std.simd.f32x8.sub(far, near), part, near)
+        sum = std.simd.f32x8.fma(weights, std.simd.f32x8.load_slice(resampler.window, first + group * 8), sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+priv fn Resampler.read_fast(resampler: Resampler, place: f64, step: f64) -> f32 {
+    let reach = LOBES.to_f64() * step
+    let first = (std.f64.floor(place - reach) + 1.0).to_u64()
+    let last = std.f64.floor(place + reach).to_u64()
+    let scale = (STEPS_PER_LOBE.to_f64() / step).to_f32()
+    let offset = (first.to_f64() - place).to_f32()
+    let (sum, weight_sum) = (0.0f32, 0.0f32)
+    for i in first..=last {
+        let entry = std.f32.min((offset + (i - first).to_f32()).abs() * scale, (LOBES * STEPS_PER_LOBE).to_f32())
+        let row = entry.to_u64()
+        let weight = std.f32.lerp(resampler.kernel[row], resampler.kernel[row + 1], entry - row.to_f32())
+        sum += weight * resampler.window[i]
+        weight_sum += weight
+    }
+    sum / weight_sum
+}
+
+// The loudest point at a sample and at the three quarters after it, as ITU-R BS.1770 measures a true peak with four times the rate.
+fn Resampler.true_peak(resampler: Resampler, samples: [f32], at: u64) -> f32 {
+    let peak = samples[at].abs()
+    for quarter in 1..4u64 {
+        let row = quarter * STEPS_PER_LOBE / 4 * TAPS
+        let sum = std.simd.f32x8.splat(0.0)
+        for group in 0..TAPS / 8 { sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(resampler.phases, row + group * 8), std.simd.f32x8.load_slice(samples, at - 15 + group * 8), sum) }
+        peak = std.f32.max(peak, std.simd.f32x8.reduce_add(sum).abs())
+    }
+    peak
+}

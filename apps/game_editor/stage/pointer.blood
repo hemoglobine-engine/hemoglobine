@@ -1,0 +1,161 @@
+namespace game_editor
+
+@derive(Copy) struct Pointer { x: f32 = 0.0, y: f32 = 0.0, is_down: bool = false, is_right: bool = false, has_moved: bool = false, mods: ui.Mods = ui.Mods {} }
+
+fn key_name(key: ui.KeyIn) -> Option<str> {
+    match key {
+        .Tab => .Some("TAB")
+        .Enter => .Some("ENTER")
+        .Escape => .Some("ESC")
+        .Backspace => .Some("BACKSPACE")
+        .Space => .Some("SPACE")
+        .Delete => .Some("DELETE")
+        .Home => .Some("HOME")
+        .End => .Some("END")
+        .PageUp => .Some("PAGE UP")
+        .PageDown => .Some("PAGE DOWN")
+        .Left => .Some("LEFT")
+        .Right => .Some("RIGHT")
+        .Up => .Some("UP")
+        .Down => .Some("DOWN")
+        .F { n } => .Some("F$n")
+        .Char { ch } => .Some(base_key(std.text.upper(std.text.from_scalar(ch))))
+        _ => .None
+    }
+}
+
+fn button_name(button: ui.Button) -> str { match button { .Left => "LeftMouse", .Right => "RightMouse", .Middle => "MiddleMouse" } }
+
+priv fn Editor.place(editor: Editor, event: ui.InputEvent) -> (f32, f32) {
+    let area = editor.picture_area()
+    (event.x - area.x, event.y - area.y)
+}
+
+fn Editor.handle_pointer(mut editor: Editor, event: ui.InputEvent) {
+    let (x, y) = editor.place(event)
+    let is_place = match event.kind { .Down { .. } | .Move | .Up { .. } => true, _ => false }
+    let (dx, dy): (f32, f32) = if is_place { (x - editor.stage.pointer.x, y - editor.stage.pointer.y) } else { (0.0, 0.0) }
+    if is_place {
+        editor.stage.pointer.x = x
+        editor.stage.pointer.y = y
+    }
+    if editor.stage.mode == .Play { editor.pass_to_game(event, dx, dy) }
+    editor.stage.pointer.mods = event.mods
+    if editor.stage.mode == .Inspect { editor.inspect_with(event, dx, dy) }
+}
+
+priv fn Editor.send_live(mut editor: Editor, input: application.LiveInput) { editor.ask("input", std.json.encode(input), .Quiet) }
+
+priv const SHIFTED: str = "!@#$$%^&*()_+{}:\"|<>?~"
+priv const PLAIN: str = "1234567890-=[];'\\,./`"
+
+// The key under a sign such as "!", which the game knows as "1".
+fn base_key(sign: str) -> str {
+    for i in 0..SHIFTED.len { if SHIFTED[i..i + 1] == sign { return "${PLAIN[i..i + 1]}" } }
+    "$sign"
+}
+
+// A held key repeats its text, but the game gets it as one press.
+priv fn Editor.send_key(mut editor: Editor, name: str, text: str) {
+    let is_new = !editor.stage.held_keys.any({ held => held == name })
+    if is_new { editor.stage.held_keys.push("$name") }
+    if !is_new && text == "" { return }
+    editor.send_live(application.LiveInput { press: if is_new { ["$name"] } else { [] }, text: "$text" })
+}
+
+fn Editor.release_keys(mut editor: Editor) {
+    if editor.stage.held_keys.len() == 0 { return }
+    editor.send_live(application.LiveInput { release: std.mem.take(mut editor.stage.held_keys) })
+}
+
+priv fn Editor.pass_to_game(mut editor: Editor, event: ui.InputEvent, dx: f32, dy: f32) {
+    let area = editor.picture_area()
+    let at: Option<Vec<f32>> = .Some([editor.stage.pointer.x / area.w, editor.stage.pointer.y / area.h])
+    match event.kind {
+        .Down { button, .. } => editor.send_live(application.LiveInput { at, press: [button_name(button)] })
+        .Up { button } => editor.send_live(application.LiveInput { at, release: [button_name(button)] })
+        .Move => editor.send_live(application.LiveInput { at, move_by: .Some([dx, dy]) })
+        .Leave => editor.send_live(application.LiveInput { leave: true })
+        // The interface counts the way of the page, and the game that of the fingers.
+        .Wheel { dx: wheel_x, dy: wheel_y, precise } => editor.send_live(application.LiveInput { wheel: .Some([-wheel_x, -wheel_y]), is_precise: precise })
+        .Key { key, .. } => if key_name(key) is .Some(name) { editor.send_key(name, if key == .Space { " " } else { "" }) }
+        .KeyUp { key } => if key_name(key) is .Some(name) {
+            editor.stage.held_keys.retain({ held => held != name })
+            editor.send_live(application.LiveInput { release: [name] })
+        }
+        .Text { text } => editor.send_key(base_key(std.text.upper(text)), text)
+        .Blur => editor.release_keys()
+        .Mods => {
+            let (before, now) = (editor.stage.pointer.mods, event.mods)
+            let input = application.LiveInput {}
+            for (was, is_now, name) in [(before.shift, now.shift, "SHIFT"), (before.ctrl, now.ctrl, "CTRL"), (before.opt, now.opt, "OPTION")] {
+                if is_now && !was { input.press.push(name.clone()) }
+                if was && !is_now { input.release.push(name.clone()) }
+            }
+            editor.send_live(input)
+        }
+        _ => ()
+    }
+}
+
+priv fn Editor.inspect_with(mut editor: Editor, event: ui.InputEvent, dx: f32, dy: f32) {
+    match event.kind {
+        .Down { button, .. } => {
+            editor.stage.pointer.is_down = true
+            editor.stage.pointer.is_right = button != .Left || event.mods.opt
+            editor.stage.pointer.has_moved = false
+            editor.stage.frame_from = .None
+            if button == .Left && !event.mods.opt && editor.stage.drag.is_none() {
+                if editor.find_grip() is .Some(grip) { editor.begin_drag(grip) } else if event.mods.shift || editor.stage.handle == .Select { editor.stage.frame_from = .Some((editor.stage.pointer.x, editor.stage.pointer.y)) }
+            }
+        }
+        .Move => {
+            if !editor.stage.pointer.is_down { return }
+            if dx.abs() + dy.abs() > 0.5 { editor.stage.pointer.has_moved = true }
+            if !editor.stage.pointer.has_moved { return }
+            if editor.stage.drag.is_some() {
+                editor.move_drag()
+                editor.show_drag()
+                return
+            }
+            if editor.stage.frame_from.is_some() { return }
+            if editor.stage.pointer.is_right {
+                let step = 1.0 / std.f32.max(editor.stage.view.pixels_per_meter(editor.stage.orbit.distance), 0.0001)
+                editor.stage.orbit.target = editor.stage.orbit.target.sub(editor.stage.view.cam.right.scale(dx * step)).add(editor.stage.view.cam.up.scale(dy * step))
+            } else {
+                editor.stage.orbit.heading -= dx * 0.35
+                editor.stage.orbit.pitch = std.f32.clamp(editor.stage.orbit.pitch + dy * 0.35, -89.0, 89.0)
+            }
+            editor.send_camera()
+        }
+        .Up { .. } | .Cancel => {
+            let was_down = editor.stage.pointer.is_down
+            let frame = editor.stage.frame_box()
+            editor.stage.pointer.is_down = false
+            editor.stage.frame_from = .None
+            if editor.stage.drag.is_some() {
+                editor.finish_drag()
+                return
+            }
+            if !was_down || !(event.kind is .Up { .. }) { return }
+            if frame is .Some(area) { editor.choose_in_area(area, event.mods.shift) } else if !editor.stage.pointer.has_moved { editor.pick_under_pointer(event.mods.shift) }
+        }
+        .Wheel { dy: wheel, precise, .. } => {
+            editor.stage.orbit.distance = std.f32.clamp(editor.stage.orbit.distance * std.f32.exp(wheel * (if precise { 0.004 } else { 0.03 })), 0.1, 5000.0)
+            editor.send_camera()
+        }
+        .Key { .. } | .Text { .. } | .Mods => if editor.stage.drag.is_some() { editor.type_into_drag(event.kind) }
+        _ => ()
+    }
+}
+
+// Points, areas and paths are lines that only this window draws. For everything else the game knows what lies there.
+priv fn Editor.pick_under_pointer(mut editor: Editor, is_added: bool) {
+    if editor.mark_under_pointer() is .Some(row) {
+        let name = editor.panels.level.labels[row].clone()
+        if is_added { editor.toggle_choice(name) } else { editor.select(name) }
+        return
+    }
+    let area = editor.picture_area()
+    editor.ask("pick", "{\"at\":[${editor.stage.pointer.x / area.w},${editor.stage.pointer.y / area.h}]}", .Picked { is_added })
+}

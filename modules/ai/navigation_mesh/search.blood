@@ -1,0 +1,206 @@
+namespace navigation_mesh
+
+// A polygon that the search has seen. `position` is where the way enters it, and `link` is the generation and slot of the link that leads there.
+@derive(Copy) priv struct Node { polygon: PolygonId, position: math.Vec3, cost: f32, parent: u32, next: u32, link: Option<u64> = .None, is_forward: bool = true, is_closed: bool = false }
+
+// No source. The chains stay short up to some ten thousand polygons.
+priv const BUCKET_COUNT: u64 = 4096
+
+// The search for a way over the polygons with A*, as in the documentation of Detour (recastnav.com, dtNavMeshQuery): a polygon is entered in the middle of the edge that leads into it.
+// A search can stop after some steps and go on in a later frame. One search serves one agent at a time, and it keeps its lists for the next one.
+pub struct Search {
+    // How far the start and the goal may lie from the floor. The values are those of `pathfinding.SearchConfig`, with cells of 0.25 m.
+    pub start_reach: f32 = 1.5
+    pub goal_reach: f32 = 4.0
+    // The polygons that the last search has opened.
+    pub steps: u64 = 0
+    priv agent: pathfinding.NavAgent = pathfinding.NavAgent {}
+    // The place to which the search goes, and where it lies on the mesh.
+    priv target: Option<math.Vec3> = .None
+    priv goal: Option<Location> = .None
+    priv max_cost: f32 = 0.0
+    priv min_cost: f32 = 1.0
+    priv nodes: Vec<Node> = []
+    priv buckets: Vec<u32> = []
+    priv open: pathfinding.Heap
+    priv nearest: u32 = 0
+    priv nearest_distance: f32 = 0.0
+    priv last: u32 = 0
+    priv seen_changes: u64 = 0
+    priv status: Option<pathfinding.PathStatus> = .Some(.Unreachable)
+    priv chain: Vec<u32> = []
+    priv portals: Vec<Portal> = []
+    priv corners: Vec<PathPoint> = []
+}
+
+pub fn Search.new() -> Search { Search { open: pathfinding.Heap.new(1024) } }
+
+// Of the agent only the costs of the terrain, the skills and `allow_partial` count, because the mesh was built for its size.
+pub fn Search.begin(mut search: Search, mesh: NavigationMesh, agent: pathfinding.NavAgent, from: math.Vec3, to: math.Vec3) {
+    let goal = mesh.find_nearest(to, search.goal_reach, .Some(agent))
+    let target = if goal is .Some(found) { found.position } else { to }
+    search.start(mesh, agent, mesh.find_nearest(from, search.start_reach, .Some(agent)), goal, .Some(target), pathfinding.IMPASSABLE)
+    if goal.is_none() && !agent.allow_partial { search.status = .Some(.Unreachable) }
+}
+
+// Between two places that are known already.
+pub fn Search.begin_between(mut search: Search, mesh: NavigationMesh, agent: pathfinding.NavAgent, from: Location, to: Location) {
+    let are_valid = mesh.is_valid(from.polygon) && mesh.is_valid(to.polygon)
+    search.start(mesh, agent, if are_valid { .Some(from) } else { .None }, .Some(to), .Some(to.position), pathfinding.IMPASSABLE)
+}
+
+priv fn Search.start(mut search: Search, mesh: NavigationMesh, agent: pathfinding.NavAgent, from: Option<Location>, goal: Option<Location>, target: Option<math.Vec3>, max_cost: f32) {
+    search.agent = agent
+    search.target = target
+    search.goal = goal
+    search.max_cost = max_cost
+    search.steps = 0
+    search.seen_changes = mesh.change_count
+    search.nodes.clear()
+    search.open.clear()
+    reset(mut search.buckets, BUCKET_COUNT, NONE)
+    search.status = .Some(.Unreachable)
+    let .Some(start) = from else { return }
+    if !(max_cost >= 0.0) || !can_walk(agent, mesh.polygon(start.polygon)) { return }
+    search.min_cost = 1.0
+    for cost in agent.terrain_costs { search.min_cost = std.f32.min(search.min_cost, std.f32.max(cost, 0.0)) }
+    search.status = .None
+    search.nearest = 0
+    search.nearest_distance = std.f32.INFINITY
+    search.reach(mesh, start.polygon, start.position, 0.0, NONE, .None, true)
+}
+
+priv fn bucket_of(id: PolygonId) -> u64 { (id.tile.to_u64() * 0x9E37 + id.polygon.to_u64()) % BUCKET_COUNT }
+
+// Opens a polygon, or finds a cheaper way into it.
+priv fn Search.reach(mut search: Search, mesh: NavigationMesh, polygon: PolygonId, position: math.Vec3, cost: f32, parent: u32, link: Option<u64>, is_forward: bool) {
+    if cost > search.max_cost { return }
+    let bucket = bucket_of(polygon)
+    let at = search.buckets[bucket]
+    while at != NONE && search.nodes[at.to_u64()].polygon != polygon { at = search.nodes[at.to_u64()].next }
+    if at == NONE {
+        at = search.nodes.len().to_u32()
+        search.nodes.push(Node { polygon, position, cost, parent, next: search.buckets[bucket], link, is_forward })
+        search.buckets[bucket] = at
+    } else {
+        let node = search.nodes[at.to_u64()]
+        if node.is_closed || node.cost <= cost { return }
+        search.nodes[at.to_u64()] = Node { position, cost, parent, link, is_forward, ..node }
+    }
+    let rest = 0.0f32
+    if search.target is .Some(target) {
+        let is_goal = if search.goal is .Some(goal) { goal.polygon == polygon } else { false }
+        rest = position.distance(target) * (if is_goal { std.f32.max(search.agent.terrain_costs[mesh.polygon(polygon).terrain_kind.to_u64()], 0.0) } else { search.min_cost })
+        if search.agent.allow_partial {
+            let distance = mesh.location_at(polygon, mesh.closest_point_of(polygon, target)).position.distance(target)
+            if distance < search.nearest_distance {
+                search.nearest_distance = distance
+                search.nearest = at
+            }
+        }
+    }
+    search.open.push(cost + rest, at.to_u64())
+}
+
+// Opens at most `max_steps` polygons. `.None` says that the search is not done. `.Stale` says that a tile or a link under it has changed, and then it has to begin again.
+pub fn Search.advance(mut search: Search, mesh: NavigationMesh, max_steps: u64) -> Option<pathfinding.PathStatus> {
+    if search.status == .Some(.Stale) || search.status == .Some(.Unreachable) { return search.status }
+    if search.is_stale(mesh) { search.status = .Some(.Stale) }
+    if search.status.is_some() { return search.status }
+    for _ in 0..max_steps {
+        if search.status.is_some() { break }
+        search.step(mesh)
+    }
+    search.status
+}
+
+fn Search.is_stale(mut search: Search, mesh: NavigationMesh) -> bool {
+    if search.seen_changes == mesh.change_count { return false }
+    if search.goal is .Some(goal) { if !mesh.is_valid(goal.polygon) { return true } }
+    for node in search.nodes {
+        if !mesh.is_valid(node.polygon) { return true }
+        let .Some(id) = node.link else { continue }
+        let .Some(slot) = mesh.find_link(id) else { return true }
+        let from = search.nodes[node.parent.to_u64()].polygon
+        if !mesh.crosses_link(search.agent, slot, node.is_forward, from, node.polygon) { return true }
+    }
+    // A second write of a stale result must still reject it.
+    search.seen_changes = mesh.change_count
+    false
+}
+
+priv fn Search.step(mut search: Search, mesh: NavigationMesh) {
+    if search.open.len() == 0 {
+        let found = search.target.is_none() || search.agent.allow_partial
+        search.last = search.nearest
+        search.status = .Some(if found { .Partial } else { .Unreachable })
+        return
+    }
+    let at = search.open.pop()
+    if search.nodes[at].is_closed { return }
+    search.nodes[at].is_closed = true
+    search.steps += 1
+    let node = search.nodes[at]
+    if search.goal is .Some(goal) { if goal.polygon == node.polygon {
+        search.last = at.to_u32()
+        search.status = .Some(.Complete)
+        return
+    } }
+    let terrain_cost = std.f32.max(search.agent.terrain_costs[mesh.polygon(node.polygon).terrain_kind.to_u64()], 0.0)
+    let cursor = PassageCursor {}
+    while mesh.next_passage(node.polygon, mut cursor) is .Some(passage) {
+        if !can_walk(search.agent, mesh.polygon(passage.to)) { continue }
+        let position = passage.start.lerp(passage.end, 0.5)
+        search.reach(mesh, passage.to, position, node.cost + node.position.distance(position) * terrain_cost, at.to_u32(), .None, true)
+    }
+    let tile = node.polygon.tile.to_u64()
+    for k in 0..mesh.tiles[tile].link_ends.len() {
+        let link_end = mesh.tiles[tile].link_ends[k]
+        let slot = link_end.link.to_u64()
+        if link_end.polygon != node.polygon.polygon || !mesh.can_use_link(search.agent, slot, link_end.is_start) { continue }
+        let (start, end) = if link_end.is_start { (mesh.links[slot].start, mesh.links[slot].end) } else { (mesh.links[slot].end, mesh.links[slot].start) }
+        let .Some(enter) = start else { continue }
+        let .Some(leave) = end else { continue }
+        if !can_walk(search.agent, mesh.polygon(leave.polygon)) { continue }
+        search.reach(mesh, leave.polygon, leave.position, node.cost + node.position.distance(enter.position) * terrain_cost + mesh.links[slot].link.cost(), at.to_u32(), .Some(mesh.link_id(slot)), link_end.is_start)
+    }
+}
+
+// The whole search at once. `path` keeps its lists.
+pub fn Search.find_path(mut search: Search, mesh: NavigationMesh, agent: pathfinding.NavAgent, from: math.Vec3, to: math.Vec3, mut path: Path) -> pathfinding.PathStatus {
+    search.begin(mesh, agent, from, to)
+    let status = search.advance(mesh, std.u64.MAX) ?? pathfinding.PathStatus.Unreachable
+    search.write_path(mesh, mut path)
+    status
+}
+
+// Fills `reached` with all polygons to which the way costs at most `max_cost`, with the place where it enters each one and its cost. A game asks this for a range of movement.
+pub fn Search.find_reachable(mut search: Search, mesh: NavigationMesh, agent: pathfinding.NavAgent, from: math.Vec3, max_cost: f32, mut reached: Vec<ReachedPolygon>) {
+    reached.clear()
+    search.start(mesh, agent, mesh.find_nearest(from, search.start_reach, .Some(agent)), .None, .None, max_cost)
+    let _ = search.advance(mesh, std.u64.MAX)
+    for node in search.nodes { reached.push(ReachedPolygon { entry: Location { polygon: node.polygon, position: node.position }, cost: node.cost }) }
+}
+
+@derive(Copy) pub struct ReachedPolygon { pub entry: Location, pub cost: f32 }
+
+// A random place to which the way costs at most `max_cost`, for somebody who strolls around. A large polygon can reach behind that, so the place is moved back toward the entry until the way is short enough.
+pub fn Search.random_point_near<R: rand.Generator>(mut search: Search, mesh: NavigationMesh, agent: pathfinding.NavAgent, from: math.Vec3, max_cost: f32, mut random: R) -> Option<Location> {
+    search.start(mesh, agent, mesh.find_nearest(from, search.start_reach, .Some(agent)), .None, .None, max_cost)
+    let _ = search.advance(mesh, std.u64.MAX)
+    if search.nodes.len() == 0 { return .None }
+    let total = 0.0f64
+    for node in search.nodes { total += mesh.polygon(node.polygon).area.to_f64() }
+    let left = random.next() * total
+    let at: u64 = 0
+    while at + 1 < search.nodes.len() {
+        left -= mesh.polygon(search.nodes[at].polygon).area.to_f64()
+        if left < 0.0 { break }
+        at += 1
+    }
+    let node = search.nodes[at]
+    let point = mesh.random_point_in(node.polygon, mut random)
+    let cost = point.position.distance(node.position) * search.agent.terrain_costs[mesh.polygon(node.polygon).terrain_kind.to_u64()]
+    let share = if cost > max_cost - node.cost { (max_cost - node.cost) / cost } else { 1.0 }
+    .Some(mesh.location_at(node.polygon, geometry.xz(node.position.lerp(point.position, share))))
+}

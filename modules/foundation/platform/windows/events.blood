@@ -1,0 +1,170 @@
+namespace platform
+
+// Virtual keys from winuser.h map to the existing saved binding names.
+// TranslateMessage supplies the user's actual layout separately via WM_CHAR.
+priv fn windows_key(code: u64, extended: bool) -> Key {
+    let letters: [Key; 26] = [.A, .B, .C, .D, .E, .F, .G, .H, .I, .J, .K, .L, .M, .N, .O, .P, .Q, .R, .S, .T, .U, .V, .W, .X, .Y, .Z]
+    let digits: [Key; 10] = [.Digit0, .Digit1, .Digit2, .Digit3, .Digit4, .Digit5, .Digit6, .Digit7, .Digit8, .Digit9]
+    let functions: [Key; 12] = [.F1, .F2, .F3, .F4, .F5, .F6, .F7, .F8, .F9, .F10, .F11, .F12]
+    if code >= 65 && code <= 90 { return letters[code - 65] }
+    if code >= 48 && code <= 57 { return digits[code - 48] }
+    if code >= 112 && code <= 123 { return functions[code - 112] }
+    match code {
+        8 => .Backspace
+        9 => .Tab
+        13 => if extended { .KeypadEnter } else { .Enter }
+        16 => .Shift
+        17 => .Control
+        18 => .Option
+        27 => .Escape
+        32 => .Space
+        33 => .PageUp
+        34 => .PageDown
+        35 => .End
+        36 => .Home
+        37 => .Left
+        38 => .Up
+        39 => .Right
+        40 => .Down
+        46 => .Delete
+        91 | 92 => .Command
+        107 => .KeypadPlus
+        109 => .KeypadMinus
+        186 => .Semicolon
+        187 => .Equal
+        188 => .Comma
+        189 => .Minus
+        190 => .Period
+        191 => .Slash
+        192 => .Grave
+        219 => .LeftBracket
+        220 => .Backslash
+        221 => .RightBracket
+        222 => .Quote
+        _ => .Unknown(65536 + code)
+    }
+}
+
+fn register_windows_mouse(handle: u64, scratch: u64) needs { Rt } {
+    // RAWINPUTDEVICE, generic desktop mouse.
+    set_word_at(scratch, 0x00020001)
+    set_word_at(scratch + 8, handle)
+    let _ = call_windows(user32(c"RegisterRawInputDevices"), scratch, 1, 16)
+}
+
+priv fn raw_mouse(mut input: Input, raw: u64, scratch: u64) needs { Rt } {
+    // RAWINPUTHEADER is 24 bytes. A RAWMOUSE follows it. Absolute packets
+    // are already handled by the cursor position at the end of the frame.
+    set_half_word_at(scratch, 64)
+    let data = scratch + 8
+    let bytes = call_windows(user32(c"GetRawInputData"), raw, 0x10000003, data, scratch, 24) & 0xffffffff
+    if bytes != 48 || half_word_at(data) != 0 || half_word_at(data + 24) & 1 != 0 { return }
+    let x = half_word_at(data + 36).to_i32()
+    let y = half_word_at(data + 40).to_i32()
+    if x == 0 && y == 0 { return }
+    input.mouse_moved = true
+    input.mouse_delta_x += x.to_f64()
+    input.mouse_delta_y += y.to_f64()
+}
+
+priv fn add_character(mut input: Input, unit: u16, pending: u64) needs { Rt } {
+    let high = half_word_at(pending).to_u16()
+    set_half_word_at(pending, 0)
+    if unit >= 0xd800 && unit <= 0xdbff { set_half_word_at(pending, unit.to_u32()); return }
+    if unit < 32 || unit == 127 { return }
+    if high != 0 && unit >= 0xdc00 && unit <= 0xdfff {
+        input.typed_text.push(std.utf16.utf16_to_utf8_lossy([high, unit]))
+    } else {
+        input.typed_text.push(std.utf16.utf16_to_utf8_lossy([unit]))
+    }
+}
+
+priv fn Window.handle_message(window: Window, mut input: Input, kind: u32, w: u64, l: u64) needs { Rt } {
+    let handle = window.handle.address()
+    let scratch = window.view.address()
+    match kind {
+        0x0012 => { input.quit_requested = true }
+        0x00ff => raw_mouse(mut input, l, scratch + 128)
+        0x0100 | 0x0104 => {
+            let key = windows_key(w, l & 0x01000000 != 0)
+            if l & 0x40000000 == 0 {
+                input.press_key(key)
+                if input.ctrl && !input.alt && key == .V { input.pasted_text = windows_clipboard() }
+            }
+            // WM_CHAR supplies printable text. The editor also consumes navigation
+            // and control characters, including repeats while a key stays down.
+            if kind == 0x0100 && !input.ctrl && !input.is_down(.Command) {
+                match key {
+                    .Backspace | .Enter | .KeypadEnter | .Tab | .Escape | .Up | .Down | .Left | .Right | .Home | .End | .Delete => {
+                        input.typed_text.push(key.typed_text().repeat(std.num.max(1u64, l & 0xffff)))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        0x0101 | 0x0105 => input.release_key(windows_key(w, l & 0x01000000 != 0))
+        0x0102 => add_character(mut input, (w & 0xffff).to_u16(), scratch + 32)
+        0x0200 => { input.mouse_moved = true }
+        0x0201 => { input.left_held = true; input.left_pressed = true }
+        0x0202 => { input.left_held = false; input.left_released = true }
+        0x0204 => { input.right_held = true; input.right_pressed = true }
+        0x0205 => { input.right_held = false; input.right_released = true }
+        0x0207 => { input.middle_held = true; input.middle_pressed = true }
+        0x0208 => { input.middle_held = false; input.middle_released = true }
+        0x020a => { input.wheel_y += ((w >> 16) & 0xffff).to_i16().to_f64() / 120.0 }
+        0x020e => { input.wheel_x += ((w >> 16) & 0xffff).to_i16().to_f64() / 120.0 }
+        _ => {}
+    }
+    if kind == 0x0201 || kind == 0x0204 || kind == 0x0207 { let _ = call_windows(user32(c"SetCapture"), handle) }
+    if (kind == 0x0202 || kind == 0x0205 || kind == 0x0208) && !input.left_held && !input.middle_held && !input.right_held {
+        let _ = call_windows(user32(c"ReleaseCapture"))
+    }
+}
+
+fn Window.poll_windows(mut window: Window, mut input: Input) needs { Rt } {
+    let handle = window.handle.address()
+    let message = window.view.address() + 48
+    let peek = user32(c"PeekMessageW")
+    let translate = user32(c"TranslateMessage")
+    let dispatch = user32(c"DispatchMessageW")
+    while call_windows(peek, message, 0, 0, 0, 1) & 0xffffffff != 0 {
+        let kind = half_word_at(message + 8)
+        if word_at(message) == handle || kind == 0x0012 {
+            window.handle_message(mut input, kind, word_at(message + 16), word_at(message + 24))
+        }
+        let _ = call_windows(translate, message)
+        let _ = call_windows(dispatch, message)
+    }
+    let focused = call_windows(user32(c"GetFocus")) == handle
+    if input.focused && !focused {
+        input.focus_lost = true
+        input.release_all()
+        set_half_word_at(window.view.address() + 32, 0)
+    }
+    let was_focused = input.focused
+    input.focused = focused
+    // AltGr is reported as Ctrl+Alt and must still type layout characters.
+    input.cmd = (input.ctrl && !input.alt) || input.is_down(.Command)
+    if focused { window.gamepads.poll(mut input) }
+    window.update_windows_size()
+    let cursor = window.view.address() + 16
+    defer input.update_last_device()
+    if call_windows(user32(c"GetCursorPos"), cursor) & 0xffffffff == 0 ||
+       call_windows(user32(c"ScreenToClient"), handle, cursor) & 0xffffffff == 0 { return }
+    let x = half_word_at(cursor).to_i32().to_f64()
+    let y = half_word_at(cursor + 4).to_i32().to_f64()
+    let locked = focused && windows_mouse_state(handle) == 2
+    let start_x = if locked { (window.w / 2).to_f64() } else { input.mouse_x }
+    let start_y = if locked { (window.h / 2).to_f64() } else { input.mouse_y }
+    // Remote desktops and absolute pointing devices may send no raw deltas.
+    // Ignore the synthetic move back to the center when capturing the pointer.
+    if focused && was_focused && input.mouse_moved && input.mouse_delta_x == 0.0 && input.mouse_delta_y == 0.0 {
+        input.mouse_delta_x = x - start_x
+        input.mouse_delta_y = y - start_y
+        input.mouse_moved = x != start_x || y != start_y
+    }
+    if locked && (x != start_x || y != start_y) { windows_center_mouse(handle, cursor, window.w, window.h) }
+    input.mouse_x = if locked { start_x } else { x }
+    input.mouse_y = if locked { start_y } else { y }
+    input.mouse_inside = input.mouse_x >= 0.0 && input.mouse_y >= 0.0 && input.mouse_x < window.w.to_f64() && input.mouse_y < window.h.to_f64()
+}

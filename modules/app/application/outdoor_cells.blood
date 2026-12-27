@@ -1,0 +1,279 @@
+namespace application
+
+// A generated prop keeps its placement and gameplay identity at every
+// distance. The nearby group swaps only its model, using Instances.update
+// so culling, shadows and material collection see the change together.
+@derive(Copy) struct CellDetail { instance: model_renderer.InstanceHandle, base: model_renderer.ModelHandle, index: u64 }
+
+fn LevelCell.use_detail(cell: LevelCell, stream: model_renderer.ModelStream, mut instances: model_renderer.Instances, detailed: bool) {
+    if !stream.is_ready() { return }
+    for link in cell.details {
+        if !instances.contains(link.instance) { continue }
+        let near = stream.handles[link.index]
+        let expected = if detailed { link.base } else { near }
+        if instances.get(link.instance).model != expected { continue }
+        let next = if detailed { near } else { link.base }
+        instances.update(link.instance, { mut instance => instance.model = next })
+    }
+}
+
+// Spend the whole interval between full detail and eviction stepping back
+// toward the persistent palette. Leave the last band at the base mip.
+fn LevelCell.outdoor_mip(cell: LevelCell, distance: f32, base: u64) -> u64 {
+    if distance <= cell.detail_distance { return 0 }
+    if distance >= cell.keep_distance { return base }
+    let fraction = (distance - cell.detail_distance) / (cell.keep_distance - cell.detail_distance)
+    (fraction * base.to_f32()).ceil().to_u64()
+}
+
+// A ready group can still have skipped a link to a removed or repurposed
+// prop. Inspect every original link, even after its detail slot is evicted.
+@derive(Copy, std.Json) struct CellBindings {
+    slot: u64
+    links: u64
+    base: u64 = 0
+    detail: u64 = 0
+    missing: u64 = 0
+    foreign: u64 = 0
+}
+
+fn LevelCell.bindings(cell: LevelCell, slot: u64, handles: [model_renderer.ModelHandle], renderer: flat_renderer.Renderer) -> CellBindings {
+    let result = CellBindings { slot, links: cell.details.len() }
+    for link in cell.details {
+        if !renderer.instances.contains(link.instance) { result.missing += 1; continue }
+        let model = renderer.instances.get(link.instance).model
+        if !renderer.model_draws.is_loaded(model) { result.missing += 1 }
+        else if model == link.base { result.base += 1 }
+        else if link.index < handles.len() && model == handles[link.index] { result.detail += 1 }
+        else { result.foreign += 1 }
+    }
+    result
+}
+
+// A shared coarse palette at the original geometry resolution keeps
+// silhouettes, shadows and collision placements present across boundaries.
+priv const MIB: u64 = 1024 * 1024
+priv const BASE_SIDE: u64 = 32
+priv const OUTDOOR_BUDGET: StreamBudget = StreamBudget {
+    gpu_bytes: 80 * MIB, cell_bytes: 8 * MIB, reserve_replacement: true, retiring_gpu_bytes: 144 * MIB
+    decode_bytes: 4 * MIB, geometry_bytes_per_cell: 8 * MIB, mip_bytes_per_cell: 4 * MIB, bytes_per_frame: MIB / 2
+}
+
+pub struct OutdoorCells {
+    priv group: str
+    priv side: f32
+    priv cells: Vec<LevelCell> = []
+    priv base_bytes: u64 = 0
+    priv base_padding: u64 = 0
+    priv base_geometry: u64 = 0
+}
+
+pub fn OutdoorCells.new(group: str, side: f32) -> OutdoorCells { OutdoorCells { group: group.clone(), side } }
+
+pub fn OutdoorCells.load_base(mut grid: OutdoorCells, mut renderer: flat_renderer.Renderer, names: [str]) -> Vec<model_renderer.ModelHandle>
+        needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let budget = OUTDOOR_BUDGET
+    let limits = model_renderer.StreamLimits { decode_bytes: budget.decode_bytes, geometry_bytes: budget.geometry_bytes_per_cell }
+    let prepared = model_renderer.prepare_streamed_models(grid.group, "assets/models", names, budget.mip_bytes_per_cell, 0, { _ => true }, limits)?
+    let stream = model_renderer.ModelStream.new(move prepared, renderer.gpu, budget.cell_bytes, BASE_SIDE)?
+    // This is the initial, persistent palette before the first frame. Keep
+    // its renderer group and discard the full source mip chains after upload.
+    let left = budget.cell_bytes
+    let built = try { stream.advance(mut renderer.model_draws, renderer.gpu, 0, mut left)? }
+    let handles: Vec<model_renderer.ModelHandle> = []
+    if stream.is_ready() {
+        grid.base_bytes = stream.published_bytes()
+        grid.base_padding = stream.published_padding_bytes()
+        grid.base_geometry = stream.work.retained_geometry_bytes
+        handles = std.mem.take(mut stream.handles)
+    }
+    model_renderer.ModelStream.release(move stream, mut renderer.model_draws, mut renderer.instances)
+    let complete = built?
+    if !complete { fail platform.GpuError { message: "Cannot finish the ${grid.group} base palette within its slot." } }
+    move handles
+}
+
+pub fn OutdoorCells.add(mut grid: OutdoorCells, name: str, at: math.Vec3, instance: model_renderer.InstanceHandle, base: model_renderer.ModelHandle) {
+    let col = (at.x / grid.side).floor()
+    let row = (at.z / grid.side).floor()
+    let center = math.Vec2.new((col + 0.5) * grid.side, (row + 0.5) * grid.side)
+    let index = grid.cells.find_index({ cell => cell.center == center }) ?? grid.cells.len()
+    if index == grid.cells.len() {
+        grid.cells.push(LevelCell {
+            group: "${grid.group} detail $index", file: "", models: "assets/models", center
+            load_distance: grid.side * 1.5, keep_distance: grid.side * 1.75, detail_distance: grid.side, initial_side: BASE_SIDE
+        })
+    }
+    let model = grid.cells[index].names.find_index({ item => item == name }) ?? grid.cells[index].names.len()
+    if model == grid.cells[index].names.len() { grid.cells[index].names.push(name.clone()) }
+    grid.cells[index].details.push(CellDetail { instance, base, index: model })
+}
+
+// A single sample, with each owning pool counted once. Per-pool peaks
+// can occur on different frames and must not be added to get route peaks.
+@derive(std.Json) priv struct RouteMemory {
+    base_bytes: u64 = 0
+    base_padding_bytes: u64 = 0
+    retained_cpu_bytes: u64 = 0
+    staging_bytes: u64 = 0
+    live_bytes: u64 = 0
+    retiring_bytes: u64 = 0
+    padding_bytes: u64 = 0
+    combined_bytes: u64 = 0
+    uploaded_bytes: u64 = 0
+    device_bytes: u64 = 0
+}
+
+priv fn RouteMemory.observe(mut peak: RouteMemory, sample: RouteMemory) {
+    peak.base_bytes = sample.base_bytes
+    peak.base_padding_bytes = sample.base_padding_bytes
+    peak.retained_cpu_bytes = std.num.max(peak.retained_cpu_bytes, sample.retained_cpu_bytes)
+    peak.staging_bytes = std.num.max(peak.staging_bytes, sample.staging_bytes)
+    peak.live_bytes = std.num.max(peak.live_bytes, sample.live_bytes)
+    peak.retiring_bytes = std.num.max(peak.retiring_bytes, sample.retiring_bytes)
+    peak.padding_bytes = std.num.max(peak.padding_bytes, sample.padding_bytes)
+    peak.combined_bytes = std.num.max(peak.combined_bytes, sample.combined_bytes)
+    peak.uploaded_bytes = std.num.max(peak.uploaded_bytes, sample.uploaded_bytes)
+    peak.device_bytes = std.num.max(peak.device_bytes, sample.device_bytes)
+}
+
+pub struct OutdoorRun {
+    priv stream: LevelStream
+    priv group: str
+    priv base_bytes: u64
+    priv base_padding: u64
+    priv base_geometry: u64
+    priv route_peak: RouteMemory = RouteMemory {}
+    priv active: bool
+    priv show: bool
+    priv focus: math.Vec2
+    priv terrain_pending: platform.FrameRetirement = platform.FrameRetirement.new()
+    priv terrain_peak: tile_streaming.Residency = tile_streaming.Residency {}
+    priv tree_peak: tile_streaming.Residency = tile_streaming.Residency {}
+}
+
+pub fn OutdoorCells.begin(move grid: OutdoorCells, focus: math.Vec2) -> OutdoorRun needs { std.sys.Env } fails { platform.GpuError } {
+    let active = !grid.cells.is_empty()
+    let stream = LevelStream.new(move grid.cells, OUTDOOR_BUDGET)?
+    OutdoorRun {
+        stream, group: move grid.group, base_bytes: grid.base_bytes, base_padding: grid.base_padding, base_geometry: grid.base_geometry
+        active, focus, show: std.sys.Env.var("HEMOGLOBINE_STREAM_CELLS") == .Some("1")
+    }
+}
+
+// Sample immediately before ground.update, after any wait for a drawable.
+// Keep this charge until record_usage accounts for the new uploads.
+pub fn OutdoorRun.begin_terrain_uploads(mut route: OutdoorRun) needs { platform.Rt } {
+    route.terrain_pending.collect()
+}
+
+// Terrain copies use separate upload buffers retained until this frame
+// completes. Tree chunks write directly into their fixed pool ranges.
+pub fn OutdoorRun.record_usage(mut route: OutdoorRun, mut app: App, frame: platform.Frame, focus: math.Vec2,
+        ground: tile_streaming.Residency, trees: tile_streaming.Residency) needs { platform.Rt } {
+    let terrain = ground
+    // A previous frame can finish while we encode this one. Bound the overlap
+    // before record() or collect() releases completed charges.
+    terrain.retiring_bound_bytes = route.terrain_pending.pending_bytes() + terrain.uploaded_bytes
+    terrain.retiring_padding_bound_bytes = route.terrain_pending.pending_padding_bytes() + terrain.upload_padding_bytes
+    if terrain.uploaded_bytes > 0 {
+        route.terrain_pending.record(frame)
+        route.terrain_pending.retire_with_padding(terrain.uploaded_bytes, terrain.upload_padding_bytes)
+    } else { route.terrain_pending.collect() }
+    terrain.retiring_bytes = route.terrain_pending.pending_bytes()
+    terrain.retiring_padding_bytes = route.terrain_pending.pending_padding_bytes()
+    route.terrain_peak.observe(terrain)
+    route.tree_peak.observe(trees)
+    route.record(mut app, frame, focus, (terrain.used, terrain.capacity), (trees.used, trees.capacity))
+    app.publish("terrain_stream", terrain)
+    app.publish("terrain_stream_peaks", route.terrain_peak)
+    app.publish("canopy_stream", trees)
+    app.publish("canopy_stream_peaks", route.tree_peak)
+    route.stream.publish_usage(mut app)
+    if app.has_harness() {
+        let props = route.stream.stats
+        let live = route.base_bytes + props.reserved_bytes + terrain.allocated_bytes + trees.allocated_bytes
+        let retiring = props.retiring_bytes + terrain.retiring_bytes + trees.retiring_bytes
+        let padding = route.base_padding + props.padding_bytes + props.retiring_padding_bytes +
+            terrain.padding_bytes + terrain.retiring_padding_bytes + trees.padding_bytes + trees.retiring_padding_bytes
+        let sample = RouteMemory {
+            base_bytes: route.base_bytes, base_padding_bytes: route.base_padding
+            retained_cpu_bytes: route.base_geometry + props.retained_geometry_bytes + props.retained_mip_bytes + terrain.retained_bytes + trees.retained_bytes
+            staging_bytes: props.staging_bytes + terrain.staging_bytes + trees.staging_bytes
+            live_bytes: live, retiring_bytes: retiring, padding_bytes: padding, combined_bytes: live + retiring + padding
+            uploaded_bytes: props.uploaded_bytes + terrain.uploaded_bytes + trees.uploaded_bytes
+            device_bytes: app.renderer.gpu.allocated_bytes()
+        }
+        route.route_peak.observe(sample)
+        app.publish("route_stream", sample)
+        app.publish("route_stream_peaks", route.route_peak)
+    }
+    if route.show && terrain.capacity > 0 {
+        let _ = app.canvas.draw_text(24.0, 94.0, "KiB    Tile copies  ${terrain.uploaded_bytes / 1024}    Pending  ${terrain.retiring_bytes / 1024}    Tree copies  ${trees.uploaded_bytes / 1024}    Dropped tiles  ${terrain.dropped}", game_ui.semibold(15.0), app.canvas.draw_list.theme.text, .Left)
+    }
+}
+
+// Keep the terrain and tree renderers' own residency policies. Read their
+// current tile and instance pools alongside this route's streamed models.
+pub fn OutdoorRun.record(mut route: OutdoorRun, mut app: App, frame: platform.Frame, focus: math.Vec2, terrain: (u64, u64), trees: (u64, u64)) needs { platform.Rt } {
+    route.focus = focus
+    if route.active { route.stream.record_frame(frame) }
+    if app.input.pressed.contains(.P) { route.stream.retry_failed() }
+    let style = game_ui.semibold(15.0)
+    let color = app.canvas.draw_list.theme.text
+    if route.show {
+        let s = route.stream.stats
+        let _ = app.canvas.draw_text(24.0, 28.0, "Detail cells  ${s.ready} ready  ${s.loading} loading    Terrain tiles  ${terrain.0}/${terrain.1}    Trees  ${trees.0}/${trees.1}", style, color, .Left)
+        let _ = app.canvas.draw_text(24.0, 50.0, "KiB    Base  ${route.base_bytes / 1024}    Detail  ${s.reserved_bytes / 1024}    Slots  ${s.reservations.gpu_slot_bytes / 1024}    Retiring  ${s.retiring_bytes / 1024}    Mips  ${s.retained_mip_bytes / 1024}    Upload  ${s.uploaded_bytes / 1024}", style, color, .Left)
+    }
+    if route.stream.problem() is .Some(message) { let _ = app.canvas.draw_text(24.0, 72.0, "P to retry  $message", style, color, .Left) }
+}
+
+priv fn OutdoorRun.drive(mut route: OutdoorRun, mut app: App, mut runner: Runner, worker: CellWorker, background: bool,
+        draw: |mut App, mut Runner, mut OutdoorRun|, reload: |mut App|) -> Option<str>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while !app.input.quit_requested {
+        reload(mut app)
+        try { route.stream.update_for_frame(worker, mut app.renderer, route.focus, background)? } catch {
+            platform.GpuError { message } => if runner.script_run.is_some() { return .Some(message) }
+        }
+        draw(mut app, mut runner, mut route)
+    }
+    .None
+}
+
+// Share the same worker policy as App.run_frames. Leave the frame thread
+// available and wake both receivers before either join.
+pub fn App.run_outdoor_frames(mut app: App, mut runner: Runner, move start: OutdoorRun, draw: |mut App, mut Runner, mut OutdoorRun|) -> Option<str>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let route = move start
+    if app.has_harness() { route.stream.observe_retirements() }
+    let worker = CellWorker.new()
+    let width = std.tasks.Tasks.width()
+    let reload = app.shaders.is_watching() && runner.script_run.is_none() && width > 1
+    let background = route.active && runner.script_run.is_none() && width > (if reload { 2 } else { 1 })
+    let problem: Option<str> = .None
+    scope {
+        let cell_task = fork { if background { worker.run() } }
+        if reload {
+            let shaders = app.shaders.reload_worker()
+            scope {
+                let shader_task = fork { shaders.run() }
+                problem = route.drive(mut app, mut runner, worker, background, draw, { mut game => game.poll_reloads(shaders) })
+                worker.stop()
+                shaders.stop()
+                let _ = std.tasks.Task.join(move shader_task)
+            }
+            app.shaders.finish_reloads(move shaders)
+        } else {
+            problem = route.drive(mut app, mut runner, worker, background, draw, { mut _game => })
+            worker.stop()
+        }
+        let _ = std.tasks.Task.join(move cell_task)
+    }
+    CellWorker.release(move worker)
+    route.terrain_pending.finish()
+    LevelStream.release(move route.stream, mut app.renderer)
+    if route.base_bytes > 0 { app.renderer.unload_models(route.group) }
+    move problem
+}

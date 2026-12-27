@@ -5,6 +5,12 @@ description: Prove that a change of a Hemoglobine game works, by computation on 
 
 # Proving a change
 
+## Offline verification
+
+For compile and asset checks on the engine, see `docs/engine-checkpoints.md`. The offline checker builds its own readers. It leaves input, picture quality, playback, hardware compatibility and timing unmeasured. To analyse a folder of existing timing captures, use `python3 -I tools/profile_pairs.py FOLDER`. The runtime procedure below starts a game.
+
+## Runtime verification
+
 Take the quickest way that can answer. The files know where each thing of a level stands, so ask them first. Ask the running game only for what the files cannot know, and take a picture only when the question is how something looks.
 
 Never play a game in real time to reach a place, and never search a picture of the whole screen for a detail. The engine knows the answer as a number, and it can aim a camera at the detail.

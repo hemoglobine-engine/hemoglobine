@@ -2,10 +2,13 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Prints the public API of modules from the source: tools/reference.py MODULE... [--find WORD]
+"""Prints the public API of modules from the source.
+
+tools/reference.py MODULE...
+tools/reference.py --find WORD...
 
 It shows public constants, enums, structs with their public fields and defaults, traits and functions, and where the
-samples use the module. `--find WORD` searches all modules for a public name.
+samples use the module. `--find WORD` searches public names, including qualified names like flat_renderer.Renderer.set_quality.
 """
 import pathlib
 import re
@@ -70,8 +73,8 @@ def public_fields(text):
 
 
 def entries(module):
-    for path in sorted(ROOT.glob(f"modules/*/{module}/*.blood")):
-        if path.name.endswith("_test.blood"):
+    for path in sorted(ROOT.glob(f"modules/*/{module}/**/*.blood")):
+        if path.name.endswith(("_test.blood", "_tests.blood")):
             continue
         lines, notes, position = path.read_text().split("\n"), [], 0
         while position < len(lines):
@@ -105,6 +108,9 @@ def uses_in_samples(module):
 
 def page(module, rows):
     print(f"# {module}\n\n{rows.get(module, ('', ''))[0].strip()}\n")
+    uses = rows[module][1].strip()
+    if uses:
+        print(f"Uses {uses}\n")
     found = list(entries(module))
     for kind, title in KINDS:
         own = [text for entry, _, text, _ in found if entry == kind or kind == "other" and entry not in dict(KINDS)]
@@ -123,13 +129,17 @@ def page(module, rows):
 def main(arguments):
     rows = {name: (job, uses) for name, job, uses in ROW.findall((ROOT / "docs/modules.md").read_text())}
     if not arguments or arguments == ["--help"]:
-        sys.exit(__doc__ + "\nModules: " + ", ".join(sorted(rows)))
+        print(__doc__ + "\nModules: " + ", ".join(sorted(rows)))
+        return
     if arguments[0] == "--find":
-        for word in arguments[1:]:
-            for module in sorted(rows):
-                for kind, name, _, place in entries(module):
-                    if word.lower() in name.lower():
-                        print(f"{module}.{name} ({kind}) {place}")
+        if len(arguments) < 2:
+            sys.exit("--find needs a name or part of a name")
+        patterns = [word.casefold() for word in arguments[1:]]
+        for module in sorted(rows):
+            for kind, name, _, place in entries(module):
+                qualified = f"{module}.{name}"
+                if any(word in qualified.casefold() for word in patterns):
+                    print(f"{qualified} ({kind}) {place}")
         return
     unknown = [name for name in arguments if name not in rows]
     if unknown:

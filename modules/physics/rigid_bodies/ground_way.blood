@@ -1,0 +1,161 @@
+namespace rigid_bodies
+
+// Continuous contact with terrain that supplies heights and rays, even without a grid. Each solid part keeps its own inscribed ball.
+// A single ray at the centre of mass misses ridges under an edge and can stop a compound in the empty space between its parts.
+@derive(Copy) enum GroundBracket { Clear, Touch }
+
+priv struct GroundWay {
+    from: BodyPart, to: BodyPart, overlap: f32, seam: f32, is_first: bool
+    find_touch: bool, refinements: u64 = 0, free: f32 = 1.0, hit: bool = false
+}
+
+// No source: cap the number of chords per point and the refinement of a ray whose final sample is under the ground.
+priv const MAX_GROUND_CHORDS: u64 = 8
+priv const END_REFINEMENTS: u64 = 12
+
+// Look ahead along the motion by at most one edge tolerance. A centred
+// slope at a lip also sees the slope behind a point moving off the lip.
+fn ground_probe_share(distance: f32, limit: f32) -> f32 {
+    std.f32.min(limit, EDGE_TOLERANCE / std.f32.max(distance, EDGE_TOLERANCE))
+}
+
+priv fn GroundWay.trace<G: interfaces.Terrain>(mut way: GroundWay, ground: G, from: math.Vec3, to: math.Vec3) {
+    let travel = to.sub(from)
+    let distance = travel.length()
+    if distance <= 1.0e-6 || way.free <= 0.0 { return }
+    let at = math.Vec2.new(from.x, from.z)
+    let clearance = from.y - ground.height(at)
+    // A contact already supported by the solver can settle inside its
+    // tolerance. Trace the remaining allowance instead of freezing a slide.
+    let start = from
+    let settling = false
+    if !way.is_first && clearance <= 0.0 && clearance >= -way.overlap - 1.0e-6 {
+        // Clearance varies linearly on a plane. A short lookahead can round
+        // a shallow descent to zero even when it uses the entire allowance.
+        let share = if ground.collision_sampling() is .Plane { way.free } else { ground_probe_share(distance, way.free) }
+        let ahead = from.add(travel.scale(share))
+        let next = ahead.y - ground.height(math.Vec2.new(ahead.x, ahead.z))
+        if next < clearance - 1.0e-6 {
+            if clearance <= -way.overlap { way.hit = true; way.free = 0.0; return }
+            start.y += way.overlap
+            settling = true
+        }
+    }
+    if !settling && (clearance <= 0.0 || way.is_first && clearance <= way.overlap) {
+        // The solver owns the contact at the start. A point sliding along it can still run into a higher step.
+        if way.seam + way.overlap <= 0.0 || clearance < -way.seam || travel.y < -way.overlap || travel.x == 0.0 && travel.z == 0.0 { return }
+        start.y += way.seam + way.overlap - clearance
+    }
+    if ground.ray_distance(start, travel.scale(1.0 / distance), distance * way.free) is .Some(reach) {
+        way.hit = true
+        way.free = std.f32.clamp(reach / distance, 0.0, way.free)
+        return
+    }
+    // A land that walks the ray in fixed strides may stop just short of its end.
+    let end = start.add(travel.scale(way.free))
+    if end.y > ground.height(math.Vec2.new(end.x, end.z)) { return }
+    way.hit = true
+    way.refinements += 1
+    let clear: f32 = 0.0
+    for _ in 0..END_REFINEMENTS {
+        let middle = (clear + way.free) * 0.5
+        let point = start.add(travel.scale(middle))
+        if point.y > ground.height(math.Vec2.new(point.x, point.z)) { clear = middle } else { way.free = middle }
+    }
+    // A moving body must remain on the clear side. Sensors use the other
+    // end of the bracket to confirm overlap before reporting a visit.
+    if !way.find_touch { way.free = clear }
+}
+
+priv fn GroundWay.corner<G: interfaces.Terrain>(mut way: GroundWay, ground: G, point: math.Vec3, radius: f32 = 0.0) {
+    let down = math.Vec3.NEG_Y.scale(radius)
+    let first = way.from.position.add(way.from.rotation.mul_vec3(point)).add(down)
+    let last = way.to.position.add(way.to.rotation.mul_vec3(point)).add(down)
+    way.trace(ground, first, last)
+}
+
+priv fn GroundWay.trace_part<G: interfaces.Terrain>(mut way: GroundWay, ground: G, shapes: ShapeStore) {
+    let shape = way.from.shape
+    if shape is .Hull(id) {
+        way.corner(ground, shapes.hulls[id].hull.mass.center, shapes.hulls[id].inner_radius)
+        for i in 0..shapes.hulls[id].hull.corner_count { way.corner(ground, shapes.hulls[id].hull.corners[i]) }
+        return
+    }
+    way.corner(ground, math.Vec3.ZERO, shape.inner_radius())
+    if shape is .Sphere(_) { return }
+    let local = shape.convex(math.Vec3.ZERO, math.Quat.IDENTITY)
+    let half = local.half_size
+    let down = way.from.rotation.conjugate().mul_vec3(math.Vec3.NEG_Y)
+    match local.kind {
+        .Round => {
+            for y in [-half.y, half.y] { way.corner(ground, math.Vec3.Y.scale(y), local.radius) }
+        }
+        .Box => {
+            for x in [-half.x, half.x] { for z in [-half.z, half.z] {
+                way.corner(ground, local.corner(x, z, false))
+                way.corner(ground, local.corner(x, z, true))
+            } }
+            let face = local.face(down)
+            for i in 0..face.count { way.corner(ground, face.points[i].lerp(face.points[(i + 1) % face.count], 0.5)) }
+        }
+        .Cylinder => {
+            if ground.collision_sampling() is .Plane && ground.slope(math.Vec2.ZERO) == math.Vec2.ZERO {
+                // The lowest point of a tilted cap can be between rim
+                // samples. Recompute it at each end of the chord. Following
+                // one point on the rim would turn axial spin into descent.
+                let first = shape.convex(way.from.position, way.from.rotation).support(math.Vec3.NEG_Y)
+                let last = shape.convex(way.to.position, way.to.rotation).support(math.Vec3.NEG_Y)
+                way.trace(ground, first, last)
+                // The solver owns a rim already within tolerance, but a
+                // rocking cylinder can bring the opposite rim down past it.
+                // Trace that point from its own initial height only when
+                // support actually drops beyond the contact allowance.
+                if way.is_first && last.y < first.y - 1.0e-6 {
+                    let height = ground.height(math.Vec2.ZERO)
+                    if first.y <= height + way.overlap && last.y < height - way.overlap {
+                        let last_down = way.to.rotation.conjugate().mul_vec3(math.Vec3.NEG_Y)
+                        way.corner(ground, local.support(last_down))
+                    }
+                }
+            } else if down.y.abs() > STANDING_LIMIT {
+                let face = local.face(down)
+                for i in 0..face.count { way.corner(ground, face.points[i]) }
+            } else {
+                // Axial spin leaves the two low points of a roller where they are.
+                let first = way.from.rotation.mul_vec3(math.Vec3.Y)
+                let last = way.to.rotation.mul_vec3(math.Vec3.Y)
+                let a = way.from.position.add(first.scale(first.y).sub(math.Vec3.Y).normalize_or_zero().scale(local.radius))
+                let b = way.to.position.add(last.scale(last.y).sub(math.Vec3.Y).normalize_or_zero().scale(local.radius))
+                for y in [-half.y, half.y] { way.trace(ground, a.add(first.scale(y)), b.add(last.scale(y))) }
+            }
+        }
+    }
+}
+
+// The maximum offset of a turning point from its chord falls with the square of the number of chords.
+// Whole-shape terrain triangles cover the space between footprint paths.
+fn ShapeStore.free_ground_way<G: interfaces.Terrain>(shapes: ShapeStore, ground: G, part: MovingPart, config: Config, requested: f32, mut stats: SweepStats, starts_step: bool = true, bracket: GroundBracket = .Clear) -> f32 {
+    let limit = requested
+    let angle = part.turn * limit
+    let error = part.swing_radius * angle * angle * 0.125
+    let required = std.f32.sqrt(error / std.f32.max(config.allowed_overlap, 1.0e-6)).ceil()
+    if required > MAX_GROUND_CHORDS.to_f32() {
+        // Shorten the sweep instead of increasing the deviation of a chord.
+        stats.chord_limits += 1
+        limit *= MAX_GROUND_CHORDS.to_f32() / required
+    }
+    let chords = std.f32.clamp(required, 1.0, MAX_GROUND_CHORDS.to_f32()).to_u64()
+    let first = part.at(0.0)
+    for i in 0..chords {
+        let last = part.at(limit * ((i + 1).to_f32() / chords.to_f32()))
+        // The solver saw only the outer starting pose. A later slice or
+        // carried leg can begin just above ground and still cross it.
+        let way = GroundWay { from: first, to: last, overlap: config.allowed_overlap, seam: config.seam_height, is_first: starts_step && i == 0, find_touch: bracket is .Touch }
+        way.trace_part(ground, shapes)
+        stats.ground_refinements += way.refinements
+        // A hit at exactly 1 ends this chord. It is a new contact, even though the next chord would start on it.
+        if way.hit { return limit * ((i.to_f32() + way.free) / chords.to_f32()) }
+        first = last
+    }
+    limit
+}

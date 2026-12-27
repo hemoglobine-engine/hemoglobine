@@ -1,0 +1,105 @@
+namespace rigid_bodies
+
+// Density in kg/m³. Fresh water rounded from the IAPWS-95 formulation.
+// Drag and lift are multipliers on the projected pressure. No source for
+// tuning them, the default uses the panel force without a correction.
+@derive(Copy) pub struct WaterForces {
+    pub density: f32 = 1000.0
+    pub drag: f32 = 1.0
+    pub lift: f32 = 1.0
+    pub mask: u32 = interfaces.ALL_LAYERS
+}
+
+@derive(Copy) struct PartFlow {
+    center: math.Vec3
+    relative: math.Vec3
+    spin: math.Vec3
+    water: WaterForces
+}
+
+struct FluidLoad {
+    force: math.Vec3 = math.Vec3 {}
+    torque: math.Vec3 = math.Vec3 {}
+    power: f32 = 0.0
+}
+
+priv fn FluidLoad.add(mut load: FluidLoad, offset: math.Vec3, relative: math.Vec3, force: math.Vec3) {
+    load.force = load.force.add(force)
+    load.torque = load.torque.add(offset.cross(force))
+    load.power += std.f32.max(relative.dot(force), 0.0)
+}
+
+// Dynamic pressure ρv²/2 on the area projected upstream. Resolve its
+// inward normal into drag along the flow and lift perpendicular to it.
+// See NASA Glenn, "The Drag Equation" and "The Lift Equation".
+fn FluidLoad.panel(mut load: FluidLoad, flow: PartFlow, point: math.Vec3, normal: math.Vec3, area: f32) {
+    let arm = point.sub(flow.center)
+    let relative = flow.relative.sub(flow.spin.cross(arm))
+    let entry = -relative.dot(normal)
+    if entry <= 0.0 { return }
+    let speed = relative.length()
+    if speed <= interfaces.PARALLEL_LIMIT { return }
+    let pressure = 0.5 * flow.water.density * area * speed * entry
+    let drag = relative.scale(entry / (speed * speed))
+    let lift = normal.neg().sub(drag)
+    load.add(arm, relative, drag.scale(flow.water.drag * pressure).add(lift.scale(flow.water.lift * pressure)))
+}
+
+// The mean projected area is a quarter of the surface area (Cauchy's
+// surface area formula). Use the wet share for a partial sphere.
+fn FluidLoad.sphere(mut load: FluidLoad, flow: PartFlow, point: math.Vec3, area: f32) {
+    let arm = point.sub(flow.center)
+    let relative = flow.relative.sub(flow.spin.cross(arm))
+    let gain = 0.5 * flow.water.density * flow.water.drag * ROUND_DRAG * 0.25 * area * relative.length()
+    load.add(arm, relative, relative.scale(gain))
+}
+
+// Apply once before each dynamics step. Archimedes' force acts vertically at
+// each part's centre of displacement. Drag and lift use the moving surface
+// sampled at that part, with the angular velocity at each submerged panel.
+pub fn RigidBodies.float_in(mut bodies: RigidBodies, seconds: f32, sample: math.Vec2 -> Option<interfaces.WaterSample> from {}, water: WaterForces = WaterForces {}) {
+    assert seconds > 0.0 && water.density > 0.0 && water.drag >= 0.0 && water.lift >= 0.0
+    for index in 0..bodies.slots.len() {
+        if !bodies.slots[index].is_used { continue }
+        let body = bodies.slots[index].body
+        if body.is_moving_solid || body.tree_layers() & water.mask == 0 { continue }
+        let center = body.center_of_mass()
+        let rise = math.Vec3.ZERO
+        let turn = math.Vec3.ZERO
+        let total = FluidLoad {}
+        for k in 0..bodies.shapes.part_count(body.shape) {
+            let part = bodies.shapes.part(body.as_part(), k)
+            let offset = part.water_offset(bodies.shapes)
+            let .Some(surface) = sample(geometry.xz(part.position.add(offset))) else { continue }
+            let flow = PartFlow { center, relative: surface.velocity.sub(body.velocity), spin: body.angular_velocity, water }
+            let wet = WetPart.of(part, bodies.shapes, offset, surface, .Some(flow))
+            if wet.volume <= 0.0 { continue }
+            let up = math.Vec3.Y.scale(water.density * bodies.config.gravity * wet.volume)
+            rise = rise.add(up)
+            turn = turn.add(wet.center().sub(center).cross(up))
+            total.force = total.force.add(wet.load.force)
+            total.torque = total.torque.add(wet.load.torque)
+            total.power += wet.load.power
+        }
+        // A sleeping body may have been held up entirely by water. Test
+        // support before skipping a dry part, even if the flow is still.
+        bodies.slots[index].body.buoyant_force = rise.y
+        if !body.is_awake && rise.y < body.buoyant_force { bodies.wake_slot(index) }
+        if rise == math.Vec3.ZERO && total.force == math.Vec3.ZERO && total.torque == math.Vec3.ZERO { continue }
+        let motion = bodies.motion_of(index)
+        if !bodies.slots[index].body.is_awake {
+            let held_down = body.mass * bodies.config.gravity - rise.y
+            if held_down >= 0.0 && total.force.length() <= held_down * bodies.hold_of(index)
+                && turn.add(total.torque).length() <= held_down * body.inner_radius { continue }
+            bodies.wake_slot(index)
+        }
+        // Implicit quadratic drag in the resultant impulse direction. Even
+        // a light, broad panel cannot reverse the relative speed in a step.
+        let drift = total.force.scale(motion.inverse_mass)
+        let spin = motion.inverse_inertia.apply(total.torque)
+        let rate = if total.power > 0.0 { (total.force.dot(drift) + total.torque.dot(spin)) / total.power } else { 0.0 }
+        let dt = seconds / (1.0 + seconds * rate)
+        bodies.slots[index].body.velocity = motion.velocity.add(rise.scale(motion.inverse_mass * seconds)).add(drift.scale(dt))
+        bodies.slots[index].body.angular_velocity = motion.angular_velocity.add(motion.inverse_inertia.apply(turn).scale(seconds)).add(spin.scale(dt))
+    }
+}

@@ -1,0 +1,130 @@
+namespace rules_game
+
+// Resolve project layers before changing a running game. An invalid grid or missing map leaves the old picture intact.
+fn GameFiles.read_terrain(mut files: GameFiles, folder: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let path = "$folder/${landscape.TERRAIN_FILE}"
+    if !std.sys.Fs.exists(path)? { return }
+    let bytes = std.sys.Fs.read(path)?
+    let file = std.json.decode_bytes<landscape.TerrainFile>(bytes) catch { std.json.Bad { field, .. } => fail data_tables.make_error("$path: ${field ?? "the grid"} does not read") }
+    if file.problem() is .Some(problem) { fail data_tables.make_error("$path: $problem") }
+    let key = asset_cache.Key.new()
+    key.add_text("terrain-1")
+    key.add_bytes(std.hash.blake3(bytes))
+    for name in file.layers {
+        if landscape.TERRAIN_PRESETS.any({ preset => preset == name }) { continue }
+        if !files.materials.contains(name) { files.materials.insert(name.clone(), levels.SharedMaterial.load(folder, name)?) }
+        let .Some(material) = files.materials.get_view(name) else { fail data_tables.make_error("$path: cannot find $name") }
+        let .Some(pair) = material.terrain_pair() else { fail data_tables.make_error("$name: use a terrain height_map ending in _height.dds") }
+        key.add_file("$folder/$name")?
+        key.add_file("$folder/${pair}_height.dds")?
+        key.add_file("$folder/${pair}_roughness.dds")?
+    }
+    files.world.terrain = .Some(game_rules.GroundMap {
+        cols: file.cols, rows: file.rows, origin: math.Vec2.new(file.west, file.north), spacing: file.spacing, heights: file.heights.clone()
+    })
+    files.terrain_key = .Some(key.hash())
+    files.terrain = .Some(move file)
+}
+
+struct TerrainPicture { terrain: landscape.Terrain, ground: landscape_view.LandscapeGround, plants: Vec<PlantCover> }
+
+// The bundled game starts in Resources. Development keeps presets next to shaders.
+fn terrain_preset_folder(config: GameConfig, name: str) -> str needs { std.sys.Fs } {
+    let bundled = (try { std.sys.Fs.exists("assets/terrain/${name}_height.dds")? }).ok() ?? false
+    if bundled { "assets/terrain" } else { "${config.shaders}/../assets/terrain" }
+}
+
+priv fn GameFiles.load_ground_layer(files: GameFiles, gpu: platform.Gpu, config: GameConfig, name: str) -> landscape_view.GroundMaterial needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    if files.materials.get_view(name) is .Some(material) {
+        let .Some(pair) = material.terrain_pair() else { fail platform.GpuError { message: "$name has no terrain maps" } }
+        return landscape_view.GroundMaterial.load(gpu, config.folder, pair, material.tile_metres, levels.linear_color(material.color))?
+    }
+    let folder = terrain_preset_folder(config, name)
+    let tile: f32 = match name { "cliff_side" => 5.0, "leafy_grass" => 2.5, _ => 3.0 }
+    landscape_view.GroundMaterial.load(gpu, folder, name, tile)?
+}
+
+priv fn open_ground(app: application.App, file: landscape.TerrainFile, terrain: landscape.Terrain, storage: str, key: [u8; 32], mut plants: Vec<PlantCover>) -> landscape_view.LandscapeGround
+        needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(storage)?
+    let cache = asset_cache.open("$storage/terrain.cache", key) catch { asset_cache.CacheError { message } => fail platform.GpuError { message }, _ => ? }
+    let built = try {
+        if file.tree_count() > 0 { plants.push(PlantCover.new(app, file, terrain, mut cache)?) }
+        landscape_view.LandscapeGround.new(app.renderer.gpu, app.shaders, terrain, mut cache, { _ => math.Vec3.new(0.3, 0.4, 0.18) })?
+    }
+    asset_cache.CacheFile.close(move cache)
+    built?
+}
+
+fn GameFiles.load_ground(files: GameFiles, mut app: application.App, config: GameConfig, data_folder: Option<str>) -> Option<TerrainPicture>
+        needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError, std.sys.IoError } {
+    let .Some(file) = files.terrain else { return .None }
+    let .Some(key) = files.terrain_key else { fail platform.GpuError { message: "Missing terrain cache key" } }
+    app.shaders.precompile(app.renderer.gpu, ["landscape_ground"])?
+    if file.tree_count() > 0 { app.shaders.precompile(app.renderer.gpu, ["canopy"])? }
+    let plants: Vec<PlantCover> = []
+    let terrain = file.terrain()
+    let storage = data_folder ?? "${config.folder}/out"
+    let layers: Vec<landscape_view.GroundMaterial> = []
+    try {
+        for name in file.layers { layers.push(files.load_ground_layer(app.renderer.gpu, config, name)?) }
+        let ground = open_ground(app, file, terrain, storage, key, mut plants)?
+        ground.set_materials(app.renderer.gpu, std.mem.take(mut layers), file.cols, file.rows, file.weights) catch {
+            platform.GpuError { message } => {
+                landscape_view.LandscapeGround.free(move ground)
+                fail platform.GpuError { message }
+            }
+        }
+        return .Some(TerrainPicture { terrain: move terrain, ground: move ground, plants: move plants })
+    } catch {
+        platform.GpuError { message } => {
+            for cover in move plants { PlantCover.free(move cover) }
+            for old in move layers { old.free() }
+            fail platform.GpuError { message }
+        }
+        std.sys.IoError { kind, path } => {
+            for cover in move plants { PlantCover.free(move cover) }
+            for old in move layers { old.free() }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+fn release_ground(move land: Option<TerrainPicture>) needs { platform.Rt } {
+    if land.take() is .Some(taken) {
+        let TerrainPicture { ground, plants, .. } = move taken
+        for cover in move plants { PlantCover.free(move cover) }
+        landscape_view.LandscapeGround.free(move ground)
+    }
+}
+
+fn TerrainPicture.begin(mut picture: TerrainPicture, mut app: application.App, frame: platform.Frame, move scene: application.Scene) -> application.ScenePass
+        needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
+    picture.ground.update(app.renderer.gpu, frame, picture.terrain, app.renderer.view)
+    if picture.ground.has_materials() { scene.render_settings.custom_materials = true }
+    scene.ground_heights = .Some(landscape_view.ground_heights_near(picture.terrain, app.renderer.view, scene.focus_point))
+    if picture.ground.take_shape_change() { app.renderer.renew_shadows() }
+    for cover in mut picture.plants { cover.update(app) }
+    let sun = scene.sky.sun_direction
+    let bypass = app.renderer.begin_outdoor()
+    picture.ground.prepare_patches(mut app.renderer.outdoor.terrain, app.renderer.gpu, frame, bypass)
+    // PlantCover combines all the painted layers into one sorted card list.
+    if picture.plants.len() == 1 {
+        let cover: view PlantCover = picture.plants[0]
+        cover.canopy.prepare_cards(cover.trees, mut app.renderer.outdoor.canopy, app.renderer.gpu, frame, bypass)
+    } else { app.renderer.outdoor.canopy.skip(app.renderer.gpu, frame, "no single planting") }
+    app.publish_outdoor()
+    let shadows_pass = app.begin_shadow_pass(frame, scene)
+    for cascade in 0..shadows.CASCADE_COUNT {
+        let .Some(pass) = app.begin_cascade(mut shadows_pass, cascade) else { continue }
+        picture.ground.draw_shadows(pass, app.renderer.sun_view(cascade), app.renderer.view, picture.terrain, cascade)
+        for cover in mut picture.plants { cover.cast(app, sun, picture.terrain, pass, cascade) }
+        pass.end()
+    }
+    let prefix = app.draw_surfaces(frame, move shadows_pass)
+    picture.ground.draw_occluders(prefix.pass, app.renderer.view, app.renderer.outdoor.terrain)
+    let surface = prefix.after_occluders()
+    picture.ground.draw_remaining(surface.pass, app.renderer.view, app.renderer.outdoor.terrain)
+    for cover in picture.plants { cover.canopy.draw_cards(cover.trees, surface.pass, app.renderer.view, app.renderer.outdoor.canopy) }
+    app.light_surfaces(frame, move surface)
+}

@@ -1,0 +1,224 @@
+namespace navigation_mesh
+
+// The terrain kind of a solid, a triangle or an area on which nobody walks.
+pub const UNWALKABLE: u8 = 255
+
+// A thing with an upright outline that fills the space from `bottom` to its top: a box, a wall, a floor, a ramp, a cylinder.
+// The fields mean the same as in `collision.Collider` and `static_world.Solid`, so a game copies them one by one. A `collision.FloorPlate` is a `Solid.floor_plate`.
+@derive(Copy) pub struct Solid {
+    pub center: math.Vec2
+    pub axis: math.Vec2 = math.Vec2 { x: 1.0, y: 0.0 }
+    pub half_size: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub radius: f32 = 0.0
+    pub bottom: f32
+    pub top: f32
+    pub slope: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub terrain_kind: u8 = 0
+}
+
+pub fn Solid.box(base: math.Vec3, size: math.Vec3, yaw: f32, terrain_kind: u8 = 0) -> Solid {
+    let (sin, cos) = std.f32.sin_cos(yaw)
+    Solid { center: geometry.xz(base), axis: math.Vec2.new(cos, -sin), half_size: math.Vec2.new(size.x * 0.5, size.z * 0.5), bottom: base.y, top: base.y + size.y, terrain_kind }
+}
+
+pub fn Solid.cylinder(base: math.Vec3, radius: f32, height: f32, terrain_kind: u8 = 0) -> Solid { Solid { center: geometry.xz(base), radius, bottom: base.y, top: base.y + height, terrain_kind } }
+
+pub fn Solid.wall(from: math.Vec2, to: math.Vec2, thickness: f32, bottom: f32, height: f32, terrain_kind: u8 = 0) -> Solid {
+    let along = to.sub(from)
+    let axis = if along.length() > 1.0e-5 { along.normalize_or_zero() } else { math.Vec2.X }
+    Solid { center: from.add(to).scale(0.5), axis, half_size: math.Vec2.new(along.length() * 0.5, thickness * 0.5), bottom, top: bottom + height, terrain_kind }
+}
+
+pub fn Solid.floor(min: math.Vec2, max: math.Vec2, height: f32, thickness: f32, terrain_kind: u8 = 0) -> Solid {
+    Solid { center: min.add(max).scale(0.5), half_size: max.sub(min).scale(0.5), bottom: height - thickness, top: height, terrain_kind }
+}
+
+pub fn Solid.ramp(from: math.Vec3, to: math.Vec3, width: f32, terrain_kind: u8 = 0) -> Solid {
+    let wall = Solid.wall(geometry.xz(from), geometry.xz(to), width, std.f32.min(from.y, to.y), 0.0, terrain_kind)
+    let along = geometry.xz(to).sub(geometry.xz(from))
+    Solid { top: (from.y + to.y) * 0.5, slope: along.scale((to.y - from.y) / std.f32.max(along.length_sq(), 1.0e-6)), ..wall }
+}
+
+// A plate of a `collision.Structure`: `center` and `x_axis` are those of the structure, and the corners and the slope lie in its own axes.
+pub fn Solid.floor_plate(center: math.Vec2, x_axis: math.Vec2, min: math.Vec2, max: math.Vec2, height: f32, slope: math.Vec2, thickness: f32, terrain_kind: u8 = 0) -> Solid {
+    let z_axis = geometry.perpendicular(x_axis)
+    let middle = min.add(max).scale(0.5)
+    let half_size = max.sub(min).scale(0.5)
+    Solid {
+        center: center.add(x_axis.scale(middle.x)).add(z_axis.scale(middle.y)), axis: x_axis, half_size, bottom: height - thickness - slope.abs().dot(half_size), top: height
+        slope: x_axis.scale(slope.x).add(z_axis.scale(slope.y)), terrain_kind
+    }
+}
+
+fn Solid.top_at(solid: Solid, at: math.Vec2) -> f32 { solid.top + solid.slope.dot(at.sub(solid.center)) }
+
+pub fn Solid.bounds(solid: Solid) -> math.Aabb {
+    let half = solid.half_size.add(math.Vec2.splat(solid.radius))
+    let along = solid.axis.abs()
+    let (half_x, half_z) = (along.x * half.x + along.y * half.y, along.y * half.x + along.x * half.y)
+    let rise = solid.slope.abs().dot(math.Vec2.new(half_x, half_z))
+    math.Aabb {
+        min: math.Vec3.new(solid.center.x - half_x, std.f32.min(solid.bottom, solid.top - rise), solid.center.y - half_z)
+        max: math.Vec3.new(solid.center.x + half_x, solid.top + rise, solid.center.y + half_z)
+    }
+}
+
+// The points of a round corner. A circle has 16 corners, and it is at most 2 % of its radius too small. No source.
+priv const ARC_POINTS: u64 = 5
+
+// The corners of the top.
+fn Solid.outline(solid: Solid) -> Outline {
+    let out = Outline {}
+    let across = geometry.perpendicular(solid.axis)
+    for quarter in 0..4 {
+        let along_sign: f32 = if quarter == 0 || quarter == 3 { 1.0 } else { -1.0 }
+        let across_sign: f32 = if quarter < 2 { 1.0 } else { -1.0 }
+        let corner = solid.center.add(solid.axis.scale(solid.half_size.x * along_sign)).add(across.scale(solid.half_size.y * across_sign))
+        for k in 0..if solid.radius > 0.0 { ARC_POINTS } else { 1 } {
+            let (sin, cos) = std.f32.sin_cos((quarter.to_f32() + k.to_f32() / (ARC_POINTS - 1).to_f32()) * std.f32.HALF_PI)
+            let point = corner.add(solid.axis.scale(cos * solid.radius)).add(across.scale(sin * solid.radius))
+            out.push(math.Vec3.new(point.x, solid.top_at(point), point.y))
+        }
+    }
+    out
+}
+
+@derive(Copy) struct SolidSlot { solid: Solid, bounds: math.Aabb, generation: u32 = 0, is_used: bool = true, is_enabled: bool = true }
+@derive(Copy) struct Triangle { a: math.Vec3, b: math.Vec3, c: math.Vec3 }
+@derive(Copy) struct TriangleBlock { first: u32, end: u32, group: u32, bounds: math.Aabb }
+@derive(Copy) struct TriangleGroup { bounds: math.Aabb, terrain_kind: u8, is_enabled: bool = true }
+@derive(Copy) struct AreaSlot { first: u32, end: u32, bounds: math.Aabb, terrain_kind: u8, is_enabled: bool = true }
+
+// Neighbours in a list of triangles mostly lie near each other, so a tile asks blocks of them first. The size has no source.
+priv const TRIANGLES_IN_BLOCK: u64 = 64
+priv const CHANGES_KEPT: u64 = 512
+
+// What stands in the world, as plain data. The ground is not in here: `NavigationMesh.update` takes any `interfaces.Terrain`.
+// Several meshes can be built from the same sources. Each one finds what has changed since it was built.
+pub struct Sources {
+    solids: Vec<SolidSlot> = []
+    triangles: Vec<Triangle> = []
+    triangle_blocks: Vec<TriangleBlock> = []
+    triangle_groups: Vec<TriangleGroup> = []
+    areas: Vec<AreaSlot> = []
+    area_points: Vec<math.Vec2> = []
+    priv free_solids: Vec<u32> = []
+    priv changes: Vec<math.Aabb> = []
+    change_count: u64 = 0
+}
+
+pub fn Sources.new() -> Sources { Sources {} }
+
+// Says that something in this box is not as it was, for example the ground after an explosion. The other calls say it themselves.
+pub fn Sources.mark_changed(mut sources: Sources, bounds: math.Aabb) {
+    if sources.changes.len() < CHANGES_KEPT { sources.changes.push(bounds) } else { sources.changes[sources.change_count % CHANGES_KEPT] = bounds }
+    sources.change_count += 1
+}
+
+// `.None` if so much has changed that the first of it is forgotten.
+fn Sources.change(sources: Sources, k: u64) -> Option<math.Aabb> { if k + CHANGES_KEPT < sources.change_count { .None } else { .Some(sources.changes[k % CHANGES_KEPT]) } }
+
+// The id stays the same while others come and go, and it never means another solid later.
+pub fn Sources.add_solid(mut sources: Sources, solid: Solid) -> u64 {
+    let slot = sources.solids.len()
+    let bounds = solid.bounds()
+    if sources.free_solids.len() > 0 {
+        slot = sources.free_solids[sources.free_solids.len() - 1].to_u64()
+        sources.free_solids.truncate(sources.free_solids.len() - 1)
+        let generation = sources.solids[slot].generation
+        sources.solids[slot] = SolidSlot { solid, bounds, generation }
+    } else { sources.solids.push(SolidSlot { solid, bounds }) }
+    sources.mark_changed(bounds)
+    sources.solids[slot].generation.to_u64() << 32 | slot
+}
+
+priv fn Sources.solid_slot(sources: Sources, id: u64) -> u64 {
+    let slot = id & 0xFFFF_FFFF
+    assert slot < sources.solids.len() && sources.solids[slot].is_used && sources.solids[slot].generation.to_u64() == id >> 32
+    slot
+}
+
+pub fn Sources.solid(sources: Sources, id: u64) -> Solid { sources.solids[sources.solid_slot(id)].solid }
+
+pub fn Sources.set_solid(mut sources: Sources, id: u64, solid: Solid) {
+    let slot = sources.solid_slot(id)
+    let before = sources.solids[slot].bounds
+    sources.solids[slot].solid = solid
+    sources.solids[slot].bounds = solid.bounds()
+    if !sources.solids[slot].is_enabled { return }
+    sources.mark_changed(before)
+    sources.mark_changed(solid.bounds())
+}
+
+// A door that opens is not enabled until it closes again.
+pub fn Sources.set_solid_enabled(mut sources: Sources, id: u64, enabled: bool) {
+    let slot = sources.solid_slot(id)
+    if sources.solids[slot].is_enabled == enabled { return }
+    sources.solids[slot].is_enabled = enabled
+    let bounds = sources.solids[slot].bounds
+    sources.mark_changed(bounds)
+}
+
+pub fn Sources.remove_solid(mut sources: Sources, id: u64) {
+    let slot = sources.solid_slot(id)
+    let SolidSlot { bounds, is_enabled, .. } = sources.solids[slot]
+    sources.solids[slot].is_used = false
+    sources.solids[slot].generation += 1
+    sources.free_solids.push(slot.to_u32())
+    if is_enabled { sources.mark_changed(bounds) }
+}
+
+// Three indices for each triangle. Both sides of a triangle block, and people walk on both. The answer is the id for `set_triangles_enabled`.
+pub fn Sources.add_triangles(mut sources: Sources, vertices: [math.Vec3], indices: [u32], terrain_kind: u8 = 0) -> u64 {
+    let group = sources.triangle_groups.len()
+    let group_bounds = math.Aabb.EMPTY
+    let block = TriangleBlock { first: sources.triangles.len().to_u32(), end: 0, group: group.to_u32(), bounds: math.Aabb.EMPTY }
+    for k in 0..indices.len() / 3 {
+        let triangle = Triangle { a: vertices[indices[k * 3].to_u64()], b: vertices[indices[k * 3 + 1].to_u64()], c: vertices[indices[k * 3 + 2].to_u64()] }
+        sources.triangles.push(triangle)
+        block.bounds = block.bounds.expand(triangle.a).expand(triangle.b).expand(triangle.c)
+        group_bounds = group_bounds.expand(triangle.a).expand(triangle.b).expand(triangle.c)
+        block.end = sources.triangles.len().to_u32()
+        if (k + 1) % TRIANGLES_IN_BLOCK != 0 && (k + 1) * 3 + 2 < indices.len() { continue }
+        sources.triangle_blocks.push(block)
+        block = TriangleBlock { first: block.end, end: block.end, group: group.to_u32(), bounds: math.Aabb.EMPTY }
+    }
+    sources.triangle_groups.push(TriangleGroup { bounds: group_bounds, terrain_kind })
+    if indices.len() >= 3 { sources.mark_changed(group_bounds) }
+    group
+}
+
+pub fn Sources.set_triangles_enabled(mut sources: Sources, id: u64, enabled: bool) {
+    if sources.triangle_groups[id].is_enabled == enabled { return }
+    sources.triangle_groups[id].is_enabled = enabled
+    let bounds = sources.triangle_groups[id].bounds
+    sources.mark_changed(bounds)
+}
+
+// The floors between the two heights inside of the outline get another terrain kind, such as a road, mud or water. With `UNWALKABLE` nobody walks there.
+// Of two areas over each other the later one counts.
+pub fn Sources.add_area(mut sources: Sources, outline: [math.Vec2], min_height: f32, max_height: f32, terrain_kind: u8) -> u64 {
+    let first = sources.area_points.len().to_u32()
+    let bounds = math.Aabb.EMPTY
+    for point in outline {
+        sources.area_points.push(point)
+        bounds = bounds.expand(math.Vec3.new(point.x, min_height, point.y)).expand(math.Vec3.new(point.x, max_height, point.y))
+    }
+    sources.areas.push(AreaSlot { first, end: sources.area_points.len().to_u32(), bounds, terrain_kind })
+    sources.mark_changed(bounds)
+    sources.areas.len() - 1
+}
+
+pub fn Sources.set_area_enabled(mut sources: Sources, id: u64, enabled: bool) {
+    if sources.areas[id].is_enabled == enabled { return }
+    sources.areas[id].is_enabled = enabled
+    let bounds = sources.areas[id].bounds
+    sources.mark_changed(bounds)
+}
+
+pub fn Sources.set_area_kind(mut sources: Sources, id: u64, terrain_kind: u8) {
+    if sources.areas[id].terrain_kind == terrain_kind { return }
+    sources.areas[id].terrain_kind = terrain_kind
+    let bounds = sources.areas[id].bounds
+    sources.mark_changed(bounds)
+}

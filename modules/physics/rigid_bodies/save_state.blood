@@ -23,9 +23,187 @@ namespace rigid_bodies
     pub still_time: f32
     pub sleep_group: u64
     pub is_moving_solid: bool
+    pub filter: Filter = Filter {}
+    pub is_sensor: bool = false
+    pub sensor_targets: SensorTargets = SensorTargets {}
+    // A moving solid can have a world-space goal that the next step has
+    // not applied yet. Older files use the current pose as that goal.
+    pub target: Option<JointFrame> = .None
+    pub buoyant_force: f32 = 0.0
 }
 
-@derive(std.Json) pub struct SaveState { pub slots: Vec<BodySaveState>, pub free_slots: Vec<u64>, pub sleep_group_count: u64 }
+// Three numbers for each corner. The loops of all sides stand one after the other, as `collision.ConvexHull.from_sides` takes them.
+@derive(std.Json) pub struct HullSaveState { pub corners: Vec<f32>, pub loops: Vec<u64>, pub loop_sizes: Vec<u64> }
+
+@derive(Copy, std.Json) pub struct PartSaveState {
+    pub shape: Shape
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub rotation_x: f32
+    pub rotation_y: f32
+    pub rotation_z: f32
+    pub rotation_w: f32
+    pub material: Material
+    pub density: f32
+    pub sensor: Option<Filter> = .None
+}
+
+@derive(std.Json) pub struct CompoundSaveState { pub parts: Vec<PartSaveState> }
+
+@derive(Copy, std.Json) pub struct ContactSaveState {
+    pub body: BodyHandle
+    pub target: HitTarget
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub normal_x: f32
+    pub normal_y: f32
+    pub normal_z: f32
+    pub impulse: f32
+    pub speed: f32
+    pub part: u64
+    pub target_part: u64
+}
+
+// The public contact is one point per pair. The solver warm-starts every
+// point, including nearby zero impulses that participate in matching.
+@derive(Copy, std.Json) pub struct ContactImpulseSaveState {
+    pub body: BodyHandle
+    pub target: HitTarget
+    pub part: u32
+    pub target_part: u32
+    pub local_x: f32
+    pub local_y: f32
+    pub local_z: f32
+    pub normal_x: f32
+    pub normal_y: f32
+    pub normal_z: f32
+    pub normal_impulse: f32
+    pub tangent_impulse: f32
+    pub bitangent_impulse: f32
+}
+
+@derive(std.Json) pub struct SaveState {
+    pub slots: Vec<BodySaveState>
+    pub free_slots: Vec<u64>
+    pub sleep_group_count: u64
+    pub hulls: Vec<HullSaveState> = []
+    pub compounds: Vec<CompoundSaveState> = []
+    // What touches and what is in a sensor, so that a loaded game does not report it again.
+    pub contacts: Vec<ContactSaveState> = []
+    pub contact_impulses: Vec<ContactImpulseSaveState> = []
+    pub visits: Vec<SensorVisit> = []
+    pub target_visits: Vec<SensorTargetVisit> = []
+    pub joints: Vec<JointSaveState> = []
+    pub free_joints: Vec<u64> = []
+}
+
+fn save_hull(hull: collision.ConvexHull) -> HullSaveState {
+    let saved = HullSaveState { corners: [], loops: [], loop_sizes: [] }
+    for i in 0..hull.corner_count { for coordinate in [hull.corners[i].x, hull.corners[i].y, hull.corners[i].z] { saved.corners.push(coordinate) } }
+    for side in 0..hull.side_count {
+        for k in 0..hull.loop_size(side) { saved.loops.push(hull.loop_index(side, k)) }
+        saved.loop_sizes.push(hull.loop_size(side))
+    }
+    saved
+}
+
+// A hull that a damaged file cannot close becomes a box of one metre, so the ids of the others stay right.
+priv fn restore_hull(saved: HullSaveState) -> collision.ConvexHull { saved.decode_hull() ?? collision.ConvexHull.box(math.Vec3.ONE) }
+
+fn HullSaveState.decode_hull(saved: HullSaveState) -> Option<collision.ConvexHull> {
+    if saved.corners.len() % 3 != 0 || saved.corners.len() / 3 > collision.MAX_HULL_CORNERS { return .None }
+    let corners = [math.Vec3.new(saved.corners[i * 3], saved.corners[i * 3 + 1], saved.corners[i * 3 + 2]) for i in 0..saved.corners.len() / 3]
+    collision.ConvexHull.from_sides(corners, saved.loops, saved.loop_sizes)
+}
+
+priv fn CompoundPart.save_state(part: CompoundPart) -> PartSaveState {
+    PartSaveState {
+        shape: part.shape, x: part.position.x, y: part.position.y, z: part.position.z, rotation_x: part.rotation.x, rotation_y: part.rotation.y, rotation_z: part.rotation.z, rotation_w: part.rotation.w
+        material: part.material, density: part.density, sensor: part.sensor
+    }
+}
+
+priv fn PartSaveState.restore(saved: PartSaveState) -> CompoundPart {
+    CompoundPart {
+        shape: saved.shape, position: math.Vec3.new(saved.x, saved.y, saved.z), rotation: math.Quat.from_xyzw(saved.rotation_x, saved.rotation_y, saved.rotation_z, saved.rotation_w)
+        material: saved.material, density: saved.density, sensor: saved.sensor
+    }
+}
+
+// As for a damaged hull, reserve the original shape id even when a
+// saved compound is empty or points outside the saved hull table.
+priv const FALLBACK_SHAPE: Shape = .Box { width: 1.0, height: 1.0, depth: 1.0 }
+
+priv fn ShapeStore.restore_compound(mut shapes: ShapeStore, saved: CompoundSaveState) {
+    let parts: Vec<CompoundPart> = []
+    let has_solid = false
+    for item in saved.parts {
+        let part = item.restore()
+        if part.shape is .Compound(_) || !part.shape.is_valid() || !shapes.contains(part.shape)
+            || !(part.density > 0.0 && part.density.is_finite()) || !part.position.is_finite() {
+            has_solid = false
+            break
+        }
+        if part.sensor.is_none() { has_solid = true }
+        parts.push(part)
+    }
+    let _ = if has_solid { shapes.add_compound(parts, true) } else { shapes.add_compound([CompoundPart { shape: FALLBACK_SHAPE }]) }
+}
+
+fn BodyContact.save_state(contact: BodyContact) -> ContactSaveState {
+    ContactSaveState {
+        body: contact.body, target: contact.target, x: contact.position.x, y: contact.position.y, z: contact.position.z, normal_x: contact.normal.x, normal_y: contact.normal.y, normal_z: contact.normal.z
+        impulse: contact.impulse, speed: contact.speed, part: contact.part, target_part: contact.target_part
+    }
+}
+
+priv fn ContactSaveState.restore(saved: ContactSaveState) -> BodyContact {
+    BodyContact {
+        body: saved.body, target: saved.target, position: math.Vec3.new(saved.x, saved.y, saved.z), normal: math.Vec3.new(saved.normal_x, saved.normal_y, saved.normal_z)
+        impulse: saved.impulse, speed: saved.speed, part: saved.part, target_part: saved.target_part
+    }
+}
+
+priv fn RigidBodies.save_impulses(bodies: RigidBodies) -> Vec<ContactImpulseSaveState> {
+    let saved: Vec<ContactImpulseSaveState> = []
+    for point in bodies.solver.contacts {
+        // A removal or teleport marks both endpoints as forgotten.
+        if point.second == WORLD || point.second > bodies.slots.len() { continue }
+        let local = point.local_position
+        saved.push(ContactImpulseSaveState {
+            body: bodies.handle_at(point.second - 1), target: point.target, part: point.parts.second, target_part: point.parts.first
+            local_x: local.x, local_y: local.y, local_z: local.z
+            normal_x: point.normal.x, normal_y: point.normal.y, normal_z: point.normal.z
+            normal_impulse: point.normal_impulse, tangent_impulse: point.tangent_impulse, bitangent_impulse: point.bitangent_impulse
+        })
+    }
+    saved
+}
+
+priv fn RigidBodies.restore_impulses(mut bodies: RigidBodies, saved: [ContactImpulseSaveState]) {
+    if saved.is_empty() { return }
+    bodies.solver.begin()
+    for point in saved {
+        if !bodies.contains(point.body) { continue }
+        let body = bodies.slots[point.body.index].body
+        if body.is_moving_solid || point.part.to_u64() >= bodies.shapes.part_count(body.shape) { continue }
+        let first = WORLD
+        if point.target is .Body(other) {
+            if other == point.body || !bodies.contains(other) { continue }
+            let target = bodies.slots[other.index].body
+            if target.is_sensor || point.target_part.to_u64() >= bodies.shapes.part_count(target.shape) { continue }
+            first = other.index + 1
+        } else if point.target_part != 0 { continue }
+        bodies.solver.restore_impulse(first, point.body.index + 1, point)
+    }
+}
+
+priv fn Pose.saved_target(pose: Pose) -> JointFrame {
+    let q = pose.rotation
+    JointFrame { x: pose.position.x, y: pose.position.y, z: pose.position.z, rotation_x: q.x, rotation_y: q.y, rotation_z: q.z, rotation_w: q.w }
+}
 
 pub fn RigidBodies.save_state(bodies: RigidBodies) -> SaveState {
     let slots: Vec<BodySaveState> = []
@@ -37,29 +215,70 @@ pub fn RigidBodies.save_state(bodies: RigidBodies) -> SaveState {
             velocity_x: body.velocity.x, velocity_y: body.velocity.y, velocity_z: body.velocity.z
             angular_velocity_x: body.angular_velocity.x, angular_velocity_y: body.angular_velocity.y, angular_velocity_z: body.angular_velocity.z
             is_awake: body.is_awake, still_time: body.still_time, sleep_group: body.sleep_group, is_moving_solid: body.is_moving_solid
+            filter: body.filter, is_sensor: body.is_sensor, sensor_targets: body.sensor_targets, buoyant_force: body.buoyant_force
+            target: if body.is_moving_solid { .Some(body.target.saved_target()) } else { .None }
         })
     }
-    SaveState { slots: move slots, free_slots: bodies.free_slots.clone(), sleep_group_count: bodies.sleep_group_count }
+    SaveState {
+        slots: move slots, free_slots: bodies.free_slots.clone(), sleep_group_count: bodies.sleep_group_count, hulls: [save_hull(stored.hull) for stored in bodies.shapes.hulls]
+        compounds: [CompoundSaveState { parts: [part.save_state() for part in compound.parts] } for compound in bodies.shapes.compounds]
+        contact_impulses: bodies.save_impulses(), contacts: [contact.save_state() for contact in bodies.contacts], visits: bodies.visits.clone(), target_visits: bodies.sensed.active.clone(), joints: [slot.save_state() for slot in bodies.joints.slots], free_joints: bodies.joints.free.clone()
+    }
 }
 
 pub fn RigidBodies.restore(saved: SaveState, config: Config = Config {}) -> RigidBodies {
     let bodies = RigidBodies.new(config)
+    for hull in saved.hulls { bodies.shapes.add_hull(restore_hull(hull)) }
+    for compound in saved.compounds { bodies.shapes.restore_compound(compound) }
     for state in saved.slots {
+        let shape = if state.shape.is_valid() && bodies.shapes.contains(state.shape) { state.shape } else { FALLBACK_SHAPE }
+        let mass = if state.mass > 0.0 && state.mass.is_finite() { state.mass } else { 1.0 }
         let body = Body.new(BodyConfig {
-            shape: state.shape, position: math.Vec3.new(state.x, state.y, state.z), mass: state.mass, rotation: math.Quat.from_xyzw(state.rotation_x, state.rotation_y, state.rotation_z, state.rotation_w)
+            shape, position: math.Vec3.new(state.x, state.y, state.z), mass, rotation: math.Quat.from_xyzw(state.rotation_x, state.rotation_y, state.rotation_z, state.rotation_w)
             velocity: math.Vec3.new(state.velocity_x, state.velocity_y, state.velocity_z)
             angular_velocity: math.Vec3.new(state.angular_velocity_x, state.angular_velocity_y, state.angular_velocity_z), material: state.material
-        })
-        if state.is_moving_solid { body.make_moving_solid() }
+            filter: state.filter
+        }, bodies.shapes, true)
+        if state.is_moving_solid {
+            body.make_moving_solid()
+            if state.target is .Some(frame) {
+                let q = math.Quat.from_xyzw(frame.rotation_x, frame.rotation_y, frame.rotation_z, frame.rotation_w)
+                body.target = Pose { position: frame.position(), rotation: body_rotation(q, true) }
+            }
+        }
+        body.is_sensor = state.is_sensor
+        body.sensor_targets = state.sensor_targets
         body.is_awake = state.is_awake
         body.still_time = state.still_time
         body.sleep_group = state.sleep_group
+        body.buoyant_force = state.buoyant_force
         let index = bodies.slots.len()
         bodies.add_slot(BodySlot { generation: state.generation, is_used: state.is_used, body })
-        bodies.refresh_bounds(index, 0.0)
-        if state.is_used { bodies.order.push(index) }
+        if state.is_used { bodies.put_in_tree(index) }
     }
-    bodies.free_slots = saved.free_slots.clone()
+    bodies.restore_free_slots(saved.free_slots)
     bodies.sleep_group_count = saved.sleep_group_count
+    for contact in saved.contacts { bodies.contacts.push(contact.restore()) }
+    bodies.visits = saved.visits.clone()
+    bodies.sensed.active = saved.target_visits.clone()
+    bodies.sensed.sort_active()
+    bodies.restore_joints(saved.joints, saved.free_joints)
+    bodies.restore_impulses(saved.contact_impulses)
+    // A save may follow a removal or teleport and precede its sensor
+    // events. Reconcile once even when all remaining bodies are asleep.
+    bodies.is_changed = true
     bodies
+}
+
+// Preserve reuse order if the saved list names every vacant slot once.
+// Otherwise reconstruct it so a later add cannot overwrite a live body.
+priv fn RigidBodies.restore_free_slots(mut bodies: RigidBodies, free: [u64]) {
+    for i in 0..bodies.slots.len() { if !bodies.slots[i].is_used { bodies.free_slots.push(i) } }
+    if free.len() != bodies.free_slots.len() || free.is_empty() { return }
+    let seen = Vec.filled(bodies.slots.len(), false)
+    for i in free {
+        if i >= bodies.slots.len() || bodies.slots[i].is_used || seen[i] { return }
+        seen[i] = true
+    }
+    bodies.free_slots = free.to_vec()
 }

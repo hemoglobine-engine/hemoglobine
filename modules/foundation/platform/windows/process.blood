@@ -1,0 +1,115 @@
+namespace platform
+
+// Microsoft, "Maximum Path Length Limitation" and "GetEnvironmentVariableW": no path and no value of the environment is longer than 32767 characters.
+priv const MAX_WIDE_TEXT: u64 = 32768
+// winnt.h, SYNCHRONIZE.
+priv const RIGHT_TO_WAIT: u32 = 0x100000
+// winerror.h, WAIT_TIMEOUT.
+priv const STILL_WAITING: u32 = 258
+priv const PROGRAM_ENDING: str = ".exe"
+// winbase.h, STD_ERROR_HANDLE, which is -12.
+priv const STANDARD_ERROR_NUMBER: u32 = 0xfffffff4
+
+// Text as Windows takes it, with a zero at its end.
+fn wide_text(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+// `count` is what the call that wrote the text gave back: 0 when it failed, and the size of the space or more when the text does not fit.
+priv fn text_of_wide(units: [u16], count: u32) -> Option<str> { if count == 0 || count.to_u64() >= units.len() { .None } else { .Some(std.utf16.utf16_to_utf8_lossy(units[0..count.to_u64()])) } }
+
+fn win_process_name() -> str needs { Rt } {
+    let path: Vec<u16> = Vec.filled(MAX_WIDE_TEXT, 0)
+    let count = Rt.win_program_path(0, mut path, MAX_WIDE_TEXT.to_u32())
+    let .Some(text) = text_of_wide(path, count) else { return "" }
+    let name = std.path.file_name_in(.Windows, text) catch { NotFound => return "" }
+    if name.ends_with(PROGRAM_ENDING) { name[0..name.len() - PROGRAM_ENDING.len()].clone() } else { name }
+}
+
+// Windows signals the handle of a process when it ends.
+fn win_is_process_running(process: u64) -> bool needs { Rt } {
+    let handle = Rt.win_open_process(RIGHT_TO_WAIT, 0, process.to_u32())
+    if handle == 0 { return false }
+    let is_running = Rt.win_wait_for(handle, 0) == STILL_WAITING
+    let _ = Rt.win_close(handle)
+    is_running
+}
+
+fn win_working_folder() -> str needs { Rt } {
+    let path: Vec<u16> = Vec.filled(MAX_WIDE_TEXT, 0)
+    let count = Rt.win_working_folder(MAX_WIDE_TEXT.to_u32(), mut path)
+    text_of_wide(path, count) ?? ""
+}
+
+fn win_environment_value(name: str) -> Option<str> needs { Rt } {
+    let value: Vec<u16> = Vec.filled(MAX_WIDE_TEXT, 0)
+    let count = Rt.win_environment_value(wide_text(name), mut value, MAX_WIDE_TEXT.to_u32())
+    text_of_wide(value, count)
+}
+
+// It says nothing if the program has no console.
+fn win_write_errors(bytes: [u8]) needs { Rt } {
+    let written: u32 = 0
+    let _ = Rt.win_write_file(Rt.win_standard_file(STANDARD_ERROR_NUMBER), bytes, bytes.len().to_u32(), mut written, 0)
+}
+
+// Route both the universal C runtime's file descriptor 2 and Win32's
+// standard error handle to the append-only log chosen by the application.
+fn win_redirect_stderr(path: str) -> bool needs { Rt } {
+    let kernel = windows_system_library("kernel32.dll")
+    let release = Rt.win_find_in_library(kernel, c"FreeLibrary")
+    defer { let _ = call_windows(release, kernel) }
+    let crt = windows_system_library("ucrtbase.dll")
+    if crt == 0 { return false }
+    defer { let _ = call_windows(release, crt) }
+    let arguments = Arguments.open(path.len() * 2 + 16)
+    defer arguments.close()
+    // fcntl.h, _O_WRONLY | _O_APPEND | _O_NOINHERIT | _O_BINARY.
+    let fd = call_windows(Rt.win_find_in_library(crt, c"_wopen"), arguments.put_wide(path), 0x8089) & 0xffffffff
+    if fd == 0xffffffff { return false }
+    if fd != 2 {
+        let result = call_windows(Rt.win_find_in_library(crt, c"_dup2"), fd, 2)
+        let _ = call_windows(Rt.win_find_in_library(crt, c"_close"), fd)
+        if result & 0xffffffff != 0 { return false }
+    }
+    let handle = call_windows(Rt.win_find_in_library(crt, c"_get_osfhandle"), 2)
+    call_windows(Rt.win_find_in_library(kernel, c"SetStdHandle"), STANDARD_ERROR_NUMBER.to_u64(), handle) & 0xffffffff != 0
+}
+
+// Packaged Windows games keep their resources in a sibling directory. A
+// development build keeps the folder from which it was started.
+fn win_enter_resources() -> bool needs { Rt } {
+    let path: Vec<u16> = Vec.filled(MAX_WIDE_TEXT, 0)
+    let count = Rt.win_program_path(0, mut path, MAX_WIDE_TEXT.to_u32())
+    let .Some(text) = text_of_wide(path, count) else { return false }
+    // GetModuleFileNameW returns a native path, including drive or UNC roots.
+    let folder = std.path.parent_in(.Windows, text) catch { NotFound => return false }
+    let resources = std.path.join_in(.Windows, folder, "Resources")
+    let arguments = Arguments.open(resources.len() * 2 + 16)
+    defer arguments.close()
+    let kernel = windows_system_library("kernel32.dll")
+    defer { let _ = call_windows(Rt.win_find_in_library(kernel, c"FreeLibrary"), kernel) }
+    call_windows(Rt.win_find_in_library(kernel, c"SetCurrentDirectoryW"), arguments.put_wide(resources)) & 0xffffffff != 0
+}
+
+// shlwapi.h, AssocQueryStringW with ASSOCSTR_EXECUTABLE. Ask about .txt,
+// even for an unknown extension, so a source file only ever opens as text.
+fn win_text_editor() -> str needs { Rt } {
+    let api = windows_system_library("shlwapi.dll")
+    if api == 0 { return "" }
+    defer release_windows_library(api)
+    let arguments = Arguments.open(MAX_WIDE_TEXT * 2 + 64)
+    defer arguments.close()
+    let count = arguments.reserve(8)
+    let data = arguments.reserve(MAX_WIDE_TEXT * 2)
+    set_half_word_at(count, MAX_WIDE_TEXT.to_u32())
+    let query = Rt.win_find_in_library(api, c"AssocQueryStringW")
+    if call_windows(query, 0, 2, arguments.put_wide(".txt"), 0, data, count) & 0xffffffff != 0 { return "" }
+    let length = half_word_at(count).to_u64()
+    if length < 2 || length > MAX_WIDE_TEXT { return "" }
+    let units: Vec<u16> = Vec.filled(length - 1, 0)
+    let _ = Rt.wide_at(mut units, data, (length - 1) * 2)
+    std.utf16.utf16_to_utf8_lossy(units)
+}

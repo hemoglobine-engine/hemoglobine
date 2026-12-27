@@ -1,0 +1,143 @@
+namespace game_audio
+
+// JSON names files beside the score. A section loops for a whole number of bars, even when its layers have different sample rates.
+@derive(std.Json) priv struct ScoreFile {
+    meter: Meter
+    sections: Vec<SectionFile>
+    transitions: Vec<TransitionFile> = []
+    stingers: Vec<StingerFile> = []
+}
+
+@derive(std.Json) priv struct SectionFile { name: str, bars: u64, layers: Vec<LayerFile> }
+@derive(Copy, std.Json) struct FadeRange { low: f32, high: f32 }
+@derive(std.Json) priv struct LayerFile {
+    file: str
+    first_frame: u64 = 0
+    gain: f32 = 1.0
+    rise: Option<FadeRange> = .None
+    fall: Option<FadeRange> = .None
+}
+@derive(std.Json) priv struct TransitionFile {
+    from: str
+    to: str
+    boundary: Boundary = .Bar
+    exits: Vec<u64> = []
+    fade_time: f32 = 0.0
+}
+@derive(std.Json) priv struct StingerFile { name: str, file: str, boundary: Boundary = .Beat, gain: f32 = 1.0 }
+
+struct ScoreSection { name: str, beats: u64, layers: Vec<ScoreLayer> }
+struct ScoreLayer { path: str, looped: FileLoop, speed: f32, gain: f32, rise: Option<FadeRange>, fall: Option<FadeRange> }
+struct ScoreChange { source: u64, target: u64, boundary: Boundary, exits: Vec<u64>, fade_time: f32 }
+struct Stinger { name: str, path: str, boundary: Boundary, gain: f32 }
+
+// The game keeps one score with the player whose setup loaded it. The two banks of streams take turns during changes of section.
+pub struct Score {
+    priv meter: Meter
+    priv sections: Vec<ScoreSection>
+    priv changes: Vec<ScoreChange>
+    priv stingers: Vec<Stinger>
+    priv banks: [Vec<StreamId>; 2]
+    priv accents: Vec<StreamId>
+    priv requested: Vec<bool>
+    priv clock: Option<BeatClock> = .None
+    priv section: Option<u64> = .None
+    priv first_beat: u64 = 0
+    priv bank: u64 = 0
+    priv ready_after: u64 = 0
+    priv wanted: Option<u64> = .None
+    priv change: Option<u64> = .None
+}
+
+fn section_index(sections: [ScoreSection], name: str) -> Option<u64> {
+    for i in 0..sections.len() { if sections[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn valid_range(edge: Option<FadeRange>) -> bool {
+    let .Some(range) = edge else { return true }
+    range.low >= 0.0 && range.low < range.high && range.high <= 1.0
+}
+
+// Check each header before taking slots from Setup. The file worker opens it again only when streaming.
+priv fn sound_length(path: str) -> (u64, f64) needs { platform.Rt } fails { platform.AudioError } {
+    let file = platform.AudioFile.open(path)?
+    let (frames, rate) = (file.frame_count, file.sample_rate)
+    file.free()
+    if frames == 0 || !rate.is_finite() || rate <= 0.0 { fail platform.AudioError { message: "$path has no playable samples" } }
+    (frames, rate)
+}
+
+priv fn LayerFile.read(layer: LayerFile, folder: str, seconds: f64) -> ScoreLayer needs { platform.Rt } fails { platform.AudioError } {
+    if layer.file.trim() == "" || !valid_range(layer.rise) || !valid_range(layer.fall) || !(layer.gain >= 0.0 && layer.gain <= 1.0) {
+        fail platform.AudioError { message: "invalid layer, gain or fade range for ${layer.file}" }
+    }
+    let path = std.path.join_in(std.path.host_flavor(), folder, layer.file)
+    let (frames, rate) = sound_length(path)?
+    let exact = seconds * rate
+    if layer.first_frame >= frames || exact > (frames - layer.first_frame).to_f64() + 0.5 { fail platform.AudioError { message: "$path does not contain the requested bars" } }
+    let length = (exact + 0.5).to_u64()
+    if length == 0 || length > frames - layer.first_frame { fail platform.AudioError { message: "$path cannot loop over the requested frames" } }
+    let looped = FileLoop { first_frame: layer.first_frame, end_frame: layer.first_frame + length }
+    // A fraction of a sample at each repeat would accumulate. Match the duration of the bars.
+    ScoreLayer { path, looped, speed: (length.to_f64() / exact).to_f32(), gain: layer.gain, rise: layer.rise, fall: layer.fall }
+}
+
+priv fn TransitionFile.read(change: TransitionFile, sections: [ScoreSection], meter: Meter) -> ScoreChange fails { platform.AudioError } {
+    let .Some(source) = section_index(sections, change.from) else { fail platform.AudioError { message: "no section named ${change.from}" } }
+    let .Some(target) = section_index(sections, change.to) else { fail platform.AudioError { message: "no section named ${change.to}" } }
+    if source == target || !change.fade_time.is_finite() || change.fade_time < 0.0 { fail platform.AudioError { message: "invalid transition from ${change.from} to ${change.to}" } }
+    for i in 0..change.exits.len() {
+        let beat = change.exits[i]
+        if beat >= sections[source].beats || change.boundary == .Bar && beat % meter.beats_per_bar != 0 || i > 0 && beat <= change.exits[i - 1] {
+            fail platform.AudioError { message: "exit $beat of ${change.from} must be an allowed boundary in increasing order" }
+        }
+    }
+    ScoreChange { source, target, boundary: change.boundary, exits: change.exits.clone(), fade_time: change.fade_time }
+}
+
+pub fn Setup.load_score(mut setup: Setup, path: str, group: GroupId = DEFAULT_GROUP) -> Score needs { std.sys.Fs, platform.Rt } fails { std.sys.IoError, platform.AudioError } {
+    if group.index >= setup.group_spaces.len() || setup.group_spaces[group.index].is_some() { fail platform.AudioError { message: "$path needs a group without a space" } }
+    let bytes = std.sys.Fs.read(path)?
+    let data = std.json.decode_bytes<ScoreFile>(bytes) catch {
+        std.json.Bad { field, expected, .. } => fail platform.AudioError { message: "$path: ${field ?? "score"} expected $expected" }
+    }
+    let folder = (try std.path.parent_in(std.path.host_flavor(), path)).ok() ?? ""
+    if !data.meter.is_valid() || data.sections.len() == 0 { fail platform.AudioError { message: "$path needs a valid meter and at least one section" } }
+    let sections: Vec<ScoreSection> = []
+    let width = 0u64
+    for part in data.sections {
+        // No source for the upper bound on bars. It keeps the conversion to a frame number finite.
+        if part.name.trim() == "" || section_index(sections, part.name).is_some() || part.layers.len() == 0 || part.bars == 0 || part.bars > 65536 {
+            fail platform.AudioError { message: "$path needs a unique section name, a bar count and layers for ${part.name}" }
+        }
+        let beats = part.bars * data.meter.beats_per_bar
+        let seconds = beats.to_f64() * data.meter.frames_per_beat() / mixer.SAMPLE_RATE.to_f64()
+        let layers: Vec<ScoreLayer> = []
+        for layer in part.layers { layers.push(layer.read(folder, seconds)?) }
+        width = std.num.max(width, layers.len())
+        sections.push(ScoreSection { name: part.name.clone(), beats, layers: move layers })
+    }
+    let changes: Vec<ScoreChange> = []
+    for change in data.transitions {
+        let next = change.read(sections, data.meter)?
+        for known in changes { if known.source == next.source && known.target == next.target { fail platform.AudioError { message: "$path repeats a transition from ${change.from} to ${change.to}" } } }
+        changes.push(move next)
+    }
+    let stingers: Vec<Stinger> = []
+    for item in data.stingers {
+        if item.name.trim() == "" || item.file.trim() == "" || !(item.gain >= 0.0 && item.gain <= 1.0) {
+            fail platform.AudioError { message: "$path has an invalid stinger named ${item.name}" }
+        }
+        for known in stingers { if known.name == item.name { fail platform.AudioError { message: "$path repeats the stinger ${item.name}" } } }
+        let file = std.path.join_in(std.path.host_flavor(), folder, item.file)
+        let _ = sound_length(file)?
+        stingers.push(Stinger { name: item.name.clone(), path: move file, boundary: item.boundary, gain: item.gain })
+    }
+    let config = StreamConfig { group }
+    let first = [setup.add_stream(config) for _ in 0..width]
+    let second = [setup.add_stream(config) for _ in 0..width]
+    let accents = [setup.add_stream(config) for _ in 0..stingers.len()]
+    let requested = Vec.filled(stingers.len(), false)
+    Score { meter: data.meter, sections: move sections, changes: move changes, stingers: move stingers, banks: [move first, move second], accents: move accents, requested: move requested }
+}

@@ -40,6 +40,34 @@ screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 - Cmd+W and Cmd+Q end the game, also in the editor. Save before.
 - `samples/level_editor` shows all of this. There F1 opens the editor in each build.
 
+## Which games can edit a level?
+
+The Level panel becomes available after the running game answers `level` with its items. The Object panel then reads their properties with `level_item`. The two games with a root `level.json` share placement, transforms, hierarchy, layers, prefabs, undo, redo, recovery and save commands. Each game decides how a changed level affects play.
+
+| Project | Level commands | What works during play |
+|---|---|---|
+| [Starter](../../samples/starter/main.blood) and games created from it | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
+| [Level Editor](../../samples/level_editor/main.blood) | Its custom loop registers all 18 with `.Game`. The extra `level_select` synchronizes selection with its F1 screen. | Level and Object edits update the five shape kinds, walls, exit and guard path. The new start position applies on restart. The sample uses its own sky and draws shapes. Its loop does not apply saved Light settings, fixtures, model materials, terrain, particles or timeline files. |
+| [Hills](../../samples/hills/cells.blood) | Open. No level commands. | The optional stream loads three display cells. The editor cannot change or save their contents. |
+| [Room](../../samples/room/main.blood) and [Country Roads](../../samples/country_roads/main.blood) | Open. No level commands. | Room reads a scene file and Country Roads reads a road network. Neither has a Level panel for editing that source. |
+| Forest, Mountains, Outpost, Crates, Driving, Tactics, Short Story, Hello and Widget Gallery | Open. No level commands. | These samples construct their scenes in code or use game-specific data. Project panels such as Assets, Material, Terrain, Particles and Timeline can open independently of support for those files in play. |
+
+The table covers the unprotected windowed samples. [Scene Objects](../../samples/scene_objects/main.blood) is a console example that parses an embedded scene. It has no editor connection.
+
+### Keep a selection through edits
+
+The last selected item supplies the active axes. Undo, redo and label changes keep the IDs in the order you chose, even when the Level panel lists objects and groups in another order. Surface snapping includes the objects carried by a group and skips those same objects when looking for a surface to land on. A refused delete leaves the selection available for repair.
+
+When the editor closes, it saves ordered item IDs and their types for up to 16 recent levels in the editor’s data folder. Reopening the same project and level restores matching IDs after all pages arrive. Deleted items and items on unloaded layers stay out of the selection. Headless sessions leave these preferences alone. The editor harness reports the ordered IDs in `state.level_items` and the active ID in `state.level_item`.
+
+Nested prefab overrides refer to item IDs in the source prefab. Combine changes for one ID into a single entry. If applying a prefab would orphan another instance’s override, restore the source item or remove the conflicting override first. A layer that is unloaded still reserves the IDs of its instances.
+
+### Connect a custom loop
+
+Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
+
+Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. The Level Editor sample checks for `PlayerStart`, `Exit` and `Guard` before accepting changes during play. An incomplete F1 draft can stay open while paused. Restore the missing item before saving or returning to play.
+
 ## Ground and water
 
 ```blood
@@ -66,6 +94,41 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - For a ground from data, use `landscape.Terrain`. `landscape.HeightGrid.centered(width, depth, step)` lies around 0, `build_heights` fills it, and `water_level` sets the water.
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
+
+## What is at a place
+
+`interfaces.WorldQueries` is one set of questions for each world. `static_world.StaticWorld` answers it:
+
+```blood
+use_hit(world.find_ray_hit(eye, direction, 80.0, interfaces.SIGHT_LAYER | interfaces.GROUND_LAYER))
+let body = interfaces.QueryShape.Capsule { radius: 0.3, height: 1.8 }
+let blocked = world.find_shape_hit(body, middle, direction, 2.0, interfaces.MOVEMENT_LAYER | interfaces.GROUND_LAYER)
+let touched: Vec<interfaces.WorldHit> = []
+world.find_overlaps(interfaces.QueryShape.box(math.Vec3.new(1.0, 1.0, 1.0), yaw), middle, interfaces.ALL_LAYERS, mut touched)
+let ground = world.find_ground(feet, 3.0, interfaces.MOVEMENT_LAYER | interfaces.GROUND_LAYER)
+```
+
+- A `WorldHit` has the distance, the point, the normal out of the thing, its `id` in the asked world and its material. The `id` of the ground is `.None`, and the `id` of a solid is the one that `add_solid` gave.
+- A shape stands with its middle at the point. A capsule and a box are always upright. A direction has the length 1.
+- A ray that starts inside of a thing does not hit it. A shape that starts in a thing hits it at distance 0, unless it moves out or along its surface.
+- The distance of an overlap is not above zero. The shape is free when it moves that far along the normal.
+- The layers of a solid come from the flags of its shape: `blocks_movement`, `blocks_camera` and `see_through`. `Solid.game_layers` adds layers of the game, from `interfaces.FIRST_GAME_LAYER` on.
+- The ground of the world has to answer `interfaces.SurfaceKinds` too. `impl interfaces.SurfaceKinds for Hills {}` is enough.
+- A question changes nothing and allocates nothing, so several workers may ask the same world at the same time. Only a list that the game gives can grow.
+
+Solids can come and go at any time:
+
+```blood
+let crate = world.add_solid(static_world.Solid.box(place, math.Vec3.new(1.0, 1.0, 1.0), yaw))
+world.set_game_layers(crate, BREAKABLE_LAYER)
+let gone = world.remove_solid(crate).bounds()
+bodies.wake_area(gone.min, gone.max)
+```
+
+- An id stays the same until `remove_solid`, and no later solid gets it. The solids of `StaticWorld.new` have their index in the list as id.
+- `contains` tells if a solid is still there. All other calls stop the program for an id that is gone, so ask it first for an id that is older than this step.
+- `rigid_bodies` that sleep do not see that a solid has gone, moved or been switched off. `wake_area` wakes them. Take the `bounds` from before the change.
+- `set_enabled` hides a solid from all questions, and it keeps its id. It costs less than `remove_solid` and `add_solid`.
 
 ## Trees, grass, a lake and weather
 
@@ -114,8 +177,18 @@ app.present_scene(mut runner, move context, move scene_pass)
 - `Grass` keeps chunks near the camera, up to 46 m away. Call `reset` after a change of the ground.
 - With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
 - Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
-- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.metal`.
-- `samples/forest` shows all of this.
+- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
+- `samples/forest` shows all of this. Set `--props` to add [fallen trunks and boulders](../../samples/forest/assets/MATERIALS.md) with simple collision boxes.
+
+### Refractive lakes
+
+`samples/forest` and `samples/mountains` accept `--waves` for a spectral water surface. A game adds `water_waves` and `water_view.wave_shader_header()` beside its existing lake shader and header, then creates `water_view.Waves.new(gpu, shaders)?` once.
+
+After `app.begin_scene` and before opening any surface or shadow pass, call `wave_field.update(context.frame, mut app.renderer, wind)`. This records the row and column transforms and derives normals and curvature. The renderer shares the color copy with temporal antialiasing and saves a matching depth copy. In the scene pass use `lake.draw_waves(wave_field, pass, app.renderer, wind, rain)`. Multiple lakes can use one field per frame.
+
+`water.WaveStyle` sets the tile size, strength, full wind speed in metres per second and seed. Wind is a direction scaled from zero to one. `LakeStyle.absorption` sets relative losses in red, green and blue at `clear_depth`. `foam` and `caustics` scale the shallow-water effects. Refraction uses the opaque scene visible on screen. It falls back to the original pixel near screen edges and foreground objects. The shoreline comes from the lake mesh. River flow marks use their existing paths.
+
+For buoyancy use `water.WaveField.new(level, wind, flow, style)` and pass the same style, wind and time in seconds as the renderer. Call `field.set_wind(wind)` when the wind changes. Inside the water body, `field.sample(point, seconds)` returns absolute height, normal and water velocity including the base flow. It evaluates the 48 longest square-grid modes without GPU readback. Ripples, the shore fade and higher frequencies are visual only.
 
 `ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
 
@@ -126,20 +199,58 @@ ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)   // 
 ground.draw(surface_pass.pass, app.renderer.view)
 ```
 
-- `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
+- `terrain` is a `landscape.Terrain` in world coordinates. Its origin is the x and z of the first sample and may be negative. Pass the camera and the sun view unchanged. `cache_key` must change with the heights, extent or origin. The separate `Terrain.build_backdrop` generator still requires a zero origin.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
-- The hills cast shadows when the game draws them into the shadow map of the sun. `Scene.ground_heights` keeps the map sharp under a low sun:
+- The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
 ```blood
 let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
 let scene = application.Scene { focus_point, sky, ground_heights: .Some(ground_heights) }
+if ground.take_shape_change() { app.renderer.renew_shadows() }
 let shadow_pass = app.begin_shadow_pass(context.frame, scene)
-ground.draw_shadows(shadow_pass.pass, app.renderer.sun_view(), app.renderer.view, terrain)
+for cascade in 0..shadows.CASCADE_COUNT {
+    let .Some(pass) = app.begin_cascade(mut shadow_pass, cascade) else { continue }
+    ground.draw_shadows(pass, app.renderer.sun_view(cascade), app.renderer.view, terrain, cascade)
+    pass.end()
+}
 let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 ```
 
-- The shadows reach 1.6 times the distance from the camera to the focus point, and at most 420 metres.
-- `samples/mountains` shows all of this on a ground of two kilometres.
+- A map stays as it is until the camera has moved far enough, the sun has moved, or a still model has changed. `begin_cascade` gives a pass only for a map that is drawn again. So the game draws only still things there. When one of them changes that only the game knows, it calls `app.renderer.renew_shadows()`.
+- The shadows reach 100 metres from the camera, or 1.6 times the distance from the camera to the focus point if that is more, up to 420. `app.renderer.shadow_distance` sets another distance. `ground_heights_near` takes the same number.
+- `samples/mountains` shows all of this on a ground of two kilometres. Set `--props` to place [weathered rocks and cliff faces](../../samples/mountains/assets/MATERIALS.md) on the slopes.
+
+### Paint the ground
+
+Use `--materials` in Forest to draw the existing hills with layered soil, grass, rock and gravel. The trees use wind-driven leaf cards at the original planting positions. The sample builds a half-metre height grid from the same function used for collisions. It caches the grid and tree data under the user folder in packaged builds. Without this option it retains the coloured ground mesh and original tree models.
+
+`samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
+
+Load up to four `landscape_view.GroundMaterial` layers with `GroundMaterial.load(gpu, folder, name, meters_per_tile)`, then call `ground.set_materials(gpu, move layers, width, height, weights)?` before a frame. The ground takes ownership of the textures. `ground.clear_materials()` releases them and returns to the original colors. At level replacement, `ground.free()` releases the patch buffers, sparse texture heaps, color texture and any paint layers.
+
+Before `app.begin_shadow_pass`, set `scene.render_settings.custom_materials = ground.has_materials()` each frame. This prepares the filtered sky and reflectance table for painted terrain even in a landscape with no model groups. Keep the flag true if another custom surface also writes `SURFACE_HAS_MATERIAL`. GPU particles and volume fog request their sky lighting automatically.
+
+Each pixel has four bytes in red, green, blue, alpha order, one per layer. Rows run along x and increase toward positive z over the terrain extent. Zero leaves the original ground visible. Partial coverage fades to the original color. To repaint a rectangle, call `ground.update_weights(x, y, width, height, weights)?` with tightly packed rows before `ground.update`. Several edits share one upload in the next frame.
+
+The shader uses displacement to blend the boundaries, projects the maps from three sides on cliffs and fades detail with distance. The same sky exposure, wetness and snow applied to other materials reach these layers too.
+
+### Stream a forest
+
+Use `--trees` in `samples/mountains` for 122,880 trees on the same height field. Add `--waves` for a lake under the starting view. The basin changes the terrain cache key and removes submerged tree and rock placements. The dry layout retains the full tree count. `--materials` can be combined with it. The example stores the tree rows and bounds in the level cache. When placements change, change the group name or cache key.
+
+Add `canopy` to the shader files and include `plants_view.shader_header()`, `weather_view.shader_header()` and `plants_view.canopy_shader_header()`. Give `TreeRenderer.new` one height in metres per variant and bounds large enough for the tallest and widest tree including its sway. Even variants have a rounded crown and odd ones taper.
+
+Call `Canopy.update` once per frame after setting the camera. This prepares the visible list and the wind of two frames. Call `Canopy.draw` in the surface pass. Nearby trees have three masked cards. The side cards taper to zero near `CanopyStyle.impostor_distance`, leaving one camera-facing impostor. Wind bends the cards and writes motion for antialiasing.
+
+For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw the same mask with `.Shadow` and the cascade index. The shadow uses the rest pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
+
+### Cull outdoor surfaces against the current frame
+
+Mountains uses the camera patch path, with tree cards under `--trees`. Forest uses both under `--materials`. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Impostors and crossed cards keep their separate draws and distance order. Sun shadows keep their own view.
+
+For a custom scene, call `app.renderer.begin_outdoor()` after the ground and canopy updates. Pass its result to `ground.prepare_patches` and `canopy.prepare_cards` before `app.begin_shadow_pass`. In the first surface pass draw `ground.draw_occluders`, then call `surface.after_occluders()` once. Draw `ground.draw_remaining` and `canopy.draw_cards` in the returned pass. See [Forest's camera and shadow draws](../../samples/forest/woodland.blood).
+
+Set `app.renderer.gpu_occlusion` to `false` before preparation for a direct comparison. A class also draws directly below 64 candidate rows, above the dispatch limit or with multisampled depth. Terrain with missing pages, a backdrop, cliffs, floors or trenches stays direct. `app.publish_outdoor()` reports `terrain_visibility` and `canopy_visibility` to the harness. Counts refer to patch and tree rows. Use the completed frame serial and validity flag when matching delayed counts to a view.
 
 ### A large ground behind a loading page
 
@@ -227,14 +338,27 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 - For a car near the player that must drive with real physics, call `set_guided(i, true)`. Then drive it with `vehicles.Driver` along `append_path_ahead`, and report its place with `guide` in each step. The other cars keep their distance to it.
 - A save does not need the cars. Call `fill` after a load.
 
+## Navigation across a large map
+
+`navigation_mesh.NavigationMesh.new` requests the whole map. To keep the geometry around a moving group, create the mesh with `navigation_mesh.NavigationMesh.streaming(config, low, high)` and call `mesh.set_active_area(from, to)` with the world-space rectangle around the group. Pass a tile budget to `mesh.update(sources, ground, budget)` each step. `mesh.waiting_tiles()` counts the work still queued in that rectangle.
+
+When the rectangle moves, tiles in the overlap keep their polygon IDs. Unloaded tiles lose their geometry and connections immediately. A path through one of them becomes stale. Each newly requested tile uses the latest sources, including any broken structures. The map still reserves a slot per tile. Choose the bounds and tile size accordingly.
+
+`samples/ai_planning` starts with a corridor containing both rovers’ endpoints and one tile of margin. If the detour needs more space, it opens the rest of the map before trying the route again.
+
+Keep one `navigation_mesh.JumpLinks.new()` per mesh to discover crossings. Call `world_navigation.refresh_jumps` after a tile update. It considers the centre of each open ledge, checks the jump arc against the static world and leaves manually authored links alone. For custom collision geometry pass a clearance function to `JumpLinks.refresh`. The endpoints are directional, and the path agent needs the required skill in its `navigation_mesh.JUMP` slot. The planner only selects the jump. The game moves along it using `JumpLimits.point` with a fraction of the flight time.
+
 ## People on paths
 
 `pathfinding.PathFollowers` is the `Navigator` for people with an own goal each.
 
-- Call `next_step` for each person, and `find_paths` once after them. `find_paths` drops each path that a new wall blocks, and tries goals again that nobody could reach before.
+- Call `next_step` for each person, and `find_paths` once after them. `find_paths` drops each path that a new wall blocks, and tries goals again that nobody could reach before. If its cells run out, it goes on in the next call with the person behind the last one that got a path, so nobody waits forever.
 - With a search on a second task, use `create_request` and `accept_result`, and call `update_changes(ground)` once in each step.
 - `Arrived` means that the person stands at the goal. `ArrivedNear(distance)` means that the way ends that many metres before it, for example at a wall. Then do not start the work at the goal.
 - Call `remove(id)` when a person dies or leaves.
+- `npc_schedule.Npcs` walks people through their day with such a `Navigator`. `Npcs.new(grid)` takes a grid over the area where they walk, with cells of a few metres. `crew.update(mut followers, mut random, others, minute, seconds, { position, feet_height, radius => place.push_out_of_solids(position, feet_height, radius) })` keeps them out of walls when they make room for each other.
+- Before each `crew.update`, set `feet_height` of each person in `crew.list` to the floor under the person, for example with `place.find_floor(person.position, person.feet_height).height`. Walls are looked for at this height, and it starts at 0.0. So on ground at another height people would walk through walls. It also keeps people from making room for somebody who stands a floor above. `find_floor` finds no floor that is more than a step above the height that it gets. So after a jump of the clock to a stop on a higher floor, the game sets the height itself.
+- With `crew.avoidance.steering = .Some(crowds.SteeringConfig {})` these people see each other coming and walk round each other. `crew.update_on_workers(mut followers, mut random, others, obstacles, minute, seconds, push_out)` does it on all workers and also takes walls and vehicles, as `crowds.Obstacles`. `npc_schedule.MovingBox.to_vehicle` makes a vehicle for it.
 - For your own paths, `pathfinding.PathChanges` answers the same question: `update(ground)` tells whether the world changed, and `blocks_path` whether a path is cut.
 
 ## A short year

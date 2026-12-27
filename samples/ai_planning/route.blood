@@ -1,0 +1,96 @@
+namespace ai_planning
+
+// The same blocked cells that set the rover's travel budget become physical obstacles
+// for the wheel clearance check. No source for its height or wheel spacing.
+fn route(ground: pathfinding.TileGrid, start: math.Vec2, goal: math.Vec2) -> Option<navigation_mesh.Path> needs { std.tasks.Tasks } {
+    let grid = ground.grid
+    let walls: Vec<static_world.Solid> = []
+    for cell in 0..grid.cols * grid.rows {
+        if !ground.is_blocked(cell) { continue }
+        let p = grid.cell_center(cell)
+        walls.push(static_world.Solid.box(math.Vec3.new(p.x, 0.0, p.y), math.Vec3.new(grid.cell_size, 2.0, grid.cell_size), 0.0))
+    }
+    let world = static_world.StaticWorld.new(move walls, interfaces.FlatGround { height: 0.0 })
+    let map = world_navigation.WorldSources.new()
+    map.sync(world)
+    let body = navigation_mesh.BodySize { radius: 0.2, height: 0.8, step_height: 0.12 }
+    let config = navigation_mesh.MeshConfig.for_body(body)
+    let mesh = navigation_mesh.NavigationMesh.streaming(config, grid.origin, grid.max_corner())
+    let margin = math.Vec2.splat(config.tile_size())
+    mesh.set_active_area(start.min(goal).sub(margin), start.max(goal).add(margin))
+    mesh.update(map.sources, world.ground)
+    let search = navigation_mesh.Search.new()
+    let path = navigation_mesh.Path {}
+    let agent = pathfinding.NavAgent {}
+    let from = math.Vec3.new(start.x, 0.0, start.y)
+    let to = math.Vec3.new(goal.x, 0.0, goal.y)
+    if search.find_path(mesh, agent, from, to, mut path) != .Complete {
+        // A detour around a long obstacle may run outside the first corridor.
+        mesh.set_active_area(grid.origin, grid.max_corner())
+        mesh.update(map.sources, world.ground)
+        if search.find_path(mesh, agent, from, to, mut path) != .Complete {
+            // A short hop costs more power than rolling. No source for the rover limits.
+            let jumps = navigation_mesh.JumpLinks.new()
+            let limits = navigation_mesh.JumpLimits { reach: 1.5, rise: 0.4, drop: 0.4, skill: 1.0, extra_cost: 2.0 }
+            world_navigation.refresh_jumps(mut jumps, mut mesh, limits, world)
+            agent.skills[navigation_mesh.JUMP.to_u64()] = limits.skill
+            if search.find_path(mesh, agent, from, to, mut path) != .Complete { return .None }
+        }
+    }
+    if path.points.len() < 2 || path.points[1].link.is_some() { return .Some(move path) }
+    // The rover leaving the depot shares its apron with another crossing its path.
+    let departure = cross_apron(mesh, path.points[0], path.points[1].position)
+    if departure.points.len() < 2 { return .Some(move path) }
+    let last = departure.points[departure.points.len() - 1]
+    if search.find_path(mesh, agent, last.position, to, mut path) != .Complete { return .None }
+    // All terrain on this apron costs one unit per metre.
+    for i in 1..path.points.len() {
+        let p = path.points[i]
+        departure.points.push(navigation_mesh.PathPoint { cost: last.cost + p.cost, ..p })
+    }
+    .Some(move departure)
+}
+
+// Work in metres on the first stretch. No source for the crossing point or speed.
+// ORCA sees both rovers before either moves. The mesh keeps both on the same floor.
+priv fn cross_apron(mesh: navigation_mesh.NavigationMesh, first: navigation_mesh.PathPoint, toward: math.Vec3) -> navigation_mesh.Path needs { std.tasks.Tasks } {
+    let track = navigation_mesh.Path { points: [first] }
+    let origin = geometry.xz(first.position)
+    let way = geometry.xz(toward).sub(origin)
+    let speed = crowds.WALKING_SPEED
+    let along = way.normalize_or_zero()
+    let across = geometry.perpendicular(along)
+    let crossing = origin.add(along.scale(speed))
+    if way.length() < speed * 2.0 { return track }
+    let other_start = crossing.sub(across.scale(speed))
+    let other = mesh.find_floor(other_start, first.position.y) ?? return track
+    let own = navigation_mesh.Location { polygon: first.polygon, position: first.position }
+    let obstacles = crowds.Obstacles.new(mesh.tile_grid())
+    obstacles.walls.add_mesh(mesh)
+    obstacles.walls.build()
+    let steering = crowds.Steering.new(mesh.tile_grid())
+    let radius = mesh.config().body.radius
+    let own_speed = along.scale(speed)
+    let other_speed = across.scale(speed)
+    // The two roads cross one second from the start. Follow both until two seconds.
+    for _ in 0..std.f32.ceil(2.0 / THINK_DT).to_u64() {
+        let here = geometry.xz(own.position)
+        let there = geometry.xz(other.position)
+        let wanted = geometry.xz(toward).sub(here).normalize_or_zero().scale(speed)
+        steering.clear()
+        let a = steering.add(crowds.Walker { position: here, velocity: own_speed, wanted_velocity: wanted, radius, feet_height: own.position.y })
+        let b = steering.add(crowds.Walker { position: there, velocity: other_speed, wanted_velocity: across.scale(speed), radius, feet_height: other.position.y })
+        // One small batch stays local. Larger crossings can use the pool.
+        steering.solve(obstacles, THINK_DT)
+        own = mesh.move_along(pathfinding.NavAgent {}, own, here.add(steering.velocity(a).scale(THINK_DT)))
+        other = mesh.move_along(pathfinding.NavAgent {}, other, there.add(steering.velocity(b).scale(THINK_DT)))
+        let step = geometry.xz(own.position).sub(here)
+        own_speed = step.scale(1.0 / THINK_DT)
+        other_speed = geometry.xz(other.position).sub(there).scale(1.0 / THINK_DT)
+        if step.length_sq() > 0.0 {
+            let cost = track.total_cost() + step.length()
+            track.points.push(navigation_mesh.PathPoint { position: own.position, polygon: own.polygon, cost })
+        }
+    }
+    track
+}

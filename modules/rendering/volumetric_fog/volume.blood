@@ -1,0 +1,208 @@
+namespace volumetric_fog
+
+// Extinction in inverse metres at base_height; above it the density falls by
+// e for each scale_height. No source for the defaults or grid size.
+@derive(Copy, Eq) pub struct Settings {
+    pub density: f32 = 0.018
+    pub base_height: f32 = 0.0
+    pub scale_height: f32 = 12.0
+    pub albedo: math.Vec3 = math.Vec3 { x: 0.85, y: 0.90, z: 0.95 }
+    pub anisotropy: f32 = 0.35
+    pub distance: f32 = 120.0
+    // At zero each frame samples cell centres without jitter or reprojection.
+    pub history: f32 = 0.88
+}
+
+@derive(Copy) pub struct Region {
+    pub low: math.Vec3
+    pub high: math.Vec3
+    pub density: f32
+    pub albedo: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub feather: f32 = 0.5
+}
+
+priv fn color_valid(c: math.Vec3) -> bool {
+    c.x >= 0.0 && c.x <= 1.0 && c.y >= 0.0 && c.y <= 1.0 && c.z >= 0.0 && c.z <= 1.0
+}
+
+pub fn Settings.valid(config: Settings) -> bool {
+    config.density.is_finite() && config.density >= 0.0 && config.base_height.is_finite()
+    && config.scale_height.is_finite() && config.scale_height > 0.0 && color_valid(config.albedo)
+    && config.anisotropy >= -0.95 && config.anisotropy <= 0.95 && config.distance.is_finite()
+    && config.distance > 0.0 && config.history >= 0.0 && config.history < 1.0
+}
+
+priv const TILE: u64 = 16
+priv const LAYERS: u64 = 48
+priv const GRID_SLOT: u64 = 26
+priv const REGIONS_SLOT: u64 = 27
+priv const PREVIOUS_SLOT: u64 = 52
+priv const FIELD_SLOT: u64 = 53
+priv const WRITE_SLOT: u64 = 54
+priv const INTEGRAL_SLOT: u64 = 55
+priv const ZERO: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct FogGrid {
+    columns: u32 = 0, rows: u32 = 0, layers: u32 = 0, regions: u32 = 0
+    // Near, far, log2(far/near) and temporal weight.
+    range: simd<f32, 4> = ZERO
+    medium: simd<f32, 4> = ZERO
+    albedo_phase: simd<f32, 4> = ZERO
+}
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct FogRegions {
+    low: [simd<f32, 4>; 8] = [ZERO; 8]
+    high: [simd<f32, 4>; 8] = [ZERO; 8]
+    color: [simd<f32, 4>; 8] = [ZERO; 8]
+}
+
+pub fn shader_header() -> platform.ShaderHeader {
+    let grid = "${platform.shader_struct<FogGrid>()}\n${platform.slang_constants("FogGrid", "fog_grid", GRID_SLOT)}"
+    let regions = "${platform.shader_struct<FogRegions>()}\n${platform.slang_constants("FogRegions", "fog_regions", REGIONS_SLOT)}"
+    let picture = platform.slang_texture("Texture3D<float4>", "fog_integral", INTEGRAL_SLOT)
+    platform.ShaderHeader { shader: "fog_medium", slang: "$grid\n$regions\n$picture\n" }
+}
+
+pub fn compute_header() -> platform.ShaderHeader {
+    let output = "[[vk::binding($WRITE_SLOT, 1)]] [format(\"rgba16f\")] WTexture3D<float4> fog_output : register(u$WRITE_SLOT);"
+    let previous = platform.slang_texture("Texture3D<float4>", "fog_previous", PREVIOUS_SLOT)
+    let current = platform.slang_texture("Texture3D<float4>", "fog_current", FIELD_SLOT)
+    platform.ShaderHeader { shader: "fog_volume", slang: "$output\n$previous\n$current\n" }
+}
+
+priv struct Maps {
+    fields: [platform.Texture; 2]
+    integral: platform.Texture
+}
+
+priv fn volume(gpu: platform.Gpu, w: u64, h: u64, layers: u64) -> platform.Texture needs { platform.Rt } {
+    gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w, h, shape: .Volume(layers), shader_write: true })
+}
+
+priv fn Maps.free(move old: Maps) needs { platform.Rt } {
+    let Maps { fields, integral } = move old
+    for field in move fields { field.free() }
+    integral.free()
+}
+
+pub struct Volume {
+    priv light: platform.ComputePipeline
+    priv integrate: platform.ComputePipeline
+    priv output_slot: u64
+    priv empty: platform.Texture
+    priv maps: Option<Maps> = .None
+    priv current: u64 = 0
+    priv phase: u64 = 0
+    priv regions: FogRegions = FogRegions {}
+    priv count: u32 = 0
+    priv grid: FogGrid = FogGrid {}
+    priv previous: Option<Settings> = .None
+    priv last_view: Option<camera.Camera> = .None
+    priv last_time: f32 = 0.0
+}
+
+pub fn Volume.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Volume needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("fog_volume")?
+    Volume {
+        light: gpu.create_compute_pipeline(library, "fog_light_cs")?
+        integrate: gpu.create_compute_pipeline(library, "fog_integrate_cs")?
+        // Slang assigns a Metal storage texture the first available slot.
+        output_slot: if gpu.takes_spirv() { WRITE_SLOT } else { 0 }
+        empty: volume(gpu, 1, 1, 1)
+    }
+}
+
+pub fn Volume.set_regions(mut fog: Volume, regions: [Region]) -> bool {
+    let data = FogRegions {}
+    if regions.len() > data.low.len() { return false }
+    for i in 0..regions.len() {
+        let r = regions[i]
+        let extent = r.high.sub(r.low)
+        if !extent.x.is_finite() || !extent.y.is_finite() || !extent.z.is_finite() || extent.x <= 0.0 || extent.y <= 0.0 || extent.z <= 0.0 { return false }
+        if !r.density.is_finite() || r.density < 0.0 || !color_valid(r.albedo) || !r.feather.is_finite() || r.feather < 0.0 { return false }
+        data.low[i] = platform.float4_from(r.low, r.density)
+        data.high[i] = platform.float4_from(r.high, r.feather)
+        data.color[i] = platform.float4_from(r.albedo, 0.0)
+    }
+    fog.regions = data
+    fog.count = regions.len().to_u32()
+    fog.previous = .None
+    true
+}
+
+pub fn Volume.prepare(mut fog: Volume, gpu: platform.Gpu, settings: Option<Settings>, view: camera.View, continuous: bool, reset: bool = false) needs { platform.Rt } {
+    let .Some(config) = settings else {
+        if fog.maps.take() is .Some(old) { old.free() }
+        fog.grid = FogGrid {}
+        fog.previous = .None
+        return
+    }
+    assert config.valid() && config.distance > view.cam.near
+    let w = std.num.min((view.w.to_u64() + TILE - 1) / TILE, 160)
+    let h = std.num.min((view.h.to_u64() + TILE - 1) / TILE, 90)
+    let matches = if fog.maps is .Some(maps) { maps.integral.w == w && maps.integral.h == h } else { false }
+    if !matches {
+        let maps = Maps {
+            fields: [volume(gpu, w, h, LAYERS), volume(gpu, w, h, LAYERS)]
+            integral: volume(gpu, w, h, LAYERS + 1)
+        }
+        if std.mem.replace(mut fog.maps, .Some(move maps)) is .Some(old) { old.free() }
+    }
+    // No source for the cut thresholds. Ordinary camera motion reprojects
+    // through the previous clip matrix. A jump restarts with a centred sample.
+    let keep = false
+    // A reset rejects the old camera but keeps this centred frame for the next.
+    if config.history > 0.0 && matches && continuous && !reset && fog.previous is .Some(previous) && previous == config && fog.last_view is .Some(last) {
+        keep = view.time >= fog.last_time && view.time - fog.last_time < 0.25 && last.near == view.cam.near
+            && last.eye.sub(view.cam.eye).length_sq() < 25.0 && last.back.dot(view.cam.back) > 0.8
+    }
+    fog.current = 1 - fog.current
+    fog.phase = if keep { (fog.phase + 1) % 64 } else { 0 }
+    fog.grid = FogGrid {
+        columns: w.to_u32(), rows: h.to_u32(), layers: LAYERS.to_u32(), regions: fog.count
+        range: platform.float4(view.cam.near, config.distance, std.f32.log2(config.distance / view.cam.near), if keep { config.history } else { 0.0 })
+        medium: platform.float4(config.density, config.base_height, config.scale_height, config.anisotropy)
+        albedo_phase: platform.float4_from(config.albedo, fog.phase.to_f32())
+    }
+    fog.previous = if continuous { .Some(config) } else { .None }
+    fog.last_view = .Some(view.cam)
+    fog.last_time = view.time
+}
+
+// Input history, new lighting and cumulative in-scattering in that order.
+pub fn Volume.images(fog: Volume) -> Option<[platform.TextureRef; 3]> {
+    if fog.maps is .Some(maps) { return .Some([maps.fields[1 - fog.current].as_ref(), maps.fields[fog.current].as_ref(), maps.integral.as_ref()]) }
+    .None
+}
+
+pub fn Volume.illumination(fog: Volume, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    let .Some(images) = fog.images() else { return }
+    pass.set_pipeline(fog.light)
+    pass.set_data(camera.VIEW_SLOT, view.constants)
+    pass.set_value(GRID_SLOT, fog.grid)
+    pass.set_value(REGIONS_SLOT, fog.regions)
+    pass.set_texture(PREVIOUS_SLOT, images[0])
+    pass.set_texture(fog.output_slot, images[1])
+    pass.dispatch_threads(platform.Extent { w: images[1].w, h: images[1].h, d: LAYERS }, platform.Extent { w: 4, h: 4, d: 4 })
+}
+
+pub fn Volume.integrate(fog: Volume, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    let .Some(images) = fog.images() else { return }
+    pass.set_pipeline(fog.integrate)
+    pass.set_data(camera.VIEW_SLOT, view.constants)
+    pass.set_value(GRID_SLOT, fog.grid)
+    pass.set_texture(FIELD_SLOT, images[1])
+    pass.set_texture(fog.output_slot, images[2])
+    pass.dispatch_threads(platform.Extent { w: images[2].w, h: images[2].h }, platform.Extent { w: 8, h: 8 })
+}
+
+pub fn Volume.picture(fog: Volume) -> platform.TextureRef {
+    if fog.maps is .Some(maps) { maps.integral.as_ref() } else { fog.empty.as_ref() }
+}
+
+pub fn Volume.bind(fog: Volume, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_value(GRID_SLOT, fog.grid)
+    pass.set_fragment_texture(INTEGRAL_SLOT, fog.picture())
+}

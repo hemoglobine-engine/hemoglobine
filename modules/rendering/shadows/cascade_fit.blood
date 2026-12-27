@@ -1,0 +1,160 @@
+namespace shadows
+
+pub const CASCADE_COUNT: u64 = 4
+pub const SHADOW_MAP_SIZE: u64 = 2048
+
+// Godot 4, class DirectionalLight3D, `directional_shadow_max_distance`.
+priv const DEFAULT_REACH: f32 = 100.0
+// Both are from the single map that the cascades replace. No source.
+priv const REACH_PER_FOCUS_DISTANCE: f32 = 1.6
+priv const MAX_DEFAULT_REACH: f32 = 420.0
+
+// The share of the equal ratios in the split distances. The rest are equal steps. Sascha Willems, "Vulkan C++ examples", shadowmappingcascade.cpp, `cascadeSplitLambda`.
+// The paper of the scheme takes 0.5 (GPU Gems 3, chapter 10), but then the first cascade is an eighth of the whole reach, and the shadow of a hand near the camera gets coarser than a pixel.
+priv const EQUAL_RATIO_SHARE: f32 = 0.95
+// The last part of a cascade that turns into the next one. Matt Pettineo, "A Sampling of Shadow Techniques", Mesh.hlsl, `BlendThreshold`.
+priv const BLEND_SHARE: f32 = 0.1
+
+// A soft shadow is never wider, in meters. No source.
+const MAX_PENUMBRA: f32 = 0.3
+
+// The size of a map grows in steps of 5 %, and it shrinks when 10 % of it are free. No source.
+priv const SIZE_STEP: f32 = 0.05
+priv const MIN_USED_SHARE: f32 = 0.9
+// A map moves in steps of this many texels, so a still edge always falls onto the same texels (Valient, "Stable Rendering of Cascaded Shadow Maps", ShaderX6).
+// It stays until the center is KEPT_TEXELS away. WAITING_TEXELS more are free for the frames in which a far cascade waits for its turn, and EDGE_TEXELS for the filter and for the offset of the point along its normal. No source for the numbers.
+priv const STEP_TEXELS: f32 = 64.0
+priv const KEPT_TEXELS: f32 = 48.0
+priv const WAITING_TEXELS: f32 = 16.0
+priv const EDGE_TEXELS: f32 = 6.0
+priv const BORDER_TEXELS: f32 = 2.0 * (KEPT_TEXELS + WAITING_TEXELS + EDGE_TEXELS)
+
+// How far a map looks towards the sun at most, in meters. A float of the depth then still tells half a millimeter. No source.
+priv const MAX_ROOM: f32 = 8192.0
+// The camera can stand so close above the ground that all cascades would be thin slices. No source.
+priv const MAX_NEAR_SHARE: f32 = 0.5
+
+// A ball around one slice of what the camera sees. It has the same size wherever the camera turns.
+@derive(Copy) struct Slice { center: math.Vec3, radius: f32 }
+
+// Where the maps of a cascade lie. `center` counts along the three axes, and `back` points to the sun.
+@derive(Copy) struct CascadePlace { resolution: f32, right: math.Vec3, up: math.Vec3, back: math.Vec3, center: math.Vec3, radius: f32, room: f32 }
+
+priv fn round_up_size(size: f32) -> f32 { std.f32.exp((std.f32.ln(size) / SIZE_STEP).ceil() * SIZE_STEP) }
+
+// How far from the camera the sun throws shadows, in meters. Without `chosen` it follows the distance to the focus point.
+pub fn shadow_reach(view: camera.View, focus: math.Vec3, chosen: Option<f32> = .None) -> f32 {
+    if chosen is .Some(distance) {
+        assert distance > 0.0
+        return distance
+    }
+    round_up_size(std.f32.clamp(REACH_PER_FOCUS_DISTANCE * view.cam.eye.sub(focus).length(), DEFAULT_REACH, MAX_DEFAULT_REACH))
+}
+
+// Half the diagonal of what the camera sees at a distance of 1.
+priv fn corner_slope(view: camera.View) -> f32 {
+    let aspect = view.w / view.h
+    view.cam.tan_half_fov * std.f32.sqrt(1.0 + aspect * aspect)
+}
+
+// How far from the camera something in a corner of the picture can be, if its depth is `reach`.
+pub fn corner_distance(view: camera.View, reach: f32) -> f32 {
+    let slope = corner_slope(view)
+    reach * std.f32.sqrt(1.0 + slope * slope)
+}
+
+// Nothing that takes a shadow is nearer to a camera that looks down from above `top`. So the slices begin there.
+fn nearest_depth(view: camera.View, reach: f32, top: Option<f32>) -> f32 {
+    let near = std.f32.min(view.cam.near, reach * MAX_NEAR_SHARE)
+    let .Some(height) = top else { return near }
+    let above = view.cam.eye.y - height
+    if above <= 0.0 { return near }
+    // How much the steepest ray of the picture falls for each meter of depth.
+    let fall = view.cam.back.y + view.cam.tan_half_fov * (view.cam.up.y.abs() + view.cam.right.y.abs() * view.w / view.h)
+    if fall * reach * MAX_NEAR_SHARE <= above { return reach * MAX_NEAR_SHARE }
+    std.f32.max(above / fall, near)
+}
+
+// The practical split scheme of Zhang, Sun, Xu and Lun, "Parallel-Split Shadow Maps for Large-Scale Virtual Environments", VRCIA 2006. Gives the end of each cascade.
+fn split_distances(near: f32, reach: f32) -> [f32; 4] {
+    let ends: [f32; 4] = [reach; 4]
+    for i in 0..CASCADE_COUNT - 1 {
+        let share = (i + 1).to_f32() / CASCADE_COUNT.to_f32()
+        let equal_ratio = near * std.f32.exp(std.f32.ln(reach / near) * share)
+        let equal_step = near + (reach - near) * share
+        ends[i] = equal_step + (equal_ratio - equal_step) * EQUAL_RATIO_SHARE
+    }
+    ends
+}
+
+// Where each cascade begins to turn into the next one, which begins there itself.
+fn blend_distances(near: f32, ends: [f32; 4]) -> [f32; 4] {
+    let starts = ends
+    for i in 0..CASCADE_COUNT { starts[i] = ends[i] - (ends[i] - (if i == 0 { near } else { ends[i - 1] })) * BLEND_SHARE }
+    starts
+}
+
+// The smallest ball around the slice between two depths. Its center is as far from the near corners as from the far ones, unless a ball around the far ones alone holds all of it.
+fn fit_slice(view: camera.View, near: f32, far: f32) -> Slice {
+    let slope = corner_slope(view)
+    let depth = std.f32.min(0.5 * (near + far) * (1.0 + slope * slope), far)
+    Slice { center: view.cam.eye.sub(view.cam.back.scale(depth)), radius: std.f32.sqrt((far - depth) * (far - depth) + far * far * slope * slope) }
+}
+
+fn CascadePlace.half_size(place: CascadePlace) -> f32 { (place.radius + 0.5 * MAX_PENUMBRA) / (1.0 - BORDER_TEXELS / place.resolution) }
+
+fn CascadePlace.texel(place: CascadePlace) -> f32 { 2.0 * place.half_size() / place.resolution }
+
+// How far the maps look from the center towards the sun. The part of a step counts for a slice that has moved since.
+fn CascadePlace.depth_above(place: CascadePlace) -> f32 { place.room + STEP_TEXELS * place.texel() }
+
+// The maps look as far away from the sun as to the side.
+fn CascadePlace.depth(place: CascadePlace) -> f32 { place.half_size() + place.depth_above() }
+
+priv fn CascadePlace.along_axes(place: CascadePlace, point: math.Vec3) -> math.Vec3 { math.Vec3.new(point.dot(place.right), point.dot(place.up), point.dot(place.back)) }
+
+// The place for a slice. It is that of `drawn` as long as this one still fits, so that its maps can stay.
+fn CascadePlace.new(slice: Slice, sun: math.Vec3, room: f32, drawn: Option<CascadePlace>, resolution: f32) -> CascadePlace {
+    // Straight below the sun each direction is as good as another one.
+    let across = math.Vec3.Y.cross(sun).try_normalize() ?? math.Vec3.X
+    let place = CascadePlace { resolution, right: across, up: sun.cross(across), back: sun, center: math.Vec3.ZERO, radius: round_up_size(slice.radius), room: std.f32.min(round_up_to_power_of_two(room), MAX_ROOM) }
+    if drawn is .Some(last) {
+        if slice.radius <= last.radius && slice.radius >= last.radius * MIN_USED_SHARE { place.radius = last.radius }
+        if room <= last.room && room > last.room * 0.25 { place.room = last.room }
+    }
+    let center = place.along_axes(slice.center)
+    if drawn is .Some(last) && last.back == sun && last.radius == place.radius {
+        let moved = center.sub(last.center).abs()
+        if std.f32.max(moved.x, std.f32.max(moved.y, moved.z)) <= KEPT_TEXELS * place.texel() {
+            place.center = last.center
+            return place
+        }
+    }
+    let step = STEP_TEXELS * place.texel()
+    place.center = math.Vec3.new((center.x / step).round() * step, (center.y / step).round() * step, (center.z / step).round() * step)
+    place
+}
+
+priv fn round_up_to_power_of_two(size: f32) -> f32 {
+    let power: f32 = 1.0
+    while power < size && power < MAX_ROOM { power *= 2.0 }
+    power
+}
+
+fn CascadePlace.is_same(place: CascadePlace, other: CascadePlace) -> bool { place.back == other.back && place.center == other.center && place.radius == other.radius && place.room == other.room }
+
+// Tells if the maps at this place still hold every shadow that falls into the slice.
+fn CascadePlace.covers(place: CascadePlace, slice: Slice, room: f32) -> bool {
+    let moved = place.along_axes(slice.center).sub(place.center)
+    let free = place.half_size() - EDGE_TEXELS * place.texel() - 0.5 * MAX_PENUMBRA - slice.radius
+    moved.x.abs() <= free && moved.y.abs() <= free && moved.z.abs() <= free && std.f32.min(room, MAX_ROOM) + moved.z <= place.depth_above()
+}
+
+// How far the map must look from the center of a slice towards the sun, so that nothing is missing that throws a shadow into it.
+fn room_towards_sun(slice: Slice, sun: math.Vec3, reach: f32, heights: Option<HeightRange>) -> f32 {
+    // That of the single map that the cascades replace, for things that the heights do not know. No source.
+    let room = 1.48 * reach + 60.0
+    let .Some(range) = heights else { return room }
+    let lowest = std.f32.max(range.min, slice.center.y - slice.radius)
+    std.f32.max(room, slice.radius + std.f32.max(range.max - lowest, 0.0) / std.f32.max(sun.y, 0.001))
+}

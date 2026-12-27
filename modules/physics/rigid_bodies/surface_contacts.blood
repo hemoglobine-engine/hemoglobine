@@ -1,0 +1,264 @@
+namespace rigid_bodies
+
+// The contacts of a body with a surface of many triangles: a mesh, or the ground as cells. The triangles of one plane share four points, so a floor carries a box the same way however it is cut.
+
+// How the points of a landscape stand, for `Config.ground_cells`: `spacing` and `origin` of its `landscape.Terrain`. A cell is two triangles that meet between its corner at +x and its corner at +z.
+// Both ordinary and swept contacts use this surface, so a stone can hang on a ridge.
+@derive(Copy) pub struct GroundCells { pub cell_size: f32, pub origin: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 } }
+
+// `mContactNormalCosMaxDeltaRotation` of Jolt Physics (Jolt/Physics/PhysicsSettings.h), the cosine of 5 degrees: contacts with nearly the same normal are one contact.
+priv const SAME_PLANE_COSINE: f32 = 0.9961947
+
+// No source: how many planes of a surface a convex part can stand on at once. More than that share the nearest one.
+priv const MAX_PLANES: u64 = 8
+
+struct SurfaceContacts { planes: [ContactPoints; 8], count: u64 = 0 }
+
+fn SurfaceContacts.new() -> SurfaceContacts { SurfaceContacts { planes: [ContactPoints.new(); 8] } }
+
+fn SurfaceContacts.clear(mut surface: SurfaceContacts) { surface.count = 0 }
+
+priv fn SurfaceContacts.add(mut surface: SurfaceContacts, contacts: ContactPoints) {
+    if contacts.count == 0 { return }
+    let normal = contacts.points[0].normal
+    let (plane, most) = (surface.count, if surface.count == MAX_PLANES { std.f32.NEG_INFINITY } else { SAME_PLANE_COSINE })
+    for i in 0..surface.count {
+        let facing = surface.planes[i].points[0].normal.dot(normal)
+        if facing < most { continue }
+        plane = i
+        most = facing
+    }
+    if plane == surface.count {
+        surface.planes[plane].count = 0
+        surface.count += 1
+    }
+    for i in 0..contacts.count {
+        if surface.planes[plane].count == MAX_POINTS { surface.planes[plane].keep_outermost() }
+        let point = contacts.points[i]
+        surface.planes[plane].add(point.position, point.normal, point.separation)
+    }
+}
+
+fn SurfaceContacts.finish(mut surface: SurfaceContacts) { for i in 0..surface.count { surface.planes[i].keep_outermost() } }
+
+fn set_triangle_hull(mut hull: collision.ConvexHull, triangle: collision.SurfaceTriangle) {
+    hull.set_triangle(triangle.corners[1].sub(triangle.corners[0]), triangle.corners[2].sub(triangle.corners[0]), triangle.normal)
+}
+
+// A box must have its hull by now. The triangle stops nothing whose middle is behind it, as in Jolt Physics.
+fn SurfaceContacts.add_triangle(mut surface: SurfaceContacts, triangle: collision.SurfaceTriangle, body: Form, mut hull: collision.ConvexHull, margin: f32, seam_height: f32) {
+    let origin = triangle.corners[0]
+    if body.convex.center.sub(origin).dot(triangle.normal) < 0.0 { return }
+    set_triangle_hull(mut hull, triangle)
+    let touch = touch_form(hull, origin, triangle.normal, body, margin)
+    if touch.gap.distance > margin || touch.gap.is_behind { return }
+    let answer = triangle.answer_to(touch.gap.normal)
+    if answer == .Skipped { return }
+    if answer == .Kept {
+        surface.add(contacts_of_touch(hull, origin, body, touch, margin, false))
+        return
+    }
+    let distance = triangle.normal.dot(body.support(triangle.normal.neg()).sub(origin))
+    // A body that stands on a lower step beside this triangle must not be lifted onto it.
+    if distance > margin || distance < -seam_height { return }
+    surface.add(contacts_of_touch(hull, origin, body, FormTouch { gap: collision.HullGap { distance, normal: triangle.normal } }, margin, true))
+}
+
+// How much of its way a body is free to go before it touches the triangle. The triangle beside an inner edge answers for what comes over that edge.
+fn free_triangle_way(triangle: collision.SurfaceTriangle, body: Form, mut hull: collision.ConvexHull, travel: math.Vec3, touch_distance: f32, mut stats: SweepStats, starts_step: bool = true) -> f32 {
+    let origin = triangle.corners[0]
+    if body.convex.center.sub(origin).dot(triangle.normal) < 0.0 { return 1.0 }
+    set_triangle_hull(mut hull, triangle)
+    let way = free_way(hull, origin, triangle.normal, body, travel, touch_distance, starts_step)
+    if way.limited { stats.advance_limits += 1; return way.fraction }
+    if way.fraction < 1.0 && triangle.answer_to(way.normal) != .Kept { 1.0 } else { way.fraction }
+}
+
+// Include the border in the original corner budgets. Only procedural
+// heights add one centre for each square between these samples. A W by H
+// corner window adds (W - 1) * (H - 1) heights, bounded by 255^2 for a
+// sweep or 1023^2 for ordinary contacts. Keep the same extent either way.
+priv const MAX_SWEEP_HEIGHTS: u64 = 65536
+priv const MAX_CONTACT_HEIGHTS: u64 = 1048576
+priv const SAMPLE_SPACING: f32 = 0.05
+
+// A supplied grid keeps its own two-triangle cells, even if its spacing
+// and origin happen to match the procedural fallback.
+@derive(Copy) struct ContactGrid { cells: GroundCells, sample_centers: bool = false }
+
+fn Config.cells_for<G: interfaces.Terrain>(config: Config, ground: G, mut stats: SweepStats) -> Option<ContactGrid> {
+    if config.ground_cells is .Some(cells) { return .Some(ContactGrid { cells }) }
+    match ground.collision_sampling() {
+        .Plane => .None
+        .Grid { cell_size, origin } => .Some(ContactGrid { cells: GroundCells { cell_size, origin } })
+        .Heights => {
+            stats.sampled_ground += 1
+            .Some(ContactGrid { cells: GroundCells { cell_size: SAMPLE_SPACING }, sample_centers: true })
+        }
+    }
+}
+
+@derive(Copy) priv struct CellRange { x: f32, z: f32, cols: u64, rows: u64, size: f32, first_sample: Option<math.Vec2> = .None }
+
+priv fn ContactGrid.range_over(grid: ContactGrid, box: math.Aabb, maximum: u64) -> Option<CellRange> {
+    let cells = grid.cells
+    let size = cells.cell_size
+    if !(size > 0.0 && size.is_finite()) { return .None }
+    let first_x = std.f32.floor((box.min.x - cells.origin.x) / size)
+    let first_z = std.f32.floor((box.min.z - cells.origin.y) / size)
+    let width = std.f32.floor((box.max.x - cells.origin.x) / size) - first_x
+    let depth = std.f32.floor((box.max.z - cells.origin.y) / size) - first_z
+    // Check both spans before conversion. Either could be infinite on a tiny grid.
+    if !(width >= 0.0 && width < maximum.to_f32() && depth >= 0.0 && depth < maximum.to_f32()) { return .None }
+    let (cols, rows) = (width.to_u64() + 1, depth.to_u64() + 1)
+    if (cols + 3) * (rows + 3) > maximum { return .None }
+    let x = cells.origin.x + (first_x - 1.0) * size
+    let z = cells.origin.y + (first_z - 1.0) * size
+    if !(x.is_finite() && z.is_finite() && (x + (cols + 2).to_f32() * size).is_finite() && (z + (rows + 2).to_f32() * size).is_finite()) { return .None }
+    let first_sample: Option<math.Vec2> = if grid.sample_centers { .Some(math.Vec2.new(first_x - 1.0, first_z - 1.0)) } else { .None }
+    .Some(CellRange { x, z, cols, rows, size, first_sample })
+}
+
+// Use global sample indices on procedural terrain so a moving window
+// evaluates a shared point at exactly the same coordinates each time.
+priv fn CellRange.at(range: CellRange, col: f32, row: f32) -> math.Vec2 {
+    if range.first_sample is .Some(first) { return math.Vec2.new((first.x + col) * range.size, (first.y + row) * range.size) }
+    math.Vec2.new(range.x + col * range.size, range.z + row * range.size)
+}
+
+priv fn CellRange.read<G: interfaces.Terrain>(range: CellRange, ground: G, mut heights: Vec<f32>) -> bool {
+    heights.clear()
+    for row in 0..range.rows + 3 { for col in 0..range.cols + 3 {
+        let height = ground.height(range.at(col.to_f32(), row.to_f32()))
+        if !height.is_finite() { return false }
+        heights.push(height)
+    } }
+    if range.first_sample.is_none() { return true }
+    // The outer ring supplies the normals across all four boundary edges.
+    for row in 0..range.rows + 2 { for col in 0..range.cols + 2 {
+        let at = range.at(col.to_f32() + 0.5, row.to_f32() + 0.5)
+        let low = range.at(col.to_f32(), row.to_f32())
+        let high = range.at(col.to_f32() + 1.0, row.to_f32() + 1.0)
+        // Reject a collapsed triangle if coordinates lose subcell precision.
+        if !(at.x > low.x && at.x < high.x && at.y > low.y && at.y < high.y) { return false }
+        let height = ground.height(at)
+        if !height.is_finite() { return false }
+        heights.push(height)
+    } }
+    true
+}
+
+@derive(Copy) priv struct HeightWindow { heights: view Vec<f32>, range: CellRange }
+
+priv fn HeightWindow.point(window: HeightWindow, col: u64, row: u64) -> math.Vec3 {
+    let at = window.range.at(col.to_f32(), row.to_f32())
+    math.Vec3.new(at.x, window.heights[row * (window.range.cols + 3) + col], at.y)
+}
+
+priv fn HeightWindow.center(window: HeightWindow, col: u64, row: u64) -> math.Vec3 {
+    let at = window.range.at(col.to_f32() + 0.5, row.to_f32() + 0.5)
+    let base = (window.range.cols + 3) * (window.range.rows + 3)
+    math.Vec3.new(at.x, window.heights[base + row * (window.range.cols + 2) + col], at.y)
+}
+
+// The normals of the triangle at the lower corner of a cell and of the one at its upper corner.
+priv fn HeightWindow.normals(window: HeightWindow, col: u64, row: u64) -> (math.Vec3, math.Vec3) {
+    let (low, along_x, along_z, high) = (window.point(col, row).y, window.point(col + 1, row).y, window.point(col, row + 1).y, window.point(col + 1, row + 1).y)
+    let size = window.range.size
+    (math.Vec3.new(low - along_x, size, low - along_z).normalize_or_zero(), math.Vec3.new(along_z - high, size, along_x - high).normalize_or_zero())
+}
+
+priv struct CellTriangles { faces: [collision.SurfaceTriangle; 4], count: u64 }
+
+priv fn cell_normal(a: math.Vec3, b: math.Vec3, center: math.Vec3) -> math.Vec3 {
+    b.sub(a).cross(center.sub(a)).normalize_or_zero()
+}
+
+// Walk the four outer edges in order. Across the first edge of each
+// triangle lies the neighbouring cell. The other two share this centre.
+priv fn HeightWindow.fan(window: HeightWindow, col: u64, row: u64, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, center: math.Vec3) -> CellTriangles {
+    let west = cell_normal(a, b, center)
+    let south = cell_normal(b, c, center)
+    let east = cell_normal(c, d, center)
+    let north = cell_normal(d, a, center)
+    CellTriangles { count: 4, faces: [
+        collision.SurfaceTriangle { corners: [a, b, center], normal: west, beside: [cell_normal(b, a, window.center(col - 1, row)), south, north] }
+        collision.SurfaceTriangle { corners: [b, c, center], normal: south, beside: [cell_normal(c, b, window.center(col, row + 1)), east, west] }
+        collision.SurfaceTriangle { corners: [c, d, center], normal: east, beside: [cell_normal(d, c, window.center(col + 1, row)), north, south] }
+        collision.SurfaceTriangle { corners: [d, a, center], normal: north, beside: [cell_normal(a, d, window.center(col, row - 1)), west, east] }
+    ] }
+}
+
+// Discrete and swept contacts use the same faces and neighbour normals.
+priv fn HeightWindow.triangles(window: HeightWindow, col: u64, row: u64, lowest: f32) -> Option<CellTriangles> {
+    let (low, along_x, along_z, high) = (window.point(col, row), window.point(col + 1, row), window.point(col, row + 1), window.point(col + 1, row + 1))
+    let peak = std.f32.max(std.f32.max(low.y, along_x.y), std.f32.max(along_z.y, high.y))
+    if window.range.first_sample.is_some() {
+        let center = window.center(col, row)
+        if std.f32.max(peak, center.y) < lowest { return .None }
+        return .Some(window.fan(col, row, low, along_z, high, along_x, center))
+    }
+    if peak < lowest { return .None }
+    let (first, second) = window.normals(col, row)
+    let lower = collision.SurfaceTriangle { corners: [low, along_z, along_x], normal: first, beside: [window.normals(col - 1, row).1, second, window.normals(col, row - 1).1] }
+    let upper = collision.SurfaceTriangle { corners: [high, along_x, along_z], normal: second, beside: [window.normals(col + 1, row).0, first, window.normals(col, row + 1).0] }
+    .Some(CellTriangles { count: 2, faces: [lower, upper, lower, upper] })
+}
+
+fn SurfaceContacts.add_ground<G: interfaces.Terrain>(
+    mut surface: SurfaceContacts, ground: G, cells: ContactGrid, body: Form, mut hull: collision.ConvexHull, mut heights: Vec<f32>, margin: f32, seam_height: f32
+) -> bool {
+    let center = body.convex.center
+    let half = body.half_extents().add(math.Vec3.splat(margin))
+    let box = math.Aabb { min: center.sub(half), max: center.add(half) }
+    let .Some(range) = cells.range_over(box, MAX_CONTACT_HEIGHTS) else { return false }
+    if !range.read(ground, mut heights) { return false }
+    let window = HeightWindow { heights, range }
+    for row in 1..range.rows + 1 { for col in 1..range.cols + 1 {
+        let .Some(cell) = window.triangles(col, row, box.min.y) else { continue }
+        for i in 0..cell.count { surface.add_triangle(cell.faces[i], body, mut hull, margin, seam_height) }
+    } }
+    true
+}
+
+// The footprint rays have already supplied a limit. A ridge between those
+// rays can still stop the whole shape sooner. Reuse the mesh sweeps, which
+// leave contacts present at the start of the step with the solver.
+fn Scratch.sweep_ground_cells<G: interfaces.Terrain>(
+    mut scratch: Scratch, ground: G, cells: ContactGrid, shapes: ShapeStore, part: MovingPart, turns: bool, overlap: f32, limit: f32, mut heights: Vec<f32>, starts_step: bool = true
+) -> f32 {
+    if limit <= 0.0 { return limit }
+    let path = Way { from: part.way.from, to: part.way.at(limit) }
+    let swept = shapes.box_of_way(MovingPart { way: path, turn: part.turn * limit, ..part })
+    let padding = math.Vec3.splat(overlap)
+    let box = math.Aabb { min: swept.min.sub(padding), max: swept.max.add(padding) }
+    // A sparse footprint is not proof that a wide part clears a ridge.
+    // If we cannot inspect the window, retain the last known pose.
+    let .Some(range) = cells.range_over(box, MAX_SWEEP_HEIGHTS) else {
+        scratch.sweeps.ground_limits += 1
+        return 0.0
+    }
+    if !range.read(ground, mut heights) {
+        scratch.sweeps.ground_limits += 1
+        return 0.0
+    }
+    scratch.first.set_part(shapes, part.at(0.0))
+    let window = HeightWindow { heights, range }
+    let travel = part.way.to.position.sub(part.way.from.position)
+    if !turns { scratch.first.need_hull() }
+    let nearest = limit
+    for row in 1..range.rows + 1 { for col in 1..range.cols + 1 {
+        let .Some(cell) = window.triangles(col, row, box.min.y) else { continue }
+        for i in 0..cell.count {
+            let triangle = cell.faces[i]
+            if turns { nearest = scratch.turn_at_triangle(shapes, part, triangle, overlap, nearest, starts_step) }
+            // A wide body descending over a crest can approach the shared
+            // edge while moving away from the only front-facing slope.
+            // Let free_way check the actual separating axis in that case.
+            else if travel.y < 0.0 || travel.dot(triangle.normal) < 0.0 {
+                nearest = std.f32.min(nearest, free_triangle_way(triangle, scratch.first, mut scratch.triangle, travel, overlap, mut scratch.sweeps, starts_step))
+            }
+        }
+    } }
+    nearest
+}

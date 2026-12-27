@@ -13,6 +13,7 @@ priv struct Span {
     worst_time: f64 = 0.0
     start_allocations: u64 = 0
     allocations: u64 = 0
+    frame_allocations: u64 = 0
     has_run: bool = false
 }
 
@@ -22,11 +23,21 @@ pub struct Profiler {
     priv enabled: bool = false
     priv spans: Vec<Span> = []
     priv gpu_spans: Vec<Span> = []
+    // One for each worker, at the place of its number.
+    priv recording_spans: Vec<Span> = []
+    priv recording_width: u64 = 0
+    priv report_width: u64 = 0
     priv open_spans: Vec<u64> = []
     priv frame: Span = Span { name: "Frame", parent: .None, depth: 0 }
     priv gpu_frame: Span = Span { name: "GPU", parent: .None, depth: 0 }
     priv frame_count: u64 = 0
     priv last_update: f64 = 0.0
+    pub render: Option<RenderSample> = .None
+    pub had_look: bool = false
+    priv history: Vec<FrameRecord> = []
+    priv serial: u64 = 0
+    priv recording: bool = false
+    priv start_bytes: u64 = 0
     cpu_rows: Vec<ProfilerRow> = []
     gpu_rows: Vec<ProfilerRow> = []
 }
@@ -54,7 +65,9 @@ pub fn Profiler.end(mut profiler: Profiler) needs { std.sys.Clock } {
     let index = profiler.open_spans[count - 1]
     profiler.open_spans.truncate(count - 1)
     let duration = std.sys.Clock.now() - profiler.spans[index].start_time
-    profiler.spans[index].allocations += std.perf.heap_allocs() - profiler.spans[index].start_allocations
+    let count_allocations = std.perf.heap_allocs() - profiler.spans[index].start_allocations
+    profiler.spans[index].allocations += count_allocations
+    profiler.spans[index].frame_allocations += count_allocations
     profiler.spans[index].add(duration.to_f64() * NANOSECONDS)
 }
 
@@ -64,31 +77,111 @@ priv fn find_or_add_span(mut spans: Vec<Span>, name: str, parent: Option<u64>, d
     spans.len() - 1
 }
 
-pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, gpu_time: f64, pass_times: [platform.PassTime]) {
+// A named aggregate can come from a group of parallel jobs or a wait
+// that completed before begin_frame. Units are explicit at the call site.
+pub fn Profiler.add_ns(mut profiler: Profiler, name: str, ns: u64) {
+    if !profiler.enabled || ns == 0 { return }
+    let index = find_or_add_span(mut profiler.spans, name, .None, 0)
+    profiler.spans[index].add(ns.to_f64() * NANOSECONDS)
+}
+
+// A separate row for wall time because the individual workers overlap.
+pub fn Profiler.add_recording_elapsed(mut profiler: Profiler, seconds: f64, width: u64, allocations: u64) {
+    if !profiler.enabled { return }
+    let index = find_or_add_span(mut profiler.spans, "Recording elapsed", .None, 0)
+    profiler.recording_width = std.num.max(profiler.recording_width, width)
+    profiler.spans[index].allocations += allocations
+    profiler.spans[index].frame_allocations += allocations
+    profiler.spans[index].add(seconds)
+}
+
+// The time and the allocations of one worker that recorded commands for the graphics card in this frame. The workers run at the same time, so their rows do not add up to the time of the frame.
+pub fn Profiler.add_recording(mut profiler: Profiler, worker: u64, seconds: f64, allocations: u64) {
+    if !profiler.enabled { return }
+    while profiler.recording_spans.len() <= worker { profiler.recording_spans.push(Span { name: "Recording on worker ${profiler.recording_spans.len()}", parent: .None, depth: 0 }) }
+    profiler.recording_spans[worker].allocations += allocations
+    profiler.recording_spans[worker].frame_allocations += allocations
+    profiler.recording_spans[worker].add(seconds)
+}
+
+// Window CPU and GPU samples arrive one submission apart. The CPU
+// interval (including drawable retries) belongs to the newest submission.
+@derive(Copy) pub struct WindowSample { pub cpu_serial: u64, pub gpu_serial: u64, pub skipped_drawables: u64 }
+
+pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, gpu_time: f64, pass_times: [platform.PassTime], gpu_bytes: u64 = 0, window: Option<WindowSample> = .None) {
     if !profiler.enabled { return }
     profiler.open_spans.clear()
     profiler.frame.add(frame_time)
-    if profiler.frame.start_allocations > 0 { profiler.frame.allocations += std.perf.heap_allocs() - profiler.frame.start_allocations }
+    if profiler.frame.start_allocations > 0 {
+        profiler.frame.frame_allocations = std.perf.heap_allocs() - profiler.frame.start_allocations
+        profiler.frame.allocations += profiler.frame.frame_allocations
+    }
+    let bytes = std.perf.heap_bytes()
     profiler.gpu_frame.add(gpu_time)
+    let has_timing = false
     for i in 0..pass_times.len() {
         let index = find_or_add_span(mut profiler.gpu_spans, pass_times[i].name, .None, 0)
-        profiler.gpu_spans[index].add(pass_times[i].vertex_seconds + pass_times[i].fragment_seconds)
+        let seconds = pass_times[i].vertex_seconds + pass_times[i].fragment_seconds + pass_times[i].compute_seconds
+        if seconds > 0.0 { has_timing = true }
+        profiler.gpu_spans[index].add(seconds)
     }
+    if profiler.recording && profiler.serial > 0 {
+        let record = FrameRecord {
+            had_look: profiler.had_look, render: profiler.render.take(), number: profiler.serial, cpu_us: micros(frame_time), gpu_us: micros(gpu_time)
+            heap_bytes: bytes - std.num.min(bytes, profiler.start_bytes), gpu_bytes, allocations: profiler.frame.frame_allocations
+        }
+        append_samples(mut record, profiler.spans, .CPU)
+        append_samples(mut record, profiler.recording_spans, .Worker)
+        if window is .Some(sample) {
+            record.window = .Some(WindowTiming { cpu_serial: sample.cpu_serial, skipped_drawables: sample.skipped_drawables })
+            record.gpu_us = 0
+            // The preceding CPU row is still in the ring, even at wraparound.
+            if profiler.serial > 1 {
+                let slot = (profiler.serial - 2) % HISTORY_FRAMES
+                complete_window(mut profiler.history[slot], sample.gpu_serial, gpu_time, has_timing, profiler.gpu_spans)
+            }
+        } else { append_samples(mut record, profiler.gpu_spans, .Pass) }
+        if profiler.history.len() == HISTORY_FRAMES { profiler.history[(profiler.serial - 1) % HISTORY_FRAMES] = move record }
+        else { profiler.history.push(move record) }
+    } else { profiler.render = .None }
+    profiler.had_look = false
+    if profiler.recording { profiler.serial += 1 }
     profiler.frame.finish_frame()
     profiler.gpu_frame.finish_frame()
     for i in 0..profiler.spans.len() { profiler.spans[i].finish_frame() }
     for i in 0..profiler.gpu_spans.len() { profiler.gpu_spans[i].finish_frame() }
+    for i in 0..profiler.recording_spans.len() { profiler.recording_spans[i].finish_frame() }
     profiler.frame_count += 1
     if now - profiler.last_update >= UPDATE_INTERVAL {
         profiler.last_update = now
         profiler.update_rows()
     }
     profiler.frame.start_allocations = std.perf.heap_allocs()
+    profiler.start_bytes = std.perf.heap_bytes()
+}
+
+priv fn complete_window(mut frame: FrameRecord, serial: u64, gpu_time: f64, timed: bool, spans: [Span]) {
+    let .Some(previous) = frame.window.take() else { return }
+    let timing = previous
+    timing.gpu_pending = false
+    if serial != 0 && serial == timing.cpu_serial {
+        timing.gpu_serial = serial
+        timing.gpu_valid = gpu_time > 0.0
+        timing.passes_valid = timing.gpu_valid && timed
+        frame.gpu_us = micros(gpu_time)
+        append_samples(mut frame, spans, .Pass)
+    }
+    timing.gpu_dropped = !timing.gpu_valid
+    frame.window = .Some(timing)
 }
 
 pub fn Profiler.report(profiler: Profiler) -> str {
     let lines: Vec<str> = ["mean ms, worst ms, allocations in a frame"]
-    for i in 0..profiler.cpu_rows.len() { lines.push(profiler.cpu_rows[i].text()) }
+    for row in profiler.cpu_rows {
+        if row.name == "Recording elapsed" && profiler.report_width > 0 {
+            lines.push(row.text().replace("Recording elapsed:", "Recording elapsed (width ${profiler.report_width}):"))
+        } else { lines.push(row.text()) }
+    }
     for i in 0..profiler.gpu_rows.len() { lines.push(profiler.gpu_rows[i].text()) }
     std.text.join(lines, "\n")
 }
@@ -104,13 +197,17 @@ priv fn Span.finish_frame(mut span: Span) {
     span.total_time += span.frame_time
     span.worst_time = std.f64.max(span.worst_time, span.frame_time)
     span.frame_time = 0.0
+    span.frame_allocations = 0
 }
 
 priv fn Profiler.update_rows(mut profiler: Profiler) {
     let frame_count = profiler.frame_count
     profiler.frame_count = 0
+    profiler.report_width = profiler.recording_width
+    profiler.recording_width = 0
     profiler.cpu_rows = [profiler.frame.take_row(frame_count, true)]
     append_child_rows(mut profiler.spans, .None, frame_count, true, mut profiler.cpu_rows)
+    append_child_rows(mut profiler.recording_spans, .None, frame_count, true, mut profiler.cpu_rows)
     profiler.gpu_rows = [profiler.gpu_frame.take_row(frame_count, false)]
     append_child_rows(mut profiler.gpu_spans, .None, frame_count, false, mut profiler.gpu_rows)
 }
@@ -142,4 +239,67 @@ priv fn milliseconds_text(seconds: f64) -> str {
     let hundredths = (std.f64.max(seconds, 0.0) * 1.0e5).round().to_u64()
     let rest = hundredths % 100
     "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+// A text-only profile keeps its existing cost. Clients requesting history share the ring and
+// receive only frames begun during their own capture. Ignore the first incomplete interval.
+pub fn Profiler.start_history(mut profiler: Profiler) -> u64 {
+    profiler.recording = true
+    profiler.serial + 1
+}
+
+pub fn Profiler.keeps_history(profiler: Profiler) -> bool { profiler.enabled && profiler.recording }
+
+// Look and reflection cameras also advance the renderer's submission ID.
+// Bind only by this exact ID. Never attach a late count to a reused slot.
+pub fn Profiler.complete_visibility(mut profiler: Profiler, source: VisibilitySource, move sample: VisibilitySample) {
+    if !profiler.keeps_history() || sample.serial == 0 { return }
+    if matches_submission(profiler.render, sample.serial) {
+        store_visibility(mut profiler.render, source, move sample)
+        return
+    }
+    // serial names the frame being recorded. The previous frame occupies
+    // (serial - 2) % HISTORY_FRAMES, including after the first wrap.
+    for age in 0..profiler.history.len() {
+        let slot = (profiler.serial - 2 - age) % HISTORY_FRAMES
+        if matches_submission(profiler.history[slot].render, sample.serial) {
+            store_visibility(mut profiler.history[slot].render, source, move sample)
+            return
+        }
+    }
+}
+
+priv fn matches_submission(render: Option<RenderSample>, serial: u64) -> bool {
+    if render is .Some(sample) { sample.visibility_serial == serial } else { false }
+}
+
+priv fn store_visibility(mut render: Option<RenderSample>, source: VisibilitySource, move sample: VisibilitySample) {
+    let .Some(taken) = render.take() else { return }
+    let data = move taken
+    match source {
+        .Camera => { data.camera = .Some(move sample) }
+        .Terrain => { data.terrain = .Some(move sample) }
+        .Canopy => { data.canopy = .Some(move sample) }
+    }
+    render = .Some(move data)
+}
+
+pub fn Profiler.history_since(profiler: Profiler, first: u64) -> FrameHistory {
+    let oldest = profiler.serial - std.num.min(profiler.serial, profiler.history.len())
+    let history = FrameHistory { report: profiler.report(), dropped: oldest - std.num.min(oldest, first) }
+    if profiler.serial <= first { return history }
+    for number in std.num.max(first, oldest)..profiler.serial {
+        history.frames.push(profiler.history[(number - 1) % HISTORY_FRAMES].clone())
+    }
+    history
+}
+
+priv fn micros(seconds: f64) -> u64 { (std.f64.max(seconds, 0.0) * 1.0e6).round().to_u64() }
+
+priv fn append_samples(mut frame: FrameRecord, spans: [Span], lane: ProfileLane) {
+    for span in spans {
+        if span.frame_time <= 0.0 && span.frame_allocations == 0 { continue }
+        if frame.rows.len() >= HISTORY_ROWS || span.name.len() > 256 { frame.omitted += 1; continue }
+        frame.rows.push(FrameRow { lane, name: span.name.clone(), depth: span.depth, us: micros(span.frame_time), allocations: span.frame_allocations })
+    }
 }

@@ -1,0 +1,172 @@
+#include "probe_light.slang"
+#include "lighting.slang"
+
+// Nodes follow their parent. A miss skips the entire subtree in one step.
+// Float4 records keep CPU, SPIR-V and Metal strides identical.
+struct ProbeNode { float4 low_escape; float4 high_leaf; };
+struct ProbeTriangle { float4 a_r; float4 ab_g; float4 ac_b; float4 emission; };
+[[vk::binding(2, 0)]] StructuredBuffer<ProbeNode> probe_nodes : register(t2);
+[[vk::binding(3, 0)]] StructuredBuffer<ProbeTriangle> probe_faces : register(t3);
+[[vk::binding(4, 0)]] StructuredBuffer<ProbeNode> moving_probe_nodes : register(t4);
+[[vk::binding(5, 0)]] StructuredBuffer<ProbeTriangle> moving_probe_faces : register(t5);
+struct ProbeInputs { float4 counts; };
+[[vk::binding(6, 0)]] ConstantBuffer<ProbeInputs> probe_inputs : register(b6);
+[[vk::binding(0, 1)]] [format("rgba16f")] WTexture2D<float4> bounce_out : register(u0);
+[[vk::binding(1, 1)]] [format("rgba16f")] WTexture2D<float4> distance_out : register(u1);
+
+// The high bit selects the moving tree. Keep the same nearest distance
+// across both traversals. A shadow segment stops before its light source.
+ProbeTriangle probe_triangle(uint face) {
+    if ((face & 0x80000000u) != 0) return moving_probe_faces[face & 0x7fffffffu];
+    return probe_faces[face];
+}
+
+#if defined(PROBE_METAL_RAYS)
+// A TLAS carries static and moving triangle trees at instance indices
+// zero and one. Consume the same surface and light-owner data as probe_hit.
+[[vk::binding(7, 0)]] RaytracingAccelerationStructure probe_scene : register(t7);
+[[vk::binding(8, 0)]] StructuredBuffer<uint> probe_shadow_flags : register(t8);
+float probe_hit(float3 origin, float3 ray, float limit, bool shadow, uint owner, out uint face) {
+    RayDesc segment;
+    segment.Origin = origin;
+    segment.Direction = ray;
+    segment.TMin = 0.001;
+    segment.TMax = limit;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    query.TraceRayInline(probe_scene, RAY_FLAG_NONE, 255, segment);
+    while (query.Proceed()) {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint tree = query.CandidateInstanceIndex();
+        uint primitive = query.CandidatePrimitiveIndex();
+        if (shadow) {
+            uint at = primitive + (tree == 0 ? 0 : uint(probe_inputs.counts.z));
+            if (probe_shadow_flags[at] == 0) continue;
+            ProbeTriangle t = probe_triangle(primitive | (tree << 31));
+            if (owner != 0 && asuint(t.emission.w) == owner) continue;
+        }
+        query.CommitNonOpaqueTriangleHit();
+    }
+    face = 0;
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return limit;
+    face = query.CommittedPrimitiveIndex() | (query.CommittedInstanceIndex() << 31);
+    return query.CommittedRayT();
+}
+#else
+// Two-sided Möller–Trumbore. No source for numerical tolerances.
+float probe_hit(float3 origin, float3 ray, float limit, bool shadow, uint owner, out uint face) {
+    float3 inv = (step(0, ray) * 2 - 1) / max(abs(ray), 1e-9);
+    float best = limit;
+    face = 0;
+    for (uint tree = 0; tree < 2; ++tree) {
+        uint node = 0, count = uint(tree == 0 ? probe_grid.light_nodes.w : probe_inputs.counts.x);
+        while (node < count) {
+            ProbeNode box;
+            if (tree == 0) box = probe_nodes[node];
+            else box = moving_probe_nodes[node];
+            float3 a = (box.low_escape.xyz - origin) * inv, b = (box.high_leaf.xyz - origin) * inv;
+            float3 lo = min(a, b), hi = max(a, b);
+            if (max(max(lo.x, lo.y), max(0, lo.z)) > min(min(hi.x, hi.y), min(best, hi.z))) {
+                node = asuint(box.low_escape.w);
+                continue;
+            }
+            ++node;
+            uint leaf = asuint(box.high_leaf.w);
+            uint first = leaf & 0x000fffffu, casters = (leaf >> 20) & 255;
+            for (uint i = 0; i < (leaf >> 28); ++i) {
+                if (shadow && ((casters >> i) & 1) == 0) continue;
+                uint index = (first + i) | (tree << 31);
+                ProbeTriangle t = probe_triangle(index);
+                if (shadow && owner != 0 && asuint(t.emission.w) == owner) continue;
+                float3 p = cross(ray, t.ac_b.xyz);
+                float determinant = dot(t.ab_g.xyz, p);
+                if (abs(determinant) < 1e-9) continue;
+                float3 from = origin - t.a_r.xyz;
+                float u = dot(p, from) / determinant;
+                if (u < 0 || u > 1) continue;
+                float3 q = cross(from, t.ab_g.xyz);
+                float v = dot(q, ray) / determinant;
+                if (v < 0 || u + v > 1) continue;
+                float d = dot(q, t.ac_b.xyz) / determinant;
+                if (d > 0.001 && d < best) {
+                    if (shadow) return d;
+                    face = index;
+                    best = d;
+                }
+            }
+        }
+    }
+    return best;
+}
+#endif
+
+// A hit can be behind the camera, where no camera cluster or lamp tile
+// describes it. The probe lamp rows carry the holder id in first_tile.
+float3 probe_lamps(float3 hit, float3 normal, float3 to_probe) {
+    float3 result = 0;
+    float3 origin = hit + 0.002 * normal;
+    for (uint i = 0; i < uint(probe_inputs.counts.y); ++i) {
+        LightData lamp = lamp_rows[i];
+        float3 delta = hit - lamp.position_range.xyz;
+        float distance = length(delta);
+        if (distance >= lamp.position_range.w || distance < 1e-4) continue;
+        float attenuation = lamp_attenuation(lamp, delta, distance);
+        if (attenuation <= 0) continue;
+        float incident = lamp_reflection(lamp, normal, to_probe, -delta, 1).irradiance;
+        if (incident <= 0) continue;
+        float3 toward = lamp.position_range.xyz - origin;
+        float extent = length(toward);
+        uint blocker;
+        if (extent > 0.002 && probe_hit(origin, toward / extent, extent, true, asuint(lamp.first_tile), blocker) < extent) continue;
+        result += lamp.color.rgb * (attenuation * incident);
+    }
+    return result;
+}
+
+groupshared float4 probe_rays[64];
+groupshared float3 probe_light_samples[64];
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void trace_probes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint3 cell = group;
+    cell.z += uint(probe_grid.sky_first.w);
+    float3 origin = probe_grid.origin_step.xyz + float3(cell) * probe_grid.origin_step.w;
+    // Spherical Fibonacci directions. No source for the sample budget.
+    float y = (lane + 0.5) / 32 - 1;
+    float angle = 2.39996323 * lane;
+    float r = sqrt(1 - y * y);
+    float3 ray = float3(r * cos(angle), y, r * sin(angle));
+    uint face;
+    float d = probe_hit(origin, ray, probe_grid.sun_distance.w, false, 0, face);
+    float3 light = 0; // Direct sky is already included in ambient lighting.
+    if (d < probe_grid.sun_distance.w) {
+        ProbeTriangle t = probe_triangle(face);
+        float3 n = normalize(cross(t.ab_g.xyz, t.ac_b.xyz));
+        if (dot(n, ray) > 0) n = -n;
+        float3 sun = probe_grid.sun_distance.xyz;
+        float cosine = saturate(dot(n, sun));
+        if (cosine > 0) {
+            uint blocker;
+            if (probe_hit(origin + ray * d + 0.002 * n, sun, probe_grid.sun_distance.w, true, 0, blocker) < probe_grid.sun_distance.w) cosine = 0;
+        }
+        float3 incident = cosine * probe_grid.light_nodes.xyz + saturate(n.y) * probe_grid.sky_first.xyz;
+        incident += probe_lamps(origin + ray * d, n, -ray);
+        light = t.emission.xyz + float3(t.a_r.w, t.ab_g.w, t.ac_b.w) * incident * (1 / 3.14159265);
+    }
+    probe_rays[lane] = float4(ray, d);
+    probe_light_samples[lane] = light;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane >= 6) return;
+    float weight = 0;
+    float2 moments = 0;
+    float3 sum = 0;
+    for (uint i = 0; i < 64; ++i) {
+        float4 sample_ray = probe_rays[i];
+        float w = saturate(sample_ray[lane / 2] * ((lane & 1) == 0 ? 1 : -1));
+        sum += probe_light_samples[i] * w;
+        moments += float2(sample_ray.w, sample_ray.w * sample_ray.w) * w;
+        weight += w;
+    }
+    uint2 at = probe_corner(cell) + uint2(lane, 0);
+    bounce_out.Store(at, float4(sum / weight, 1));
+    distance_out.Store(at, float4(moments / weight, 0, 1));
+}

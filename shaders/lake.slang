@@ -1,0 +1,137 @@
+#include "flat_renderer_sun.slang"
+#include "flat_renderer_mist.slang"
+#include "flat_renderer_fog.slang"
+
+struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; };
+
+[shader("vertex")]
+LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
+    LakeFragment out;
+    out.world = vertices[vertex_id].position.xyz;
+    out.depth = vertices[vertex_id].position.w;
+    out.position = to_clip(out.world);
+    return out;
+}
+
+[ForceInline] float2 ripple_slope(float2 place, float time, float2 wind, float pixel_size) {
+    const float2 directions[5] = { float2(0.8, 0.6), float2(-0.45, 0.893), float2(0.96, -0.28), float2(0.2, -0.98), float2(-0.87, -0.493) };
+    float2 slope = 0;
+    float frequency = 1.1, amplitude = 0.02 + 0.07 * length(wind);
+    for (int i = 0; i < 5; i++) {
+        float2 direction = normalize(directions[i] + 1.5 * wind);
+        float phase = dot(place, direction) * frequency - time * sqrt(9.81 * frequency) + 3 * noise2(place * 0.35 * frequency + float(i) * 17);
+        slope += direction * (cos(phase) * amplitude * (1 - smoothstep(0.8, 2.5, frequency * pixel_size)));
+        frequency *= 1.9;
+        amplitude *= 0.85;
+    }
+    return slope;
+}
+
+[ForceInline] float2 rain_ring_slope(float2 place, float time, float rain, float pixel_size) {
+    float strength = rain * (1 - smoothstep(0.02, 0.08, pixel_size));
+    if (strength <= 0) return 0;
+    float2 slope = 0;
+    for (int layer = 0; layer < 3; layer++) {
+        float2 shifted = place * 2.5 + float(layer) * float2(5.2, 1.3), cell = floor(shifted);
+        float start = hash21(cell + float(layer) * 31), cycle = time * 1.3 + start, age = frac(cycle);
+        float2 center = 0.3 + 0.4 * float2(hash21(cell + floor(cycle)), hash21(cell.yx + floor(cycle) + 9)), offset = shifted - cell - center;
+        float radius = length(offset), wave = (radius - age * 0.3) * 40;
+        slope += offset / max(radius, 1e-3) * sin(wave) * exp(-wave * wave * 0.15) * (1 - age);
+    }
+    return slope * strength * 0.35;
+}
+
+[shader("fragment")]
+float4 lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    float3 ray = in.world - view.eye.xyz;
+    float distance = length(ray);
+    float3 to_eye = -ray / distance;
+    float pixel_size = distance / (view.pixels_per_meter_at_1m * max(abs(to_eye.y), 0.05));
+    float2 slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
+    float3 normal = normalize(float3(-slope.x, 1, -slope.y));
+    float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
+    float3 reflected = reflect(-to_eye, normal);
+    reflected.y = abs(reflected.y);
+    float open = sunlight(in.world, float3(0, 1, 0), view_depth(in.world)) * light_under_clouds(in.world);
+    float3 sun_light = sky_colors.sun.rgb * open, sky_light = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float cover = 1 - exp(-in.depth / lake.clear_depth);
+    float3 body = to_linear(lerp(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * (sky_light + sun_light * saturate(view.sun.y));
+    float3 shine = sky_to(reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float shore = saturate(in.depth / 0.08), opacity = saturate(cover + mirror) * shore;
+    float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
+    return fogged(float4(misted(in.world, color), color.a), in.world);
+}
+
+// The same periodic field displaces vertices and gives the fragment its normal.
+[shader("vertex")]
+LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
+    float4 p = vertices[vertex_id].position;
+    float displacement = sample_tile_base(wave_map, p.xz * optics.absorption.w).z * smoothstep(0.0, 0.5, p.w);
+    float3 world = p.xyz + float3(0, displacement, 0);
+    return { to_clip(world), world, p.w + displacement };
+}
+
+// Trace to the estimated bed, then use the opaque depth there to shorten the
+// underwater path against submerged objects. Reject foreground silhouettes
+// and screen edges instead of smearing them into the lake.
+[ForceInline] float3 through_water(LakeFragment surface, float3 ray, out float path) {
+    float2 here = surface.position.xy * view.size.zw;
+    float from_eye = view_depth(surface.world);
+    path = surface.depth / max(-ray.y, 0.05);
+    float4 projected = to_clip(surface.world + path * ray);
+    float2 uv = projected.xy / max(projected.w, 1e-5) * float2(0.5, -0.5) + 0.5;
+    float2 edge = min(uv, 1 - uv);
+    uv = lerp(here, uv, smoothstep(0.0, 0.04, min(edge.x, edge.y)) * step(0.0, projected.w));
+    float stored = bed_depth[min(uint2(uv * view.size.xy), uint2(view.size.xy) - 1)];
+    float depth = view.near_distance / max(stored, 1e-7);
+    if (depth <= from_eye || stored <= 0) {
+        uv = here;
+        stored = bed_depth[uint2(surface.position.xy)];
+        depth = view.near_distance / max(stored, 1e-7);
+    }
+    if (stored > 0) path = min(path, max(0, depth - from_eye) / max(-dot(ray, view.back.xyz), 0.05));
+    return sample_linear(bed_color, uv).rgb;
+}
+
+[shader("fragment")]
+float4 wave_lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    float3 to_eye = normalize(view.eye.xyz - in.world);
+    float2 uv = in.world.xz * optics.absorption.w;
+    float4 wave = sample_repeating(wave_map, uv, view.texture_bias);
+    float pixel_size = distance(in.world, view.eye.xyz) / (view.pixels_per_meter_at_1m * max(abs(to_eye.y), 0.05));
+    float2 slope = wave.xy * smoothstep(0.0, 0.5, in.depth) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
+    float3 normal = normalize(float3(-slope.x, 1, -slope.y));
+    // Snell refraction from air to water and Schlick's Fresnel approximation.
+    float3 ray = refract(-to_eye, normal, 1.0 / 1.333);
+    float path;
+    float3 background = through_water(in, ray, path);
+    float mirror = 0.02 + 0.98 * pow(1 - saturate(dot(normal, to_eye)), 5.0);
+    float3 reflected = reflect(-to_eye, normal);
+    reflected.y = abs(reflected.y);
+    float open = sunlight(in.world, float3(0, 1, 0), view_depth(in.world)) * light_under_clouds(in.world);
+    float3 sun = sky_colors.sun.rgb * open;
+    float3 ambient = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float3 light = ambient + sun * saturate(view.sun.y);
+    // Beer-Lambert attenuation. No source for the artistic foam thresholds or
+    // for this shallow-water approximation of focused sunlight at the bed.
+    float density = path / max(lake.clear_depth, 1e-3);
+    float3 kept = exp(-max(0, optics.absorption.rgb) * density);
+    float3 body = to_linear(lerp(lake.deep_color.rgb, lake.shallow_color.rgb, exp(-density))) * light;
+    float3 shine = sky_to(reflected) * mirror + sun * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float focus = max(0, 1 / max(0.25, 1 + 0.25 * path * wave.w) - 1);
+    background *= 1 + focus * optics.caustics * open * saturate(view.sun.y) * exp(-density);
+    float shore = smoothstep(0.0, 0.08, in.depth);
+    float wash = 1 - smoothstep(0.06, 0.45, in.depth);
+    float crest = smoothstep(0.55, 1.8, -wave.w) * smoothstep(0.02, 0.12, wave.z);
+    float bubbles = noise2(in.world.xz * 9 + 2 * slope + view.time * 0.4);
+    float foam = saturate(optics.foam * (wash + crest) * smoothstep(0.18, 0.75, bubbles));
+    float3 water = lerp(body * (1 - kept) * (1 - mirror) + shine, 0.8 * light, foam);
+    float3 transmitted = kept * ((1 - mirror) * (1 - foam));
+    // Opaque light already includes atmospheric haze. Add it only to the part
+    // that comes from the lake, and preserve premultiplied coverage at shore.
+    float weight = 1 - dot(transmitted, float3(1.0 / 3));
+    float3 surface = fogged(float4(misted(in.world, float4(water, weight)), weight), in.world).rgb;
+    return float4((surface + background * transmitted) * shore, shore);
+}

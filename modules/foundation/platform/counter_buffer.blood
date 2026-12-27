@@ -1,0 +1,59 @@
+namespace platform
+
+// Read a short row of GPU-written counters only after all command buffers
+// in its frame have completed. The frame owner still handles presentation,
+// timing and error delivery. No extra command buffer or CPU wait is needed.
+pub struct CounterBuffer {
+    priv buffer: Buffer
+    priv commands: Option<Id> = .None
+    priv count: u64 = 0
+}
+
+pub fn CounterBuffer.new(gpu: Gpu, count: u64) -> CounterBuffer needs { Rt } {
+    CounterBuffer { buffer: gpu.create_buffer(std.num.max(1, count) * 4) }
+}
+
+pub fn CounterBuffer.pending(buffer: CounterBuffer) -> bool { buffer.commands.is_some() }
+
+pub fn CounterBuffer.start(mut buffer: CounterBuffer, gpu: Gpu, frame: Frame, count: u64) needs { Rt } {
+    assert !buffer.pending() && count > 0
+    if buffer.buffer.bytes < count * 4 { buffer.buffer.replace(gpu.create_buffer(count * 4)) }
+    buffer.commands = .Some(keep_commands(frame.commands.command_buffers))
+    buffer.count = count
+    // If an encoder is skipped, never publish the previous frame's count.
+    let clear: Vec<u32> = Vec.filled(count, std.u32.MAX)
+    buffer.buffer.write_u32(0, clear)
+}
+
+pub fn CounterBuffer.bind(buffer: CounterBuffer, pass: ComputePass, slot: u64) needs { Rt } {
+    pass.set_buffer(slot, buffer.buffer, 0)
+}
+
+pub fn CounterBuffer.poll(mut buffer: CounterBuffer) -> Option<(bool, u64)> needs { Rt } {
+    let .Some(list) = buffer.commands else { return .None }
+    if !are_completed(list) { return .None }
+    buffer.commands = .None
+    let completed = PendingFrame { command_buffers: list }
+    if completed.wait().error.is_some() { return .Some((false, 0)) }
+    let words: [u32; 128] = [0; 128]
+    let first: u64 = 0
+    let total: u64 = 0
+    while first < buffer.count {
+        let count = std.num.min(buffer.count - first, 128)
+        let _ = Rt.u32s_at(mut words, buffer.buffer.address + first * 4, count * 4)
+        for i in 0..count {
+            if words[i] == std.u32.MAX { return .Some((false, 0)) }
+            total += words[i].to_u64()
+        }
+        first += count
+    }
+    .Some((true, total))
+}
+
+// Only after the last frame has been submitted. Recorded command buffers
+// retain the storage, so dropping this observer doesn't wait for the GPU.
+pub fn CounterBuffer.free(move buffer: CounterBuffer) needs { Rt } {
+    let CounterBuffer { buffer: storage, commands, .. } = move buffer
+    if commands is .Some(list) { drop_commands(list) }
+    storage.free()
+}

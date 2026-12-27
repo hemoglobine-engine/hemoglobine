@@ -35,17 +35,143 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 }
 ```
 
-The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot. The engine owns the program and its frames: `main.blood` only calls `rules_game.run`. What happens in the game stands in `rules.blood`, as plain functions that hold no service. Its numbers stand in `numbers.json`, its level in `level.json`, the kinds of things in `kinds.json`, and what must be true of the level in `rules.json`. The numbers, the kinds and the level load again while the game runs.
+### Starter files
 
-| File | What it holds |
+A new game copies `samples/starter`. A ball rolls, jumps and collects coins. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
+
+| Project file | What it holds |
 |---|---|
-| `rules.blood` | The state that a save holds, and one fixed step |
-| `commands.blood` | The actions and their keys |
-| `menu.blood` | The texts of the menus, the settings and the page with the keys |
-| `game.blood` | One frame: saves, input, menu, steps, scene |
-| `main.blood` | The window, a script without a window, and the save worker |
+| `main.blood` | The title, shader and font paths and a call to `rules_game.run` |
+| `rules.blood` | The saved state and the functions that start a round, advance one fixed step and describe the picture |
+| `numbers.json` | Settings for the rules, such as jump height |
+| `kinds.json` | The field and the palette of shapes and models |
+| `level.json` | The objects and places in the level |
+| `rules.json` | Level checks, including whether the player can reach a coin |
 
-`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options.
+When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
+
+The Terrain panel creates an optional `terrain.json` beside the level. Drag on the map to sculpt or paint, then choose **Create terrain** or **Save**. The game reloads the grid during editing. Projects without that file keep their flat field. Use `world.ground_at(x, z)` in rules to read the sculpted height at any position. The goal solver uses the same surface for landings and the edge of the field. Existing rules that read `world.ground` still get the flat field height.
+
+Starter samples the ground under its ball at the start and end of each step. It keeps the level’s solid objects, allows small steps up and down, and blocks a rise above the ball’s step height. Older projects can adopt `move_ball` from [Starter](../../samples/starter/rules.blood). Each actor needs its own sample. The check uses the feet at each end of the step and can miss a narrow ridge crossed entirely within one step.
+
+### Add a model or change its material
+
+In Starter and other `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
+
+1. Choose **Import…** for a GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
+2. Select the `.body` file and choose **Level kind and material…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
+3. Leave the material blank for the model’s original surfaces, enter a saved project path such as `materials/oak.material`, or choose **Use open material** after saving it in the Material panel. A shared material covers every surface of every instance of this kind. **Use original materials** removes the override.
+4. Choose **Review kind**. Check the change and the list of files that Build profiles would omit. Keep models, materials and textures under `assets/`, `materials/`, `levels/` or `prefabs/` for automatic packaging. Other project paths can work locally and need a custom package.
+5. Choose **Confirm changes** to update `kinds.json`. Once the game reloads, drag the model onto the scene or choose its kind in **Level**. If the model or palette changed on disk, choose **Reload sources and keep edits**, then review again. The original kind must still refer to this model.
+
+Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. Saving a material decodes its maps. Normal, metallic and roughness, occlusion and transmission maps require linear DDS data. A terrain pair needs an sRGB BC7 `_height.dds` and a linear BC7 `_roughness.dds` with the same stem. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first. Assets also keeps the three required files `level.json`, `kinds.json` and `numbers.json` at the project root.
+
+### Refresh previews and linked files
+
+The Material panel watches the open file and its maps. External edits reload a clean material. If you have a draft, save a copy or choose **Reset** to read the changed file. **Retry preview** requests another sphere after a failed preview. The sphere has a fixed sky and does not simulate terrain blending.
+
+Assets refreshes model and prefab thumbnails when the source or its dependencies change. During a refresh or after a failed update, the panel labels the last successful picture if one is available. A successful replacement takes its place. Renaming or removing the asset retires its old picture.
+
+During an editing session, switching assets, kinds or projects keeps unfinished model overrides. Select the same model and kind to resume. If a model or prefab preview fails, repair the file named in **Assets** and choose **Retry preview**. Fixing a missing texture also triggers a new preview on the next scan. If a texture changes after you reviewed a model override, review the kind again before confirming.
+
+When the live rules game refuses an edit, the previous scene remains active. It watches the latest attempted files as well as the active dependencies, including preset terrain map pairs. Repairing a newly referenced file can trigger another reload. The watcher polls twice per second and checks modification time, metadata change time, file identity and size. An edit that preserves all four can go unnoticed.
+
+Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved root `level.json` with prefabs expanded. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
+
+Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
+
+Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
+
+### Package a macOS app from the command line
+
+Run the engine’s `tools/app.sh` from the game folder. Its first lines list the arguments. It builds `mac_app` with Blood and shares the editor’s steps for files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. The app needs an arm64 slice. Its deployment target is the highest requirement of the staged executable and linked libraries, with a minimum of macOS 14.0. The packer checks the signature before installing the app.
+
+Mac build profiles link Metal libraries offline. The packer checks them against the installed sources and generated headers. The app loads those binaries directly and reports a missing or damaged library without falling back to a developer compiler. Regenerate older packs before using them with a profile.
+
+The legacy file-list mode without a profile or a supplied pack can start the game once with `--pack-shaders` to collect project-specific Slang entries. That mode still compiles Metal source on the player's Mac. List the game’s own shaders in `AppConfig.shader_files`.
+
+Use `tools/app.sh --profile` from a game folder after **Save profiles**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. It expects the built program at `out/<package>`. Supply `--program PATH` for a different executable or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change in the Build panel so you can review unsaved settings before choosing **Reset**.
+
+Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
+
+Use a profile or pass `--compiled-shaders DIR` to package without starting the supplied program. The checks for a supplied pack depend on the layout.
+
+- **With `--quality`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against both the current engine and the staged `Resources/shaders` sources before signing. A project override can invalidate an engine pack.
+- **Without `--quality`**, supply the project files explicitly, including the shader source folders. The Mac packer checks that the directory contains both `.metal` and `.spv` files. You must match the game’s sources, entry points and generated headers yourself.
+
+### Prepare a reusable engine shader pack
+
+Run these commands from the engine root. Choose a new output folder. The first command builds and checks the pack. The second checks an existing pack independently.
+
+```sh
+tools/pack_shaders.sh out/PACK
+tools/pack_shaders.sh --verify out/PACK/compiled_shaders
+```
+
+Pass `out/PACK/compiled_shaders` as `--compiled-shaders`. Keep the rest of the pack beside it for the Windows slot checks. The verifier builds from the current checkout and checks the content digests for the required Slang entries and linked Metal libraries. A missing, ambiguous, stale or damaged required entry fails verification. The offline `inventory.json` lists the resolved files, generated header names, entry points, expanded source digest and linked binary for each library. All four quality profiles share the pack. Quality and feature switches select passes, dimensions and settings at run time.
+
+The Mac pack includes one extra Metal kernel. `probe_grid_metal.slang` uses the shared lighting code with hardware triangle queries. It has a separate binding check and a linked library for Highest. The software probe remains available at every quality level and on devices without ray queries.
+
+The Mac profile merges the project's `shaders/` folder with the engine shaders. Keep libraries and includes directly in this folder. The packer reserves `game_headers.slang` for offline header checks. Declare each extra Slang library and the exact header strings supplied to `AppConfig.shader_files` and `shader_headers` in `shaders/libraries.json`. For example, a project that adds `tint.slang` can use
+
+```json
+{"libraries":["tint"],"headers":[{"shader":"tint","slang":"static const float4 TINT = float4(0.08,0.16,0.24,1.0);"}]}
+```
+
+Keep sources and includes together in that folder. Use simple names with letters, digits and underscores. The offline tool checks the declarations and follows the includes. It cannot inspect the configuration inside the executable. An undeclared source fails packaging, and a mismatch between the supplied headers and the executable can still fail startup. The existing native Metal library is packed automatically.
+
+By default the Mac profile builds from the merged sources. For reuse, run `tools/pack_shaders.sh --sources MERGED_SHADER_DIRECTORY out/CUSTOM` with a directory containing the engine and project files together. Check with `tools/pack_shaders.sh --verify out/CUSTOM/compiled_shaders MERGED_SHADER_DIRECTORY`. Supplied packs must satisfy both the engine and staged sources. Use the default build when overriding a built-in shader.
+
+### Package a game from the editor
+
+Open **Build** in the bottom panel or press ⌘K and search for **Show Build panel**. Choose **macOS** or **Windows x64**. Pick a package name, quality and an optional square PNG inside the project. To use a PNG from the Assets tab, select the file there, return to Build and choose **Use selected PNG from Assets**. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
+
+**Save profiles** writes both targets to `build_profiles.json`. The Windows SDK and redistributable paths stay in the editor session. Clear the SDK field to use `LIB`. Leave the DLL path blank if the PC already has the Visual C++ x64 Redistributable.
+
+**Build** uses the settings on screen and the saved game files. It makes a release build in a new `out/Name.app` or `out/Name-Windows` inside the project. Use a new name to keep an earlier build. The tab shows the current step, elapsed time and output. Choose **Stop build** to cancel.
+
+Both targets include engine shaders, starter fonts and these project files when present.
+
+- `assets/`, `materials/`, `levels/` and `prefabs/`
+- `level.json`, `kinds.json`, `numbers.json`, `rules.json` and `terrain.json`
+
+The engine samples also include any shared models, textures or data listed in `tools/sample_assets.tsv`. Each file keeps its path relative to the engine. An independent project with the same name gets its own files only.
+
+The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below.
+
+For a Mac project, use **Add project path** for extra data loaded directly by the game. **Save profiles** stores these paths in `mac.resources`. The command-line Mac profile reads them too and uses the saved icon if none was specified. The packer follows known level, prefab, model, texture and sound references and rejects missing files, ambiguous destinations and paths leading outside the project. The signed `Resources/resource_manifest.json` lists each other resource with its size and SHA-256 digest.
+
+### Pack a Windows folder on macOS
+
+Build a Windows x64 executable with the Windows SDK and the linker on your path. This example uses the built-in shaders and the assets of `hello`. Run it at the root of the engine.
+
+```bash
+sdk="$HOME/.local/share/hemoglobine/windows-sdk"
+export LIB="$sdk/crt/lib/x86_64;$sdk/sdk/lib/ucrt/x86_64;$sdk/sdk/lib/um/x86_64"
+mkdir -p out
+~/.blood/bin/blood build hello.main --target x86_64-pc-windows-msvc -o out/hello.exe
+tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app out/Hello-Windows
+```
+
+The destination must be new. By default the packer checks the executable, builds the engine shader pack on the Mac and validates the SPIR-V. To reuse a pack, pass `--compiled-shaders PATH/TO/compiled_shaders`. Windows runs the engine verifier above with or without `--quality`, then compares the Metal and Vulkan slots. It copies the original SPIR-V files for binding rewrites at runtime.
+
+The executable sits beside `Resources`. At startup that folder becomes the working directory. The game can open `assets` and the engine reads `shaders` and `compiled_shaders`.
+
+For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project samples/starter` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
+
+Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
+
+
+### Inspect packaged samples
+
+`tools/inspect_bundles.py` reads installed files without starting the game. Run it from the engine root with the name of a sample, the original shader pack and one or both package paths.
+
+```sh
+python3 -I tools/inspect_bundles.py outpost out/PACK/compiled_shaders \
+    --mac out/Outpost.app --windows out/Outpost-Windows --quality high
+```
+
+It checks the project and shared files, fonts, shader sources, compiled entries and quality setting. On macOS it checks the signed manifest, arm64 architecture, deployment floor and signature. Pass `--compare-mac SECOND.app` to compare two Mac resource manifests. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
 
 ## The editor
 
@@ -59,7 +185,8 @@ It shows the running game with its objects, its light and its level, and builds 
 
 ```zsh
 engine/tools/reference.py interaction save   # Public structs with fields and defaults, enums, traits, functions, and lines of the samples
-engine/tools/reference.py --find formation   # Which module has a name like this
+engine/tools/reference.py --find formation   # Find public names across modules
+engine/tools/reference.py --find flat_renderer.Renderer.set_quality squads.Formation.choose
 ```
 
 `docs/modules.md` tells what each module is for and which traits a game answers. The reference comes from the source at that moment, so it is never old.
@@ -92,7 +219,7 @@ app.stop(move runner)?
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
 - `begin_scene` must come before `present` in each frame. Before it, `last_view` gives the view of the last frame, for example to find the ground under the mouse. It is `.None` before the first frame.
 - `has_lost_input` is true in one frame when the window lost the focus or the gamepad in use went away. Open the pause menu then.
-- `set_fullscreen(true)` or `AppConfig.is_fullscreen` fills the screen. `set_cursor(.Hand)` changes the cursor until the next call, and `.Hidden` hides it. `AppConfig.cursor_styles` gives the cursors your own colours.
+- `set_fullscreen(true)` or `AppConfig.is_fullscreen` fills the screen. `set_cursor(.Hand)` changes the cursor until the next call, and `.Hidden` hides it. `AppConfig.cursor_styles` gives the cursors your own colours. The styled hand uses the same arrow outline with its own colours. Windows recreates styled cursors when the window scale changes and keeps a system cursor for a shape it cannot create. The application releases its cursor set on shutdown. A custom window loop should pair `window.styled_cursors` with `window.release_cursors` before closing the window.
 
 A value that changes in a step needs its last two states. `timing.Stepped` keeps them:
 
@@ -130,6 +257,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - Each frame of a script is as long as one step, so each run gives the same result.
 - `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
 - `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
+- `profile on` starts to measure, and a later `profile walk` writes `walk.txt` into the same folder: the time of each part of a frame and of each pass on the graphics card, over the last half second.
 - `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
 - A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
 - `pad A` presses a button of the gamepad for one frame, and `pad A 0.5` holds it. The names are `A`, `B`, `X`, `Y`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `LEFT_SHOULDER`, `RIGHT_SHOULDER`, `LEFT_STICK`, `RIGHT_STICK`, `MENU` and `OPTIONS`.
@@ -152,8 +280,8 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 
 | You want | File |
 |---|---|
-| The smallest whole game: menu, settings, one save slot, fixed steps | `samples/starter/game.blood` |
-| A loop that runs in a window and in a script | `samples/starter/main.blood` |
+| The smallest whole game and its fixed steps | `samples/starter/main.blood`, `samples/starter/rules.blood` |
+| Starter’s window and script loop, menus, settings and save slot | `modules/app/rules_game/rules_game.blood`, `modules/app/rules_game/menu.blood` |
 | Things to use, their ranks and the ray of the mouse | `samples/room/interactions.blood` |
 | A level from a Godot scene, with walls and things to use | `samples/room/level.blood` |
 | A person who walks, runs and has a camera | `samples/room/game.blood`, `samples/room/rules.blood` |
@@ -183,7 +311,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 ## Files
 
 - `App.new` goes into the resources of the app bundle, if the program runs from one. So a path such as `assets/models` works from the shell and from Finder.
-- A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
+- A game that reads files before `App.new` calls `platform.enter_bundle_resources` first. `rules_game.run` does it itself.
 - `platform.data_folder("My Game")` gives the folder for saves and settings.
 - `Settings.save` makes the folder of its file. `Settings.load` fails with `NotFound` on the first start, and the default values stay.
 - `format.clock(day.hour)` gives the time as `07:05`.

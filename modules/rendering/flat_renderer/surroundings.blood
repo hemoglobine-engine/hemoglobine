@@ -1,0 +1,67 @@
+namespace flat_renderer
+
+const DRAWN_FACE_SLOT: u64 = 24
+priv const CUBE_FACES: u64 = 6
+
+// `environment_light` filters a sky and knows none. This draws the sky of the renderer for it.
+struct Surroundings { light: environment_light.EnvironmentLight, priv sky_pipeline: platform.Pipeline }
+
+fn surroundings_shader_header() -> platform.ShaderHeader { platform.ShaderHeader { shader: "flat_renderer_surroundings", slang: "${platform.slang_constants("float4", "drawn_face", DRAWN_FACE_SLOT)}\n" } }
+
+fn Surroundings.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Surroundings needs { platform.Rt } fails { platform.GpuError } {
+    let sky_pipeline = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "surroundings_fs", color_formats: [.Rgba16F] })?
+    Surroundings { light: environment_light.EnvironmentLight.new(gpu, shaders)?, sky_pipeline }
+}
+
+// Fog samples sky irradiance, and GPU particles and painted terrain shade
+// real materials independently of the loaded model groups.
+fn Renderer.plan_surroundings(mut renderer: Renderer, sky: skylight.Sky, settings: RenderSettings, has_particles: bool) {
+    if !has_particles && !settings.custom_materials && settings.volume_fog.is_none() && !renderer.model_draws.has_materials() {
+        renderer.surroundings.light.rest()
+        return
+    }
+    // Four sky colours, seven vectors of air, sun direction, cover, eye and time.
+    let inputs: [f32; 52] = [0.0; 52]
+    let cover = std.f32.clamp(std.f32.max(sky.cloud_cover, settings.cloud_cover), 0.0, 1.0)
+    let count = sky.shader_data().write_floats(0, mut inputs)
+    if sky.air_data(cover) is .Some(air) { count = air.write_floats(count, mut inputs) }
+    if sky.lit_air.is_some() { inputs[count] = renderer.view.cam.eye.y }
+    count += 1
+    for number in [sky.sun_direction.x, sky.sun_direction.y, sky.sun_direction.z, cover] {
+        inputs[count] = number
+        count += 1
+    }
+    // The clouds move with the wind, and against the way of the camera.
+    if cover > 0.0 { for number in [renderer.view.cam.eye.x, renderer.view.cam.eye.z, renderer.view.time] {
+        inputs[count] = number
+        count += 1
+    } }
+    renderer.surroundings.light.plan(inputs)
+}
+
+// They come before the light pass, which reads what they write.
+fn Renderer.add_surroundings_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>) {
+    let light: view environment_light.EnvironmentLight = renderer.surroundings.light
+    if !light.is_working() { return }
+    let sky = light.sky.as_ref().resource_id()
+    if light.needs_sky() {
+        let air = renderer.atmosphere.resources()
+        graph.add_commands(.SurroundingSky, "surrounding sky", [air[0], air[3], renderer.atmosphere.cloud_view().resource_id()], [sky], render_graph.PassSize { draws: CUBE_FACES })
+    }
+    graph.add_compute_pass(.Surroundings, "surroundings", [sky], light.written())
+}
+
+fn Renderer.draw_surrounding_sky(renderer: Renderer, frame: platform.Frame, data: FrameData) needs { platform.Rt } {
+    let sky: view platform.Texture = renderer.surroundings.light.sky
+    for face in 0..CUBE_FACES {
+        let pass = frame.begin_pass([platform.ColorTarget { texture: sky.as_ref(), clear_color: .Some(platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }), place: platform.TexturePlace { slice: face } }], .None, .None, "surrounding sky")
+        pass.set_pipeline(renderer.surroundings.sky_pipeline)
+        pass.set_fragment_data(camera.VIEW_SLOT, renderer.view.constants)
+        skylight.bind_sky(pass, data.sky, renderer.measured_sky())
+        renderer.atmosphere.bind(pass)
+        pass.set_fragment_value(SETTINGS_SLOT, data.settings.shader_data())
+        pass.set_fragment_data(DRAWN_FACE_SLOT, [face.to_f32(), sky.w.to_f32(), 0.0, 0.0])
+        shader_library.draw_fullscreen(move pass)
+    }
+    frame.generate_mipmaps(sky)
+}

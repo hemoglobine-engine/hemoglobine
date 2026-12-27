@@ -1,0 +1,138 @@
+namespace behavior_tree
+
+@derive(std.Json) pub enum SavedValue { Number(f32), Truth(bool), Point { x: f32, y: f32, z: f32 }, Id(save.JsonU64), Name(str) }
+
+@derive(std.Json) pub struct SavedKey { pub key: str, pub value: SavedValue }
+
+// Save between two steps, when `next_order` has given `.None`.
+@derive(std.Json) pub struct AgentSaveState {
+    pub tree_shape: u32
+    pub time: f64
+    pub random: save.JsonU64
+    pub last_run: u64
+    // One letter for each node.
+    pub statuses: str
+    pub slots: Vec<f64>
+    pub tasks: Vec<Task>
+    pub reports: Vec<Report>
+    pub resting: Vec<u64>
+    pub board: Vec<SavedKey>
+}
+
+priv const STATUS_LETTERS: str = "irsfbt"
+
+priv fn Status.letter(status: Status) -> u64 { match status { .Idle => 0, .Running => 1, .Succeeded => 2, .Failed => 3, .Blocked => 4, .Stopped => 5 } }
+
+priv fn read_status(letter: u8) -> Option<Status> {
+    match letter {
+        'i' => .Some(.Idle)
+        'r' => .Some(.Running)
+        's' => .Some(.Succeeded)
+        'f' => .Some(.Failed)
+        'b' => .Some(.Blocked)
+        't' => .Some(.Stopped)
+        _ => .None
+    }
+}
+
+pub fn Agent.save_state<A, C>(agent: Agent, tree: Tree<A, C>) -> AgentSaveState {
+    let statuses = ""
+    for status in agent.statuses {
+        let i = status.letter()
+        statuses.push(STATUS_LETTERS[i..i + 1])
+    }
+    let board: Vec<SavedKey> = []
+    for i in 0..tree.keys.rows.len() {
+        let key = Key { index: i }
+        let value = match agent.board.value(key) {
+            // JSON has no number that is infinite or no number.
+            .Some(.Number(number)) => if std.f32.is_nan(number) { continue } else { SavedValue.Number(std.f32.clamp(number, -std.f32.MAX, std.f32.MAX)) }
+            .Some(.Truth(truth)) => SavedValue.Truth(truth)
+            .Some(.Point(point)) => {
+                if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() { continue }
+                SavedValue.Point { x: point.x, y: point.y, z: point.z }
+            }
+            .Some(.Id(id)) => SavedValue.Id(save.JsonU64 { value: id })
+            .Some(.Name(name)) => SavedValue.Name(tree.keys.name_text(key, name).to_owned())
+            .None => continue
+        }
+        board.push(SavedKey { key: tree.keys.rows[i].name.clone(), value: move value })
+    }
+    AgentSaveState {
+        tree_shape: tree.plan.shape, time: agent.time, random: save.JsonU64 { value: agent.random.state }, last_run: agent.last_run, statuses: move statuses, slots: agent.slots.clone(), tasks: agent.tasks.clone()
+        reports: agent.reports.clone(), resting: agent.resting.clone(), board: move board
+    }
+}
+
+// Gives an agent of `Agent.new` its saved state back. The blackboard keeps every value whose key is still there with the same kind.
+// If the nodes of the tree are others now, for example after a change of its file, the agent begins at the root, and this gives false. If they are the same, the game begins the actions of `append_running_actions` again.
+pub fn Agent.restore<A, C>(mut agent: Agent, tree: Tree<A, C>, saved: AgentSaveState) -> bool {
+    for row in saved.board {
+        let key = tree.keys.find(row.key) ?? continue
+        let value: Value = match row.value {
+            .Number(number) => .Number(number)
+            .Truth(truth) => .Truth(truth)
+            .Point { x, y, z } => .Point(math.Vec3.new(x, y, z))
+            .Id(id) => .Id(id.value)
+            .Name(text) => .Name(tree.keys.find_name(key, text) ?? continue)
+        }
+        if value.kind() == tree.keys.info(key).kind { agent.board.set(key, value) }
+    }
+    if !agent.restore_run(tree.plan, saved) { return false }
+    agent.random.state = saved.random.value
+    // The saved state does not say which values had changed, so everything is tested again, and a failed child of a utility selector gets another chance.
+    agent.board.mark_all_changed()
+    true
+}
+
+priv fn Agent.restore_run(mut agent: Agent, plan: Plan, saved: AgentSaveState) -> bool {
+    let count = plan.nodes.len()
+    if saved.tree_shape != plan.shape || saved.statuses.len() != count || saved.slots.len() != plan.slot_count { return false }
+    if saved.random.value == 0 || saved.last_run == std.u64.MAX || !saved.time.is_finite() || saved.time < 0.0 { return false }
+    for slot in saved.slots { if !slot.is_finite() || slot < 0.0 { return false } }
+    let statuses: Vec<Status> = Vec.with_capacity(count)
+    for i in 0..count { statuses.push(read_status(saved.statuses.byte(i)) ?? return false) }
+    // A running action has either a live task or a report to deliver. A
+    // repeat can instead be waiting to start its next round. Without one
+    // source of progress, a restored branch would stay running forever.
+    let pending = Vec.filled(count, false)
+    for task in saved.tasks {
+        if task.node >= count || pending[task.node] || !(plan.nodes[task.node].rule is .Action) || task.run == 0 || task.run > saved.last_run { return false }
+        pending[task.node] = true
+    }
+    for report in saved.reports {
+        if report.node >= count || pending[report.node] || !(plan.nodes[report.node].rule is .Action) { return false }
+        pending[report.node] = true
+    }
+    for n in saved.resting {
+        if n >= count || pending[n] || !(plan.nodes[n].rule is .Repeat { .. }) { return false }
+        pending[n] = true
+    }
+    for n in 0..count {
+        let node = plan.nodes[n]
+        if statuses[n] != .Running {
+            if pending[n] { return false }
+            continue
+        }
+        if node.parent != NONE && statuses[node.parent] != .Running { return false }
+        if node.rule is .Wait { .. } { continue }
+        let active: u64 = 0
+        let child = n + 1
+        while child < node.end {
+            if statuses[child] == .Running { active += 1 }
+            child = plan.nodes[child].next_sibling
+        }
+        if pending[n] {
+            if active != 0 { return false }
+        } else if active == 0 || active > 1 && !(node.rule is .Parallel { .. }) { return false }
+    }
+    agent.statuses = move statuses
+    agent.slots = saved.slots.clone()
+    agent.time = saved.time
+    agent.last_run = saved.last_run
+    agent.tasks = saved.tasks.clone()
+    agent.reports = saved.reports.clone()
+    agent.resting = saved.resting.clone()
+    agent.find_next_time(plan)
+    true
+}

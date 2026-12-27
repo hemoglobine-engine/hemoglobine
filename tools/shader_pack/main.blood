@@ -1,0 +1,156 @@
+namespace shader_pack
+
+// Cross-compile the engine libraries without opening a device or loading a game.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let words = std.os.args()
+    let verify = !words.is_empty() && words[0] == "--verify"
+    let link = !words.is_empty() && words[0] == "--linked"
+    let first: u64 = if verify || link { 1 } else { 0 }
+    if words.len() != first + 2 || words[first].is_empty() || words[first + 1].is_empty() {
+        std.sys.Stdio.eprintln("Usage: shader_pack SHADERS OUTPUT\n       shader_pack --linked SHADERS OUTPUT\n       shader_pack --verify SHADERS COMPILED_SHADERS")
+        return 2
+    }
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { pack(words[first], words[first + 1], verify, link)? } catch {
+            std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return 1 }
+            platform.GpuError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+    }
+    0
+}
+
+priv fn pack(folder: str, output: str, verify: bool, link: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    let config = application.AppConfig {
+        title: "Shader pack", shader_dirs: ["tools/shader_pack", folder.clone()], font: ""
+        shader_files: [
+            "area_fill", "canopy", "effects_view", "gpu_particles", "falling_weather", "grass", "lake", "landscape_ground"
+            "line_renderer", "portrait", "scope_view", "water_waves", "game_headers"
+        ]
+        shader_headers: [
+            indicators.shader_header(), plants_view.canopy_shader_header(), effects_view.shader_header(), effects_view.gpu_particle_header(), weather_view.fall_shader_header()
+            plants_view.grass_shader_header(), water_view.lake_shader_header(), landscape_view.shader_header(), line_renderer.shader_header()
+            portrait.shader_header(), scope_view.shader_header(), water_view.wave_shader_header()
+            fog_of_war_view.shader_header(), plants_view.shader_header(), water_view.shader_header(), weather_view.shader_header()
+        ]
+    }
+    add_project_libraries(mut config, folder)?
+    let shared = config.shader_names()
+    let names = shared.clone()
+    names.push("probe_grid_metal")
+    check_inputs(folder, names)?
+    let shaders = config.open_shaders()?
+    // Verify the supplied compiled_shaders directory without regenerating
+    // any files or falling back to a local Slang installation.
+    if verify {
+        shaders.use_linked_metal(output)
+        shaders.verify_metal_libraries(names)?
+        // The hardware probe uses Metal alone. verify_metal_libraries
+        // above checks its packed Slang source and linked binary together.
+        shared.retain({ name => name != "character_renderer" })
+        return shaders.verify_pack(shared, output, true)?
+    }
+    let packed = "$output/compiled_shaders"
+    if link {
+        shaders.use_linked_metal(packed)
+        for name in names {
+            let text = shaders.metal_source(name)?
+            let path = "$output/libraries/$name.metal"
+            if std.text.from_utf8_lossy(std.sys.Fs.read(path)?) != text {
+                fail platform.GpuError { message: "Shader inputs changed while linking $name" }
+            }
+            shader_library.pack_metal_library(packed, text, std.sys.Fs.read("$path.metallib")?)?
+        }
+        shaders.use_linked_metal(packed)
+        return shaders.write_inventory(names, "$output/inventory.json")?
+    }
+    shaders.pack_for_app(shared, packed)?
+    shaders.pack(["probe_grid_metal"], packed, .Metal)?
+    shaders.use_packed(packed)
+    // Only these Metal variants fetch a framebuffer input attachment.
+    let count = shaders.export_vulkan(shared, "$output/vulkan", ["ui_fs", "decal_fs"])?
+    if count == 0 { fail platform.GpuError { message: "No Vulkan functions to validate." } }
+    std.sys.Fs.make_dir_all("$output/libraries")?
+    for name in names {
+        let source = shaders.metal_source(name)?
+        std.sys.Fs.write_atomic("$output/libraries/$name.metal", std.bytes.of_str(source))?
+    }
+}
+
+// A project can supply the same extra libraries and generated header
+// strings it passes to AppConfig without executing its game during packing.
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct Header { shader: str, slang: str }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct ProjectLibraries {
+    libraries: Vec<str>
+    headers: Vec<Header> = []
+}
+
+priv fn simple_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    true
+}
+
+// Profile sources share one folder. Walk the declared roots, including
+// the packer's own entry, before expanding any include from the project.
+priv fn check_inputs(folder: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    // The native Metal path prepends camera via flat_renderer.load_shaders.
+    let files: Vec<str> = ["camera.metal"]
+    for name in names {
+        let extension = if name == "character_renderer" { "metal" } else { "slang" }
+        files.push("$name.$extension")
+    }
+    let i: u64 = 0
+    while i < files.len() {
+        let file = files[i].clone()
+        let path = if file == "game_headers.slang" { "tools/shader_pack/$file" } else { "$folder/$file" }
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        for row in text.split("\n") {
+            if !row.trim().starts_with("#include \"") { continue }
+            let parts = row.split("\"")
+            if parts.len() != 3 || row != "#include \"${parts[1]}\"" || !simple_name(parts[1].split(".")[0]) || parts[1].split(".").len() != 2 ||
+                    !parts[1].ends_with(if file.ends_with(".slang") { ".slang" } else { ".metal" }) {
+                fail platform.GpuError { message: "Unsupported shader include in $path: $row" }
+            }
+            if parts[1] == "game_headers.slang" {
+                fail platform.GpuError { message: "$path includes game_headers.slang, which exists only in the offline packer. Include the game shader helpers directly." }
+            }
+            if !files.contains(parts[1]) { files.push(parts[1].clone()) }
+        }
+        i += 1
+    }
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind == .Dir {
+            fail platform.GpuError { message: "Unsupported shader subfolder $folder/${entry.name}. Put libraries and their includes directly in the shader folder." }
+        }
+        if entry.name.ends_with(".slang") || entry.name.ends_with(".metal") {
+            if entry.name == "game_headers.slang" || !files.contains(entry.name) {
+                fail platform.GpuError { message: "Unreferenced shader $folder/${entry.name}. Declare extra Slang libraries in libraries.json." }
+            }
+        }
+    }
+}
+
+priv fn add_project_libraries(mut config: application.AppConfig, folder: str) needs { std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    let path = "$folder/libraries.json"
+    if !std.sys.Fs.exists(path)? { return }
+    let bytes = std.sys.Fs.read(path)?
+    let project = std.json.decode_bytes<ProjectLibraries>(bytes) catch {
+        std.json.Bad { field, .. } => fail platform.GpuError { message: "Check ${field ?? "shader libraries"} in $path" }
+    }
+    let existing = config.shader_names()
+    for name in project.libraries {
+        if !simple_name(name) || existing.contains(name) || name == "probe_grid_metal" || config.shader_files.contains(name) {
+            fail platform.GpuError { message: "Invalid or duplicate project shader '$name' in $path" }
+        }
+        if !std.sys.Fs.exists("$folder/$name.slang")? { fail platform.GpuError { message: "Missing $folder/$name.slang declared in $path" } }
+        config.shader_files.push(name.clone())
+    }
+    for header in project.headers {
+        if !simple_name(header.shader) || !std.sys.Fs.exists("$folder/${header.shader}.slang")? {
+            fail platform.GpuError { message: "Missing shader source for header ${header.shader} in $path" }
+        }
+        config.shader_headers.push(platform.ShaderHeader { shader: header.shader.clone(), slang: header.slang.clone() })
+    }
+}

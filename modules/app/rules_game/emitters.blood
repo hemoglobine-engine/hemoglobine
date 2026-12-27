@@ -1,0 +1,115 @@
+namespace rules_game
+
+// An emitter keeps its own stream and partial next particle. An unrelated edit cannot restart it.
+priv struct EmitterRun {
+    id: levels.ItemId
+    random: rand.Pcg
+    particles: effects.Particles
+    carry: f32 = 0.0
+    shape: CurveFile = CurveFile {}
+}
+
+struct SceneEffects {
+    priv runs: Vec<EmitterRun> = []
+    priv renderer: Option<effects_view.ParticleRenderer> = .None
+    priv failed: bool = false
+}
+
+// A limit per emitter bounds both work and storage even after a very large edit. No source.
+priv const PARTICLE_LIMIT: u64 = 512
+
+// Start the pipelines only when the first emitter appears. Existing projects need no extra shader files.
+priv fn SceneEffects.start(mut scene: SceneEffects, mut app: application.App) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        app.shaders.precompile(app.renderer.gpu, ["effects_view"])?
+        scene.renderer = .Some(effects_view.ParticleRenderer.new(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT)?)
+        return
+    } catch {
+        platform.GpuError { message } => app.log.write(.Error, message)
+        std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}")
+    }
+    scene.failed = true
+}
+
+fn SceneEffects.prepare(mut scene: SceneEffects, mut app: application.App, folder: str, editor: level_editor.Editor<str, std.json.Value>, hidden: [u64]) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !editor.level.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) {
+        scene.runs.clear()
+        scene.failed = false
+        return
+    }
+    if scene.failed { return }
+    if scene.renderer.is_none() { scene.start(mut app) }
+    let .Some(renderer) = scene.renderer.take() else { return }
+    let file_time = if app.has_harness() { std.sys.Clock.now().to_f64() * 1.0e-9 } else { 0.0 }
+    renderer.clear()
+    let count: u64 = 0
+    for group in editor.level.groups {
+        let .Some(.Emitter(emitter)) = group.fixture else { continue }
+        if editor.is_hidden(group.id) || hidden.any({ number => number == group.id.number }) { continue }
+        let scale = fixture_scale(group)
+        let kind = effects.ParticleKind.preset(emitter.effect, emitter.speed * scale, emitter.size * scale, emitter.life)
+        if count == scene.runs.len() || scene.runs[count].id != group.id {
+            if scene.runs.find_index({ run => run.id == group.id }) is .Some(at) { scene.runs.swap(count, at) }
+            else {
+                scene.runs.push(EmitterRun { id: group.id, random: rand.Pcg.new(group.id.number), particles: effects.Particles.new([kind], PARTICLE_LIMIT) })
+                scene.runs.swap(count, scene.runs.len() - 1)
+            }
+        }
+        scene.runs[count].particles.kinds[0] = kind
+        for _ in 0..app.steps.count { scene.runs[count].step(group, emitter.rate, app.steps.seconds) }
+        scene.runs[count].shape.follow(mut app, folder, emitter.curves, file_time)
+        renderer.add_particles(app.renderer.view, scene.runs[count].particles, [particle_style(emitter)], (1.0 - app.steps.fraction) * app.steps.seconds, scene.runs[count].shape.curves)
+        count += 1
+    }
+    scene.runs.truncate(count)
+    if renderer.count() > 0 { renderer.upload() }
+    scene.renderer = .Some(move renderer)
+}
+
+fn SceneEffects.draw(scene: SceneEffects, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+    if scene.runs.len() == 0 { return }
+    if scene.renderer is .Some(renderer) { if renderer.count() > 0 { renderer.draw(pass, view) } }
+}
+
+priv fn EmitterRun.step(mut run: EmitterRun, group: levels.Group, rate: f32, dt: f32) {
+    run.particles.step(dt)
+    run.carry += std.f32.min(rate * dt, PARTICLE_LIMIT.to_f32())
+    let whole = std.f32.floor(run.carry)
+    run.carry -= whole
+    let turn = levels.turn_of(group.rotation)
+    let count = std.num.min(whole.to_u64(), PARTICLE_LIMIT - run.particles.all.len())
+    for _ in 0..count {
+        let i = run.particles.all.len()
+        run.particles.emit(0, group.position, .None, mut run.random)
+        run.particles.all[i].velocity = turn.mul_vec3(run.particles.all[i].velocity)
+    }
+}
+
+priv fn particle_style(emitter: levels.Emitter) -> effects_view.ParticleStyle {
+    let color = fixture_rgb(emitter.color)
+    if emitter.effect == "sparks" { return effects_view.ParticleStyle { color: color.scale(6.0), is_additive: true } }
+    effects_view.ParticleStyle { color, opacity: if emitter.effect == "smoke" { 0.25 } else { 0.6 }, softness: 1.0 }
+}
+
+// A bad edit keeps the last good curves. Poll only during editing and log once per file version.
+priv struct CurveFile {
+    path: str = ""
+    modified: Option<i64> = .None
+    next: f64 = 0.0
+    curves: effects.ParticleCurves = effects.ParticleCurves {}
+}
+
+priv fn CurveFile.follow(mut file: CurveFile, mut app: application.App, folder: str, path: str, file_time: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let replaced = path != file.path
+    if replaced { file = CurveFile { path: path.clone() } }
+    if path == "" || !replaced && (!app.has_harness() || file_time < file.next) { return }
+    file.next = file_time + 0.5
+    let full = "$folder/$path"
+    let modified: Option<i64> = (try { std.sys.Fs.stat(full)?.modified.ns }).ok()
+    if !replaced && modified == file.modified { return }
+    file.modified = modified
+    try { file.curves = effects.ParticleCurves.read(std.sys.Fs.read(full)?)? } catch {
+        effects.CurveError { message } => app.log.write(.Error, "$path: $message")
+        std.sys.IoError { kind, .. } => app.log.write(.Error, "$path: ${kind.message()}")
+    }
+}

@@ -1,0 +1,113 @@
+namespace game_editor
+
+// Keep one offscreen renderer on the preview worker. The game and the editor window share no resources with it.
+struct AssetPictures { draws: Vec<flat_renderer.Renderer> = [], groups: Vec<str> = [] }
+
+priv fn AssetPictures.prepare(mut pictures: AssetPictures, engine: str) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    if pictures.draws.len() != 0 { return }
+    let gpu = platform.Gpu.open()?
+    let shaders = flat_renderer.load_shaders(["$engine/shaders"], [])?
+    shaders.precompile(gpu, flat_renderer.SHADER_FILES)?
+    pictures.draws.push(flat_renderer.Renderer.new(move gpu, shaders)?)
+}
+
+priv fn AssetPictures.load(mut pictures: AssetPictures, file: str, root: str = "", path: str = "") -> model_renderer.ModelHandle needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    let directory = workbench.parent_folder(file)
+    let name = file[directory.len() + 1..file.len() - ".body".len()].clone()
+    let group = "$file|$path"
+    if pictures.draws[0].find_model(group, name) is .Some(handle) { return handle }
+    let meshes: Vec<models.Model> = [model_renderer.load_model(directory, name)?]
+    let textures = if path == "" { model_renderer.load_material_textures(directory, meshes)? } else {
+        try {
+            let material = levels.SharedMaterial.load(root, path)?
+            material.apply(path, mut meshes[0])?
+        } catch { data_tables.DataError { message } => fail platform.GpuError { message }, _ => ? }
+        model_renderer.load_textures(root, meshes[0].pictures)?
+    }
+    let handles = pictures.draws[0].load_models(group, move meshes, textures)?
+    pictures.groups.push(group)
+    handles[0]
+}
+
+priv fn AssetPictures.populate(mut pictures: AssetPictures, request: PreviewRequest) -> math.Aabb needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let folder = workbench.parent_folder("${request.project}/${request.asset.folder}")
+    let kinds = levels.KindTable.load("$folder/kinds.json")?
+    let part: levels.Level<str, std.json.Value> = levels.Level.new("$folder/level.json")
+    part.layout = levels.Layout.load(part.file)
+    let id = part.take_id()
+    part.groups.push(levels.Group { id, prefab: request.asset.stem.clone(), position: math.Vec3.ZERO })
+    let problems: Vec<levels.LevelProblem> = []
+    part.open(mut problems)
+    if problems.len() != 0 { fail data_tables.make_error(problems[0].message) }
+    for fault in part.arrange() { if fault.is_broken { fail data_tables.make_error(fault.message) } }
+    if part.objects.len() == 0 { fail data_tables.make_error("Empty prefab") }
+    let bounds = math.Aabb.EMPTY
+    for object in part.objects {
+        let look = kinds.require(object.kind)?
+        let rotation = object.orientation()
+        let instance = match look.body {
+            .Shape { shape, size } => {
+                let height = size.mul(object.scale)
+                let shapes = pictures.draws[0].shapes
+                let model = match shape { .Box => shapes.box, .Cylinder => shapes.cylinder, .Sphere => shapes.sphere }
+                model_renderer.ModelInstance { model, position: object.position.add(rotation.mul_vec3(math.Vec3.new(0.0, height.y * 0.5, 0.0))), rotation, axis_scale: height, tint: model_renderer.Tint.from_hex(look.color) }
+            }
+            .Model { file } => model_renderer.ModelInstance { model: pictures.load("$folder/$file", folder, look.material)?, position: object.position, rotation, axis_scale: object.scale }
+        }
+        let box = pictures.draws[0].model_draws.instance_bounds(instance)
+        bounds = bounds.expand(box.min).expand(box.max)
+        let _ = pictures.draws[0].instances.add(move instance)
+    }
+    bounds
+}
+
+// Fixed view and midday light for comparing silhouettes. No source.
+priv fn AssetPictures.render(mut pictures: AssetPictures, request: PreviewRequest) -> Vec<u8> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    pictures.prepare(request.engine)?
+    let model: Option<model_renderer.ModelHandle> = .None
+    let bounds = if request.material is .Some(material) {
+        pictures.show_material(request.project, material)?
+    } else if request.asset.kind == "Models" {
+        let handle = pictures.load("${request.project}/${request.asset.path}")?
+        // The standalone model picture draws base colour only. Use the same
+        // lighting, cutouts and glass as prefabs for an imported material.
+        if pictures.draws[0].model_draws.model_has_materials(handle) {
+            let _ = pictures.draws[0].instances.add(model_renderer.ModelInstance { model: handle, position: math.Vec3.ZERO })
+        } else { model = .Some(handle) }
+        let (low, high) = pictures.draws[0].model_draws.model_bounds(handle)
+        math.Aabb.new(low, high)
+    } else { pictures.populate(request)? }
+    let center = bounds.center()
+    let distance = std.f32.max(1.0, bounds.max.sub(bounds.min).length() * 2.0)
+    let view = if request.material.is_some() { camera.Camera.orbit(center, request.angle, 16.0, 3.9, 34.0) } else { camera.Camera.orbit(center, 30.0, 25.0, distance, 34.0) }
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 1, hour: 12.0, latitude: 45.0 })
+    let target = pictures.draws[0].gpu.create_texture(.Bgra8, THUMB, THUMB, true, false)
+    let frame = pictures.draws[0].gpu.begin_frame()
+    pictures.draws[0].set_view(view, THUMB, THUMB, 1.0, 0.0)
+    let picture: Option<platform.TextureRef> = if model is .Some(handle) { .Some(pictures.draws[0].model_picture(flat_renderer.ModelPicture { model: handle, width: THUMB, height: THUMB })) } else { .None }
+    pictures.draws[0].draw(frame, sky, flat_renderer.RenderSettings {}, center, target.as_ref())
+    if picture is .Some(texture) { frame.copy_texture(texture, target) }
+    frame.commit(true)
+    let bytes = target.read_rgba()
+    target.free()
+    bytes
+}
+
+fn AssetPictures.pixels(mut pictures: AssetPictures, request: PreviewRequest, mut warning: str) -> Vec<u8> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let pixels = pictures.render(request) catch {
+        std.sys.IoError { kind, path } => {
+            warning = "$path: ${kind.message()}"
+            []
+        }
+        platform.GpuError { message } | data_tables.DataError { message } => {
+            warning = message.clone()
+            []
+        }
+    }
+    if pictures.draws.len() != 0 {
+        pictures.draws[0].instances.clear()
+        for group in pictures.groups { pictures.draws[0].unload_models(group) }
+        pictures.groups.clear()
+    }
+    pixels
+}

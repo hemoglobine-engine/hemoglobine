@@ -1,0 +1,150 @@
+namespace rules_game
+
+// A project can acquire or lose an optional file while the editor is open. The regular watcher requires an existing file.
+@derive(Copy, Eq) struct LinkedStamp { modified: i64, changed: i64, length: u64, id: Option<std.sys.FileId> }
+struct OptionalWatch { path: str, stamp: Option<LinkedStamp>, next: f64 = 0.0 }
+
+fn watch_file(mut watches: Vec<OptionalWatch>, move path: str) needs { std.sys.Fs } {
+    if watches.any({ watch => watch.path == path }) { return }
+    watches.push(OptionalWatch { stamp: linked_stamp(path), path })
+}
+
+priv fn linked_stamp(path: str) -> Option<LinkedStamp> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(LinkedStamp { modified: info.modified.ns, changed: info.changed.ns, length: info.len, id: info.file_id() })
+}
+
+fn OptionalWatch.update(mut watch: OptionalWatch, mut app: application.App, file_time: f64) needs { std.sys.Fs } {
+    if !app.has_harness() || file_time < watch.next { return }
+    watch.next = file_time + 0.5
+    let stamp = linked_stamp(watch.path)
+    if stamp != watch.stamp {
+        watch.stamp = stamp
+        app.changed_files.push(watch.path.clone())
+    }
+}
+
+// Kinds and terrain layers can change while the game stays open. Rebuild the
+// dependent file list after each successful reload, keeping it on a bad edit.
+fn GameFiles.linked_files(files: GameFiles, folder: str, level: levels.Level<str, std.json.Value>) -> Vec<OptionalWatch> needs { std.sys.Fs } {
+    let watches: Vec<OptionalWatch> = []
+    for name in [landscape.TERRAIN_FILE, cutscenes.TIMELINE_FILE, levels.RULES_FILE] { watch_file(mut watches, "$folder/$name") }
+    for name in files.materials.keys_view() {
+        watch_file(mut watches, "$folder/$name")
+        let .Some(material) = files.materials.get_view(name) else { continue }
+        watch_maps(mut watches, folder, material)
+    }
+    watch_prefabs(mut watches, level)
+    watches
+}
+
+// Adding a local height file switches both maps away from the engine
+// fallback. Observe the selector even while the override does not exist.
+priv fn watch_preset(mut watches: Vec<OptionalWatch>, config: GameConfig, name: str) -> str needs { std.sys.Fs } {
+    watch_file(mut watches, "assets/terrain/${name}_height.dds")
+    let root = terrain_preset_folder(config, name)
+    watch_file(mut watches, "$root/${name}_height.dds")
+    watch_file(mut watches, "$root/${name}_roughness.dds")
+    root
+}
+
+// Extend a fresh candidate's terrain key only for live editing. Headless
+// world reads need no shader directory or installed terrain textures.
+fn GameFiles.track_presets(mut files: GameFiles, config: GameConfig, mut watches: Vec<OptionalWatch>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(terrain) = files.terrain else { return }
+    let .Some(base) = files.terrain_key else { return }
+    let key = asset_cache.Key.new()
+    key.add_bytes(base)
+    let has_presets = false
+    for name in terrain.layers {
+        if !landscape.TERRAIN_PRESETS.any({ preset => preset == name }) { continue }
+        let root = watch_preset(mut watches, config, name)
+        key.add_file("$root/${name}_height.dds")?
+        key.add_file("$root/${name}_roughness.dds")?
+        has_presets = true
+    }
+    if has_presets { files.terrain_key = .Some(key.hash()) }
+}
+
+fn watch_prefabs(mut watches: Vec<OptionalWatch>, level: levels.Level<str, std.json.Value>) needs { std.sys.Fs } {
+    for file in level.prefab_files { watch_file(mut watches, level.prefab_path(file.name)) }
+}
+
+// A nested prefab can change even when the outer level is byte-identical.
+// Wait for the user's pending work before replacing the open level.
+fn changed_source(level: levels.Level<str, std.json.Value>, check_prefabs: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if level.foreign_text()?.is_some() { return .Some(level.file.clone()) }
+    if check_prefabs {
+        for file in level.prefab_files {
+            let path = level.prefab_path(file.name)
+            if !std.sys.Fs.exists(path)? || std.text.from_utf8_lossy(std.sys.Fs.read(path)?) != file.text { return .Some(move path) }
+        }
+    }
+    .None
+}
+
+priv fn watch_maps(mut watches: Vec<OptionalWatch>, folder: str, material: levels.SharedMaterial) needs { std.sys.Fs } {
+    if material.terrain_pair() is .Some(pair) { watch_file(mut watches, "$folder/${pair}_roughness.dds") }
+    for texture in material.maps() { watch_file(mut watches, "$folder/$texture") }
+}
+
+// SharedMaterial.load rejects a missing map. Its reader can still name that
+// map so repairing it can retry the edit without touching the material again.
+priv fn watch_failed_material(mut watches: Vec<OptionalWatch>, folder: str, name: str) needs { std.sys.Fs } {
+    if !levels.material_path(name) { return }
+    let path = "$folder/$name"
+    if watches.any({ watch => watch.path == path }) { return }
+    watch_file(mut watches, path.clone())
+    let .Some(material) = (try { levels.SharedMaterial.read(std.sys.Fs.read(path)?, name)? }).ok() else { return }
+    watch_maps(mut watches, folder, material)
+}
+
+// Level.load stops on a bad nested prefab. Walk just the file references,
+// counting each path once even if the attempted edit introduced a cycle.
+priv fn watch_failed_prefabs(mut watches: Vec<OptionalWatch>, level: levels.Level<str, std.json.Value>) needs { std.sys.Fs } {
+    let paths: Vec<str> = [level.file.clone()]
+    let i: u64 = 0
+    while i < paths.len() {
+        let path = paths[i].clone()
+        i += 1
+        let .Some(value) = (try { data_tables.read_json(path)? }).ok() else { continue }
+        let problems: Vec<levels.LevelProblem> = []
+        let source: levels.Level<str, std.json.Value> = levels.Level.read(value, path, mut problems)
+        for name in source.used_prefabs() {
+            if levels.prefab_name_problem(name).is_some() { continue }
+            let file = level.prefab_path(name)
+            if paths.contains(file) { continue }
+            watch_file(mut watches, file.clone())
+            paths.push(move file)
+        }
+    }
+}
+
+// The live dependencies stay intact. Only the most recent failed attempt
+// adds temporary watches. A persistent error waits for an actual file change.
+fn retry_links(config: GameConfig, level: levels.Level<str, std.json.Value>, live: [OptionalWatch], move attempted: Vec<OptionalWatch>) -> Vec<OptionalWatch> needs { std.sys.Fs } {
+    let folder: view str = config.folder
+    // A failure before GameFiles was ready may precede the usual watches.
+    if attempted.is_empty() {
+        watch_failed_prefabs(mut attempted, level)
+        if (try { levels.KindTable.load("$folder/${levels.KINDS_FILE}")? }).ok() is .Some(kinds) {
+            for look in kinds.looks {
+                if look.body is .Model { file } { watch_file(mut attempted, "$folder/$file") }
+                if look.material != "" { watch_failed_material(mut attempted, folder, look.material) }
+            }
+        }
+    }
+    let terrain = "$folder/${landscape.TERRAIN_FILE}"
+    if (try { std.json.decode_bytes<landscape.TerrainFile>(std.sys.Fs.read(terrain)?)? }).ok() is .Some(file) {
+        for name in file.layers {
+            if landscape.TERRAIN_PRESETS.any({ preset => preset == name }) {
+                let _ = watch_preset(mut attempted, config, name)
+            } else { watch_failed_material(mut attempted, folder, name) }
+        }
+    }
+    let extra: Vec<OptionalWatch> = []
+    for watch in move attempted {
+        if !live.any({ known => known.path == watch.path }) { extra.push(move watch) }
+    }
+    extra
+}

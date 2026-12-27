@@ -1,0 +1,224 @@
+namespace mixer
+
+// The reverb of a room: its first reflections, and after them a network of delay lines with feedback, in which each line has a filter for
+// the decay of the low and of the high tones (Jot and Chaigne, Digital Delay Networks for Designing Artificial Reverberators, AES preprint
+// 3030, 1991). The steps that scatter the sound before the network, the spread of the lines and both matrices are the ones of Geraint Luff,
+// Let's Write A Reverb (Audio Developer Conference 2021).
+priv const LINES: u64 = 8
+priv const STEPS: u64 = 4
+// A ring for each line, and for each step before the network half of the one before. All of them are there from the start, so another room
+// needs no memory.
+priv const LOOP_FRAMES: u64 = 16384
+// Eight lines from one to two times the shortest one, in equal ratios. This is their mean.
+priv const MEAN_LINE: f32 = 1.381099
+priv const LONGEST_LINE: f32 = 1.834008
+// So many resonances for each hertz and each second of decay leave no single one to be heard (Schroeder, Natural Sounding Artificial
+// Reverberation, Journal of the AES 10, 1962). The lines have as many resonances for each hertz as they are seconds long.
+priv const RESONANCES: f32 = 0.15
+// 60 dB as a natural logarithm of the power.
+priv const DECAY: f32 = 13.815511
+priv const LINE_SHARE: f32 = 0.35355339
+// The article draws the delays and the signs of the steps by chance. No source: these are the multiples of two numbers without a pattern.
+priv const GOLDEN: f32 = 0.61803399
+priv const PLASTIC: f32 = 0.75487767
+// No source: the ear and the sound stand at these shares of the sides, because from the middle all reflections would come in pairs.
+priv const EAR_SHARE: math.Vec3 = math.Vec3 { x: 0.42, y: 0.45, z: 0.36 }
+priv const SOUND_SHARE: math.Vec3 = math.Vec3 { x: 0.63, y: 0.56, z: 0.61 }
+priv const MOST_TAPS: u64 = 24
+// The bus of a room may sleep after so many quiet frames, because then nothing is on its way any more.
+const REVERB_HELD_FRAMES: u64 = 32768
+
+@derive(Copy) struct Tap { frames: u64 = 0, left: f32 = 0.0, right: f32 = 0.0 }
+
+// All numbers that a room gives to its reverb.
+@derive(Copy) struct ReverbTuning {
+    line_frames: [u64; 8] = [0; 8]
+    line_gains: [f32; 8] = [0.0; 8]
+    line_shares: [f32; 8] = [1.0; 8]
+    step_frames: [u64; 32] = [0; 32]
+    step_signs: [f32; 32] = [1.0; 32]
+    taps: [Tap; 24] = [Tap {}; 24]
+    tap_count: u64 = 0
+    gain: f32 = 0.0
+}
+
+struct RoomReverb {
+    priv tuning: ReverbTuning
+    priv lines: Vec<f32>
+    priv steps: Vec<f32>
+    priv first: Vec<f32>
+    priv memory: [f32; 8] = [0.0; 8]
+    // Eight blocks, one after the other: what goes into the lines, and what comes out of them.
+    priv input: Vec<f32>
+    priv output: Vec<f32>
+    priv frame: u64 = 0
+}
+
+// The room with a source of the power 1 is as loud as this source at the critical distance, and that is the gain 1 of the reverb.
+fn ReverbTuning.new(raw: Room, sound_speed: f32) -> ReverbTuning {
+    let room = raw.clean()
+    let tuning = ReverbTuning {}
+    let mean_time = std.f32.max(room.mean_path() / sound_speed, RESONANCES * room.decay_time / LINES.to_f32())
+    // A line must hold at least one block, because it gives and takes a whole one.
+    let shortest = std.f32.clamp(mean_time * SAMPLE_RATE / MEAN_LINE, BLOCK_FRAMES.to_f32(), (LOOP_FRAMES - BLOCK_FRAMES).to_f32() / LONGEST_LINE)
+    for i in 0..LINES {
+        let frames = shortest * std.f32.exp2(i.to_f32() / LINES.to_f32())
+        let time = frames / SAMPLE_RATE
+        tuning.line_frames[i] = std.num.min((frames + 0.5).to_u64(), LOOP_FRAMES - BLOCK_FRAMES)
+        tuning.line_gains[i] = db_to_gain(-60.0 * time / room.decay_time)
+        let high_gain = db_to_gain(-60.0 * time / room.high_decay_time) / tuning.line_gains[i]
+        tuning.line_shares[i] = pole_share((high_gain * high_gain).to_f64(), HIGH_TONE.to_f64())
+    }
+    let scattered = 0.0f32
+    for step in 0..STEPS {
+        let range = shortest * std.f32.exp2(-(step + 1).to_f32())
+        for i in 0..LINES {
+            let at = LINES * step + i
+            let frames = (i.to_f32() + std.f32.fract((at + 1).to_f32() * GOLDEN)) * range / LINES.to_f32()
+            tuning.step_frames[at] = frames.to_u64()
+            tuning.step_signs[at] = if std.f32.fract((at + 1).to_f32() * PLASTIC) < 0.5 { -1.0 } else { 1.0 }
+            scattered += frames / LINES.to_f32()
+        }
+    }
+    // The echoes of the network stand for all the sound between two of them, and they come later by the time in the steps.
+    let line_time = shortest * MEAN_LINE / SAMPLE_RATE
+    tuning.gain = room.level * std.f32.sqrt(DECAY * line_time / room.decay_time) * std.f32.exp(-0.5 * DECAY * scattered / SAMPLE_RATE / room.decay_time)
+    tuning.find_taps(room, sound_speed, shortest + scattered)
+    tuning
+}
+
+// The reflections with one or two walls that come before the network begins, as images of the sound behind the walls (Allen and Berkley,
+// Image Method for Efficiently Simulating Small-Room Acoustics, JASA 65, 1979).
+priv fn ReverbTuning.find_taps(mut tuning: ReverbTuning, room: Room, sound_speed: f32, end: f32) {
+    let ear = room.size.mul(EAR_SHARE)
+    let sound = room.size.mul(SOUND_SHARE)
+    let direct = sound.distance(ear)
+    let reflection = room.reflection()
+    let loudness = room.level * room.critical_distance()
+    for i in 0..125u64 {
+        let (x, y, z) = ((i % 5).to_i64() - 2, (i / 5 % 5).to_i64() - 2, (i / 25).to_i64() - 2)
+        let walls = x.abs() + y.abs() + z.abs()
+        if walls == 0 || walls > 2 { continue }
+        let offset = math.Vec3.new(image(sound.x, room.size.x, x), image(sound.y, room.size.y, y), image(sound.z, room.size.z, z)).sub(ear)
+        let distance = offset.length()
+        let frames = (distance - direct) / sound_speed * SAMPLE_RATE
+        if frames >= end || tuning.tap_count == MOST_TAPS { continue }
+        let gain = std.f32.min(loudness / distance, room.level) * if walls == 1 { reflection } else { reflection * reflection }
+        // The power stays the same, as with the panning of the voices.
+        let pan = std.f32.clamp(offset.x / distance, -1.0, 1.0)
+        tuning.taps[tuning.tap_count] = Tap { frames: std.num.min(std.f32.max(frames, 0.0).to_u64(), LOOP_FRAMES - BLOCK_FRAMES), left: gain * std.f32.sqrt(1.0 - pan), right: gain * std.f32.sqrt(1.0 + pan) }
+        tuning.tap_count += 1
+    }
+}
+
+priv fn image(place: f32, side: f32, walls: i64) -> f32 { if walls % 2 == 0 { walls.to_f32() * side + place } else { (walls + 1).to_f32() * side - place } }
+
+fn RoomReverb.new(room: Room, sound_speed: f32) -> RoomReverb {
+    RoomReverb {
+        tuning: ReverbTuning.new(room, sound_speed), lines: Vec.filled(LINES * LOOP_FRAMES, 0.0f32), steps: Vec.filled(LINES * LOOP_FRAMES, 0.0f32), first: Vec.filled(LOOP_FRAMES, 0.0f32)
+        input: Vec.filled(LINES * BLOCK_FRAMES, 0.0f32), output: Vec.filled(LINES * BLOCK_FRAMES, 0.0f32)
+    }
+}
+
+fn RoomReverb.tune(mut reverb: RoomReverb, room: Room, sound_speed: f32) { reverb.tuning = ReverbTuning.new(room, sound_speed) }
+
+fn RoomReverb.clear(mut reverb: RoomReverb) {
+    for i in 0..reverb.lines.len() { reverb.lines[i] = 0.0 }
+    for i in 0..reverb.steps.len() { reverb.steps[i] = 0.0 }
+    for i in 0..reverb.first.len() { reverb.first[i] = 0.0 }
+    reverb.memory = [0.0; 8]
+}
+
+// Both sides give the room one sound, and only the answer of the room is left in them.
+fn RoomReverb.render(mut reverb: RoomReverb, mut left: Vec<f32>, mut right: Vec<f32>) {
+    let (tuning, frame) = (reverb.tuning, reverb.frame)
+    for k in 0..BLOCK_FRAMES {
+        reverb.input[k] = 0.5 * (left[k] + right[k])
+        left[k] = 0.0
+        right[k] = 0.0
+    }
+    write_ring(mut reverb.first, 0, LOOP_FRAMES, frame, reverb.input, 0)
+    for i in 0..tuning.tap_count {
+        let tap = tuning.taps[i]
+        read_ring(reverb.first, 0, LOOP_FRAMES, frame, tap.frames, mut reverb.output, 0, 1.0)
+        add_with_gain(mut left, reverb.output, tap.left, tap.left)
+        add_with_gain(mut right, reverb.output, tap.right, tap.right)
+    }
+
+    for k in 0..BLOCK_FRAMES { reverb.input[k] *= LINE_SHARE }
+    for i in 1..LINES { for k in 0..BLOCK_FRAMES { reverb.input[i * BLOCK_FRAMES + k] = reverb.input[k] } }
+    let ring = 0u64
+    for step in 0..STEPS {
+        let length = LOOP_FRAMES >> (step + 1)
+        for i in 0..LINES {
+            write_ring(mut reverb.steps, ring, length, frame, reverb.input, i * BLOCK_FRAMES)
+            read_ring(reverb.steps, ring, length, frame, tuning.step_frames[LINES * step + i], mut reverb.input, i * BLOCK_FRAMES, tuning.step_signs[LINES * step + i])
+            ring += length
+        }
+        mix_by_hadamard(mut reverb.input)
+    }
+
+    for i in 0..LINES {
+        let first = i * BLOCK_FRAMES
+        read_ring(reverb.lines, i * LOOP_FRAMES, LOOP_FRAMES, frame, tuning.line_frames[i], mut reverb.output, first, 1.0)
+        let (kept, share, gain) = (reverb.memory[i], tuning.line_shares[i], tuning.line_gains[i])
+        // Two rows of the matrix of Hadamard, so both sides have the same power and nothing in common.
+        let (left_gain, right_gain) = (if i % 2 == 0 { tuning.gain } else { -tuning.gain }, if i / 2 % 2 == 0 { tuning.gain } else { -tuning.gain })
+        for k in 0..BLOCK_FRAMES {
+            kept += (reverb.output[first + k] - kept) * share
+            let sample = kept * gain
+            reverb.output[first + k] = sample
+            left[k] += sample * left_gain
+            right[k] += sample * right_gain
+        }
+        reverb.memory[i] = kept
+    }
+    mix_by_householder(mut reverb.output)
+    for i in 0..LINES * BLOCK_FRAMES { reverb.output[i] += reverb.input[i] }
+    for i in 0..LINES { write_ring(mut reverb.lines, i * LOOP_FRAMES, LOOP_FRAMES, frame, reverb.output, i * BLOCK_FRAMES) }
+    reverb.frame += BLOCK_FRAMES
+}
+
+// All rings have whole blocks, so a block that goes in never lies over the end.
+priv fn write_ring(mut rings: Vec<f32>, ring: u64, length: u64, frame: u64, samples: [f32], first: u64) {
+    let start = ring + frame % length
+    for k in 0..BLOCK_FRAMES { rings[start + k] = samples[first + k] }
+}
+
+priv fn read_ring(rings: [f32], ring: u64, length: u64, frame: u64, delay: u64, mut samples: Vec<f32>, first: u64, sign: f32) {
+    let start = (frame + length - delay) % length
+    let before_end = std.num.min(BLOCK_FRAMES, length - start)
+    for k in 0..before_end { samples[first + k] = rings[ring + start + k] * sign }
+    for k in before_end..BLOCK_FRAMES { samples[first + k] = rings[ring + k - before_end] * sign }
+}
+
+// Each line gets a part of all lines with its own signs, and the power stays the same.
+priv fn mix_by_hadamard(mut blocks: Vec<f32>) {
+    let half = 1u64
+    while half < LINES {
+        for i in 0..LINES {
+            if i / half % 2 == 1 { continue }
+            let (first, second) = (i * BLOCK_FRAMES, (i + half) * BLOCK_FRAMES)
+            for group in 0..BLOCK_FRAMES / 8 {
+                let (a, b) = (std.simd.f32x8.load_slice(blocks, first + 8 * group), std.simd.f32x8.load_slice(blocks, second + 8 * group))
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(a, b), mut blocks, first + 8 * group)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(a, b), mut blocks, second + 8 * group)
+            }
+        }
+        half *= 2
+    }
+    for i in 0..LINES * BLOCK_FRAMES { blocks[i] *= LINE_SHARE }
+}
+
+// Each line keeps most of its own sound and gets a little of all others, and the power stays the same.
+priv fn mix_by_householder(mut blocks: Vec<f32>) {
+    let part = std.simd.f32x8.splat(-2.0 / LINES.to_f32())
+    for group in 0..BLOCK_FRAMES / 8 {
+        let sum = std.simd.f32x8.splat(0.0)
+        for i in 0..LINES { sum = std.simd.f32x8.add(sum, std.simd.f32x8.load_slice(blocks, i * BLOCK_FRAMES + 8 * group)) }
+        for i in 0..LINES {
+            let at = i * BLOCK_FRAMES + 8 * group
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(sum, part, std.simd.f32x8.load_slice(blocks, at)), mut blocks, at)
+        }
+    }
+}

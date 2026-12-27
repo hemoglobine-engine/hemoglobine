@@ -1,0 +1,86 @@
+namespace rules_game
+
+// Keep stream slots available for new sources and changes of file while the editor is open.
+// Each slot holds a stereo buffer of mixer.STREAM_FRAMES. The simultaneous limit is a budget, no source.
+priv const SOURCE_LIMIT: u64 = 16
+
+struct SceneSources {
+    priv free: Vec<game_audio.StreamId> = []
+    priv tracks: Vec<SourceTrack> = []
+}
+
+priv struct SourceTrack {
+    id: levels.ItemId
+    path: str
+    looped: bool
+    stream: Option<game_audio.StreamId> = .None
+    finished: bool = false
+}
+
+fn SceneSources.new(mut setup: game_audio.Setup, level: levels.Level<str, std.json.Value>, editing: bool) -> SceneSources {
+    let count: u64 = 0
+    for group in level.groups { if group.fixture is .Some(.Sound(_)) { count += 1 } }
+    for group in level.aside.groups { if group.fixture is .Some(.Sound(_)) { count += 1 } }
+    if editing { count = SOURCE_LIMIT }
+    let sources = SceneSources {}
+    if count == 0 { return sources }
+    // The reach can change on any frame. Leave the distance gain to the level, the direction and room to the mixer.
+    let space = setup.add_space(mixer.Space { falloff: .Points([mixer.FalloffPoint { distance: 0.0, gain: 1.0 }]) })
+    for _ in 0..std.num.min(count, SOURCE_LIMIT) { sources.free.push(setup.add_stream(game_audio.StreamConfig { space: .Some(space) })) }
+    sources
+}
+
+priv fn SourceTrack.release(mut track: SourceTrack, mut app: application.App, mut free: Vec<game_audio.StreamId>) {
+    if track.stream.take() is .Some(stream) {
+        app.stop_stream(stream)
+        free.push(stream)
+    }
+}
+
+priv fn SourceTrack.play(mut track: SourceTrack, mut app: application.App, mut free: Vec<game_audio.StreamId>, folder: str, group: levels.Group, source: levels.SoundSource, gain: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if track.path != source.sound || track.looped != source.r#loop {
+        track.release(mut app, mut free)
+        track.path = source.sound.clone()
+        track.looped = source.r#loop
+        track.finished = false
+    }
+    if track.finished { return }
+    if track.stream.is_none() {
+        let .Some(stream) = (try { free.pop()? }).ok() else { return }
+        track.stream = .Some(stream)
+        app.play_stream(stream, "$folder/${track.path}", 0.0, track.looped)
+    }
+    let .Some(stream) = track.stream else { return }
+    let state = app.stream_status(stream).state
+    if state == .Failed || state == .Finished {
+        if state == .Failed { app.log.write(.Error, "Cannot play $folder/${track.path} for ${group.name}") }
+        track.release(mut app, mut free)
+        track.finished = true
+        return
+    }
+    app.place_stream(stream, game_audio.SoundPlace { position: group.position })
+    app.set_stream(stream, gain)
+}
+
+// A one-shot plays once on entry. Leaving, hiding or unloading the source gives its slot back immediately.
+fn SceneSources.follow(mut sources: SceneSources, mut app: application.App, folder: str, editor: level_editor.Editor<str, std.json.Value>, hidden: [u64], listener: game_audio.Listener, timeline: TimelineState) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let count: u64 = 0
+    for group in editor.level.groups {
+        let .Some(.Sound(source)) = group.fixture else { continue }
+        if source.sound == "" || editor.is_hidden(group.id) || hidden.any({ number => number == group.id.number }) { continue }
+        let (attenuation, _) = listener.attenuation_and_pan(group.position, source.reach * fixture_scale(group))
+        let gain = source.loudness * attenuation * timeline.amount(.Sound, group.id.number)
+        if gain <= 0.0 { continue }
+        if count == sources.tracks.len() || sources.tracks[count].id != group.id {
+            if sources.tracks.find_index({ track => track.id == group.id }) is .Some(at) { sources.tracks.swap(count, at) }
+            else {
+                sources.tracks.push(SourceTrack { id: group.id, path: source.sound.clone(), looped: source.r#loop })
+                sources.tracks.swap(count, sources.tracks.len() - 1)
+            }
+        }
+        sources.tracks[count].play(mut app, mut sources.free, folder, group, source, gain)
+        count += 1
+    }
+    for i in count..sources.tracks.len() { sources.tracks[i].release(mut app, mut sources.free) }
+    sources.tracks.truncate(count)
+}

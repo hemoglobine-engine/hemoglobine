@@ -1,0 +1,141 @@
+namespace mixer
+
+// No source for the limit. Half a second at 48 kHz bounds both memory and work per active effect.
+pub const MAX_RESPONSE_FRAMES: u64 = 24000
+priv const SPECTRUM: u64 = 2 * BLOCK_FRAMES
+
+// A mono room impulse measured at the mixer rate. The same response applies to both channels separately.
+pub struct ImpulseResponse { priv taps: Vec<f32> }
+@derive(Copy) pub struct ResponseId { priv index: u64 }
+
+pub fn ImpulseResponse.new(samples: [f32]) -> Option<ImpulseResponse> {
+    if samples.len() == 0 || samples.len() > MAX_RESPONSE_FRAMES { return .None }
+    for sample in samples { if !sample.is_finite() || sample.abs() > 1.0 { return .None } }
+    .Some(ImpulseResponse { taps: [sample for sample in samples] })
+}
+
+pub fn Setup.add_convolution(mut setup: Setup, bus: BusId, response: ImpulseResponse, mix: f32 = 1.0) -> EffectId {
+    let id = ResponseId { index: setup.responses.len() }
+    setup.responses.push(response.taps.clone())
+    setup.add_effect(bus, .Convolution(id), mix)
+}
+
+@derive(Copy) priv struct Complex { re: f32 = 0.0, im: f32 = 0.0 }
+
+priv fn Complex.times(a: Complex, b: Complex) -> Complex { Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+
+// Cooley and Tukey (1965), radix two with the input in bit-reversed order. Only setup computes the roots.
+priv struct Transform { roots: Vec<Complex>, reversed: Vec<u64> }
+
+priv fn Transform.new() -> Transform {
+    let roots: Vec<Complex> = []
+    for k in 0..SPECTRUM / 2 {
+        let (sine, cosine) = std.f32.sin_cos(-std.f32.TAU * k.to_f32() / SPECTRUM.to_f32())
+        roots.push(Complex { re: cosine, im: sine })
+    }
+    let reversed: Vec<u64> = []
+    for k in 0..SPECTRUM {
+        let (n, value, result) = (SPECTRUM, k, 0u64)
+        while n > 1 {
+            result = 2 * result + value % 2
+            value /= 2
+            n /= 2
+        }
+        reversed.push(result)
+    }
+    Transform { roots: move roots, reversed: move reversed }
+}
+
+priv fn Transform.apply(table: Transform, mut values: Vec<Complex>, inverse: bool) {
+    for i in 0..SPECTRUM {
+        let j = table.reversed[i]
+        if j > i { values.swap(i, j) }
+    }
+    let half = 1u64
+    while half < SPECTRUM {
+        let step = SPECTRUM / (2 * half)
+        for j in 0..half {
+            let root = table.roots[j * step]
+            if inverse { root.im = -root.im }
+            let i = j
+            while i < SPECTRUM {
+                let a = values[i]
+                let b = values[i + half].times(root)
+                values[i] = Complex { re: a.re + b.re, im: a.im + b.im }
+                values[i + half] = Complex { re: a.re - b.re, im: a.im - b.im }
+                i += 2 * half
+            }
+        }
+        half *= 2
+    }
+}
+
+// Uniform partitioned convolution with overlap-add (Gardner, “Efficient Convolution without Input-Output Delay”, 1995).
+// One input block per partition. A complex transform carries the left side in its real part and the right in its imaginary part.
+struct Convolver {
+    priv table: Transform
+    priv kernels: Vec<Complex>
+    priv history: Vec<Complex>
+    priv buffer: Vec<Complex>
+    priv overlap: Vec<Complex>
+    priv slot: u64 = 0
+    priv active: u64 = 0
+    priv count: u64
+    frames: u64
+}
+
+fn Convolver.new(id: ResponseId, responses: [Vec<f32>]) -> Convolver {
+    let taps: view Vec<f32> = responses[id.index]
+    let count = (taps.len() + BLOCK_FRAMES - 1) / BLOCK_FRAMES
+    let table = Transform.new()
+    let kernels: Vec<Complex> = Vec.with_capacity(count * SPECTRUM)
+    let buffer = Vec.filled(SPECTRUM, Complex {})
+    for part in 0..count {
+        for i in 0..SPECTRUM {
+            let k = part * BLOCK_FRAMES + i
+            buffer[i] = if i < BLOCK_FRAMES && k < taps.len() { Complex { re: taps[k] } } else { Complex {} }
+        }
+        table.apply(mut buffer, false)
+        for value in buffer { kernels.push(value) }
+    }
+    Convolver {
+        table: move table, kernels: move kernels, history: Vec.filled(count * SPECTRUM, Complex {}), buffer: move buffer
+        overlap: Vec.filled(BLOCK_FRAMES, Complex {}), count, frames: taps.len()
+    }
+}
+
+// Stale history stays unreachable until each entry has been overwritten.
+fn Convolver.clear(mut filter: Convolver) {
+    filter.active = 0
+    filter.slot = 0
+    for i in 0..BLOCK_FRAMES { filter.overlap[i] = Complex {} }
+}
+
+fn Convolver.render(mut filter: Convolver, mut left: Vec<f32>, mut right: Vec<f32>) {
+    for i in 0..BLOCK_FRAMES {
+        filter.buffer[i] = Complex { re: left[i], im: right[i] }
+        filter.buffer[i + BLOCK_FRAMES] = Complex {}
+    }
+    filter.table.apply(mut filter.buffer, false)
+    for i in 0..SPECTRUM {
+        filter.history[filter.slot * SPECTRUM + i] = filter.buffer[i]
+        filter.buffer[i] = Complex {}
+    }
+    filter.active = std.num.min(filter.active + 1, filter.count)
+    for part in 0..filter.active {
+        let at = (filter.slot + filter.count - part) % filter.count * SPECTRUM
+        for i in 0..SPECTRUM {
+            let value = filter.history[at + i].times(filter.kernels[part * SPECTRUM + i])
+            filter.buffer[i].re += value.re
+            filter.buffer[i].im += value.im
+        }
+    }
+    filter.slot = (filter.slot + 1) % filter.count
+    filter.table.apply(mut filter.buffer, true)
+    let scale = 1.0f32 / SPECTRUM.to_f32()
+    for i in 0..BLOCK_FRAMES {
+        left[i] = (filter.buffer[i].re + filter.overlap[i].re) * scale
+        right[i] = (filter.buffer[i].im + filter.overlap[i].im) * scale
+        filter.overlap[i] = filter.buffer[i + BLOCK_FRAMES]
+    }
+}

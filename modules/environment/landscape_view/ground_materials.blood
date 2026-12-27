@@ -1,0 +1,116 @@
+namespace landscape_view
+
+// One channel of the weight map per material. The pairs have separate slots so
+// every layer can have its own size, compression and mip chain.
+const GROUND_MATERIAL_SLOT: u64 = 3
+const GROUND_WEIGHT_SLOT: u64 = 1
+const ALBEDO_HEIGHT_SLOT: u64 = 2
+const NORMAL_ROUGHNESS_SLOT: u64 = 6
+const GROUND_LAYERS: u64 = 4
+// Same limit as model_renderer.MAX_TEXTURE_SIDE.
+priv const MAX_WEIGHT_SIDE: u64 = 16384
+
+pub struct GroundMaterial {
+    pub albedo_height: platform.Texture
+    pub normal_roughness: platform.Texture
+    pub meters_per_tile: f32
+    pub tint: math.Vec3 = math.Vec3.ONE
+}
+
+pub fn GroundMaterial.load(
+    gpu: platform.Gpu, folder: str, name: str, meters_per_tile: f32, tint: math.Vec3 = math.Vec3.ONE
+) -> GroundMaterial needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    if !gpu.has_bc_formats() {
+        fail platform.GpuError { message: "terrain $name needs BC7 textures, which this graphics card does not support" }
+    }
+    let color = model_renderer.load_texture(folder, "${name}_height.dds")?
+    let normal = model_renderer.load_texture(folder, "${name}_roughness.dds")?
+    if color.format != .Bc7Srgb || normal.format != .Bc7 {
+        fail platform.GpuError { message: "terrain $name needs BC7 sRGB color-height and BC7 linear normal-roughness" }
+    }
+    GroundMaterial { albedo_height: color.upload(gpu), normal_roughness: normal.upload(gpu), meters_per_tile, tint }
+}
+
+pub fn GroundMaterial.free(move material: GroundMaterial) needs { platform.Rt } {
+    material.albedo_height.free()
+    material.normal_roughness.free()
+}
+
+// Each row holds the linear tint and the number of repeats per metre. An unused row is zero.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct GroundLayers { rows: [simd<f32, 4>; 4] }
+
+fn ground_header() -> str {
+    let text = "${platform.shader_struct<GroundLayers>()}\n${platform.slang_constants("GroundLayers", "ground_layers", GROUND_MATERIAL_SLOT)}\n${platform.slang_texture("Texture2D<float4>", "ground_weights", GROUND_WEIGHT_SLOT)}\n"
+    for i in 0..GROUND_LAYERS {
+        text = "$text${platform.slang_texture("Texture2D<float4>", "albedo_height_$i", ALBEDO_HEIGHT_SLOT + i)}\n${platform.slang_texture("Texture2D<float4>", "normal_roughness_$i", NORMAL_ROUGHNESS_SLOT + i)}\n"
+    }
+    text
+}
+
+struct GroundPaint {
+    layers: Vec<GroundMaterial>
+    constants: GroundLayers
+    weights: platform.Texture
+    pixels: Vec<u8>
+    dirty: bool = false
+}
+
+pub fn LandscapeGround.clear_materials(mut ground: LandscapeGround) needs { platform.Rt } {
+    if ground.paint.take() is .Some(taken) {
+        let paint = move taken
+        paint.weights.free()
+        for layer in move paint.layers { layer.free() }
+    }
+}
+
+// RGBA8 weights follow x along a row and z from one row to the next across the
+// terrain extent. A pixel of all zeros shows the original color_at callback.
+pub fn LandscapeGround.set_materials(
+    mut ground: LandscapeGround, gpu: platform.Gpu, move layers: Vec<GroundMaterial>, width: u64, height: u64, weights: [u8]
+) needs { platform.Rt } fails { platform.GpuError } {
+    let valid = layers.len() > 0 && layers.len() <= GROUND_LAYERS && width > 0 && height > 0 && width <= MAX_WEIGHT_SIDE && height <= MAX_WEIGHT_SIDE && weights.len() == width * height * 4
+    let constants = GroundLayers { rows: [platform.float4(0.0, 0.0, 0.0, 0.0); 4] }
+    if valid {
+        for i in 0..layers.len() {
+            let layer: view GroundMaterial = layers[i]
+            if !layer.meters_per_tile.is_finite() || layer.meters_per_tile <= 0.0 || !layer.tint.x.is_finite() || !layer.tint.y.is_finite() || !layer.tint.z.is_finite() { valid = false; break }
+            constants.rows[i] = platform.float4_from(layer.tint, 1.0 / layer.meters_per_tile)
+        }
+    }
+    if !valid {
+        for layer in move layers { layer.free() }
+        fail platform.GpuError { message: "expected one to four terrain layers with positive scales and an RGBA weight map" }
+    }
+    let texture = gpu.create_texture(.Rgba8, width, height, false, false)
+    texture.write_level(0, width, height, weights)
+    ground.clear_materials()
+    ground.paint = .Some(GroundPaint { layers: move layers, constants, weights: move texture, pixels: weights.to_vec() })
+}
+
+// Accumulate brush strokes on the CPU. The next update orders the upload after
+// earlier frames, so the GPU never reads half of a brush stroke.
+pub fn LandscapeGround.update_weights(mut ground: LandscapeGround, x: u64, y: u64, width: u64, height: u64, weights: [u8]) fails { platform.GpuError } {
+    let .Some(taken) = ground.paint.take() else { fail platform.GpuError { message: "set ground materials before painting" } }
+    let paint = move taken
+    if x > paint.weights.w || y > paint.weights.h || width > paint.weights.w - x || height > paint.weights.h - y || weights.len() != width * height * 4 {
+        ground.paint = .Some(move paint)
+        fail platform.GpuError { message: "the terrain brush needs a rectangle inside the RGBA weight map" }
+    }
+    for row in 0..height {
+        let base = ((y + row) * paint.weights.w + x) * 4
+        for i in 0..width * 4 { paint.pixels[base + i] = weights[row * width * 4 + i] }
+    }
+    paint.dirty = true
+    ground.paint = .Some(move paint)
+}
+
+fn GroundPaint.bind(paint: GroundPaint, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_texture(GROUND_WEIGHT_SLOT, paint.weights)
+    pass.set_fragment_value(GROUND_MATERIAL_SLOT, paint.constants)
+    for i in 0..GROUND_LAYERS {
+        let layer: view GroundMaterial = paint.layers[std.num.min(i, paint.layers.len() - 1)]
+        pass.set_fragment_texture(ALBEDO_HEIGHT_SLOT + i, layer.albedo_height)
+        pass.set_fragment_texture(NORMAL_ROUGHNESS_SLOT + i, layer.normal_roughness)
+    }
+}

@@ -1,0 +1,166 @@
+namespace level_editor
+
+// The axes along which things move and grow, and about which they turn.
+@derive(Copy, Eq) pub enum AxisSpace { World, Object }
+
+// What stays where it is when many things turn or grow: the middle of all of them, or the place of each.
+@derive(Copy, Eq) pub enum PivotMode { Middle, Each }
+
+// How things move, turn and grow at once, counted from how they stood before.
+@derive(Copy) pub struct Transformation {
+    // Meters along `axes`.
+    pub offset: math.Vec3 = math.Vec3.ZERO
+    // The direction in `axes` about which they turn by `degrees`.
+    pub turn_axis: math.Vec3 = math.Vec3.Y
+    pub degrees: f32 = 0.0
+    // How many times as large they become along `axes`.
+    pub scale: math.Vec3 = math.Vec3.ONE
+    // Nothing stands for the own axes of each thing.
+    pub axes: Option<math.Quat> = .Some(math.Quat.IDENTITY)
+    // Nothing stands for the own place of each thing.
+    pub pivot: Option<math.Vec3> = .None
+}
+
+@derive(Copy) pub struct Pose { pub position: math.Vec3, pub turn: math.Quat = math.Quat.IDENTITY, pub scale: math.Vec3 = math.Vec3.ONE }
+
+// A change that does nothing yet. `active_turn` is how the thing stands whose axes count for all of them, and `middle` the middle of their places.
+pub fn Transformation.new(space: AxisSpace, pivot: PivotMode, active_turn: math.Quat, middle: math.Vec3) -> Transformation {
+    let axes: Option<math.Quat> = if space == .World { .Some(math.Quat.IDENTITY) } else if pivot == .Each { .None } else { .Some(active_turn) }
+    Transformation { axes, pivot: if pivot == .Each { .None } else { .Some(middle) } }
+}
+
+// The middle of the box around the places of the things. A thing alone turns and grows about its own place with it.
+pub fn middle_of(places: [math.Vec3]) -> math.Vec3 {
+    let bounds = math.Aabb.EMPTY
+    for place in places { bounds = bounds.expand(place) }
+    if places.len == 0 { math.Vec3.ZERO } else { bounds.min.add(bounds.max).scale(0.5) }
+}
+
+// A thing that stands askew to the axes grows along its own sides, because a level has no number for a slanted box.
+pub fn Transformation.apply(change: Transformation, pose: Pose) -> Pose {
+    let axes = change.axes ?? pose.turn
+    let result = pose
+    if change.degrees == 0.0 && change.scale == math.Vec3.ONE {
+        result.position = pose.position.add(axes.mul_vec3(change.offset))
+        return result
+    }
+    let pivot = change.pivot ?? pose.position
+    let turn = math.Quat.from_axis_angle(change.turn_axis, change.degrees * std.f32.PI / 180.0)
+    let from_pivot = axes.conjugate().mul_vec3(pose.position.sub(pivot))
+    result.position = pivot.add(axes.mul_vec3(turn.mul_vec3(from_pivot.mul(change.scale)).add(change.offset)))
+    if change.degrees != 0.0 { result.turn = axes.mul(turn).mul(axes.conjugate()).mul(pose.turn).normalize_or_identity() }
+    if change.scale != math.Vec3.ONE {
+        let to_axes = axes.conjugate().mul(pose.turn)
+        result.scale = pose.scale.mul(math.Vec3.new(to_axes.mul_vec3(math.Vec3.X).mul(change.scale).length(), to_axes.mul_vec3(math.Vec3.Y).mul(change.scale).length(), to_axes.mul_vec3(math.Vec3.Z).mul(change.scale).length()))
+    }
+    result
+}
+
+fn heading_turn(heading: f32) -> math.Quat { math.Quat.from_rotation_y(heading * std.f32.PI / 180.0) }
+
+// The heading of what looks along its z axis. What looks straight up or down keeps the old one.
+priv fn heading_of(turn: math.Quat, old: f32) -> f32 {
+    let ahead = turn.mul_vec3(math.Vec3.Z)
+    if ahead.x * ahead.x + ahead.z * ahead.z < 1.0e-6 { old } else { wrap_degrees(std.f32.atan2(ahead.x, ahead.z) * 180.0 / std.f32.PI) }
+}
+
+// The three numbers of `LevelObject.rotation` for a turn. Where x is a right angle, y and z turn about the same line, and y gets all of it.
+pub fn rotation_degrees(turn: math.Quat) -> math.Vec3 {
+    let angles = levels.turn_degrees(turn)
+    math.Vec3.new(wrap_degrees(angles.x), wrap_degrees(angles.y), wrap_degrees(angles.z))
+}
+
+// A turn about the upright axis of the world changes only the number for y, so the other two stay as a person has typed them.
+priv fn Transformation.turned_rotation(change: Transformation, rotation: math.Vec3, turn: math.Quat) -> math.Vec3 {
+    if change.degrees == 0.0 { return rotation }
+    if change.turn_axis == math.Vec3.Y && change.axes is .Some(axes) { if axes == math.Quat.IDENTITY { return math.Vec3.new(rotation.x, wrap_degrees(rotation.y + change.degrees), rotation.z) } }
+    rotation_degrees(turn)
+}
+
+priv fn lifted(from: math.Vec3, to: math.Vec3, lift: (math.Vec3, math.Vec3) -> f32) -> math.Vec3 {
+    let place = math.Vec3.new(to.x, to.y + lift(from, to), to.z)
+    if place == from { from } else { round_position(place) }
+}
+
+priv fn size_value(size: f32, factor: f32) -> f32 { if factor == 1.0 { size } else { std.f32.max(snap(size * factor, 0.0), MIN_SIZE) } }
+
+// Puts an item to where `change` brings it from how it stood when the drag began, and says if that is another place, turn or size.
+// `lift` says how much higher the ground is at the second place than at the first. What a person moves or turns has no relations any more.
+fn Editor.transform_item<K, D>(mut editor: Editor<K, D>, item: ItemChange<K, D>, change: Transformation, path_point: Option<u64>, lift: (math.Vec3, math.Vec3) -> f32) -> bool {
+    let has_changed = false
+    match item.before {
+        .Some(.Object(object)) => {
+            let pose = change.apply(Pose { position: object.position, turn: object.orientation(), scale: object.scale })
+            let position = lifted(object.position, pose.position, lift)
+            let rotation = change.turned_rotation(object.rotation, pose.turn)
+            let scale = if change.scale == math.Vec3.ONE { object.scale } else { round_position(pose.scale).max(math.Vec3.splat(MIN_SCALE)) }
+            let stands_elsewhere = position != object.position || rotation != object.rotation
+            has_changed = stands_elsewhere || scale != object.scale
+            editor.level.objects[item.index].position = position
+            editor.level.objects[item.index].rotation = rotation
+            editor.level.objects[item.index].scale = scale
+            editor.level.objects[item.index].relations = if stands_elsewhere { .None } else { object.relations.clone() }
+        }
+        .Some(.Group(group)) => {
+            let pose = change.apply(Pose { position: group.position, turn: levels.turn_of(group.rotation), scale: group.scale })
+            let position = lifted(group.position, pose.position, lift)
+            let rotation = change.turned_rotation(group.rotation, pose.turn)
+            let scale = if change.scale == math.Vec3.ONE { group.scale } else { round_position(pose.scale).max(math.Vec3.splat(MIN_SCALE)) }
+            has_changed = position != group.position || rotation != group.rotation || scale != group.scale
+            editor.level.groups[item.index].position = position
+            editor.level.groups[item.index].rotation = rotation
+            editor.level.groups[item.index].scale = scale
+        }
+        .Some(.Point(point)) => {
+            let pose = change.apply(Pose { position: point.position, turn: heading_turn(point.heading) })
+            let position = lifted(point.position, pose.position, lift)
+            let heading = if change.degrees == 0.0 { point.heading } else { heading_of(pose.turn, point.heading) }
+            has_changed = position != point.position || heading != point.heading
+            editor.level.points[item.index].position = position
+            editor.level.points[item.index].heading = heading
+        }
+        .Some(.Area(area)) => {
+            let old_heading = match area.shape { .Box { heading, .. } => heading, .Circle(_) => 0.0f32 }
+            let pose = change.apply(Pose { position: area.position, turn: heading_turn(old_heading) })
+            let position = lifted(area.position, pose.position, lift)
+            let shape = match area.shape {
+                .Box { size, heading } => levels.AreaShape.Box { size: math.Vec2.new(size_value(size.x, pose.scale.x), size_value(size.y, pose.scale.z)), heading: if change.degrees == 0.0 { heading } else { heading_of(pose.turn, heading) } }
+                .Circle(radius) => levels.AreaShape.Circle(size_value(radius, if (pose.scale.x - 1.0).abs() > (pose.scale.z - 1.0).abs() { pose.scale.x } else { pose.scale.z }))
+            }
+            let height = size_value(area.height, pose.scale.y)
+            has_changed = position != area.position || shape != area.shape || height != area.height
+            editor.level.areas[item.index].position = position
+            editor.level.areas[item.index].shape = shape
+            editor.level.areas[item.index].height = height
+        }
+        .Some(.Path(path)) => {
+            // A path has no axes of its own, and turns and grows as a whole.
+            let own_place = if path_point is .Some(point) { path.points[point] } else { path.points[0] }
+            let whole = Transformation { axes: .Some(change.axes ?? math.Quat.IDENTITY), pivot: .Some(change.pivot ?? own_place), ..change }
+            for i in 0..path.points.len() {
+                let is_meant = path_point.is_none() || path_point == .Some(i)
+                let position = if is_meant { lifted(path.points[i], whole.apply(Pose { position: path.points[i] }).position, lift) } else { path.points[i] }
+                if position != path.points[i] { has_changed = true }
+                editor.level.paths[item.index].points[i] = position
+            }
+        }
+        .None => ()
+    }
+    editor.level.hold(levels.ItemPlace { section: item.section, index: item.index })
+    editor.mark_changed(item.id)
+    has_changed
+}
+
+// Moves, turns and scales what is dragged, counted from how it stood when the drag began. With `follows_ground` each thing keeps its height above the ground.
+pub fn Editor.drag_transform<K: std.Json + std.Storable, D: std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, change: Transformation, follows_ground: bool, land: T) {
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    let has_changed = false
+    for item in drag.items {
+        let is_moved = editor.transform_item(item, change, drag.path_point, { from, to => if follows_ground { land.height(math.Vec2.new(to.x, to.z)) - land.height(math.Vec2.new(from.x, from.z)) } else { 0.0 } })
+        if is_moved { has_changed = true }
+    }
+    drag.has_changed = has_changed
+    editor.drag = .Some(move drag)
+    editor.arrange()
+}

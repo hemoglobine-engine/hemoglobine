@@ -10,9 +10,24 @@ pub fn ScriptConfig.from_arguments() -> Option<ScriptConfig> needs { std.sys.Env
     .None
 }
 
-struct ScriptRun { target: platform.Texture, script: replay.Script, config: ScriptConfig, time: u64 = 0, picture_name: Option<str> = .None }
+struct ScriptRun {
+    target: platform.Texture
+    script: replay.Script
+    config: ScriptConfig
+    time: u64 = 0
+    picture_name: Option<str> = .None
+    // The picture of `shot` must be complete by itself. Those of `film` look as in a window.
+    is_single_picture: bool = false
+    // `on` starts to measure, and any other word names the file that takes the report.
+    profile_order: Option<str> = .None
+    pass_timer: Option<platform.PassTimer> = .None
+    is_timed: bool = false
+    gpu_time: f64 = 0.0
+    frame_start: u64 = 0
+}
 
 pub struct Runner {
+    priv harness_timing: bool = false
     pub window: Option<frame_loop.Runner> = .None
     pub frame_count: u64 = 0
     script_run: Option<ScriptRun> = .None
@@ -20,8 +35,15 @@ pub struct Runner {
     script_error: Option<str> = .None
     mouse_locked: bool = false
     cursors: Option<platform.CursorSet> = .None
-    has_own_cursors: bool = false
+    cursor_styles: Option<CursorStyles> = .None
+    cursor_scale: f64 = 1.0
     shown_cursor: platform.CursorShape = .Arrow
+}
+
+// The harness can submit a Look in addition to both queued window frames.
+// Auxiliary captures that share the renderer's upload ring must wait for it.
+pub fn Runner.has_pending_look(runner: Runner) -> bool {
+    if runner.harness_run is .Some(run) { run.drawn_look.is_some() } else { false }
 }
 
 pub struct FrameContext { pub frame: platform.Frame, pub target: platform.TextureRef, pub dt: f32, pub total_time: f64 }
@@ -34,18 +56,49 @@ pub fn App.start(mut app: App, config: AppConfig) -> Runner needs { platform.Rt,
         return Runner { script_run: .Some(ScriptRun { target, script: replay.Script.parse(script.text), config: script.clone() }) }
     }
     if app.link.offscreen_size.is_some() { return Runner {} }
+    app.renderer.full_display = app.request_full_display
     let window = frame_loop.Runner.new(platform.Window.open(app.renderer.gpu, config.title, config.width, config.height, config.bring_to_front))
     window.run_when_hidden = config.run_when_hidden || app.link.is_on
-    if config.is_fullscreen { app.set_fullscreen(true) }
-    let cursors = if config.cursor_styles is .Some(styles) { platform.CursorSet.new(styles.plain, styles.hand) } else { platform.CursorSet.system() }
-    Runner { window: .Some(move window), cursors: .Some(move cursors), has_own_cursors: config.cursor_styles.is_some() }
+    if config.is_fullscreen || app.renderer.full_display { app.set_fullscreen(true) }
+    let cursors = if config.cursor_styles is .Some(styles) { window.window.styled_cursors(styles.plain, styles.hand) } else { platform.CursorSet.system() }
+    let cursor_scale = window.window.scale
+    Runner { window: .Some(move window), cursors: .Some(move cursors), cursor_styles: config.cursor_styles, cursor_scale }
+}
+
+// Simple interactive loops can share the worker lifetime.
+pub fn App.run_frames(mut app: App, mut runner: Runner, draw: |mut App, mut Runner|) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    app.run_frames_with_workers(mut runner, 0, { mut _game => }, draw)
+}
+
+// Reserve a carrier for each other blocking job. Stop all receivers
+// together before joining any of them, including on the inline path.
+pub fn App.run_frames_with_workers(mut app: App, mut runner: Runner, reserved: u64, stop: |mut App|, draw: |mut App, mut Runner|)
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if app.shaders.is_watching() && runner.script_run.is_none() && std.tasks.Tasks.width() > 1 + reserved {
+        let worker = app.shaders.reload_worker()
+        scope {
+            let compile_task = fork { worker.run() }
+            while !app.input.quit_requested {
+                app.poll_reloads(worker)
+                draw(mut app, mut runner)
+            }
+            worker.stop()
+            stop(mut app)
+            let _ = std.tasks.Task.join(move compile_task)
+        }
+        app.shaders.finish_reloads(move worker)
+    } else {
+        while !app.input.quit_requested { draw(mut app, mut runner) }
+        stop(mut app)
+    }
 }
 
 pub fn App.next_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if app.link.is_on { return app.next_harness_frame(mut runner) }
     if runner.script_run.take() is .Some(taken) {
         let script_run = move taken
-        let context = app.begin_script_frame(mut script_run, mut runner.script_error)
+        app.log_drawing_problems()
+        let context = app.begin_script_frame(mut script_run, mut runner.script_error, std.sys.Clock.now())
         runner.script_run = .Some(move script_run)
         return context
     }
@@ -73,6 +126,9 @@ fn App.next_harness_frame(mut app: App, mut runner: Runner) -> Option<FrameConte
     let .Some(taken) = runner.harness_run.take() else { return .None }
     let run = move taken
     app.log_file_problems(mut run)
+    // A held editor session can go straight to a Look without drawing a
+    // normal frame. Keep polling on the same offscreen clock while idle.
+    if run.offscreen.is_some() { app.reload_shaders(std.sys.Clock.now().to_f64() * 1.0e-9) }
     let turn = app.serve_harness(mut run)
     let context: Option<FrameContext> = match move turn {
         .Look { context } => .Some(move context)
@@ -103,6 +159,10 @@ fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner, mut runne
         app.has_shown_lost_input = false
     }
     let used_gamepad = app.input.gamepad.connected && app.input.last_device is .Gamepad(_)
+    if runner.harness_timing != app.link.is_profiling {
+        runner.harness_timing = app.link.is_profiling
+        try { window.set_pass_timing(app.renderer.gpu, runner.harness_timing)? } catch { platform.GpuError { message } => app.log.write(.Warning, message) }
+    }
     let next = window.begin_frame(app.renderer.gpu, mut app.input)
     if app.input.focus_lost || used_gamepad && !app.input.gamepad.connected { app.lost_input = true }
     if window.take_gpu_error() is .Some(message) { app.log.write(.Error, "GPU: $message") }
@@ -112,9 +172,14 @@ fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner, mut runne
     app.has_shown_lost_input = app.lost_input
     let _ = app.renderer.dynamic_resolution.add_frame_time(turn.gpu_time)
     let _ = app.fps_counter.add_frame(turn.total_time)
-    app.profiler.begin_frame(turn.total_time, turn.elapsed.to_f64() * 1.0e-9, turn.gpu_time, window.pass_times)
+    if runner.harness_timing {
+        app.profiler.add_ns("Queue wait and pass readback", window.queue_wait_ns)
+        app.profiler.add_ns("Next drawable", window.drawable_wait_ns)
+    }
+    let sample = debug.WindowSample { cpu_serial: window.frame_index, gpu_serial: window.gpu_serial, skipped_drawables: window.skipped_drawables }
+    app.profiler.begin_frame(turn.total_time, turn.elapsed.to_f64() * 1.0e-9, turn.gpu_time, window.pass_times, if app.profiler.keeps_history() { app.renderer.gpu.allocated_bytes() } else { 0 }, .Some(sample))
     app.reload_shaders(turn.total_time)
-    app.log_decal_limit()
+    app.log_drawing_problems()
     app.changed_files = app.watcher.take_changed_files(turn.total_time)
     app.frame_time = FrameTime { seconds: turn.dt, total_seconds: turn.total_time }
     let step_time = turn.display_time
@@ -128,18 +193,21 @@ fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner, mut runne
     let time = app.frame_time
     app.update_steps(step_time)
     app.begin_frame(turn.drawable.texture.w, turn.drawable.texture.h, window.window.scale.to_f32(), time.total_seconds.to_f32())
+    app.follows_last_frame = true
     let frame_loop.FrameContext { frame, drawable, .. } = move turn
     .Some(FrameContext { frame: move frame, target: drawable.texture, dt: time.seconds, total_time: time.total_seconds })
 }
 
-fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_error: Option<str>) -> Option<FrameContext> needs { platform.Rt } {
+fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_error: Option<str>, now: u64) -> Option<FrameContext> needs { platform.Rt } {
     if script_run.script.is_done() {
         app.input.quit_requested = true
         return .None
     }
     script_run.time += app.step_clock.step_nanoseconds()
     app.frame_time = FrameTime { seconds: app.steps.seconds, total_seconds: script_run.time.to_f64() * 1.0e-9 }
-    app.profiler.begin_frame(app.frame_time.total_seconds, app.frame_time.seconds.to_f64(), 0.0, [])
+    let pass_times: Vec<platform.PassTime> = if script_run.is_timed && script_run.pass_timer is .Some(timer) { timer.read() } else { [] }
+    app.profiler.begin_frame(app.frame_time.total_seconds, if script_run.frame_start == 0 { 0.0 } else { (now - script_run.frame_start).to_f64() * 1.0e-9 }, script_run.gpu_time, pass_times)
+    script_run.frame_start = now
     app.input.begin_frame()
     if script_run.play_commands(mut app.input, app.steps.seconds) is .Some(message) {
         script_error = .Some(move message)
@@ -149,18 +217,33 @@ fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_er
     app.input.update_last_device()
     app.update_steps(script_run.time)
     app.begin_frame(script_run.target.w, script_run.target.h, script_run.config.scale, app.frame_time.total_seconds.to_f32())
-    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target: script_run.target.as_ref(), dt: app.frame_time.seconds, total_time: app.frame_time.total_seconds })
+    app.follows_last_frame = !script_run.is_single_picture
+    .Some(FrameContext { frame: script_run.begin_frame(app.renderer.gpu, app.profiler.is_enabled()), target: script_run.target.as_ref(), dt: app.frame_time.seconds, total_time: app.frame_time.total_seconds })
+}
+
+priv fn ScriptRun.begin_frame(mut script_run: ScriptRun, gpu: platform.Gpu, is_profiling: bool) -> platform.Frame needs { platform.Rt } {
+    script_run.is_timed = is_profiling && script_run.pass_timer.is_some()
+    if script_run.is_timed { if script_run.pass_timer is .Some(timer) { return gpu.begin_timed_frame(timer) } }
+    gpu.begin_frame()
 }
 
 fn ScriptRun.play_commands(mut script_run: ScriptRun, mut input: platform.Input, seconds: f32) -> Option<str> {
     let scale = script_run.config.scale.to_f64()
     script_run.script.begin_frame(seconds)
+    script_run.is_single_picture = false
     while script_run.script.current_command() is .Some(command) {
+        if command[0] == "profile" {
+            script_run.script.finish_command()
+            script_run.profile_order = .Some(if command.len() > 1 { command[1].clone() } else { "on" })
+            return .None
+        }
+        let is_shot = command[0] == "shot"
         match script_run.script.play_command(command, mut input, script_run.config.key_aliases, replay.ScreenMapping { scale, window_scale: scale }) {
             .Running => continue
             .Finished => return .None
             .Screenshot(name) => {
                 script_run.picture_name = .Some(name)
+                script_run.is_single_picture = is_shot
                 return .None
             }
             .Unknown => return .Some("the script has an unknown command ${command[0]}")
@@ -169,12 +252,12 @@ fn ScriptRun.play_commands(mut script_run: ScriptRun, mut input: platform.Input,
     .None
 }
 
-pub fn App.present(mut app: App, mut runner: Runner, move context: FrameContext, scene: Scene) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+pub fn App.present(mut app: App, mut runner: Runner, move context: FrameContext, scene: Scene) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let scene_pass = app.begin_scene_pass(context.frame, scene)
     app.present_scene(mut runner, move context, move scene_pass)
 }
 
-pub fn App.present_scene(mut app: App, mut runner: Runner, move context: FrameContext, move scene_pass: ScenePass) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+pub fn App.present_scene(mut app: App, mut runner: Runner, move context: FrameContext, move scene_pass: ScenePass) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let FrameContext { frame, target, dt, total_time } = move context
     app.finish_scene(frame, target, move scene_pass)
     app.end_frame(mut runner, FrameContext { frame: move frame, target, dt, total_time })
@@ -183,6 +266,9 @@ pub fn App.present_scene(mut app: App, mut runner: Runner, move context: FrameCo
 pub fn App.end_frame(mut app: App, mut runner: Runner, move context: FrameContext) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
     let FrameContext { frame, target, dt, total_time } = move context
     if app.link.look.is_some() {
+        // A separate inspection camera takes time in this interval but
+        // does not submit a window frame or replace its scene dimensions.
+        if app.profiler.keeps_history() { app.profiler.had_look = true }
         if runner.harness_run.take() is .Some(taken) {
             let run = move taken
             app.end_look(mut run, move frame)
@@ -208,16 +294,33 @@ pub fn App.end_frame(mut app: App, mut runner: Runner, move context: FrameContex
     }
     if runner.window.take() is .Some(taken) {
         let window = move taken
+        if app.profiler.render.take() is .Some(data) {
+            let sample = move data
+            let screen = window.window.display()
+            sample.display_w = screen.w
+            sample.display_h = screen.h
+            sample.fullscreen = window.window.is_fullscreen()
+            sample.refresh_hz = window.refresh_rate
+            sample.rate_reduction = window.rate_reduction
+            app.profiler.render = .Some(move sample)
+        }
+        let before_submit = if app.profiler.is_enabled() { std.perf.now_ns() } else { 0 }
         window.end_frame(move frame)
+        if app.profiler.is_enabled() { app.profiler.add_ns("Frame submit", std.perf.now_ns() - before_submit) }
         runner.set_window(move window)
         app.send_window_requests(mut runner)
         return
     }
     app.window_requests.rumbles.clear()
-    frame.commit(true)
+    let gpu_time = frame.commit_and_measure()
     let .Some(taken) = runner.script_run.take() else { return }
     let script_run = move taken
+    script_run.gpu_time = gpu_time
     if script_run.picture_name.take() is .Some(name) { if script_run.save_picture_named(name) is .Some(message) {
+        runner.script_error = .Some(move message)
+        app.input.quit_requested = true
+    } }
+    if script_run.profile_order.take() is .Some(order) { if app.follow_profile_order(mut script_run, order) is .Some(message) {
         runner.script_error = .Some(move message)
         app.input.quit_requested = true
     } }
@@ -235,15 +338,36 @@ fn ScriptRun.save_picture_named(script_run: ScriptRun, name: str) -> Option<str>
     .None
 }
 
+priv fn App.follow_profile_order(mut app: App, mut script_run: ScriptRun, order: str) -> Option<str> needs { platform.Rt, std.sys.Fs } {
+    if order == "on" {
+        if script_run.pass_timer.is_none() { try { script_run.pass_timer = .Some(app.renderer.gpu.create_pass_timer()?) } catch { platform.GpuError { message } => { return .Some(message.clone()) } } }
+        app.profiler.set_enabled(true)
+        return .None
+    }
+    let path = "${script_run.config.picture_folder}/$order.txt"
+    let report = app.profiler.report()
+    app.profiler.set_enabled(false)
+    try {
+        std.sys.Fs.make_dir_all(script_run.config.picture_folder)?
+        std.sys.Fs.write(path, std.bytes.of_str(report))?
+    } catch { std.sys.IoError { kind, .. } => { return .Some("$path: ${kind.message()}") } }
+    .None
+}
+
 pub fn App.stop(mut app: App, move runner: Runner) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ScriptError } {
-    let Runner { window, script_error, harness_run, .. } = move runner
+    if move app.audio.take() is .Some(player) { game_audio.Player.shutdown(move player) }
+    let Runner { window, script_error, harness_run, cursors, .. } = move runner
     if move harness_run is .Some(open_run) {
         let run = move open_run
         run.leave_list()
         app.log_file_problems(mut run)
         run.close()
     }
-    if move window is .Some(window_runner) { if window_runner.stop() is .Some(message) { app.log.write(.Error, "GPU: $message") } }
+    if move window is .Some(window_runner) {
+        if move cursors is .Some(owned) { window_runner.window.release_cursors(move owned) }
+        if window_runner.stop() is .Some(message) { app.log.write(.Error, "GPU: $message") }
+    }
+    app.renderer.finish_visibility()
     if script_error is .Some(message) { app.log.write(.Error, "Script: $message") }
     app.log.close()
     if script_error is .Some(message) { fail ScriptError { message: message.clone() } }

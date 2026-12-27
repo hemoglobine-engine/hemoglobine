@@ -1,0 +1,238 @@
+namespace platform
+
+// Cache files keep their own service so asset builders can use them without
+// opening a window. A handle is wide enough for Windows or a POSIX descriptor.
+pub shareable extern service CachePages {
+    @target(os: "macos") fn open(c_str: std.ffi.CStr, flags: i32) -> i32 = "open"
+    @target(os: "macos") fn shut(fd: i32) -> i32 = "close"
+    @target(os: "macos") fn size(fd: i32, bytes: i64) -> i32 = "ftruncate"
+    @target(os: "macos") fn seek(fd: i32, at: i64, whence: i32) -> i64 = "lseek"
+    @target(os: "macos") fn flush(fd: i32) -> i32 = "fsync"
+    @target(os: "macos") fn lock(fd: i32, how: i32) -> i32 = "flock"
+    @target(os: "macos") fn map(at: u64, bytes: u64, may: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
+    fn at_f32(@ptr mut of: [f32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
+    fn at_u32(@ptr mut of: [u32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
+    fn at_u8(@ptr mut of: [u8], @ptr none: [u8], n: u64) -> u64 = "memcpy"
+    @target(os: "macos") fn stir_f32(@ptr mut of: [f32], n: u64, what: i32) -> i32 = "madvise"
+    @target(os: "macos") fn stir_u32(@ptr mut of: [u32], n: u64, what: i32) -> i32 = "madvise"
+    @target(os: "macos") fn stir_u8(@ptr mut of: [u8], n: u64, what: i32) -> i32 = "madvise"
+    @target(os: "macos") fn get(fd: i32, into: u64, bytes: u64, at: i64) -> i64 = "pread"
+    @target(os: "macos") fn put(fd: i32, from: u64, bytes: u64, at: i64) -> i64 = "pwrite"
+    @target(os: "windows") fn win_open(@ptr path: [u16], access: u32, sharing: u32, security: u64, creation: u32, attributes: u32, template_file: u64) -> u64 = "CreateFileW"
+    @target(os: "windows") fn win_close(file: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn win_size(file: u64, mut bytes: i64) -> i32 = "GetFileSizeEx"
+    @target(os: "windows") fn win_seek(file: u64, bytes: i64, into: u64, method: u32) -> i32 = "SetFilePointerEx"
+    @target(os: "windows") fn win_truncate(file: u64) -> i32 = "SetEndOfFile"
+    @target(os: "windows") fn win_flush(file: u64) -> i32 = "FlushFileBuffers"
+    @target(os: "windows") fn win_lock(file: u64, flags: u32, reserved: u32, low: u32, high: u32, @ptr mut where_at: [u64]) -> i32 = "LockFileEx"
+    @target(os: "windows") fn win_unlock(file: u64, reserved: u32, low: u32, high: u32, @ptr mut where_at: [u64]) -> i32 = "UnlockFileEx"
+    @target(os: "windows") fn win_write(file: u64, from: u64, n: u32, mut count: u32, @ptr mut where_at: [u64]) -> i32 = "WriteFile"
+    @target(os: "windows") fn win_read(file: u64, into: u64, n: u32, mut count: u32, @ptr mut where_at: [u64]) -> i32 = "ReadFile"
+}
+
+pub fn cache_open(path: str) -> u64 needs { CachePages } {
+    if std.os.target() is .Windows {
+        // Read/write, permit concurrent readers and writers, open existing.
+        return CachePages.win_open(wide_text(path), 0xc0000000, 7, 0, 3, 0x80, 0)
+    }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return std.u64.MAX }
+        let fd = CachePages.open(name, 2)
+        if fd < 0 { std.u64.MAX } else { fd.to_u64() }
+    }
+}
+
+pub fn cache_close(file: u64) needs { CachePages } {
+    if std.os.target() is .Windows { let _ = CachePages.win_close(file); return }
+    let _ = CachePages.shut(file.to_i32())
+}
+
+pub fn cache_size(file: u64) -> i64 needs { CachePages } {
+    if std.os.target() is .Windows {
+        let bytes: i64 = 0
+        if CachePages.win_size(file, mut bytes) == 0 { return -1 }
+        return bytes
+    }
+    CachePages.seek(file.to_i32(), 0, 2)
+}
+
+pub fn cache_resize(file: u64, bytes: u64) -> bool needs { CachePages } {
+    if std.os.target() is .Windows {
+        return CachePages.win_seek(file, bytes.to_i64(), 0, 0) != 0 && CachePages.win_truncate(file) != 0
+    }
+    CachePages.size(file.to_i32(), bytes.to_i64()) == 0
+}
+
+pub fn cache_flush(file: u64) -> bool needs { CachePages } {
+    if std.os.target() is .Windows { return CachePages.win_flush(file) != 0 }
+    CachePages.flush(file.to_i32()) == 0
+}
+
+// Lock a byte just beyond the largest valid file. Windows byte-range locks
+// are mandatory, so locking the header would also block old readers.
+pub fn cache_lock(file: u64, lock: bool) -> bool needs { CachePages } {
+    if std.os.target() is .Windows {
+        let where_at: [u64; 4] = [0, 0, 1 << 37, 0]
+        if lock { return CachePages.win_lock(file, 2, 0, 1, 0, mut where_at) != 0 }
+        return CachePages.win_unlock(file, 0, 1, 0, mut where_at) != 0
+    }
+    CachePages.lock(file.to_i32(), if lock { 2 } else { 8 }) == 0
+}
+
+// A synchronous file with an OVERLAPPED offset gives each transfer its own
+// position. Each call is at most one GiB. Both systems can return short reads.
+pub fn cache_transfer(file: u64, address: u64, bytes: u64, offset: u64, write: bool) -> i64 needs { CachePages } {
+    if std.os.target() is .Windows {
+        let where_at: [u64; 4] = [0, 0, offset, 0]
+        let count: u32 = 0
+        let ok = if write { CachePages.win_write(file, address, bytes.to_u32(), mut count, mut where_at) }
+            else { CachePages.win_read(file, address, bytes.to_u32(), mut count, mut where_at) }
+        if ok == 0 { return -1 }
+        return count.to_i64()
+    }
+    if write { CachePages.put(file.to_i32(), address, bytes, offset.to_i64()) }
+    else { CachePages.get(file.to_i32(), address, bytes, offset.to_i64()) }
+}
+
+// Mapping a file over a live Blood vector requires MAP_FIXED. The Windows
+// allocator does not reserve placeholders, so use the existing copy path.
+pub fn supports_cache_mapping() -> bool { !(std.os.target() is .Windows) }
+
+pub fn cache_map(at: u64, bytes: u64, file: u64, from: u64, how: i32) -> bool needs { CachePages } {
+    if std.os.target() is .Windows { return false }
+    let fd = if file == std.u64.MAX { -1 } else { file.to_i32() }
+    CachePages.map(at, bytes, 3, how, fd, from.to_i64()) == at
+}
+
+
+// Refresh the view after writing through an address held across a foreign call.
+pub fn cache_sync_u8(mut data: [u8]) needs { CachePages } {
+    if std.os.target() is .Windows { let _ = CachePages.at_u8(mut data, [0], 0); return }
+    let _ = CachePages.stir_u8(mut data, 0, 0)
+}
+pub fn cache_sync_u32(mut data: [u32]) needs { CachePages } {
+    if std.os.target() is .Windows { let _ = CachePages.at_u32(mut data, [0], 0); return }
+    let _ = CachePages.stir_u32(mut data, 0, 0)
+}
+pub fn cache_sync_f32(mut data: [f32]) needs { CachePages } {
+    if std.os.target() is .Windows { let _ = CachePages.at_f32(mut data, [0], 0); return }
+    let _ = CachePages.stir_f32(mut data, 0, 0)
+}
+
+// The Slang workers already carry Rt. Keep their Mac cache operations relative
+// to one pinned directory, including checks and removal. An absolute path is
+// used only for the initial home directory and for checking a directory list.
+priv const CACHE_CWD: i32 = -2
+priv const CACHE_OPEN_FLAGS: i32 = 0x01000104 // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+priv const CACHE_DIRECTORY: i32 = 0x00100000
+priv const CACHE_CREATE: i32 = 0x0200
+priv const CACHE_EXCLUSIVE: i32 = 0x0800
+
+priv fn cache_leaf(name: str) -> bool { name != "" && name != "." && name != ".." && !name.contains("/") }
+
+priv fn open_cache_at(folder: i32, name: str, flags: i32, make_dir: bool = false) -> i32 needs { Rt } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return -1 }
+        if make_dir { let _ = Rt.mkdir_at(folder, path, 0x1c0) } // 0700
+        Rt.open_at(folder, path, flags | CACHE_OPEN_FLAGS, 0x180, 0, 0, 0, 0, 0x180) // 0600
+    }
+}
+
+pub fn pin_cache_folder(home: str, relative: str, create: bool) -> i32 needs { Rt } {
+    if !home.starts_with("/") || home.split("/").any({ part => part == ".." }) { return -1 }
+    let fd = open_cache_at(CACHE_CWD, home, CACHE_DIRECTORY)
+    if fd < 0 { return -1 }
+    for part in relative.split("/") {
+        let next = if cache_leaf(part) { open_cache_at(fd, part, CACHE_DIRECTORY, create) } else { -1 }
+        let _ = Rt.close_file(fd)
+        if next < 0 { return -1 }
+        fd = next
+    }
+    fd
+}
+
+// Darwin 64-bit struct stat (sys/stat.h). Compare identity and change times
+// before unlinking a candidate. Never reclaim another hard link to a file.
+@derive(Copy, Eq) pub struct CacheFileInfo {
+    priv device: u64, priv inode: u64, priv changed: u64, priv changed_ns: u64
+    pub single_file: bool, pub size: u64, pub modified: u64, pub modified_ns: u64
+}
+
+priv fn cache_info(fd: i32, name: str) -> Option<CacheFileInfo> needs { Rt } {
+    let info: [u64; 18] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if name.is_empty() {
+        if Rt.stat_file(fd, mut info) != 0 { return .None }
+    } else {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return .None }
+            if Rt.stat_at(fd, path, mut info, 0x20) != 0 { return .None } // AT_SYMLINK_NOFOLLOW
+        }
+    }
+    .Some(CacheFileInfo {
+        device: info[0] & 0xffffffff, inode: info[1], changed: info[8], changed_ns: info[9]
+        single_file: ((info[0] >> 32) & 0xf000) == 0x8000 && (info[0] >> 48) == 1
+        size: info[12], modified: info[6], modified_ns: info[7]
+    })
+}
+
+pub fn cache_folder_matches(folder: i32, path: str) -> bool needs { Rt } {
+    let .Some(held) = cache_info(folder, "") else { return false }
+    let .Some(listed) = cache_info(CACHE_CWD, path) else { return false }
+    held.device == listed.device && held.inode == listed.inode
+}
+
+pub fn cache_entry_info(folder: i32, name: str) -> Option<CacheFileInfo> needs { Rt } {
+    if !cache_leaf(name) { return .None }
+    cache_info(folder, name)
+}
+
+// Each caller opens its own lock description. Close releases flock, including
+// when a writer dies. The lock itself is never replaced or removed.
+pub fn lock_cache_folder(folder: i32) -> i32 needs { Rt } {
+    let name = ".budget.lock"
+    let fd = open_cache_at(folder, name, CACHE_CREATE | 2)
+    if fd < 0 { return -1 }
+    if cache_info(fd, "") is .Some(info) {
+        if info.single_file && info.size == 0 && Rt.lock_file(fd, 2) == 0 && cache_info(folder, name) == .Some(info) { return fd }
+    }
+    let _ = Rt.close_file(fd)
+    -1
+}
+
+pub fn read_cache_entry(folder: i32, name: str, limit: u64) -> Option<Vec<u8>> needs { Rt } {
+    let .Some(info) = cache_entry_info(folder, name) else { return .None }
+    if !info.single_file || info.size == 0 || info.size > limit { return .None }
+    let fd = open_cache_at(folder, name, 0)
+    if fd < 0 { return .None }
+    defer { let _ = Rt.close_file(fd) }
+    if cache_info(fd, "") != .Some(info) { return .None }
+    let bytes: Vec<u8> = Vec.filled(info.size, 0)
+    if Rt.read_at(fd, mut bytes, info.size, 0) != info.size.to_i64() { return .None }
+    .Some(move bytes)
+}
+
+pub fn remove_cache_entry(folder: i32, name: str, expected: CacheFileInfo) -> bool needs { Rt } {
+    if !expected.single_file || cache_entry_info(folder, name) != .Some(expected) { return false }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return false }
+        Rt.unlink_at(folder, path, 0) == 0
+    }
+}
+
+// The caller holds the budget lock. A short write, sync failure or interruption
+// can leave only the reserved .part file, never a half-published answer.
+pub fn publish_cache_entry(folder: i32, name: str, bytes: [u8]) -> bool needs { Rt } {
+    if !cache_leaf(name) { return false }
+    let pending = "$name.part"
+    let fd = open_cache_at(folder, pending, CACHE_CREATE | CACHE_EXCLUSIVE | 1)
+    if fd < 0 { return false }
+    defer { let _ = Rt.close_file(fd) }
+    if Rt.write_file(fd, bytes, bytes.len()) != bytes.len().to_i64() || Rt.flush_file(fd) != 0 { return false }
+    let .Some(info) = cache_info(fd, "") else { return false }
+    if !info.single_file || info.size != bytes.len() || cache_info(folder, pending) != .Some(info) { return false }
+    provide { std.mem.Arena } {
+        let from = std.ffi.CStr.from_str(pending) catch { std.Malformed { .. } => return false }
+        let to = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return false }
+        Rt.rename_at(folder, from, folder, to, 4) == 0 // RENAME_EXCL
+    }
+}

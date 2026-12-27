@@ -1,0 +1,226 @@
+namespace game_editor
+
+// What the window shows of a game. The workbench holds the running program.
+// `has_run` is false for a game that never started, such as one that does not build.
+struct GameCard { number: u64, name: str, state: workbench.GameState, has_run: bool, is_own: bool, is_offscreen: bool, problem: str, commands: Vec<harness.CommandInfo> }
+
+@derive(Copy) enum GamesMsg { Start, StartInWindow, Stop, Hold, Step, Speed(f64) }
+
+fn Editor.receive_games(mut editor: Editor, mut bench: workbench.Workbench, msg: GamesMsg) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match msg {
+        .Start => editor.start(mut bench, false)
+        .StartInWindow => editor.start(mut bench, true)
+        .Stop => editor.stop(mut bench)
+        .Hold => {
+            editor.is_held = !editor.is_held
+            editor.ask("hold", "{\"on\":${editor.is_held}}", .Quiet)
+        }
+        .Step => {
+            editor.is_held = true
+            editor.ask("step", "{\"steps\":1}", .Quiet)
+        }
+        .Speed(factor) => {
+            editor.speed = factor
+            editor.ask("speed", "{\"factor\":$factor}", .Quiet)
+        }
+    }
+}
+
+// The game has said nothing for long. It still loads, or it hangs.
+fn GameCard.is_late(card: GameCard) -> bool { card.state == .Starting && card.problem != "" }
+
+fn Editor.find_game(editor: Editor, number: u64) -> Option<u64> { editor.games.find_index({ game => game.number == number }) }
+
+fn Editor.current(editor: Editor) -> Option<u64> { editor.find_game(editor.game) }
+
+fn Editor.has_ended(editor: Editor) -> bool { if editor.current() is .Some(index) { editor.games[index].state == .Ended } else { false } }
+
+fn Editor.is_running(editor: Editor) -> bool { if editor.current() is .Some(index) { editor.games[index].state == .Running } else { false } }
+
+fn Editor.has_command(editor: Editor, name: str) -> bool { if editor.current() is .Some(index) { editor.games[index].state != .Ended && editor.games[index].commands.any({ info => info.name == name }) } else { false } }
+
+fn Editor.takes_parameter(editor: Editor, command: str, name: str) -> bool { if editor.current() is .Some(index) { editor.games[index].commands.any({ info => info.name == command && info.parameters.any({ parameter => parameter.name == name }) }) } else { false } }
+
+fn Editor.has_unsaved(editor: Editor, game: u64) -> bool {
+    let .Some(index) = editor.find_game(game) else { return false }
+    if editor.games[index].state == .Ended { return false }
+    if game == editor.game {
+        if editor.is_typing() || editor.outbox.any({ request => changes_level(request.command) }) { return true }
+        if editor.waiting.any({ request => request.game == game && request.changes_level }) { return true }
+        if editor.stage.drag is .Some(drag) { if drag.is_item && (drag.is_shown || editor.stage.has_news) { return true } }
+    }
+    editor.unsaved.contains(game)
+}
+
+// Refuses an order that would lose changes of a level. The same order of the person once more, while the notice stands, goes on.
+fn Editor.wants_order_again(mut editor: Editor, order: str) -> bool {
+    if editor.serves_agent {
+        editor.refuse("The order to $order does nothing, because the level has changes that are not saved. `save` writes them, and only a person throws them away.")
+        return true
+    }
+    let text = "The level has changes that are not saved. Save them, or $order once more to throw them away."
+    if editor.notice == text {
+        editor.notice = ""
+        return false
+    }
+    editor.refuse(text)
+    true
+}
+
+// Takes over what has changed in the games.
+fn Editor.look_at_games(mut editor: Editor, bench: workbench.Workbench) {
+    for i in 0..bench.games.len() {
+        let game: view workbench.Game = bench.games[i]
+        if i < editor.games.len() { if editor.games[i].state == game.state && editor.games[i].problem == game.problem && editor.games[i].commands.len() == game.commands.len() { continue } }
+        let card = GameCard { number: game.number, name: game.name.clone(), state: game.state, has_run: game.process != 0, is_own: game.is_own, is_offscreen: game.is_offscreen, problem: game.problem.clone(), commands: game.commands.clone() }
+        if game.number == editor.game && (game.state == .Ended && game.has_failed || game.is_late()) { editor.show_problem(game.problem) }
+        // A game that was late and answers now has no problem any more.
+        if game.number == editor.game && game.state == .Running && i < editor.games.len() { if editor.games[i].is_late() { editor.panels.problems.text = "" } }
+        if i < editor.games.len() { editor.games[i] = move card } else { editor.games.push(move card) }
+    }
+    editor.wake_files = bench.wait_files()
+}
+
+// Moves builds and games on, and reads all that they have said.
+fn Editor.update(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    bench.update()
+    editor.look_at_games(bench)
+    for reply in bench.take_replies() { editor.take_reply(reply) }
+    editor.swap_games(mut bench)
+    editor.greet_game()
+    editor.finish_new_game(mut bench)
+}
+
+fn Editor.open_game(mut editor: Editor, mut bench: workbench.Workbench, number: u64) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let .Some(index) = editor.find_game(number) else { return }
+    let name = editor.games[index].name.clone()
+    if !editor.finish_typing(mut bench) { return }
+    if editor.find_project(name) is .Some(found) { editor.turn_to(found) }
+    bench.connect_game(number)
+    // The game must send its events once more to a view that comes back.
+    editor.greeted.retain({ other => other != number })
+    if editor.game != number {
+        editor.show_game(number)
+        editor.select("")
+    }
+}
+
+fn Editor.start(mut editor: Editor, mut bench: workbench.Workbench, has_window: bool) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(index) = editor.project else {
+        editor.refuse("Open a project first")
+        return
+    }
+    if !editor.projects[index].is_game {
+        editor.open_form("run_program")
+        editor.edit_argument("program", editor.projects[index].name.clone())
+        editor.run_form(mut bench)
+        return
+    }
+    if editor.next_game != 0 && !has_window {
+        editor.refuse("The new build is on its way already")
+        return
+    }
+    let is_own = if editor.current() is .Some(at) { editor.games[at].is_own } else { false }
+    if !has_window && is_own && editor.has_unsaved(editor.game) {
+        if editor.wants_order_again("start") { return }
+        editor.discarded = editor.game
+    }
+    // A second press while the game still starts begins again. Two copies must not run.
+    if editor.current() is .Some(at) { if !has_window && editor.games[at].is_own && (editor.games[at].state == .Building || editor.games[at].state == .Starting) { editor.end_game(mut bench, editor.game, false) } }
+    editor.panels.problems.text = ""
+    if editor.has_file_problems() { editor.open_panel(PROBLEMS) }
+    let stage = editor.stage_area()
+    let scale = std.f32.max(editor.window.scale, 1.0)
+    let number = bench.start_game(index, workbench.StartOptions { has_window, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, ends_with_starter: editor.is_headless })
+    if has_window { return }
+    if editor.is_running() {
+        editor.next_game = number
+        editor.replaced_game = editor.game
+    } else { editor.show_game(number) }
+}
+
+priv fn Editor.stop(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt, std.sys.Process } {
+    let discards = editor.has_unsaved(editor.game)
+    if discards && editor.wants_order_again("stop") { return }
+    if editor.next_game != 0 {
+        editor.end_game(mut bench, editor.next_game, false)
+        editor.next_game = 0
+        editor.discarded = 0
+    }
+    editor.end_game(mut bench, editor.game, discards)
+}
+
+// Shows the new build when it runs, and only then ends the old one.
+priv fn Editor.swap_games(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt, std.sys.Process } {
+    let .Some(index) = editor.find_game(editor.next_game) else { return }
+    if editor.games[index].state == .Ended {
+        editor.show_problem(editor.games[index].problem.clone())
+        editor.next_game = 0
+        editor.discarded = 0
+        return
+    }
+    if editor.games[index].state != .Running { return }
+    let (old, next) = (editor.replaced_game, editor.next_game)
+    // These changes came while the new build was made.
+    if editor.has_unsaved(old) && editor.discarded != old {
+        if editor.notice == "" { editor.say("The new build is ready. It starts when the level is saved.") }
+        return
+    }
+    let discards = editor.discarded == old
+    editor.next_game = 0
+    editor.discarded = 0
+    // A person who looks at another game stays there.
+    if editor.game == old { editor.show_game(next) }
+    if editor.find_game(old) is .Some(before) { if editor.games[before].is_own { editor.end_game(mut bench, old, discards) } }
+}
+
+// Asks a game to end. Only an order that the person gave twice discards the changes of its level.
+priv fn Editor.end_game(mut editor: Editor, mut bench: workbench.Workbench, game: u64, discards: bool) needs { platform.Rt, std.sys.Process } {
+    if bench.quit_game(game, discards) is .Some(request) { editor.waiting.push(Waiting { game, request, purpose: .Quit { is_for_agent: editor.serves_agent } }) }
+}
+
+// The game goes on, because it holds changes that this window did not know of yet.
+fn Editor.take_refused_end(mut editor: Editor, game: u64, text: str, is_for_agent: bool) {
+    if !text.contains("discard_changes") {
+        editor.say(text)
+        return
+    }
+    if !editor.unsaved.contains(game) { editor.unsaved.push(game) }
+    if is_for_agent { editor.say("An agent wanted to stop the game. It goes on, because its level has changes that are not saved.") } else if editor.game == game { let _ = editor.wants_order_again("stop") } else { editor.say("The old game goes on, because its level has changes that are not saved. The start screen has it under RUNNING NOW.") }
+}
+
+// Turns the view to another game. The old one goes on.
+fn Editor.show_game(mut editor: Editor, number: u64) {
+    if editor.game == number { return }
+    // A new game may reuse names and IDs. Input in flight belongs to the
+    // old game, including a pointer that has not been released yet.
+    editor.remember_level_choice()
+    if editor.level_item().is_some() {
+        editor.selected = ""
+        editor.others.clear()
+    }
+    editor.forget_drag()
+    editor.stage.other_objects.clear()
+    editor.stage.wants_frame = false
+    editor.object = .None
+    editor.discarded = 0
+    editor.game = number
+    editor.stage.frame = .None
+    editor.stage.asked_size = (0, 0)
+    editor.is_held = false
+    editor.speed = 1.0
+    editor.held.clear()
+    for panel in every_panel() { if panel.forget_game is .Some(forget) { forget(mut editor) } }
+    editor.waiting.clear()
+    editor.outbox.clear()
+}
+
+priv fn Editor.greet_game(mut editor: Editor) {
+    let number = editor.game
+    if !editor.is_running() || editor.greeted.contains(number) { return }
+    editor.greeted.push(number)
+    editor.ask("introduce", "{\"name\":\"editor\"}", .Quiet)
+    for event in wanted_events() { editor.ask("watch", "{\"event\":\"$event\"}", .Quiet) }
+    editor.fit_picture()
+    editor.ask_for_level()
+}

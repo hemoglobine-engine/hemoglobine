@@ -1,0 +1,164 @@
+namespace vehicles
+
+// Pacejka and Bakker, "The Magic Formula Tyre Model" (1992), symmetric
+// pure-slip curves without horizontal or vertical shifts. No source for
+// the tuning defaults. They describe a generic road tyre, not measured data.
+@derive(Copy) pub struct SlipCurve {
+    pub stiffness: f32
+    pub shape: f32
+    pub curvature: f32
+}
+
+pub fn SlipCurve.force(curve: SlipCurve, slip: f32) -> f32 {
+    let x = curve.stiffness * slip
+    std.f32.sin(curve.shape * std.f32.atan(x - curve.curvature * (x - std.f32.atan(x))))
+}
+
+@derive(Copy) pub struct TireModel {
+    pub longitudinal: SlipCurve = SlipCurve { stiffness: 10.0, shape: 1.9, curvature: 0.97 }
+    pub lateral: SlipCurve = SlipCurve { stiffness: 7.0, shape: 1.3, curvature: 0.9 }
+    // Regularize slip at a standstill, in m/s.
+    pub minimum_speed: f32 = 0.5
+}
+
+@derive(Copy) priv struct Patch {
+    point: math.Vec3
+    normal: math.Vec3
+    impulse: f32
+    other: Option<rigid_bodies.BodyHandle>
+}
+
+// The order of bodies in a contact depends on their slots. Turn the normal
+// towards this wheel and take the patch carrying its strongest normal load.
+priv fn RigidAxle.contact(axle: RigidAxle, bodies: rigid_bodies.RigidBodies) -> Option<Patch> {
+    let best: Option<Patch> = .None
+    for hit in bodies.contacts() {
+        let normal = hit.normal
+        let other: Option<rigid_bodies.BodyHandle> = .None
+        if hit.body == axle.wheel {
+            if hit.target is .Body(body) { other = .Some(body) }
+        } else if hit.target == .Body(axle.wheel) {
+            normal = normal.neg()
+            other = .Some(hit.body)
+        } else { continue }
+        if other is .Some(body) && !bodies.contains(body) { continue }
+        if normal.y <= 0.0 || hit.impulse <= 0.0 { continue }
+        if best is .Some(old) && old.impulse * old.normal.y >= hit.impulse * normal.y { continue }
+        best = .Some(Patch { point: hit.position, normal, impulse: hit.impulse, other })
+    }
+    best
+}
+
+priv fn point_velocity(body: rigid_bodies.Body, at: math.Vec3) -> math.Vec3 {
+    body.velocity.add(body.angular_velocity.cross(at.sub(body.center_of_mass())))
+}
+
+priv fn RigidAxle.grip(axle: RigidAxle, mut bodies: rigid_bodies.RigidBodies, coefficient: f32, model: TireModel) {
+    let .Some(patch) = axle.contact(bodies) else { return }
+    let wheel = bodies.get(axle.wheel)
+    let axis = wheel.rotation.mul_vec3(math.Vec3.Y)
+    let .Some(forward) = patch.normal.cross(axis).try_normalize() else { return }
+    let across = forward.cross(patch.normal)
+    let surface = if patch.other is .Some(handle) { point_velocity(bodies.get(handle), patch.point) } else { math.Vec3.ZERO }
+    let relative = point_velocity(wheel, patch.point).sub(surface)
+    let road = wheel.velocity.sub(surface).dot(forward)
+    let tread = road - relative.dot(forward)
+    let denominator = std.f32.max(model.minimum_speed, road.abs())
+    let slip = (tread - road) / std.f32.max(denominator, tread.abs())
+    let angle = std.f32.atan2(-relative.dot(across), denominator)
+    let demand = forward.scale(model.longitudinal.force(slip)).add(across.scale(model.lateral.force(angle)))
+    let .Some(direction) = demand.try_normalize() else { return }
+    // Friction circle and a no-overshoot bound at low speed. Both bodies
+    // receive equal and opposite impulses at the same world point.
+    let mass_inverse = bodies.point_mobility(axle.wheel, patch.point, direction)
+    if patch.other is .Some(handle) { mass_inverse += bodies.point_mobility(handle, patch.point, direction) }
+    let limit = coefficient * patch.impulse * bodies.config.substep_count.to_f32()
+    let amount = std.f32.min(limit * std.f32.min(1.0, demand.length()), -relative.dot(direction) / mass_inverse)
+    if amount <= 0.0 { return }
+    let impulse = direction.scale(amount)
+    bodies.apply_impulse(axle.wheel, impulse, patch.point)
+    if patch.other is .Some(handle) && !bodies.get(handle).is_moving_solid { bodies.apply_impulse(handle, impulse.neg(), patch.point) }
+}
+
+priv fn drive_motor(kind: Kind, vehicle: Vehicle, input: DriveInput, wheel: Wheel) -> Option<rigid_bodies.JointMotor> {
+    let brake = input.brake || vehicle.parking_brake || (input.handbrake && wheel.position.x <= 0.0)
+    let radius = wheel.radius * vehicle.scale
+    let speed = if input.throttle < 0.0 { kind.drive.reverse_speed } else { kind.drive.top_speed }
+    let gas = if kind.has_motor && (!vehicle.engine_running || vehicle.is_broken_down() || vehicle.is_out_of_fuel(kind)) { 0.0 } else { std.f32.clamp(input.throttle, -1.0, 1.0) }
+    let effort = if brake { kind.drive.brake_deceleration } else if gas == 0.0 { kind.drive.coast_deceleration } else { kind.drive.max_acceleration * gas.abs() }
+    if effort <= 0.0 { return .None }
+    let torque = effort * kind.mass * radius / kind.wheels.len().to_f32()
+    .Some(rigid_bodies.JointMotor { speed: if brake { 0.0 } else { -gas * speed / radius }, max_effort: torque })
+}
+
+// Call before the shared world step. The preceding step's contact impulses
+// provide tyre loads. A wheel without support can spin but cannot accelerate
+// the chassis by tyre force.
+pub fn RigidVehicle.drive(mut rig: RigidVehicle, mut bodies: rigid_bodies.RigidBodies, mut vehicle: Vehicle, kind: Kind, input: DriveInput, seconds: f32, grip: f32 = 1.0, model: TireModel = TireModel {}) {
+    assert rig.is_intact(bodies, kind) && seconds > 0.0 && grip >= 0.0 && model.minimum_speed > 0.0
+    let wanted = std.f32.clamp(input.steer, -1.0, 1.0)
+    let rate = if wanted == 0.0 { kind.steering.return_rate } else { kind.steering.turn_in_rate }
+    rig.steering += std.f32.clamp(wanted - rig.steering, -rate * seconds, rate * seconds)
+    vehicle.is_braking = input.brake || input.handbrake || vehicle.parking_brake
+    vehicle.is_reversing = input.throttle < 0.0
+    vehicle.consume_fuel(kind, seconds)
+    for i in 0..rig.axles.len() {
+        let axle = rig.axles[i]
+        let wheel = kind.wheels[i]
+        let steering = if wheel.position.x > 0.0 && kind.steering.kind != .Skid { -rig.steering * kind.steering.max_steer_angle } else { 0.0 }
+        let motor = drive_motor(kind, vehicle, input, wheel)
+        let updated = bodies.steer_wheel(axle.joint, steering, motor)
+        assert updated
+        let locked = input.handbrake && wheel.position.x <= 0.0
+        axle.grip(mut bodies, kind.steering.grip * grip * if locked { kind.tires.handbrake_grip } else { 1.0 }, model)
+    }
+}
+
+// Read the chassis after the world step. Existing game and view code keeps
+// using Vehicle and Pose. The rig also exposes the exact interpolated wheel
+// and body transforms for renderers that draw those parts independently.
+pub fn RigidVehicle.read_back(rig: RigidVehicle, bodies: rigid_bodies.RigidBodies, mut vehicle: Vehicle, kind: Kind, ground_height: f32, seconds: f32) -> DriveEvent {
+    assert seconds > 0.0
+    let body = bodies.get(rig.chassis)
+    let ahead = body.rotation.mul_vec3(math.Vec3.X)
+    let side = body.rotation.mul_vec3(math.Vec3.Z)
+    let old = vehicle.current
+    let pose = old
+    pose.position = geometry.xz(body.position)
+    pose.angle = std.f32.atan2(ahead.z, ahead.x)
+    pose.slope = std.f32.atan2(ahead.y, geometry.xz(ahead).length())
+    pose.bank = std.f32.atan2(side.y, body.rotation.mul_vec3(math.Vec3.Y).y)
+    pose.pitch = pose.slope
+    pose.height = body.position.y
+    pose.height_above_ground = pose.height - ground_height
+    pose.steer_amount = rig.steering
+    pose.yaw_rate = -body.angular_velocity.y
+    let velocity = point_velocity(body, body.position)
+    let direction = geometry.direction_from_angle(pose.angle)
+    pose.speed = geometry.xz(velocity).dot(direction)
+    pose.side_speed = geometry.xz(velocity).dot(geometry.perpendicular(direction))
+    pose.acceleration = (pose.speed - old.speed) / seconds
+    vehicle.in_air = true
+    let rolled: f32 = 0.0
+    for i in 0..rig.axles.len() {
+        let axle = rig.axles[i]
+        let wheel = bodies.get(axle.wheel)
+        if axle.contact(bodies).is_some() { vehicle.in_air = false }
+        rolled -= wheel.angular_velocity.dot(wheel.rotation.mul_vec3(math.Vec3.Y)) * kind.wheels[i].radius * vehicle.scale * seconds
+    }
+    pose.wheel_distance += rolled / rig.axles.len().to_f32()
+    vehicle.previous = old
+    vehicle.current = pose
+    if !vehicle.in_air { vehicle.last_grounded = vehicle.current }
+    vehicle.height = pose.height
+    vehicle.vertical_velocity = velocity.y
+    vehicle.ground_slope = pose.slope
+    let hit_speed: f32 = 0.0
+    for event in bodies.contact_events() {
+        if event.kind == .Begin && (event.contact.body == rig.chassis || event.contact.target == .Body(rig.chassis)) {
+            hit_speed = std.f32.max(hit_speed, event.contact.speed)
+        }
+    }
+    if hit_speed > MIN_HIT_SPEED { vehicle.receive_hit(kind, hit_speed) }
+    DriveEvent { hit_speed: if hit_speed > MIN_HIT_SPEED { .Some(hit_speed) } else { .None } }
+}

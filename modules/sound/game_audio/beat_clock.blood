@@ -1,0 +1,78 @@
+namespace game_audio
+
+// Tempo counts the notes named by beat_unit in a minute. In 6/8, six eighth notes make a bar.
+@derive(Copy, std.Json) pub struct Meter { pub tempo: f64, pub beats_per_bar: u64, pub beat_unit: u64 = 4 }
+
+fn Meter.is_valid(meter: Meter) -> bool {
+    // No source. Keep the distance between beats well above a sample and the size of a bar finite.
+    meter.tempo >= 1.0 && meter.tempo <= 1000.0 && meter.beats_per_bar > 0 && meter.beats_per_bar <= 128 &&
+        meter.beat_unit > 0 && meter.beat_unit <= 128 && (meter.beat_unit & (meter.beat_unit - 1)) == 0
+}
+
+@derive(Copy, Eq, std.Json) pub enum Boundary { Beat, Bar }
+
+// The first beat, bar and beat of a bar are zero. A live output gives the expected time at the device in seconds of system_uptime.
+@derive(Copy) pub struct BeatEvent { pub frame: u64, pub beat: u64, pub bar: u64, pub in_bar: u64, pub heard_time: Option<f64> }
+
+@derive(Copy) pub struct BeatClock { priv meter: Meter, priv origin: u64, priv next_event: u64 = 0 }
+
+pub fn BeatClock.new(meter: Meter, first_frame: u64) -> Option<BeatClock> {
+    if !meter.is_valid() { return .None }
+    .Some(BeatClock { meter, origin: first_frame })
+}
+
+pub fn BeatClock.meter(clock: BeatClock) -> Meter { clock.meter }
+
+// Every boundary is rounded from the same origin. Adding a rounded beat length would drift for most tempos.
+fn Meter.frames_per_beat(meter: Meter) -> f64 { 60.0 * mixer.SAMPLE_RATE.to_f64() / meter.tempo }
+
+pub fn BeatClock.frame_of(clock: BeatClock, beat: u64) -> u64 {
+    clock.origin + (beat.to_f64() * clock.meter.frames_per_beat() + 0.5).to_u64()
+}
+
+fn BeatClock.beat_at_or_after(clock: BeatClock, frame: u64) -> u64 {
+    if frame <= clock.origin { return 0 }
+    let beat = ((frame - clock.origin).to_f64() / clock.meter.frames_per_beat()).to_u64()
+    if clock.frame_of(beat) < frame { beat + 1 } else { beat }
+}
+
+// The first allowed sample at or after the given frame. Pass Player.sound_frame() plus the time reserved to send the orders.
+pub fn BeatClock.next(clock: BeatClock, frame: u64, boundary: Boundary) -> u64 {
+    let beat = clock.beat_at_or_after(frame)
+    let count = clock.meter.beats_per_bar
+    clock.frame_of(if boundary == .Beat { beat } else { ((beat + count - 1) / count) * count })
+}
+
+// The first sample the mixer has not rendered yet. The clock advances only when the mixer works.
+pub fn Player.sound_frame(player: Player) -> u64 { player.link.with({ board => board.desk.rendered_frames() }) }
+
+@derive(Copy) struct OutputStamp { frame: u64, time: f64 }
+
+fn Player.output_stamp(player: Player) -> Option<OutputStamp> needs { platform.Rt } {
+    if !player.running { return .None }
+    let (frame, host_time) = player.link.with({ board => board.stamp() })?
+    .Some(OutputStamp { frame, time: player.audio_engine.heard_time(host_time) })
+}
+
+fn OutputStamp.when(stamp: OutputStamp, frame: u64) -> f64 {
+    stamp.time + (frame.to_f64() + mixer.LATENCY_FRAMES.to_f64() - stamp.frame.to_f64()) / mixer.SAMPLE_RATE.to_f64()
+}
+
+// Report every beat newly rendered by the mixer. Its time can still be in the future because the limiter and device buffer the sound.
+pub fn Player.read_beats(player: Player, mut clock: BeatClock, mut out: Vec<BeatEvent>) needs { platform.Rt } {
+    let end = player.sound_frame()
+    let stamp = player.output_stamp()
+    if player.running && player.audio_engine.realtime && stamp.is_none() { return }
+    clock.collect(end, stamp, mut out)
+}
+
+fn BeatClock.collect(mut clock: BeatClock, end: u64, stamp: Option<OutputStamp>, mut out: Vec<BeatEvent>) {
+    let count = clock.meter.beats_per_bar
+    while clock.frame_of(clock.next_event) < end {
+        let beat = clock.next_event
+        let frame = clock.frame_of(beat)
+        let heard_time: Option<f64> = if stamp is .Some(known) { .Some(known.when(frame)) } else { .None }
+        out.push(BeatEvent { frame, beat, bar: beat / count, in_bar: beat % count, heard_time })
+        clock.next_event += 1
+    }
+}

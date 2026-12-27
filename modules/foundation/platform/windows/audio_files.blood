@@ -1,0 +1,216 @@
+namespace platform
+
+// mfapi.h and mfidl.h, in the order in which a source reader needs them.
+priv const MF_MAJOR_TYPE: WinGuid = WinGuid { low: 0x4687f8c948eba18e, high: 0x8f6af9c9740a11bf }
+priv const MF_AUDIO: WinGuid = WinGuid { low: 0x0010000073647561, high: 0x719b3800aa000080 }
+priv const MF_SUBTYPE: WinGuid = WinGuid { low: 0x471442e8f7e34c9a, high: 0xe5352cd729cb4bb7 }
+priv const MF_AUDIO_FLOAT: WinGuid = WinGuid { low: 0x0010000000000003, high: 0x719b3800aa000080 }
+priv const MF_AUDIO_PCM: WinGuid = WinGuid { low: 0x0010000000000001, high: 0x719b3800aa000080 }
+priv const MF_BITS: WinGuid = WinGuid { low: 0x476440faf2deb57f, high: 0x69f61f2d4fed33aa }
+priv const MF_CHANNELS: WinGuid = WinGuid { low: 0x4c5b645e37e48bf5, high: 0x6a699be2a9adde89 }
+priv const MF_RATE: WinGuid = WinGuid { low: 0x4c3102905faeeae7, high: 0xba9d8df634c58a9e }
+priv const MF_DURATION: WinGuid = WinGuid { low: 0x477abb8e6c990d33, high: 0x8ad8fc965d0d9885 }
+priv const AUDIO_STREAM: u64 = 0xfffffffd
+priv const TICKS_PER_SECOND: f64 = 10000000.0
+
+// A file keeps only the current decoded packet. Media Foundation converts the
+// source to interleaved float or signed 16-bit PCM at its native rate. The mixer resamples.
+@repr(C) @derive(VulkanData, Copy) struct SourceReader {
+    reader: u64
+    platform_library: u64
+    reader_library: u64
+    ole: u64
+    sample_bytes: u64
+    initialized: u64
+    buffer: u64 = 0
+    data: u64 = 0
+    available: u64 = 0
+    position: u64 = 0
+    seeking: u64 = 1
+}
+
+priv fn media_error(path: str, problem: str) -> AudioError { AudioError { message: "$path: $problem" } }
+
+// IMFAttributes::SetGUID / SetUINT32, then IMFSourceReader::SetCurrentMediaType.
+// A decoder that only exposes integer PCM still gives the mixer float samples.
+priv fn request_audio_format(reader: u64, mf: u64, pcm: bool) -> bool needs { Rt } {
+    let arguments = Arguments.open(112)
+    defer arguments.close()
+    let result = arguments.reserve(8)
+    if failed_windows(call_windows(Rt.win_find_in_library(mf, c"MFCreateMediaType"), result)) { return false }
+    let request = word_at(result)
+    defer release_interface(request)
+    let subtype = if pcm { MF_AUDIO_PCM } else { MF_AUDIO_FLOAT }
+    if failed_windows(call_interface(request, 24, arguments.put(MF_MAJOR_TYPE), arguments.put(MF_AUDIO))) ||
+       failed_windows(call_interface(request, 24, arguments.put(MF_SUBTYPE), arguments.put(subtype))) { return false }
+    if pcm && failed_windows(call_interface(request, 21, arguments.put(MF_BITS), 16)) { return false }
+    !failed_windows(call_interface(reader, 7, AUDIO_STREAM, 0, request))
+}
+
+// The decoder's negotiated layout can change while reading a file.
+priv fn current_audio_format(reader: u64) -> Option<(u64, u32, u32)> needs { Rt } {
+    let arguments = Arguments.open(96)
+    defer arguments.close()
+    let result = arguments.reserve(16)
+    if failed_windows(call_interface(reader, 6, AUDIO_STREAM, result)) { return .None }
+    let actual = word_at(result)
+    defer release_interface(actual)
+    if failed_windows(call_interface(actual, 10, arguments.put(MF_SUBTYPE), result)) { return .None }
+    let kind = load_struct<WinGuid>(result)
+    if kind.high != MF_AUDIO_FLOAT.high { return .None }
+    let width: u64 = 4
+    if kind.low == MF_AUDIO_PCM.low {
+        if failed_windows(call_interface(actual, 7, arguments.put(MF_BITS), result)) || half_word_at(result) != 16 { return .None }
+        width = 2
+    } else if kind.low != MF_AUDIO_FLOAT.low { return .None }
+    if failed_windows(call_interface(actual, 7, arguments.put(MF_CHANNELS), result)) { return .None }
+    let channels = half_word_at(result)
+    if failed_windows(call_interface(actual, 7, arguments.put(MF_RATE), result)) { return .None }
+    .Some((width, channels, half_word_at(result)))
+}
+
+fn open_windows_audio(path: str) -> AudioFile needs { Rt } fails { AudioError } {
+    let ole = windows_system_library("ole32.dll")
+    let mf = windows_system_library("mfplat.dll")
+    let rw = windows_system_library("mfreadwrite.dll")
+    errdefer { for module in [rw, mf, ole] { release_windows_library(module) } }
+    if mf == 0 || rw == 0 || ole == 0 { fail media_error(path, "Media Foundation is unavailable") }
+    let initialized = !failed_windows(call_windows(Rt.win_find_in_library(ole, c"CoInitializeEx"), 0, 0))
+    errdefer { if initialized { let _ = call_windows(Rt.win_find_in_library(ole, c"CoUninitialize")) } }
+    if failed_windows(call_windows(Rt.win_find_in_library(mf, c"MFStartup"), 0x20070, 1)) { fail media_error(path, "MFStartup failed") }
+    errdefer { let _ = call_windows(Rt.win_find_in_library(mf, c"MFShutdown")) }
+
+    let arguments = Arguments.open(path.len() * 2 + 512)
+    defer arguments.close()
+    let result = arguments.reserve(8)
+    let open = Rt.win_find_in_library(rw, c"MFCreateSourceReaderFromURL")
+    if failed_windows(call_windows(open, arguments.put_wide(path), 0, result)) { fail media_error(path, "cannot open audio") }
+    let reader = word_at(result)
+    errdefer release_interface(reader)
+    // IMFSourceReader::SetStreamSelection. Ignore video and all other streams.
+    let _ = call_interface(reader, 4, 0xfffffffe, 0)
+    if failed_windows(call_interface(reader, 4, AUDIO_STREAM, 1)) { fail media_error(path, "no audio stream") }
+    if !request_audio_format(reader, mf, false) && !request_audio_format(reader, mf, true) { fail media_error(path, "no decoder for this audio format") }
+    let .Some((sample_bytes, channels, hz)) = current_audio_format(reader) else { fail media_error(path, "unsupported decoded audio format") }
+    if channels < 1 || channels > 2 { fail media_error(path, "expected mono or stereo") }
+    let rate = hz.to_f64()
+    let duration = arguments.reserve(24)
+    // IMFSourceReader::GetPresentationAttribute returns a PROPVARIANT.
+    if failed_windows(call_interface(reader, 12, 0xffffffff, arguments.put(MF_DURATION), duration)) { fail media_error(path, "no duration") }
+    if half_word_at(duration) & 0xffff != 21 { // VT_UI8
+        let _ = call_windows(Rt.win_find_in_library(ole, c"PropVariantClear"), duration)
+        fail media_error(path, "invalid duration")
+    }
+    let frames = (word_at(duration + 8).to_f64() * rate / TICKS_PER_SECOND + 0.5).to_u64()
+    if frames == 0 || rate == 0.0 { fail media_error(path, "empty audio") }
+    let address = allocate_memory(std.mem.size_of<SourceReader>())
+    store_struct(address, SourceReader { reader, platform_library: mf, reader_library: rw, sample_bytes, ole, initialized: if initialized { 1 } else { 0 } })
+    AudioFile { id: Id { raw: address }, buffer: Id { raw: reader }, frame_count: frames, sample_rate: rate, channels }
+}
+
+priv fn SourceReader.drop_packet(mut source: SourceReader) needs { Rt } {
+    if source.buffer == 0 { return }
+    let _ = call_interface(source.buffer, 4)
+    release_interface(source.buffer)
+    source.buffer = 0
+    source.available = 0
+}
+
+fn close_windows_audio(file: AudioFile) needs { Rt } {
+    let source = load_struct<SourceReader>(file.id.address())
+    source.drop_packet()
+    release_interface(source.reader)
+    let _ = call_windows(Rt.win_find_in_library(source.platform_library, c"MFShutdown"))
+    if source.initialized != 0 { let _ = call_windows(Rt.win_find_in_library(source.ole, c"CoUninitialize")) }
+    for module in [source.reader_library, source.platform_library, source.ole] { release_windows_library(module) }
+    Rt.free_memory(file.id.address())
+}
+
+fn seek_windows_audio(file: AudioFile, frame: u64) needs { Rt } {
+    let source = load_struct<SourceReader>(file.id.address())
+    source.drop_packet()
+    let arguments = Arguments.open(64)
+    defer arguments.close()
+    let time = arguments.reserve(24)
+    let wanted = std.num.min(file.frame_count, frame)
+    set_word_at(time, 20) // VT_I8
+    set_word_at(time + 8, (wanted.to_f64() * TICKS_PER_SECOND / file.sample_rate).to_u64())
+    // IMFSourceReader::SetCurrentPosition can land before the requested frame.
+    let result = call_interface(source.reader, 8, arguments.put(WinGuid {}), time)
+    source.position = if failed_windows(result) { file.frame_count } else { wanted }
+    source.seeking = 1
+    store_struct(file.id.address(), source)
+}
+
+priv fn SourceReader.next_packet(mut source: SourceReader, file: AudioFile, scratch: u64) -> bool needs { Rt } {
+    source.drop_packet()
+    while source.available == 0 {
+        let _ = Rt.clear_memory(scratch, 0, 40)
+        // ReadSample gives flags, the time of the first frame and an IMFSample.
+        if failed_windows(call_interface(source.reader, 9, AUDIO_STREAM, 0, 0, scratch, scratch + 8, scratch + 16)) { return false }
+        let sample = word_at(scratch + 16)
+        let flags = half_word_at(scratch)
+        if flags & 1 != 0 { release_interface(sample); return false }
+        if flags & 0x20 != 0 { // MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED
+            let .Some((width, channels, hz)) = current_audio_format(source.reader) else { release_interface(sample); return false }
+            if channels != file.channels || hz.to_f64() != file.sample_rate { release_interface(sample); return false }
+            source.sample_bytes = width
+        }
+        if sample == 0 {
+            if flags & 2 != 0 { return false }
+            continue
+        }
+        let stride = file.channels.to_u64() * source.sample_bytes
+        let result = call_interface(sample, 41, scratch + 24) // ConvertToContiguousBuffer
+        release_interface(sample)
+        if failed_windows(result) { return false }
+        let packet = word_at(scratch + 24)
+        if failed_windows(call_interface(packet, 3, scratch + 16, 0, scratch + 32)) {
+            release_interface(packet)
+            return false
+        }
+        source.buffer = packet
+        source.data = word_at(scratch + 16)
+        source.available = half_word_at(scratch + 32).to_u64() / stride
+        if source.seeking != 0 {
+            // The preroll of a compressed file can begin before time zero.
+            let start = (word_at(scratch + 8).to_i64().to_f64() * file.sample_rate / TICKS_PER_SECOND).round()
+            let skip = std.f64.clamp(source.position.to_f64() - start, 0.0, source.available.to_f64()).to_u64()
+            source.data += skip * stride
+            source.available -= skip
+        }
+        if source.available == 0 { source.drop_packet() }
+    }
+    source.seeking = 0
+    true
+}
+
+fn read_windows_audio(file: AudioFile, mut left: Vec<f32>, mut right: Vec<f32>) -> u64 needs { Rt } {
+    let source = load_struct<SourceReader>(file.id.address())
+    let wanted = std.num.min(file.frame_count - source.position, AUDIO_BLOCK_FRAMES)
+    let scratch = allocate_memory(40)
+    defer Rt.free_memory(scratch)
+    let values: [f32; 8192] = [0.0; 8192]
+    let pcm: [u16; 8192] = [0; 8192]
+    let channels = file.channels.to_u64()
+    let count: u64 = 0
+    while count < wanted {
+        if source.available == 0 && !source.next_packet(file, scratch) { break }
+        let frames = std.num.min(wanted - count, source.available)
+        let bytes = frames * channels * source.sample_bytes
+        if source.sample_bytes == 2 {
+            let _ = Rt.wide_at(mut pcm, source.data, bytes)
+            for i in 0..frames * channels { values[i] = pcm[i].to_i16().to_f32() / 32768.0 }
+        } else { let _ = Rt.f32s_at(mut values, source.data, bytes) }
+        for i in 0..frames {
+            left[count + i] = values[i * channels]
+            right[count + i] = values[i * channels + channels - 1]
+        }
+        source.available -= frames
+        source.position += frames
+        source.data += bytes
+        count += frames
+    }
+    store_struct(file.id.address(), source)
+    count
+}

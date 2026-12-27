@@ -12,6 +12,21 @@ const VAN_OWNER: u32 = 1
 priv const DIAL_MAX_SPEED: f32 = 120.0
 priv const DIAL_DANGER_SPEED: f32 = 90.0
 
+@derive(std.Json) priv struct DrivingStep {
+    rigid: rigid_bodies.StepRecord
+    suspension: Vec<vehicles.RigidVehicle>
+    van: vehicles.SaveState
+    speed: f32
+    side_speed: f32
+    yaw_rate: f32
+    wheel_distance: f32
+    engine_running: bool
+    parking_brake: bool
+    in_air: bool
+    wet: bool
+    occupant: vehicles.OccupantSaveState
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     provide { platform.Rt, std.tasks.PoolTasks } {
         try { run()? } catch {
@@ -31,6 +46,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError } {
     let script = application.ScriptConfig.from_arguments()
     let is_script = script.is_some()
+    let setting: Option<str> = if is_script { std.sys.Env.var("HEMOGLOBINE_PHYSICS_TRACE") } else { .None }
+    let .Some(physics) = rigid_bodies.StepTrace.read(setting) else {
+        fail application.ScriptError { message: "HEMOGLOBINE_PHYSICS_TRACE needs a positive first step and count, with any restore inside that interval." }
+    }
     let setup = game_audio.Setup.new()
     let hit_sound = setup.add_sound(game_audio.PrototypeSound.sound_effect(.Hit))
     let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: FONT, audio_setup: .Some(move setup), script: move script }
@@ -38,15 +57,16 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     let corner = math.Vec2.new(HALF_SIZE, HALF_SIZE)
     ground_view.load_ground(mut app.renderer, "ground", LAND, ground_view.Config { min: corner.neg(), max: corner }, { point => ground_color(point) })?
     let world = new_world()
-    let game = Game.new(world)
+    let game = Game.new(world, std.sys.Env.var("HEMOGLOBINE_RIGID_VAN") == .Some("1"))
+    if physics.enabled() { std.sys.Stdio.eprintln("physics_config driving rigid=${!game.suspension.is_empty()} pool=${std.tasks.Tasks.width()} ${physics.settings()}") }
     let shapes = app.renderer.shapes
     let display = Display.new(shapes, mut app.renderer.instances)
     let beams: Vec<vehicles.LampBeam> = []
     let is_night = false
     let camera_angle: f32 = 0.0
     let runner = app.start(config)
-    while !app.input.quit_requested {
-        let .Some(context) = app.next_frame(mut runner) else { continue }
+    app.run_frames(mut runner) { mut app, mut runner =>
+        let .Some(context) = app.next_frame(mut runner) else { return }
         if app.input.pressed.contains(.E) { game.change_seat(world) }
         if app.input.pressed.contains(.C) { game.load_crates() }
         if app.input.pressed.contains(.T) { game.reset_van(world) }
@@ -59,9 +79,23 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         }
         game.hits.clear()
         game.crash_speed = 0.0
-        for _ in 0..app.steps.count { game.step(world, wishes, app.steps.seconds) }
+        for _ in 0..app.steps.count {
+            let first_hit = game.hits.len()
+            if physics.enabled() { physics.begin(mut game.bodies) }
+            game.step(world, wishes, app.steps.seconds)
+            if physics.enabled() && physics.record(game.bodies, app.steps.seconds, game.hits[first_hit..]) is .Some(row) {
+                let current = game.van.current
+                let record = DrivingStep {
+                    rigid: move row, suspension: game.suspension.clone(), van: game.van.save_state(), occupant: game.occupant.save_state()
+                    speed: current.speed, side_speed: current.side_speed, yaw_rate: current.yaw_rate
+                    wheel_distance: current.wheel_distance, engine_running: game.van.engine_running
+                    parking_brake: game.van.parking_brake, in_air: game.van.in_air, wet: game.is_wet
+                }
+                std.sys.Stdio.eprintln("physics ${std.json.encode(record)}")
+            }
+        }
         let pose = game.van.pose_between(app.steps.fraction)
-        let body = pose.body()
+        let body = if game.suspension.is_empty() { pose.body() } else { game.suspension[0].body(game.bodies, app.steps.fraction) }
         play_hits(mut app, game, body.position, hit_sound)
         let feet = game.figure_position(body, app.steps.fraction)
         display.update(game, world, pose, body, feet, shapes, mut app.renderer.instances, app.steps.fraction)
@@ -85,6 +119,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     }
     if is_script { std.sys.Stdio.eprintln("$TITLE: ${game.describe()}") }
     app.stop(move runner)?
+    if !physics.complete() { fail application.ScriptError { message: "The script ended before the requested physics trace was complete." } }
 }
 
 fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {

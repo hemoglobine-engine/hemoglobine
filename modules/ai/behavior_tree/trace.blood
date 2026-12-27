@@ -1,0 +1,131 @@
+namespace behavior_tree
+
+@derive(Copy) enum Cause {
+    None
+    NotMet(Option<Value>)
+    GameSaidNo
+    CoolingDown(f64)
+    TimeOver
+    Reported
+    Child(u64)
+    NothingLeft
+    LimitReached
+    // The node that has ended it, or `NONE` for the game.
+    StoppedBy(u64)
+}
+
+// What happened to a node the last time, and when. Only an agent with a trace has one for each node.
+struct Note { status: Status = .Idle, time: Option<f64> = .None, cause: Cause = .None, words: str = "" }
+
+// One node of a tree as an agent sees it. The rows stand in the order of the tree.
+@derive(std.Json) pub struct TraceRow {
+    pub node: u64
+    // How deep the node lies. The root has 0.
+    pub depth: u64
+    pub kind: NodeWord
+    // The name of the node, or its action or its condition.
+    pub name: str
+    // How it went the last time, or `Running`.
+    pub status: Status
+    // Since when it runs, or how long ago it ended. `.None` if that never happened since the trace began.
+    pub seconds_ago: Option<f64>
+    // Why it did not succeed.
+    pub reason: str
+}
+
+// From now on the agent remembers for each node how it went the last time and why. That costs memory for each node, so a game does it only for the agent that somebody looks at.
+pub fn Agent.start_trace<A, C>(mut agent: Agent, tree: Tree<A, C>) { if agent.notes.len() == 0 { agent.notes = [Note {} for _ in 0..tree.plan.nodes.len()] } }
+
+pub fn Agent.stop_trace(mut agent: Agent) { agent.notes = [] }
+
+fn Agent.note(mut agent: Agent, n: u64, status: Status, cause: Cause) {
+    if agent.notes.len() == 0 { return }
+    agent.notes[n].status = status
+    agent.notes[n].time = .Some(agent.time)
+    agent.notes[n].cause = cause
+    if status == .Running { agent.notes[n].words = "" }
+}
+
+// One row for each node, for `App.publish` or a panel. Without `start_trace` the rows have no times and no reasons.
+pub fn Agent.trace<A: Copy + std.Clone + std.Json, C: Copy + std.Clone + std.Json>(agent: Agent, tree: Tree<A, C>) -> Vec<TraceRow> {
+    let rows: Vec<TraceRow> = Vec.with_capacity(tree.plan.nodes.len())
+    for n in 0..tree.plan.nodes.len() {
+        let node = tree.plan.nodes[n]
+        let row = TraceRow {
+            node: n, depth: if node.parent == NONE { 0 } else { rows[node.parent].depth + 1 }, kind: node.rule.word(), name: tree.label(n), status: agent.statuses[n], seconds_ago: .None, reason: ""
+        }
+        if n < agent.notes.len() {
+            let note: view Note = agent.notes[n]
+            // A selector forgets the results of its children when it begins, but the note keeps them.
+            if row.status == .Idle { row.status = note.status }
+            if note.time is .Some(time) { row.seconds_ago = .Some(agent.time - time) }
+            row.reason = tree.describe_cause(n, note)
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+// The same as a text with one line for each node, such as `  Compare flee: Blocked 0.4 s ago, health is 0.8 and must be Less 0.3`.
+pub fn Agent.trace_text<A: Copy + std.Clone + std.Json, C: Copy + std.Clone + std.Json>(agent: Agent, tree: Tree<A, C>) -> str {
+    let text = ""
+    for row in agent.trace(tree) {
+        for _ in 0..row.depth { text.push("  ") }
+        text.push("${row.kind}")
+        if row.name != "" { text.push(" ${row.name}") }
+        text.push(": ${row.status}")
+        if row.seconds_ago is .Some(seconds) { text.push(if row.status == .Running { " for ${in_tenths(seconds)} s" } else { " ${in_tenths(seconds)} s ago" }) }
+        if row.reason != "" { text.push(", ${row.reason}") }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn in_tenths(seconds: f64) -> f64 { std.f64.round(seconds * 10.0) / 10.0 }
+
+priv fn Tree.label<A: Copy + std.Clone + std.Json, C: Copy + std.Clone + std.Json>(tree: Tree<A, C>, n: u64) -> str {
+    if tree.plan.names[n] != "" { return tree.plan.names[n].clone() }
+    let node = tree.plan.nodes[n]
+    match node.rule {
+        .Action => std.json.encode(tree.actions[node.leaf])
+        .Condition { .. } => std.json.encode(tree.conditions[node.leaf])
+        .Compare { key, .. } => tree.keys.info(key).name.clone()
+        _ => ""
+    }
+}
+
+// How a reason names another node.
+priv fn Tree.mention<A: Copy + std.Clone + std.Json, C: Copy + std.Clone + std.Json>(tree: Tree<A, C>, n: u64) -> str {
+    let (word, label) = (tree.plan.nodes[n].rule.word(), tree.label(n))
+    if label == "" { "$word $n" } else { "$word $label" }
+}
+
+priv fn Tree.describe_value<A, C>(tree: Tree<A, C>, key: Key, value: Value) -> str {
+    match value {
+        .Number(number) => "$number"
+        .Truth(truth) => "$truth"
+        .Point(point) => "(${point.x}, ${point.y}, ${point.z})"
+        .Id(id) => "$id"
+        .Name(name) => tree.keys.name_text(key, name).to_owned()
+    }
+}
+
+priv fn Tree.describe_cause<A: Copy + std.Clone + std.Json, C: Copy + std.Clone + std.Json>(tree: Tree<A, C>, n: u64, note: Note) -> str {
+    match note.cause {
+        .None => ""
+        .NotMet(found) => {
+            let .Compare { key, comparison, value, .. } = tree.plan.nodes[n].rule else { return "" }
+            let name = tree.keys.info(key).name.clone()
+            let has = if found is .Some(present) { "is ${tree.describe_value(key, present)}" } else { "has no value" }
+            if comparison == .IsSet || comparison == .IsNotSet { "$name $has and must be $comparison" } else { "$name $has and must be $comparison ${tree.describe_value(key, value)}" }
+        }
+        .GameSaidNo => "the game says that it is not met"
+        .CoolingDown(seconds) => "it stays closed for ${in_tenths(seconds)} s more"
+        .TimeOver => "it took too long"
+        .Reported => note.words.clone()
+        .Child(child) => "${tree.mention(child)} did not succeed"
+        .NothingLeft => "no child is left that is worth something"
+        .LimitReached => "it has done all its rounds"
+        .StoppedBy(by) => if by == NONE { "the game has stopped the tree" } else { "${tree.mention(by)} has stopped it" }
+    }
+}

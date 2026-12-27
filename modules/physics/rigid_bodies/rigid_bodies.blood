@@ -19,6 +19,8 @@ namespace rigid_bodies
     pub sleep_delay: f32 = 0.5
     pub max_speed: f32 = 100.0
     pub max_angular_speed: f32 = 50.0
+    // Override the native terrain grid or the default sampling of procedural ground.
+    pub ground_cells: Option<GroundCells> = .None
 }
 
 @derive(Copy, std.Json) pub struct Material {
@@ -27,6 +29,8 @@ namespace rigid_bodies
     pub rolling_resistance: f32 = 0.02
     pub damping: f32 = 0.02
     pub angular_damping: f32 = 0.2
+    // The number that the game gives to the surface, for `interfaces.WorldHit.material`.
+    pub kind: u64 = 0
 }
 
 @derive(Copy) pub struct BodyConfig {
@@ -37,10 +41,12 @@ namespace rigid_bodies
     pub velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub angular_velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub material: Material = Material {}
+    pub filter: Filter = Filter {}
 }
 
 @derive(Copy, Eq, std.Json) pub struct BodyHandle { priv index: u64, priv generation: u32 }
 
+// `velocity` is that of the centre of mass, which only for a hull or a compound can lie beside `position`.
 @derive(Copy) pub struct Body {
     pub shape: Shape
     pub material: Material
@@ -51,16 +57,27 @@ namespace rigid_bodies
     pub angular_velocity: math.Vec3
     pub is_awake: bool = true
     pub is_moving_solid: bool = false
+    pub filter: Filter = Filter {}
+    pub is_sensor: bool = false
+    sensor_targets: SensorTargets = SensorTargets {}
     target: Pose
     previous_position: math.Vec3
     previous_rotation: math.Quat
     inverse_mass: f32
     inverse_inertia: math.Vec3
+    // The entries xy, xz and yz of the inverse inertia, in the axes of the body.
+    inverse_products: math.Vec3
+    // In the axes of the body.
+    mass_center: math.Vec3
+    inner_radius: f32
+    // How far the farthest point that a turn can move lies from the centre of mass. A ball has none.
+    swing_radius: f32
     still_time: f32 = 0.0
     sleep_group: u64 = 0
+    buoyant_force: f32 = 0.0
 }
 
-@derive(Copy) struct BodySlot { generation: u32 = 0, is_used: bool = true, body: Body }
+@derive(Copy) struct BodySlot { generation: u32 = 0, is_used: bool = true, body: Body, leaf: u64 = 0, sweep_all: bool = false }
 
 @derive(Copy) struct Bounds { min: math.Vec3, max: math.Vec3, margin: f32 }
 
@@ -68,9 +85,20 @@ namespace rigid_bodies
 
 @derive(Copy) pub struct Pose { pub position: math.Vec3, pub rotation: math.Quat }
 
-@derive(Copy, Eq) pub enum HitTarget { Ground, Solid(u64), Body(BodyHandle) }
+// `Shape` has the id of a shape of `collision.StillShapes`.
+@derive(Copy, Eq, std.Json) pub enum HitTarget { Ground, Solid(u64), Body(BodyHandle), Shape(u64) }
 
-@derive(Copy) pub struct Hit { pub body: BodyHandle, pub target: HitTarget, pub position: math.Vec3, pub normal: math.Vec3, pub speed: f32, pub impulse: f32 }
+// `part` and `target_part` tell which part of a compound was hit, and are 0 for all else.
+@derive(Copy) pub struct Hit {
+    pub body: BodyHandle
+    pub target: HitTarget
+    pub position: math.Vec3
+    pub normal: math.Vec3
+    pub speed: f32
+    pub impulse: f32
+    pub part: u64 = 0
+    pub target_part: u64 = 0
+}
 
 pub struct RigidBodies {
     pub config: Config
@@ -78,14 +106,37 @@ pub struct RigidBodies {
     free_slots: Vec<u64> = []
     convexes: Vec<Convex> = []
     bounds: Vec<Bounds> = []
-    order: Vec<u64> = []
+    // The leaf of a body holds its bounds. A sensor lies in no layer there, because only the sensor itself looks for others.
+    tree: collision.BoxTree = collision.BoxTree {}
+    // Places along x with the slots of the bodies, as `place_key` writes them.
+    pair_places: Vec<(u64, u64)> = []
+    nearby_places: Vec<u64> = []
     pairs: Vec<BodyPair> = []
     nearby_solids: Vec<u64> = []
+    nearby_shapes: Vec<u64> = []
+    ground_heights: Vec<f32> = []
     island_parents: Vec<u64> = []
     island_times: Vec<f32> = []
     island_groups: Vec<u64> = []
     sleep_group_count: u64 = 0
     solver: Solver
+    joints: Joints = Joints {}
+    shapes: ShapeStore = ShapeStore {}
+    // If a body came, went, was set to another place or got another filter since the last step.
+    is_changed: bool = false
+    contacts: Vec<BodyContact> = []
+    last_contacts: Vec<BodyContact> = []
+    contact_heads: Vec<u32> = []
+    contact_events: Vec<ContactEvent> = []
+    visits: Vec<SensorVisit> = []
+    last_visits: Vec<SensorVisit> = []
+    crossings: Vec<SensorVisit> = []
+    sensor_events: Vec<SensorEvent> = []
+    sensed: TargetVisits = TargetVisits {}
+    // The bodies whose leaves can hold more than their bounds, because one of them was fast in the last step.
+    swept_slots: Vec<u64> = []
+    meetings: Vec<Meeting> = []
+    sweeps: SweepStats = SweepStats {}
 }
 
 pub fn RigidBodies.new(config: Config = Config {}) -> RigidBodies {
@@ -93,25 +144,56 @@ pub fn RigidBodies.new(config: Config = Config {}) -> RigidBodies {
     RigidBodies { config, solver: Solver.new() }
 }
 
-fn Body.new(from: BodyConfig) -> Body {
-    assert from.shape.is_valid() && from.mass > 0.0
-    let inertia = from.shape.unit_inertia().scale(from.mass)
-    let rotation = from.rotation.normalize_or_identity()
+// Applying another normalization to a saved unit quaternion can change
+// its last bits and therefore the next contact or the motion of a lift.
+fn body_rotation(rotation: math.Quat, restored: bool) -> math.Quat {
+    if restored && (rotation.length_sq() - 1.0).abs() <= 1.0e-6 { return rotation }
+    rotation.normalize_or_identity()
+}
+
+fn Body.new(from: BodyConfig, shapes: ShapeStore, restored: bool = false) -> Body {
+    assert from.shape.is_valid() && shapes.contains(from.shape) && from.mass > 0.0
+    let properties = shapes.mass_properties(from.shape)
+    let (inverse_inertia, inverse_products) = inverse_of(properties.moments.scale(from.mass), properties.products.scale(from.mass))
+    let rotation = body_rotation(from.rotation, restored)
     Body {
         shape: from.shape, material: from.material, mass: from.mass, position: from.position, rotation, velocity: from.velocity, angular_velocity: from.angular_velocity
-        target: Pose { position: from.position, rotation }, previous_position: from.position, previous_rotation: rotation, inverse_mass: 1.0 / from.mass, inverse_inertia: math.Vec3.new(1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z)
+        target: Pose { position: from.position, rotation }, previous_position: from.position, previous_rotation: rotation, inverse_mass: 1.0 / from.mass, inverse_inertia, inverse_products
+        mass_center: properties.center, inner_radius: shapes.inner_radius(from.shape), swing_radius: shapes.swing_radius(from.shape, properties.center), filter: from.filter
     }
 }
 
+pub fn Body.center_of_mass(body: Body) -> math.Vec3 { body.position.add(body.rotation.mul_vec3(body.mass_center)) }
+
+fn Body.previous_center(body: Body) -> math.Vec3 { body.previous_position.add(body.previous_rotation.mul_vec3(body.mass_center)) }
+
+fn Body.set_center(mut body: Body, center: math.Vec3) { body.position = center.sub(body.rotation.mul_vec3(body.mass_center)) }
+
+fn Body.as_part(body: Body) -> BodyPart { BodyPart { shape: body.shape, position: body.position, rotation: body.rotation, material: body.material } }
+
+fn Body.world_inverse_inertia(body: Body, convex: Convex) -> SymmetricMatrix {
+    if body.inverse_products == math.Vec3.ZERO { return convex.world_inverse_inertia(body.inverse_inertia) }
+    let turned = collision.MassProperties { moments: body.inverse_inertia, products: body.inverse_products }.placed(math.Vec3.ZERO, body.rotation)
+    SymmetricMatrix { xx: turned.moments.x, yy: turned.moments.y, zz: turned.moments.z, xy: turned.products.x, xz: turned.products.y, yz: turned.products.z }
+}
+
+fn Body.tree_layers(body: Body) -> u32 { if body.is_sensor { 0 } else { body.filter.layers } }
+
 fn RigidBodies.add_slot(mut bodies: RigidBodies, slot: BodySlot) {
     bodies.slots.push(slot)
-    bodies.convexes.push(slot.body.shape.convex(slot.body.position, slot.body.rotation))
+    bodies.convexes.push(bodies.shapes.convex(slot.body.shape, slot.body.position, slot.body.rotation))
     bodies.bounds.push(Bounds { min: slot.body.position, max: slot.body.position, margin: 0.0 })
     bodies.solver.add_slot()
 }
 
+fn RigidBodies.put_in_tree(mut bodies: RigidBodies, index: u64) {
+    let body = bodies.slots[index].body
+    bodies.slots[index].leaf = bodies.tree.add(index, math.Aabb { min: body.position, max: body.position }, body.tree_layers())
+    bodies.refresh_bounds(index, 0.0)
+}
+
 pub fn RigidBodies.add(mut bodies: RigidBodies, from: BodyConfig) -> BodyHandle {
-    let body = Body.new(from)
+    let body = Body.new(from, bodies.shapes)
     let index = bodies.slots.len()
     if bodies.free_slots.len() == 0 { bodies.add_slot(BodySlot { body }) } else {
         index = bodies.free_slots[bodies.free_slots.len() - 1]
@@ -120,22 +202,43 @@ pub fn RigidBodies.add(mut bodies: RigidBodies, from: BodyConfig) -> BodyHandle 
         bodies.slots[index].is_used = true
         bodies.refresh_convex(index)
     }
-    bodies.refresh_bounds(index, 0.0)
-    bodies.order.push(index)
+    bodies.put_in_tree(index)
+    bodies.is_changed = true
     bodies.handle_at(index)
 }
 
-pub fn RigidBodies.add_moving_solid(mut bodies: RigidBodies, shape: Shape, pose: Pose, material: Material = Material {}) -> BodyHandle {
-    let handle = bodies.add(BodyConfig { shape, position: pose.position, rotation: pose.rotation, mass: 1.0, material })
+pub fn RigidBodies.add_moving_solid(mut bodies: RigidBodies, shape: Shape, pose: Pose, material: Material = Material {}, filter: Filter = Filter {}) -> BodyHandle {
+    let handle = bodies.add_kinematic(shape, pose, material, filter)
+    bodies.wake_at_solid(handle.index)
+    handle
+}
+
+fn RigidBodies.add_kinematic(mut bodies: RigidBodies, shape: Shape, pose: Pose, material: Material, filter: Filter) -> BodyHandle {
+    let handle = bodies.add(BodyConfig { shape, position: pose.position, rotation: pose.rotation, mass: 1.0, material, filter })
     bodies.slots[handle.index].body.make_moving_solid()
     bodies.slots[handle.index].body.is_awake = false
     handle
+}
+
+// A solid placed at its goal has zero velocity, so the next step's
+// active-body search would otherwise miss a sleeping neighbour here.
+priv fn RigidBodies.wake_at_solid(mut bodies: RigidBodies, index: u64) {
+    let bounds = bodies.bounds[index]
+    let filter = bodies.slots[index].body.filter
+    bodies.find_near(bounds.min, bounds.max, filter.search_mask())
+    for i in 0..bodies.nearby_places.len() {
+        let other = slot_in_key(bodies.nearby_places[i])
+        let body = bodies.slots[other].body
+        if body.is_awake || body.is_moving_solid || !filter.meets(body.filter) || bodies.joints.blocks(index, other) { continue }
+        bodies.wake_slot(other)
+    }
 }
 
 fn Body.make_moving_solid(mut body: Body) {
     body.is_moving_solid = true
     body.inverse_mass = 0.0
     body.inverse_inertia = math.Vec3.ZERO
+    body.inverse_products = math.Vec3.ZERO
 }
 
 pub fn RigidBodies.move_solid(mut bodies: RigidBodies, handle: BodyHandle, pose: Pose) {
@@ -148,24 +251,28 @@ pub fn RigidBodies.remove(mut bodies: RigidBodies, handle: BodyHandle) {
     let index = handle.index
     let bounds = bodies.bounds[index]
     bodies.wake_slot(index)
+    bodies.remove_joints_of(handle)
     bodies.slots[index].is_used = false
     bodies.slots[index].body.is_awake = false
     bodies.slots[index].generation += 1
     bodies.free_slots.push(index)
-    bodies.order.retain { other => other != index }
+    let leaf = bodies.slots[index].leaf
+    bodies.tree.remove(leaf)
+    bodies.is_changed = true
     bodies.solver.forget(index + 1)
-    bodies.wake_area(bounds.min, bounds.max)
+    // A standalone sensor never supported the bodies in its old bounds.
+    if !bodies.slots[index].body.is_sensor { bodies.wake_area(bounds.min, bounds.max) }
 }
 
 pub fn RigidBodies.contains(bodies: RigidBodies, handle: BodyHandle) -> bool {
     handle.index < bodies.slots.len() && bodies.slots[handle.index].is_used && bodies.slots[handle.index].generation == handle.generation
 }
 
-pub fn RigidBodies.count(bodies: RigidBodies) -> u64 { bodies.order.len() }
+pub fn RigidBodies.count(bodies: RigidBodies) -> u64 { bodies.slots.len() - bodies.free_slots.len() }
 
 pub fn RigidBodies.awake_count(bodies: RigidBodies) -> u64 {
     let count = 0u64
-    for index in bodies.order { if bodies.slots[index].body.is_awake { count += 1 } }
+    for i in 0..bodies.slots.len() { if bodies.is_active(i) { count += 1 } }
     count
 }
 
@@ -177,7 +284,11 @@ pub fn RigidBodies.get(bodies: RigidBodies, handle: BodyHandle) -> view Body {
 pub fn RigidBodies.pose(bodies: RigidBodies, handle: BodyHandle, fraction: f32) -> Pose {
     assert bodies.contains(handle)
     let body = bodies.slots[handle.index].body
-    Pose { position: body.previous_position.lerp(body.position, fraction), rotation: body.previous_rotation.nlerp(body.rotation, fraction) }
+    let rotation = body.previous_rotation.nlerp(body.rotation, fraction)
+    if body.mass_center == math.Vec3.ZERO { return Pose { position: body.previous_position.lerp(body.position, fraction), rotation } }
+    // The body turns about its centre of mass, so that is what moves in a straight line.
+    let center = body.previous_center().lerp(body.center_of_mass(), fraction)
+    Pose { position: center.sub(rotation.mul_vec3(body.mass_center)), rotation }
 }
 
 pub fn RigidBodies.set_pose(mut bodies: RigidBodies, handle: BodyHandle, pose: Pose) {
@@ -185,8 +296,9 @@ pub fn RigidBodies.set_pose(mut bodies: RigidBodies, handle: BodyHandle, pose: P
     let index = handle.index
     let bounds = bodies.bounds[index]
     bodies.wake_slot(index)
-    bodies.wake_area(bounds.min, bounds.max)
+    if !bodies.slots[index].body.is_sensor { bodies.wake_area(bounds.min, bounds.max) }
     let rotation = pose.rotation.normalize_or_identity()
+    if bodies.slots[index].body.position != pose.position || bodies.slots[index].body.rotation != rotation { bodies.forget_impulses(handle) }
     bodies.slots[index].body.position = pose.position
     bodies.slots[index].body.rotation = rotation
     bodies.slots[index].body.previous_position = pose.position
@@ -194,6 +306,8 @@ pub fn RigidBodies.set_pose(mut bodies: RigidBodies, handle: BodyHandle, pose: P
     bodies.slots[index].body.target = Pose { position: pose.position, rotation }
     bodies.refresh_convex(index)
     bodies.refresh_bounds(index, 0.0)
+    if bodies.slots[index].body.is_moving_solid && !bodies.slots[index].body.is_sensor { bodies.wake_at_solid(index) }
+    bodies.is_changed = true
 }
 
 pub fn RigidBodies.set_velocity(mut bodies: RigidBodies, handle: BodyHandle, velocity: math.Vec3, angular_velocity: math.Vec3) {
@@ -210,9 +324,8 @@ pub fn RigidBodies.wake(mut bodies: RigidBodies, handle: BodyHandle) {
 
 // Call it after a change of the world, because bodies that sleep do not see the change.
 pub fn RigidBodies.wake_area(mut bodies: RigidBodies, min: math.Vec3, max: math.Vec3) {
-    for i in 0..bodies.order.len() {
-        let index = bodies.order[i]
-        if !bodies.slots[index].body.is_awake && bodies.bounds[index].overlaps(min, max) { bodies.wake_slot(index) }
+    for i in 0..bodies.slots.len() {
+        if bodies.slots[i].is_used && !bodies.slots[i].body.is_awake && bodies.bounds[i].overlaps(min, max) { bodies.wake_slot(i) }
     }
 }
 
@@ -221,12 +334,15 @@ fn Bounds.overlaps(bounds: Bounds, min: math.Vec3, max: math.Vec3) -> bool {
 }
 
 fn RigidBodies.wake_slot(mut bodies: RigidBodies, index: u64) {
+    if bodies.slots[index].body.is_moving_solid {
+        bodies.wake_attached(index)
+        return
+    }
     bodies.slots[index].body.still_time = 0.0
     if bodies.slots[index].body.is_awake { return }
     let group = bodies.slots[index].body.sleep_group
-    for i in 0..bodies.order.len() {
-        let other = bodies.order[i]
-        if bodies.slots[other].body.is_awake || bodies.slots[other].body.sleep_group != group { continue }
+    for other in 0..bodies.slots.len() {
+        if !bodies.slots[other].is_used || bodies.slots[other].body.is_moving_solid || bodies.slots[other].body.is_awake || bodies.slots[other].body.sleep_group != group { continue }
         bodies.slots[other].body.is_awake = true
         bodies.slots[other].body.still_time = 0.0
     }
@@ -236,12 +352,38 @@ fn RigidBodies.handle_at(bodies: RigidBodies, index: u64) -> BodyHandle { BodyHa
 
 fn RigidBodies.refresh_convex(mut bodies: RigidBodies, index: u64) {
     let body = bodies.slots[index].body
-    bodies.convexes[index] = body.shape.convex(body.position, body.rotation)
+    bodies.convexes[index] = bodies.shapes.convex(body.shape, body.position, body.rotation)
 }
 
 fn RigidBodies.refresh_bounds(mut bodies: RigidBodies, index: u64, seconds: f32) {
     let body = bodies.slots[index].body
-    let margin = bodies.config.contact_distance + std.f32.min(body.velocity.length() * seconds, body.shape.inner_radius())
-    let half = bodies.convexes[index].half_extents().add(math.Vec3.splat(margin))
-    bodies.bounds[index] = Bounds { min: body.position.sub(half), max: body.position.add(half), margin }
+    let margin = bodies.config.contact_distance + std.f32.min(body.velocity.length() * seconds, body.inner_radius)
+    let convex = bodies.convexes[index]
+    let half = convex.half_extents().add(math.Vec3.splat(margin))
+    let (min, max) = (convex.center.sub(half), convex.center.add(half))
+    bodies.bounds[index] = Bounds { min, max, margin }
+    let leaf = bodies.slots[index].leaf
+    bodies.tree.move_leaf(leaf, math.Aabb { min, max })
+}
+
+fn RigidBodies.is_active(bodies: RigidBodies, index: u64) -> bool { bodies.slots[index].is_used && bodies.slots[index].body.is_awake }
+
+// A number that sorts bodies along x, and those at the same place by their slots. It holds the bits of the lower end of the bounds, turned so that they compare as the numbers do, and below them the slot.
+// The order of the tree depends on how it has grown. What depends on an order takes this one.
+fn RigidBodies.place_key(bodies: RigidBodies, index: u64) -> u64 {
+    // The sum turns a zero below zero into the other one.
+    let bits = std.f32.to_bits(bodies.bounds[index].min.x + 0.0)
+    let place = if (bits & 0x8000_0000) != 0 { ~bits } else { bits | 0x8000_0000 }
+    place.to_u64() << 32 | index
+}
+
+fn slot_in_key(key: u64) -> u64 { key & 0xffff_ffff }
+
+// Fills `nearby_places` with the bodies whose bounds touch a box, sorted along x.
+fn RigidBodies.find_near(mut bodies: RigidBodies, min: math.Vec3, max: math.Vec3, mask: u32) {
+    bodies.nearby_places.clear()
+    for index in bodies.tree.search(math.Aabb { min, max }, mask) {
+        if bodies.bounds[index].overlaps(min, max) { bodies.nearby_places.push(bodies.place_key(index)) }
+    }
+    bodies.nearby_places.sort_unstable()
 }

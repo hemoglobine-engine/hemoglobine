@@ -17,9 +17,9 @@ import built_clips
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROW = re.compile(r"^\| `(\w+)` \|[^|]*\|([^|]*)\|$", re.M)
-PUBLIC = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*pub (?:linear |shareable |extern )*(?:fn|struct|enum|const|trait|service|error|type) (\w+)", re.M)
+PUBLIC = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*pub (?:linear |shareable |extern )*(?:fn|struct|enum|const|trait|service|error|type|bundle) (\w+)", re.M)
 EXAMPLE = re.compile(r"```blood\n(.*?)```|`([^`\n]+)`", re.S)
-FILE_ENDINGS = {"blood", "metal", "json", "md", "py", "sh", "cfg"}
+FILE_ENDINGS = {"blood", "metal", "slang", "json", "md", "py", "sh", "cfg"}
 USE = re.compile(r"(?<![\w.$])([a-z]\w*)\.(\w+)")
 QUIET = re.compile(r"//[^\n]*")
 GROUP = re.compile(r"^\| `modules/(\w+)/` \|([^|]*)\|$", re.M)
@@ -29,12 +29,12 @@ table = {name: set(re.findall(r"`(\w+)`", uses)) for name, uses in ROW.findall(p
 order = {name: at for at, name in enumerate(table)}
 folders = {(group, name) for group, names in GROUP.findall(page) for name in re.findall(r"`(\w+)`", names)}
 texts = {}
-for path in sorted(ROOT.glob("modules/*/*/*.blood")):
-    texts.setdefault(path.parent.name, []).append((path, QUIET.sub("", path.read_text())))
+for path in sorted(ROOT.glob("modules/*/*/**/*.blood")):
+    texts.setdefault(path.relative_to(ROOT).parts[2], []).append((path, QUIET.sub("", path.read_text())))
 public = {name: {word for _, text in files for word in PUBLIC.findall(text)} for name, files in texts.items()}
 
 wrong = built_clips.faults()
-found = {(path.parent.parent.name, name) for name, files in texts.items() for path, _ in files}
+found = {(path.relative_to(ROOT).parts[1], name) for name, files in texts.items() for path, _ in files}
 for group, name in found - folders:
     wrong.append(f"modules/{group}/{name}: the table of the folders in docs/modules.md does not name it there")
 for group, name in folders - found:

@@ -1,0 +1,260 @@
+namespace platform
+
+// The one output of the sound: the default output unit of the system. The system asks it for blocks on a thread of its own and gets them
+// from `hemoglobine_render_sound`, so no frame of the game stands between two blocks. The unit follows the default device by itself.
+//
+// What the game orders is heard after the block of the mixer, its limiter, the buffer of the device and the device itself. The buffer has
+// 512 frames when nobody asks for another size (Apple, Technical Note TN2321), which are 10.7 ms at 48000 Hz.
+@derive(Copy) pub struct AudioEngine { priv control: u64, priv worker: u64, priv queue: u64, pub realtime: bool }
+
+pub struct AudioStartup { priv engine: AudioEngine }
+
+@derive(Copy, Eq) enum OutputOrder { Nothing, Prepare, Start, Rebuild, Stop }
+
+// What the game and the worker of the output share. A start can take long, so only the worker does it.
+struct OutputState { order: std.sync.Atomic<u64>, pending: std.sync.Atomic<u64>, context: std.sync.Atomic<u64>, latency: std.sync.Atomic<u64> }
+linear struct OutputControl { state: std.sync.Shared<OutputState> }
+linear struct OutputWorker { state: std.sync.Shared<OutputState>, unit: u64, is_ready: bool }
+priv const OUTPUT_WORKER: std.hot.BoxKey<OutputWorker> = std.hot.box_key()
+
+priv fn OutputOrder.code(order: OutputOrder) -> u64 { match order { .Nothing => 0, .Prepare => 1, .Start => 2, .Rebuild => 3, .Stop => 4 } }
+fn order_of(code: u64) -> OutputOrder { match code { 1 => .Prepare, 2 => .Start, 3 => .Rebuild, 4 => .Stop, _ => .Nothing } }
+
+pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
+    if !live { return AudioStartup { engine: AudioEngine { control: 0, worker: 0, queue: 0, realtime: false } } }
+    let state = std.sync.Shared.new(OutputState { order: std.sync.Atomic.new<u64>(0), pending: std.sync.Atomic.new<u64>(0), context: std.sync.Atomic.new<u64>(0), latency: std.sync.Atomic.new<u64>(0) })
+    let control = match std.hot.try_box_new_shared(OutputControl { state: state.share() }) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let OutputControl { state: unused } = move refused
+            unused.release()
+            0
+        }
+    }
+    let worker = match std.hot.try_box_new_shared_with_key(OutputWorker { state: move state, unit: 0, is_ready: false }, OUTPUT_WORKER) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let OutputWorker { state: unused, .. } = move refused
+            unused.release()
+            0
+        }
+    }
+    let queue = if std.os.target() is .Windows { if worker == 0 { 0 } else { windows_audio_queue(worker) } } else { Rt.create_queue(c"hemoglobine.audio.output", 0) }
+    let engine = AudioEngine { control, worker, queue, realtime: true }
+    if control != 0 && worker != 0 && queue != 0 { engine.give_order(.Prepare) }
+    AudioStartup { engine }
+}
+
+pub fn AudioStartup.is_live(startup: AudioStartup) -> bool { startup.engine.realtime }
+
+// The output gives `context` to `hemoglobine_render_sound` with each block. It is silent until `start`.
+pub fn AudioEngine.open(audio_startup: AudioStartup, context: u64) -> AudioEngine fails { AudioError } {
+    let engine = audio_startup.engine
+    if !engine.realtime { return engine }
+    if engine.control == 0 || engine.worker == 0 || engine.queue == 0 { fail AudioError { message: "no room for the state of the sound output" } }
+    engine.with_state({ state => state.context.store(context, .Release) })
+    engine
+}
+
+priv fn AudioEngine.with_state<R>(engine: AudioEngine, f: |OutputState| -> R from { f }) -> R { std.hot.with_box<OutputControl, R>(engine.control, { control => control.state.with(f) }) }
+
+priv fn AudioEngine.give_order(engine: AudioEngine, order: OutputOrder) needs { Rt } {
+    if std.os.target() is .Windows {
+        engine.with_state({ state => state.order.store(order.code(), .Release) })
+        wake_windows_audio(engine.queue)
+        return
+    }
+    engine.with_state({ state =>
+        state.order.store(order.code(), .Release)
+        let _ = state.pending.fetch_add(1, .AcqRel)
+    })
+    // The names below keep the two functions in a program, because only the system calls them.
+    if false {
+        update_output(0)
+        let _ = fill_output(0, 0, 0, 0, 0, 0)
+    }
+    Rt.run_soon(engine.queue, engine.worker, Rt.output_job())
+}
+
+// It works in the background: the output runs when its blocks come. `rebuild` makes the unit anew, for an output that has gone silent.
+pub fn AudioEngine.start(engine: AudioEngine, rebuild: bool = false) needs { Rt } { if engine.realtime { engine.give_order(if rebuild { .Rebuild } else { .Start }) } }
+pub fn AudioEngine.pause(engine: AudioEngine) needs { Rt } { if engine.realtime { engine.give_order(.Stop) } }
+pub fn AudioEngine.is_busy(engine: AudioEngine) -> bool { engine.realtime && engine.with_state({ state => state.pending.load(.Acquire) > 0 || state.order.load(.Acquire) != 0 }) }
+
+// When a block is heard whose host time came with `hemoglobine_render_sound`, in seconds of `system_uptime`.
+pub fn AudioEngine.heard_time(engine: AudioEngine, host_time: u64) -> f64 needs { Rt } {
+    let latency = if engine.realtime { engine.with_state({ state => std.f64.from_bits(state.latency.load(.Relaxed)) }) } else { 0.0 }
+    if std.os.target() is .Windows { return host_time.to_f64() / 10000000.0 + latency }
+    Rt.f_u(Rt.cls(c"AVAudioTime"), Rt.sel(c"secondsForHostTime:"), host_time) + latency
+}
+
+fn run_windows_output(worker: u64, event: u64) needs { Rt } {
+    let .Claimed((lease, taken)) = std.hot.try_box_lease(worker, OUTPUT_WORKER) else { return }
+    play_windows_audio(taken.state, event)
+    std.hot.box_restore(move lease, move taken)
+}
+
+// The jobs of one queue run one after the other, so nobody else holds the box of the worker.
+@c_fn("hemoglobine_update_audio_output")
+priv fn update_output(context: u64) needs { Rt } {
+    if std.os.target() is .Windows { return }
+    let .Claimed((lease, taken)) = std.hot.try_box_lease(context, OUTPUT_WORKER) else { return }
+    let OutputWorker { state, unit, is_ready } = move taken
+    let pool = Rt.pool_push()
+    let (order, sound) = state.with({ shared => (order_of(shared.order.swap(0, .AcqRel)), shared.context.load(.Acquire)) })
+    if order == .Rebuild && unit != 0 {
+        close_unit(unit)
+        unit = 0
+    }
+    if order == .Stop && unit != 0 { let _ = Rt.stop_unit(unit) }
+    if (order == .Prepare || order == .Start || order == .Rebuild) && unit == 0 {
+        unit = open_unit()
+        is_ready = false
+    }
+    if (order == .Start || order == .Rebuild) && unit != 0 {
+        is_ready = is_ready || connect_unit(unit, sound)
+        if is_ready && Rt.start_unit(unit) == 0 {
+            let latency = unit_latency(unit)
+            state.with({ shared => shared.latency.store(latency.to_bits(), .Relaxed) })
+        } else {
+            close_unit(unit)
+            unit = 0
+        }
+    }
+    Rt.pool_pop(pool)
+    let _ = state.with({ shared => shared.pending.fetch_sub(1, .AcqRel) })
+    std.hot.box_restore(move lease, OutputWorker { state: move state, unit, is_ready })
+}
+
+// The numbers of the headers AUComponent.h, AudioUnitProperties.h, CoreAudioBaseTypes.h and AudioHardwareBase.h.
+priv const DEFAULT_OUTPUT: [u32; 5] = [0x61756F75, 0x64656620, 0x6170706C, 0, 0]
+priv const STREAM_FORMAT: u32 = 8
+priv const UNIT_LATENCY: u32 = 12
+priv const RENDER_CALLBACK: u32 = 23
+priv const DEVICE_LATENCY: u32 = 0x6C746E63
+priv const DEVICE_SAMPLE_RATE: u32 = 0x6E737274
+priv const GLOBAL_SCOPE: u32 = 0
+priv const INPUT_SCOPE: u32 = 1
+priv const OUTPUT_SCOPE: u32 = 2
+priv const LINEAR_PCM: u64 = 0x6C70636D
+priv const PACKED_FLOATS: u64 = 9
+
+priv fn open_unit() -> u64 needs { Rt } {
+    let component = Rt.find_component(0, DEFAULT_OUTPUT)
+    let unit: u64 = 0
+    if component == 0 || Rt.create_unit(component, mut unit) != 0 { return 0 }
+    // The rate, then kind and flags, bytes and frames of a packet, bytes and channels of a frame, and bits of a channel.
+    let format: [u64; 5] = [AUDIO_SAMPLE_RATE.to_f64().to_bits(), LINEAR_PCM | PACKED_FLOATS << 32, 8 | 1 << 32, 8 | 2 << 32, 32]
+    if Rt.set_unit_property(unit, STREAM_FORMAT, INPUT_SCOPE, 0, format, 40) == 0 { return unit }
+    let _ = Rt.free_unit(unit)
+    0
+}
+
+priv fn connect_unit(unit: u64, context: u64) -> bool needs { Rt } { Rt.set_unit_property(unit, RENDER_CALLBACK, INPUT_SCOPE, 0, [Rt.output_callback().raw(), context], 16) == 0 && Rt.initialize_unit(unit) == 0 }
+
+priv fn close_unit(unit: u64) needs { Rt } {
+    let _ = Rt.stop_unit(unit)
+    let _ = Rt.uninitialize_unit(unit)
+    let _ = Rt.free_unit(unit)
+}
+
+priv fn unit_word(unit: u64, property: u32, scope: u32, size: u32) -> u64 needs { Rt } {
+    let word: [u64; 1] = [0]
+    let written = size
+    if Rt.unit_property(unit, property, scope, 0, mut word, mut written) == 0 { word[0] } else { 0 }
+}
+
+priv fn unit_latency(unit: u64) -> f64 needs { Rt } {
+    let device_rate = std.f64.from_bits(unit_word(unit, DEVICE_SAMPLE_RATE, OUTPUT_SCOPE, 8))
+    let device_latency = if device_rate > 0.0 { unit_word(unit, DEVICE_LATENCY, OUTPUT_SCOPE, 4).to_f64() / device_rate } else { 0.0 }
+    std.f64.from_bits(unit_word(unit, UNIT_LATENCY, GLOBAL_SCOPE, 8)) + device_latency
+}
+
+// The system calls this on the thread of the sound. Everything below it allocates nothing, takes no lock and never waits.
+// The host time is the second word of an AudioTimeStamp. The list has one buffer of left and right in turn, whose address is its third word.
+@c_fn("hemoglobine_fill_audio_output")
+priv fn fill_output(context: u64, _flags: u64, time: u64, _bus: u32, frame_count: u32, buffers: u64) -> i32 needs { Rt } {
+    if std.os.target() is .Windows { return 0 }
+    let stamp: [u64; 2] = [0, 0]
+    let list: [u64; 3] = [0, 0, 0]
+    let _ = Rt.words_at(mut stamp, time, 16)
+    let _ = Rt.words_at(mut list, buffers, 24)
+    if list[2] != 0 { Rt.render_sound(context, stamp[1], list[2], 2 * frame_count.to_u64()) }
+    0
+}
+
+pub fn system_uptime() -> f64 needs { Rt } {
+    if std.os.target() is .Windows { return win_uptime() }
+    Rt.f(Rt.o(Rt.cls(c"NSProcessInfo"), Rt.sel(c"processInfo")), Rt.sel(c"systemUptime"))
+}
+
+// A queue of the system that runs one job after the other, away from the frames and from the thread of the sound.
+@derive(Copy) pub struct AudioWorker { priv queue: u64 }
+
+pub fn AudioWorker.new() -> AudioWorker needs { Rt } { AudioWorker { queue: if std.os.target() is .Windows { windows_audio_queue(0) } else { Rt.create_queue(c"hemoglobine.audio.files", 0) } } }
+
+pub fn AudioWorker.is_available(worker: AudioWorker) -> bool { worker.queue != 0 }
+
+// It calls `hemoglobine_read_sound_files` with `context` after so many seconds.
+pub fn AudioWorker.read_files(worker: AudioWorker, context: u64, delay: f64 = 0.0) needs { Rt } {
+    if std.os.target() is .Windows { schedule_windows_files(worker.queue, context, delay); return }
+    if delay > 0.0 { Rt.run_later(Rt.time_after(0, (delay * 1.0e9).to_i64()), worker.queue, context, Rt.file_job()) } else { Rt.run_soon(worker.queue, context, Rt.file_job()) }
+}
+
+// A file belongs to one thread at a time. Its reader can be a worker without a Cocoa event loop.
+// Keep the temporary objects of AVFoundation here, including those made while reporting an error.
+pub struct AudioFile { priv id: Id, priv buffer: Id, pub frame_count: u64, pub sample_rate: f64, pub channels: u32 }
+
+pub fn AudioFile.open(path: str) -> AudioFile needs { Rt } fails { AudioError } {
+    if std.os.target() is .Windows { return open_windows_audio(path)? }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let url = Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(path))
+    let err: u64 = 0
+    let .Some(id) = Rt.o_oe(Rt.o(Rt.cls(c"AVAudioFile"), Rt.sel(c"alloc")), Rt.sel(c"initForReading:error:"), url, mut err) else {
+        fail AudioError { message: "$path: ${error_text(err)}" }
+    }
+    let format = Rt.o(id, Rt.sel(c"processingFormat"))
+    let channels = Rt.u32_of(format, Rt.sel(c"channelCount"))
+    let frames = Rt.u(id, Rt.sel(c"length"))
+    if channels == 0 || channels > 2 || frames == 0 {
+        Rt.v(id, Rt.sel(c"release"))
+        fail AudioError { message: "$path: $channels channels, $frames frames" }
+    }
+    let .Some(buffer) = Rt.maybe_pcm(Rt.o(Rt.cls(c"AVAudioPCMBuffer"), Rt.sel(c"alloc")), Rt.sel(c"initWithPCMFormat:frameCapacity:"), format, AUDIO_BLOCK_FRAMES.to_u32()) else {
+        Rt.v(id, Rt.sel(c"release"))
+        fail AudioError { message: "$path: no buffer of $AUDIO_BLOCK_FRAMES frames" }
+    }
+    AudioFile { id, buffer, frame_count: frames, sample_rate: Rt.f(format, Rt.sel(c"sampleRate")), channels }
+}
+
+pub fn AudioFile.free(move file: AudioFile) needs { Rt } {
+    if std.os.target() is .Windows { close_windows_audio(file); return }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    Rt.v(file.id, Rt.sel(c"release"))
+    Rt.v(file.buffer, Rt.sel(c"release"))
+}
+
+pub fn AudioFile.seek(file: AudioFile, frame: u64) needs { Rt } {
+    if std.os.target() is .Windows { seek_windows_audio(file, frame); return }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    Rt.v_u(file.id, Rt.sel(c"setFramePosition:"), std.num.min(frame, file.frame_count))
+}
+
+// It reads the next frames and answers how many: at most `AUDIO_BLOCK_FRAMES`, and 0 at the end. A file with one channel fills both sides.
+pub fn AudioFile.read(file: AudioFile, mut left: Vec<f32>, mut right: Vec<f32>) -> u64 needs { Rt } {
+    assert left.len() >= AUDIO_BLOCK_FRAMES && right.len() >= AUDIO_BLOCK_FRAMES
+    if std.os.target() is .Windows { return read_windows_audio(file, mut left, mut right) }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let err: u64 = 0
+    if Rt.b_read(file.id, Rt.sel(c"readIntoBuffer:frameCount:error:"), file.buffer, AUDIO_BLOCK_FRAMES.to_u32(), mut err) == 0 { return 0 }
+    let count = Rt.u32_of(file.buffer, Rt.sel(c"frameLength")).to_u64()
+    let channels: [u64; 2] = [0, 0]
+    let _ = Rt.words_at(mut channels, Rt.u(file.buffer, Rt.sel(c"floatChannelData")), 8 * file.channels.to_u64())
+    let _ = Rt.f32s_at(mut left, channels[0], count * 4)
+    let _ = Rt.f32s_at(mut right, if file.channels == 2 { channels[1] } else { channels[0] }, count * 4)
+    count
+}

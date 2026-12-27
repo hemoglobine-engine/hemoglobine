@@ -1,0 +1,159 @@
+namespace model_renderer
+
+// Count rows, not material draws. Every batch produces one counter even
+// when the same surviving rows feed several indirect surface commands.
+@derive(std.Json) pub struct VisibilityStats {
+    pub serial: u64 = 0
+    pub eligible: u64 = 0
+    pub direct: u64 = 0
+    pub rejected: u64 = 0
+    pub indirect: u64 = 0
+    pub reason: str = ""
+    pub valid: bool = false
+    pub skipped: u64 = 0
+}
+
+priv struct CounterSlot {
+    buffer: platform.CounterBuffer
+    stats: VisibilityStats = VisibilityStats {}
+    // Hold at most one requested completion per slot until the profiler
+    // drains it. An auxiliary camera can reuse the GPU buffer in between.
+    requested: bool = false
+    completed: Option<VisibilityStats> = .None
+}
+
+pub struct VisibilityReadback {
+    priv slots: Vec<CounterSlot> = []
+    priv current: Option<u64> = .None
+    priv sink: Option<platform.PrivateBuffer> = .None
+    priv serial: u64 = 0
+    priv latest_stats: VisibilityStats = VisibilityStats {}
+    priv skipped: u64 = 0
+    priv capture_first: u64 = 0
+    priv capture_count: u64 = 0
+    priv captured: Vec<VisibilityStats> = []
+}
+
+pub fn VisibilityReadback.new() -> VisibilityReadback { VisibilityReadback {} }
+
+pub fn VisibilityReadback.submitted_serial(readback: VisibilityReadback) -> u64 { readback.serial }
+
+pub fn VisibilityReadback.latest(readback: VisibilityReadback) -> VisibilityStats { readback.latest_stats.clone() }
+
+// Offscreen cameras can submit and finish a whole batch between two
+// profiled display frames. Do not drain or overwrite the display inbox.
+pub fn Visibility.begin_capture_counts(mut visibility: Visibility, count: u64) {
+    visibility.counts.capture_first = visibility.counts.serial + 1
+    visibility.counts.capture_count = count
+}
+
+pub fn Visibility.finish_capture_counts(mut visibility: Visibility) -> Vec<VisibilityStats> needs { platform.Rt } {
+    visibility.counts.collect()
+    visibility.counts.capture_count = 0
+    std.mem.take(mut visibility.counts.captured)
+}
+
+pub fn VisibilityReadback.collect(mut readback: VisibilityReadback) needs { platform.Rt } {
+    for slot in mut readback.slots {
+        let .Some((ok, kept)) = slot.buffer.poll() else { continue }
+        let requested = slot.requested
+        slot.requested = false
+        let capture = readback.capture_count > 0 && slot.stats.serial >= readback.capture_first &&
+            slot.stats.serial - readback.capture_first < readback.capture_count
+        if !requested && !capture && slot.stats.serial <= readback.latest_stats.serial { continue }
+        let stats = slot.stats.clone()
+        if ok && kept <= stats.eligible {
+            stats.valid = true
+            stats.indirect = kept
+            stats.rejected = stats.eligible - kept
+        } else {
+            stats.reason = "GPU counts unavailable"
+            readback.skipped += 1
+        }
+        stats.skipped = readback.skipped
+        if capture { readback.captured.push(stats.clone()) }
+        if requested { slot.completed = .Some(stats.clone()) }
+        if stats.serial > readback.latest_stats.serial { readback.latest_stats = move stats }
+    }
+}
+
+// Called after prepare. Emit all earlier requested results, including
+// completions that arrived together or behind a more recent direct draw.
+// A Look can drain them without requesting a history row of its own.
+priv fn VisibilityReadback.visit_results(mut readback: VisibilityReadback, request: bool, report: |VisibilityStats|) {
+    for slot in mut readback.slots {
+        if slot.completed.take() is .Some(result) { report(result) }
+    }
+    if !request { return }
+    if readback.current is .Some(index) {
+        readback.slots[index].requested = true
+    } else if readback.serial != 0 && readback.latest_stats.serial == readback.serial {
+        report(readback.latest_stats)
+    }
+}
+
+pub fn Visibility.visit_results(mut visibility: Visibility, request: bool, report: |VisibilityStats|) {
+    visibility.counts.visit_results(request, report)
+}
+
+pub fn OutdoorList.visit_results(mut list: OutdoorList, request: bool, report: |VisibilityStats|) {
+    list.readback.visit_results(request, report)
+}
+
+// Manual users of Visibility.prepare can submit draws without observing
+// them. Keep a writable binding even on that path or when all slots are busy.
+fn VisibilityReadback.prepare_sink(mut readback: VisibilityReadback, gpu: platform.Gpu, batches: u64) needs { platform.Rt } {
+    readback.current = .None
+    if batches == 0 { return }
+    if readback.sink is .Some(buffer) && buffer.bytes >= batches * 4 { return }
+    if readback.sink.take() is .Some(old) { old.free() }
+    readback.sink = .Some(gpu.create_private_buffer(batches * 4))
+}
+
+pub fn VisibilityReadback.begin(mut readback: VisibilityReadback, gpu: platform.Gpu, frame: platform.Frame,
+        batches: u64, eligible: u64, direct: u64, reason: str) needs { platform.Rt } {
+    readback.collect()
+    readback.current = .None
+    readback.serial += 1
+    let stats = VisibilityStats {
+        serial: readback.serial, eligible, direct, reason: reason.clone(), skipped: readback.skipped
+    }
+    if batches == 0 {
+        stats.valid = eligible == 0
+        readback.latest_stats = move stats
+        return
+    }
+    let index: u64 = 0
+    while index < readback.slots.len() && readback.slots[index].buffer.pending() { index += 1 }
+    if index >= 3 || gpu.takes_spirv() {
+        // Never stall a submit to collect statistics or assume host-visible
+        // writes on a backend without this readback path.
+        readback.prepare_sink(gpu, batches)
+        readback.skipped += 1
+        stats.skipped = readback.skipped
+        stats.reason = if index >= 3 { "readback busy" } else { "no Metal readback" }
+        readback.latest_stats = move stats
+        return
+    }
+    if index == readback.slots.len() {
+        readback.slots.push(CounterSlot { buffer: platform.CounterBuffer.new(gpu, batches) })
+    }
+    readback.slots[index].buffer.start(gpu, frame, batches)
+    readback.slots[index].stats = move stats
+    readback.current = .Some(index)
+}
+
+pub fn VisibilityReadback.bind(readback: VisibilityReadback, pass: platform.ComputePass) needs { platform.Rt } {
+    if readback.current is .Some(index) { readback.slots[index].buffer.bind(pass, 5) }
+    else if readback.sink is .Some(fallback) { pass.set_buffer(5, fallback, 0) }
+    else { assert false }
+}
+
+pub fn VisibilityReadback.finish(mut readback: VisibilityReadback) needs { platform.Rt } {
+    if readback.sink.take() is .Some(buffer) { buffer.free() }
+    for slot in move std.mem.take(mut readback.slots) {
+        let CounterSlot { buffer, .. } = move slot
+        buffer.free()
+    }
+    readback.current = .None
+}

@@ -1,0 +1,979 @@
+namespace platform
+
+pub fn PixelFormat.code(pixel_format: PixelFormat) -> u64 {
+    match pixel_format {
+        .R8 => 10
+        .R8Srgb => 11
+        .R16F => 25
+        .R32U => 53
+        .R32F => 55
+        .Rg16F => 65
+        .Rg8 => 30
+        .Rg8Srgb => 31
+        .Rg32F => 105
+        .Rg11B10F => 92
+        .Rgb10A2 => 90
+        .Rgba8 => 70
+        .Rgba8Srgb => 71
+        .Bgra8 => 80
+        .Bgra8Srgb => 81
+        .Rgba16F => 115
+        .Rgba32F => 125
+        .Bc1 => 130
+        .Bc1Srgb => 131
+        .Bc3 => 134
+        .Bc3Srgb => 135
+        .Bc4 => 140
+        .Bc5 => 142
+        .Bc6H => 151
+        .Bc7 => 152
+        .Bc7Srgb => 153
+        .Depth32F => 252
+    }
+}
+
+// A queue without a number takes 64 (Apple, `MTLDevice.makeCommandQueue`) and then stops the thread that asks for one more. A frame with a part for each worker needs more, and it would wait for itself. The number is that of wgpu-hal 29.0.2, `MAX_COMMAND_BUFFERS`.
+priv const MAX_COMMAND_BUFFERS: u64 = 4096
+
+priv const GRAPHICS_SWITCH: str = "HEMOGLOBINE_GRAPHICS"
+
+// Windows has only Vulkan. A Mac takes Metal, and Vulkan if somebody asks for it, to try the code of Windows. Nothing but this call chooses: the rest follows from the `Gpu`.
+pub fn Gpu.open() -> Gpu needs { Rt, std.sys.Fs } fails { GpuError } {
+    if std.os.target() is .Windows { return open_vulkan_gpu()? }
+    let wanted = environment_value(GRAPHICS_SWITCH) ?? ""
+    if wanted == "vulkan" { return open_vulkan_gpu()? }
+    if !wanted.is_empty() && wanted != "metal" { fail GpuError { message: "$GRAPHICS_SWITCH is \"$wanted\", but it can only be metal or vulkan." } }
+    let dev = Rt.metal_device()
+    let queue = Rt.o_u(dev, Rt.sel(c"newCommandQueueWithMaxCommandBufferCount:"), MAX_COMMAND_BUFFERS)
+    let name = Rt.cstr(Rt.o(dev, Rt.sel(c"name")), Rt.sel(c"UTF8String")).to_str() ?? "?"
+    Gpu { device: dev, queue, name }
+}
+
+pub fn Gpu.create_buffer_f32(gpu: Gpu, data: [f32]) -> Buffer needs { Rt } {
+    if data.len() == 0 { return gpu.create_buffer(4) }
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let buffer = VulkanDevice.of(gpu.device).create_vulkan_buffer(data.len() * 4, .Shared, false)
+        buffer.write_f32(0, data)
+        return buffer
+    }
+    let id = Rt.o_f32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len() * 4, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() * 4 }
+}
+
+pub fn Gpu.create_buffer_u32(gpu: Gpu, data: [u32]) -> Buffer needs { Rt } {
+    if data.len() == 0 { return gpu.create_buffer(4) }
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let buffer = VulkanDevice.of(gpu.device).create_vulkan_buffer(data.len() * 4, .Shared, false)
+        buffer.write_u32(0, data)
+        return buffer
+    }
+    let id = Rt.o_u32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len() * 4, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() * 4 }
+}
+
+pub fn Gpu.create_buffer_u8(gpu: Gpu, data: [u8]) -> Buffer needs { Rt } {
+    if data.len() == 0 { return gpu.create_buffer(4) }
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let buffer = VulkanDevice.of(gpu.device).create_vulkan_buffer(data.len(), .Shared, false)
+        let _ = Rt.copy_bytes(buffer.address, data, data.len())
+        return buffer
+    }
+    let id = Rt.o_bytes(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len(), 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() }
+}
+
+pub fn Gpu.create_buffer(gpu: Gpu, bytes: u64) -> Buffer needs { Rt } { create_shared_buffer(gpu.device, bytes) }
+
+fn create_shared_buffer(device: Id, bytes: u64) -> Buffer needs { Rt } {
+    if std.os.target() is .Windows || device.is_vulkan() { return VulkanDevice.of(device).create_vulkan_buffer(bytes, .Shared, true) }
+    let id = Rt.o_uu(device, Rt.sel(c"newBufferWithLength:options:"), bytes, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes }
+}
+
+pub fn Buffer.write_f32(buffer: Buffer, at: u64, data: [f32]) needs { Rt } {
+    let n = data.len() * 4
+    assert at + n <= buffer.bytes
+    if n > 0 { let _ = Rt.copy_f32s(buffer.address + at, data, n) }
+}
+
+pub fn Buffer.write_u32(buffer: Buffer, at: u64, data: [u32]) needs { Rt } {
+    let n = data.len() * 4
+    assert at + n <= buffer.bytes
+    if n > 0 { let _ = Rt.copy_u32s(buffer.address + at, data, n) }
+}
+
+pub fn Buffer.copy_from(buffer: Buffer, from: Buffer) needs { Rt } {
+    assert from.bytes <= buffer.bytes
+    let _ = Rt.copy_bufs(buffer.address, from.address, from.bytes)
+}
+
+priv const PRIVATE_STORAGE: u64 = 32
+
+fn Buffer.create_larger(buffer: Buffer, bytes: u64) -> Buffer needs { Rt } {
+    let all = std.num.max(bytes, buffer.bytes * 2)
+    if std.os.target() is .Windows || buffer.id.is_vulkan() { return load_struct<VulkanDevice>(VulkanBuffer.of(buffer.id).object.device).create_vulkan_buffer(all, .Shared, true) }
+    let id = Rt.o_uu(Rt.o(buffer.id, Rt.sel(c"device")), Rt.sel(c"newBufferWithLength:options:"), all, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: all }
+}
+
+pub fn Buffer.free(move buffer: Buffer) needs { Rt } {
+    if std.os.target() is .Windows || buffer.id.is_vulkan() { return retire_vulkan_object(buffer.id) }
+    Rt.v(buffer.id, Rt.sel(c"release"))
+}
+
+// A frame that already bound the old buffer keeps it until the GPU is done.
+pub fn Buffer.replace(mut buffer: Buffer, move replacement: Buffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
+
+pub fn Gpu.create_private_buffer(gpu: Gpu, bytes: u64) -> PrivateBuffer needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return PrivateBuffer { id: VulkanDevice.of(gpu.device).create_vulkan_buffer(bytes, .Private, true).id, bytes } }
+    PrivateBuffer { id: Rt.o_uu(gpu.device, Rt.sel(c"newBufferWithLength:options:"), bytes, PRIVATE_STORAGE), bytes }
+}
+
+pub fn PrivateBuffer.free(move buffer: PrivateBuffer) needs { Rt } {
+    if std.os.target() is .Windows || buffer.id.is_vulkan() { return retire_vulkan_object(buffer.id) }
+    Rt.v(buffer.id, Rt.sel(c"release"))
+}
+
+// A frame that already bound the old buffer keeps it until the GPU is done.
+pub fn PrivateBuffer.replace(mut buffer: PrivateBuffer, move replacement: PrivateBuffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
+
+// All Macs with an Apple chip have the BC formats (Apple, "Metal Feature Set Tables"), but not every device that runs Metal.
+pub fn Gpu.has_bc_formats(gpu: Gpu) -> bool needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return VulkanDevice.of(gpu.device).has_bc_formats != 0 }
+    Rt.b(gpu.device, Rt.sel(c"supportsBCTextureCompression")) != 0
+}
+
+// Vulkan names each number of samples by the bit with that value (Vulkan specification, `VkSampleCountFlagBits`).
+priv fn Gpu.takes_samples(gpu: Gpu, samples: u64) -> bool needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return std.u64.popcount(samples) == 1 && samples & VulkanDevice.of(gpu.device).sample_counts.to_u64() != 0 }
+    Rt.b_u(gpu.device, Rt.sel(c"supportsTextureSampleCount:"), samples) != 0
+}
+
+// Metal does not compress a texture with `shader_write` (Apple, "Optimizing texture data"), so ask for it only where a shader writes.
+pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool, storage: StorageMode = .Shared, shader_write: bool = false) -> Texture needs { Rt } {
+    gpu.create_texture_with(TextureDescriptor { format: pixel_format, w, h, levels: if mips { full_level_count(w, h) } else { 1 }, storage, target, shader_write })
+}
+
+pub fn Gpu.create_texture_with(gpu: Gpu, descriptor: TextureDescriptor) -> Texture needs { Rt } {
+    let TextureDescriptor { format, w, h, shape, levels, samples, storage, target, shader_write } = descriptor
+    // No shader can write a depth format (Apple, "Metal Feature Set Tables"), and a memoryless texture lives only inside of a render pass.
+    assert !shader_write || (format != .Depth32F && storage != .Memoryless)
+    assert !format.is_compressed() || (gpu.has_bc_formats() && !target && !shader_write && storage != .Memoryless)
+    assert shape.takes_size(w, h) && levels >= 1 && levels <= full_level_count(w, h, shape.depth())
+    assert samples == 1 || ((shape is .Flat | .Array(_)) && levels == 1 && !shader_write && gpu.takes_samples(samples))
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Texture { id: VulkanDevice.of(gpu.device).create_vulkan_texture(descriptor), w, h, format, shape, levels, samples } }
+    let d = Rt.o(Rt.cls(c"MTLTextureDescriptor"), Rt.sel(c"new"))
+    Rt.v_u(d, Rt.sel(c"setTextureType:"), shape.code(samples))
+    Rt.v_u(d, Rt.sel(c"setPixelFormat:"), format.code())
+    Rt.v_u(d, Rt.sel(c"setWidth:"), w)
+    Rt.v_u(d, Rt.sel(c"setHeight:"), h)
+    Rt.v_u(d, Rt.sel(c"setMipmapLevelCount:"), levels)
+    Rt.v_u(d, Rt.sel(c"setSampleCount:"), samples)
+    match shape {
+        .Array(count) | .CubeArray(count) => { Rt.v_u(d, Rt.sel(c"setArrayLength:"), count) }
+        .Volume(depth) => { Rt.v_u(d, Rt.sel(c"setDepth:"), depth) }
+        .Flat | .Cube => ()
+    }
+    Rt.v_u(d, Rt.sel(c"setUsage:"), if storage is .Memoryless { 4 } else { (if target { 5 } else { 1 }) + (if shader_write { 2 } else { 0 }) })
+    Rt.v_u(d, Rt.sel(c"setStorageMode:"), match storage { .Shared => 0, .Private => 2, .Memoryless => 3 })
+    let id = Rt.o_o(gpu.device, Rt.sel(c"newTextureWithDescriptor:"), d)
+    Rt.v(d, Rt.sel(c"release"))
+    Texture { id, w, h, format, shape, levels, samples }
+}
+
+// Two render targets over the same bytes. The first stores raw RGBA8.
+// The second blends RGB in linear light and stores sRGB. Free it first.
+pub fn Gpu.create_rgba8_pair(gpu: Gpu, w: u64, h: u64) -> (Texture, Texture) needs { Rt } {
+    assert w > 0 && h > 0
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let descriptor = TextureDescriptor { format: .Rgba8, w, h, target: true }
+        let id = VulkanDevice.of(gpu.device).create_vulkan_texture(descriptor, false, true)
+        let srgb = create_vulkan_view(id, TextureRange {}, true)
+        return (Texture { id, w, h, format: .Rgba8 }, Texture { id: srgb, w, h, format: .Rgba8Srgb })
+    }
+    let raw = gpu.create_texture(.Rgba8, w, h, true, false, .Private)
+    let id = Rt.o_u(raw.id, Rt.sel(c"newTextureViewWithPixelFormat:"), PixelFormat.Rgba8Srgb.code())
+    (move raw, Texture { id, w, h, format: .Rgba8Srgb })
+}
+
+priv fn TextureShape.code(shape: TextureShape, samples: u64) -> u64 {
+    match shape {
+        .Flat => if samples > 1 { 4 } else { 2 }
+        .Array(_) => if samples > 1 { 8 } else { 3 }
+        .Cube => 5
+        .CubeArray(_) => 6
+        .Volume(_) => 7
+    }
+}
+
+// A texture with an owner of its own that shows the memory of the first one. Free it before the first one, because Apple does not write if a view keeps that memory. A view of a `Volume` is a `Volume` with its whole depth.
+pub fn Texture.create_view(texture: Texture, range: TextureRange) -> Texture needs { Rt } {
+    let TextureRange { shape, first, levels } = range
+    let source = texture.as_ref()
+    let size = source.level_size(first.level)
+    let seen = TextureRef { id: source.id, w: size.w, h: size.h, format: source.format, shape, levels, samples: source.samples }
+    let is_volume = source.shape is .Volume(_)
+    assert levels >= 1 && first.level + levels <= source.levels && first.slice + seen.slice_count(0) <= source.slice_count(first.level)
+    assert shape.takes_size(size.w, size.h) && is_volume == (shape is .Volume(_)) && (!is_volume || shape.depth() == size.d)
+    assert source.samples == 1 || (shape is .Flat | .Array(_))
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return Texture { id: create_vulkan_view(source.id, range), w: size.w, h: size.h, format: source.format, shape, levels, samples: source.samples } }
+    let slices = if is_volume { IndexRange { first: 0, count: 1 } } else { IndexRange { first: first.slice, count: seen.slice_count(0) } }
+    let id = Rt.o_view(
+        source.id, Rt.sel(c"newTextureViewWithPixelFormat:textureType:levels:slices:"), source.format.code(), shape.code(source.samples), IndexRange { first: first.level, count: levels }, slices
+    )
+    Texture { id, w: size.w, h: size.h, format: source.format, shape, levels, samples: source.samples }
+}
+
+pub fn Texture.free(move texture: Texture) needs { Rt } {
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return retire_vulkan_object(texture.id) }
+    Rt.v(texture.id, Rt.sel(c"release"))
+}
+
+// A frame that already bound the old texture keeps it until the GPU is done.
+pub fn Texture.replace(mut texture: Texture, move replacement: Texture) needs { Rt } { std.mem.replace(mut texture, move replacement).free() }
+
+pub fn Texture.write_level(texture: Texture, level: u64, w: u64, h: u64, data: [u8]) needs { Rt } {
+    assert data.len() >= texture.format.image_bytes(w, h)
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return write_vulkan_texture(texture.id, TextureArea { level, w, h }, texture.format, data, texture.format.row_bytes(w)) }
+    Rt.v_region(texture.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x: 0, y: 0, z: 0, w, h, d: 1 }, level, data, texture.format.row_bytes(w))
+}
+
+pub fn Texture.write_region(texture: Texture, x: u64, y: u64, w: u64, h: u64, data: [u8], row: u64) needs { Rt } {
+    assert h == 0 || data.len() >= (h - 1) * row + w * texture.format.bytes_per_pixel()
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return write_vulkan_texture(texture.id, TextureArea { x, y, w, h }, texture.format, data, row) }
+    Rt.v_region(texture.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x, y, z: 0, w, h, d: 1 }, 0, data, row)
+}
+
+pub fn Texture.write_region_f32(texture: Texture, x: u64, y: u64, w: u64, h: u64, data: [f32]) needs { Rt } {
+    assert data.len() * 4 >= w * h * texture.format.bytes_per_pixel()
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return write_vulkan_texture_f32(texture.id, TextureArea { x, y, w, h }, texture.format, data) }
+    Rt.v_region_f32(texture.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x, y, z: 0, w, h, d: 1 }, 0, data, w * texture.format.bytes_per_pixel())
+}
+
+// The compiler writes its warnings first, and a log shows the first line. So the message starts with what stopped the compiler.
+fn from_first_error(text: str) -> str {
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() { if std.text.contains(lines[i], " error: ") { return std.text.join([line.clone() for line in lines[i..lines.len()]], "\n") } }
+    "$text"
+}
+
+pub fn Gpu.compile_library(gpu: Gpu, source: str) -> ShaderLibrary needs { Rt } fails { GpuError } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { fail GpuError { message: "${gpu.name} needs the SPIR-V version of this shader." } }
+    let err: u64 = 0
+    let lib = Rt.o_ooe(gpu.device, Rt.sel(c"newLibraryWithSource:options:error:"), ns_string(source), .None, mut err)
+    let .Some(id) = lib else { fail GpuError { message: "shader: ${from_first_error(error_text(err))}" } }
+    ShaderLibrary { id, pipelines: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
+}
+
+pub fn Gpu.try_compile_library(gpu: Gpu, source: str) -> Result<ShaderLibrary, GpuError> needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return try gpu.compile_library(source) }
+    let pool = Rt.pool_push()
+    let result: Result<ShaderLibrary, GpuError> = try gpu.compile_library(source)
+    Rt.pool_pop(pool)
+    result
+}
+
+// Profile builds link their libraries before signing. The new library and
+// pipeline list have the same ownership as the source compiler's result.
+pub fn Gpu.load_metal_library(gpu: Gpu, path: str) -> ShaderLibrary needs { Rt } fails { GpuError } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { fail GpuError { message: "${gpu.name} needs a SPIR-V library." } }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let url = Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(path))
+    let err: u64 = 0
+    let .Some(id) = Rt.o_oe(gpu.device, Rt.sel(c"newLibraryWithURL:error:"), url, mut err) else {
+        fail GpuError { message: "Cannot load $path: ${error_text(err)}" }
+    }
+    ShaderLibrary { id, pipelines: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
+}
+
+priv fn find_shader_function(library: ShaderLibrary, name: str) -> Id needs { Rt } fails { GpuError } {
+    let .Some(f) = Rt.maybe_o(library.id, Rt.sel(c"newFunctionWithName:"), ns_string(name)) else { fail GpuError { message: "no shader function $name" } }
+    f
+}
+
+pub fn Gpu.create_pipeline(gpu: Gpu, library: ShaderLibrary, descriptor: PipelineDescriptor) -> Pipeline needs { Rt } fails { GpuError } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Pipeline { slot: create_vulkan_pipeline(gpu, library, descriptor)? } }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    // The slot retains the descriptor on success. The local pool also
+    // drains on failed function lookup or pipeline creation.
+    let p = Rt.o(Rt.o(Rt.cls(c"MTLRenderPipelineDescriptor"), Rt.sel(c"new")), Rt.sel(c"autorelease"))
+    let corner = find_shader_function(library, descriptor.vertex_function)?
+    Rt.v_o(p, Rt.sel(c"setVertexFunction:"), .Some(corner))
+    Rt.v(corner, Rt.sel(c"release"))
+    if descriptor.fragment_function.len() > 0 {
+        let pixel = find_shader_function(library, descriptor.fragment_function)?
+        Rt.v_o(p, Rt.sel(c"setFragmentFunction:"), .Some(pixel))
+        Rt.v(pixel, Rt.sel(c"release"))
+    }
+    let all = Rt.o(p, Rt.sel(c"colorAttachments"))
+    for i in 0..descriptor.color_formats.len() {
+        let c = Rt.o_u(all, Rt.sel(c"objectAtIndexedSubscript:"), i)
+        Rt.v_u(c, Rt.sel(c"setPixelFormat:"), descriptor.color_formats[i].code())
+        if !(descriptor.blend is .Off) && ((descriptor.blend_mask >> i.to_u32()) & 1) == 1 {
+            let (src, dst): (u64, u64) = match descriptor.blend {
+                .PremultipliedAlpha | .PremultipliedRgb => (1, 5)
+                .Additive => (4, 1)
+                .Multiply => (6, 0)
+                _ => (4, 5)
+            }
+            Rt.v_b(c, Rt.sel(c"setBlendingEnabled:"), 1)
+            Rt.v_u(c, Rt.sel(c"setSourceRGBBlendFactor:"), src)
+            Rt.v_u(c, Rt.sel(c"setDestinationRGBBlendFactor:"), dst)
+            Rt.v_u(c, Rt.sel(c"setSourceAlphaBlendFactor:"), if descriptor.blend is .Multiply | .PremultipliedRgb { 0 } else { 1 })
+            Rt.v_u(c, Rt.sel(c"setDestinationAlphaBlendFactor:"), if descriptor.blend is .Multiply | .PremultipliedRgb { 1 } else { 5 })
+        }
+    }
+    if descriptor.depth_format is .Some(depth) { Rt.v_u(p, Rt.sel(c"setDepthAttachmentPixelFormat:"), depth.code()) }
+    Rt.v_u(p, Rt.sel(c"setRasterSampleCount:"), descriptor.samples)
+    let err: u64 = 0
+    let got = Rt.o_oe(gpu.device, Rt.sel(c"newRenderPipelineStateWithDescriptor:error:"), p, mut err)
+    let .Some(id) = got else { fail GpuError { message: "pipeline ${descriptor.vertex_function}/${descriptor.fragment_function}: ${error_text(err)}" } }
+    let pipeline = Pipeline.new(id, p)
+    library.add_slot(pipeline.slot)
+    pipeline
+}
+
+pub fn Gpu.create_compute_pipeline(gpu: Gpu, library: ShaderLibrary, function: str) -> ComputePipeline needs { Rt } fails { GpuError } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return ComputePipeline { slot: create_vulkan_compute_pipeline(gpu, library, function)? } }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let kernel = Rt.o(find_shader_function(library, function)?, Rt.sel(c"autorelease"))
+    let descriptor = Rt.o(Rt.o(Rt.cls(c"MTLComputePipelineDescriptor"), Rt.sel(c"new")), Rt.sel(c"autorelease"))
+    Rt.v_o(descriptor, Rt.sel(c"setComputeFunction:"), .Some(kernel))
+    let err: u64 = 0
+    let .Some(state) = gpu.create_compute_state(descriptor, mut err) else { fail GpuError { message: "compute pipeline $function: ${error_text(err)}" } }
+    let pipeline = ComputePipeline.new(state, descriptor)
+    library.add_slot(pipeline.slot)
+    pipeline
+}
+
+fn Gpu.create_compute_state(gpu: Gpu, descriptor: Id, mut err: u64) -> Option<Id> needs { Rt } { Rt.o_ouoe(gpu.device, Rt.sel(c"newComputePipelineStateWithDescriptor:options:reflection:error:"), descriptor, 0, .None, mut err) }
+
+// The group for a grid of pixels, from Apple's "Calculating threadgroup and grid sizes". It can change when the shader is loaded again, so ask for it in each frame.
+pub fn ComputePipeline.threads_per_group(pipeline: ComputePipeline) -> Extent needs { Rt } {
+    if std.os.target() is .Windows || pipeline.slot.is_vulkan() { return vulkan_threads_per_group(pipeline.slot) }
+    let state = pipeline.state()
+    let w = Rt.u(state, Rt.sel(c"threadExecutionWidth"))
+    Extent { w, h: Rt.u(state, Rt.sel(c"maxTotalThreadsPerThreadgroup")) / w, d: 1 }
+}
+
+pub fn Gpu.create_depth_state(gpu: Gpu, compare: CompareFunction, write: bool) -> DepthState needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return DepthState { id: vulkan_depth_state(compare, write) } }
+    let d = Rt.o(Rt.cls(c"MTLDepthStencilDescriptor"), Rt.sel(c"new"))
+    Rt.v_u(d, Rt.sel(c"setDepthCompareFunction:"), compare.code())
+    Rt.v_b(d, Rt.sel(c"setDepthWriteEnabled:"), if write { 1 } else { 0 })
+    let id = Rt.o_o(gpu.device, Rt.sel(c"newDepthStencilStateWithDescriptor:"), d)
+    Rt.v(d, Rt.sel(c"release"))
+    DepthState { id }
+}
+
+priv fn CompareFunction.code(compare: CompareFunction) -> u64 {
+    match compare {
+        .Never => 0
+        .Less => 1
+        .Equal => 2
+        .LessEqual => 3
+        .Greater => 4
+        .NotEqual => 5
+        .GreaterEqual => 6
+        .Always => 7
+    }
+}
+
+pub fn Gpu.create_sampler(gpu: Gpu, descriptor: SamplerDescriptor) -> Sampler needs { Rt } {
+    assert descriptor.max_anisotropy >= 1 && descriptor.max_anisotropy <= 16
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Sampler { id: VulkanDevice.of(gpu.device).create_vulkan_sampler(descriptor) } }
+    let d = Rt.o(Rt.cls(c"MTLSamplerDescriptor"), Rt.sel(c"new"))
+    Rt.v_u(d, Rt.sel(c"setMinFilter:"), descriptor.min_filter.code())
+    Rt.v_u(d, Rt.sel(c"setMagFilter:"), descriptor.mag_filter.code())
+    Rt.v_u(d, Rt.sel(c"setMipFilter:"), match descriptor.mip_filter { .None => 0, .Nearest => 1, .Linear => 2 })
+    Rt.v_u(d, Rt.sel(c"setSAddressMode:"), descriptor.address_u.code())
+    Rt.v_u(d, Rt.sel(c"setTAddressMode:"), descriptor.address_v.code())
+    Rt.v_u(d, Rt.sel(c"setRAddressMode:"), descriptor.address_w.code())
+    if descriptor.compare is .Some(compare) { Rt.v_u(d, Rt.sel(c"setCompareFunction:"), compare.code()) }
+    Rt.v_u(d, Rt.sel(c"setMaxAnisotropy:"), descriptor.max_anisotropy)
+    Rt.v_f32(d, Rt.sel(c"setLodMinClamp:"), descriptor.min_lod)
+    Rt.v_f32(d, Rt.sel(c"setLodMaxClamp:"), descriptor.max_lod)
+    let id = Rt.o_o(gpu.device, Rt.sel(c"newSamplerStateWithDescriptor:"), d)
+    Rt.v(d, Rt.sel(c"release"))
+    Sampler { id }
+}
+
+priv fn Filter.code(filter: Filter) -> u64 { match filter { .Nearest => 0, .Linear => 1 } }
+priv fn AddressMode.code(address_mode: AddressMode) -> u64 { match address_mode { .ClampToEdge => 0, .MirrorClampToEdge => 1, .Repeat => 2, .MirrorRepeat => 3, .ClampToZero => 4 } }
+
+pub fn Gpu.begin_frame(gpu: Gpu) -> Frame needs { Rt } { gpu.open_frame(.None) }
+
+// Opens an autorelease pool that `commit` closes.
+fn Gpu.open_frame(gpu: Gpu, pass_timer: Option<PassTimer>) -> Frame needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return open_vulkan_frame(gpu, pass_timer) }
+    let autorelease_pool = Rt.pool_push()
+    let commands = FrameCommands { queue: gpu.queue, command_buffers: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")), drawables: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
+    commands.add_command_buffer()
+    Frame { commands, part: .None, has_commands: std.sync.Atomic.new(false), autorelease_pool, pass_timer }
+}
+
+fn FrameCommands.add_command_buffer(commands: FrameCommands) needs { Rt } { Rt.v_o(commands.command_buffers, Rt.sel(c"addObject:"), .Some(Rt.o(commands.queue, Rt.sel(c"commandBuffer")))) }
+
+// Takes the next commands of the frame.
+fn Frame.command_buffer(frame: Frame) -> Id needs { Rt } {
+    if frame.part is .Some(part) { return part.command_buffer }
+    frame.has_commands.store(true, .Relaxed)
+    Rt.o(frame.commands.command_buffers, Rt.sel(c"lastObject"))
+}
+
+priv fn Frame.timer_section(frame: Frame) -> Option<TimerSection> needs { Rt } {
+    if frame.part is .Some(part) { return part.timer_section }
+    if frame.pass_timer is .Some(timer) { .Some(timer.open_section()) } else { .None }
+}
+
+// Keeps `count` places in the order of the frame, after all that it has begun so far and before all that it begins later. An open pass stays open, so with 0 places a frame can have two open passes. `parts` keeps its memory from frame to frame.
+// The workers record and commit the parts in any order and at the same time, each part on one worker. All of them have committed before the frame is committed, which also commits the parts that nobody began.
+// The queue stands still at the first place that nobody has committed. So nobody waits for another frame of this `Gpu` before this frame is committed, and another frame that is committed in between runs after the parts.
+pub fn Frame.reserve(frame: Frame, count: u64, mut parts: Vec<FramePart>) needs { Rt } {
+    assert frame.part.is_none()
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { frame.reserve_vulkan(count, mut parts); return }
+    parts.clear()
+    let all = frame.commands.command_buffers
+    if frame.has_commands.load(.Relaxed) {
+        Rt.v(Rt.o(all, Rt.sel(c"lastObject")), Rt.sel(c"enqueue"))
+        frame.commands.add_command_buffer()
+        frame.has_commands.store(false, .Relaxed)
+    }
+    for _ in 0..count {
+        let command_buffer = Rt.o(frame.commands.queue, Rt.sel(c"commandBuffer"))
+        Rt.v(command_buffer, Rt.sel(c"enqueue"))
+        Rt.v_ou(all, Rt.sel(c"insertObject:atIndex:"), command_buffer, Rt.u(all, Rt.sel(c"count")) - 1)
+        let timer_section: Option<TimerSection> = if frame.pass_timer is .Some(timer) { .Some(timer.add_section()) } else { .None }
+        parts.push(FramePart { command_buffer, commands: frame.commands, timer_section })
+    }
+    if frame.pass_timer is .Some(timer) { let _ = timer.add_section() }
+}
+
+// Call it on the worker that records the part. It gives a frame that holds only this part, for everything that takes a frame. The same worker ends it with `commit(false)`.
+pub fn FramePart.begin(part: FramePart) -> Frame needs { Rt } { Frame { commands: part.commands, part: .Some(part), has_commands: std.sync.Atomic.new(false), autorelease_pool: if std.os.target() is .Windows || part.command_buffer.is_vulkan() { 0 } else { Rt.pool_push() }, pass_timer: .None } }
+
+priv fn StoreAction.code(store_action: StoreAction) -> u64 { match store_action { .Discard => 0, .Store => 1 } }
+
+priv fn attach_texture(attachment: Id, texture: TextureRef, place: TexturePlace) needs { Rt } {
+    assert texture.has_place(place)
+    Rt.v_o(attachment, Rt.sel(c"setTexture:"), .Some(texture.id))
+    Rt.v_u(attachment, Rt.sel(c"setLevel:"), place.level)
+    Rt.v_u(attachment, if texture.shape is .Volume(_) { Rt.sel(c"setDepthPlane:") } else { Rt.sel(c"setSlice:") }, place.slice)
+}
+
+pub fn Frame.begin_pass(
+    frame: Frame, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str = "pass", depth_store: StoreAction = .Store,
+    depth_place: TexturePlace = TexturePlace {}, wait_for_writes: bool = true
+) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() {
+        let recorder = frame.vulkan_recorder()
+        begin_vulkan_rendering(recorder, targets, depth, depth_clear, depth_store, depth_place, false, name, wait_for_writes)
+        return RenderPass { encoder: vulkan_id(recorder) }
+    }
+    let d = frame.describe_pass(targets, depth, depth_clear, name, depth_store, depth_place)
+    RenderPass { encoder: Rt.o_o(frame.command_buffer(), Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
+}
+
+// Like `begin_pass`, but `count` workers record the first parts of the pass at the same time. The parts run in the order of `parts`, and what the caller draws into the pass that it gets runs after them.
+// A worker begins each part and ends it, also a part without a draw, and the caller ends the pass after all of them. Each part starts without a pipeline, buffers or textures, and so does the pass of the caller.
+// Metal starts and stores the targets once for the whole pass (Apple, `MTLParallelRenderCommandEncoder`).
+pub fn Frame.begin_parallel_pass(
+    frame: Frame, count: u64, mut parts: Vec<PassPart>, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str = "pass",
+    depth_store: StoreAction = .Store, depth_place: TexturePlace = TexturePlace {}, wait_for_writes: bool = true
+) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() {
+        let recorder = frame.vulkan_recorder()
+        begin_vulkan_rendering(recorder, targets, depth, depth_clear, depth_store, depth_place, true, name, wait_for_writes)
+        return reserve_vulkan_parts(recorder, count, mut parts)
+    }
+    let d = frame.describe_pass(targets, depth, depth_clear, name, depth_store, depth_place)
+    let parallel_encoder = Rt.o_o(frame.command_buffer(), Rt.sel(c"parallelRenderCommandEncoderWithDescriptor:"), d)
+    parts.clear()
+    // The pool of the frame keeps the encoders until the frame is committed.
+    for _ in 0..count { parts.push(PassPart { encoder: Rt.o(parallel_encoder, Rt.sel(c"renderCommandEncoder")) }) }
+    RenderPass { encoder: Rt.o(parallel_encoder, Rt.sel(c"renderCommandEncoder")), parallel_encoder: .Some(parallel_encoder) }
+}
+
+// Call it on the worker that records the part, and end the pass on the same worker.
+pub fn PassPart.begin(part: PassPart) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || part.encoder.is_vulkan() { begin_vulkan_part(part.encoder.memory_address()); return RenderPass { encoder: part.encoder } }
+    RenderPass { encoder: part.encoder, autorelease_pool: .Some(Rt.pool_push()) }
+}
+
+priv fn Frame.describe_pass(
+    frame: Frame, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str, depth_store: StoreAction, depth_place: TexturePlace
+) -> Id needs { Rt } {
+    let d = Rt.o(Rt.cls(c"MTLRenderPassDescriptor"), Rt.sel(c"renderPassDescriptor"))
+    let all = Rt.o(d, Rt.sel(c"colorAttachments"))
+    for i in 0..targets.len() {
+        let c = Rt.o_u(all, Rt.sel(c"objectAtIndexedSubscript:"), i)
+        attach_texture(c, targets[i].texture, targets[i].place)
+        if targets[i].resolve_to is .Some(resolved) {
+            assert targets[i].texture.samples > 1 && resolved.samples == 1
+            Rt.v_o(c, Rt.sel(c"setResolveTexture:"), .Some(resolved.id))
+            Rt.v_u(c, Rt.sel(c"setStoreAction:"), match targets[i].store { .Discard => 2, .Store => 3 })
+        } else {
+            Rt.v_u(c, Rt.sel(c"setStoreAction:"), targets[i].store.code())
+        }
+        if targets[i].clear_color is .Some(col) {
+            Rt.v_u(c, Rt.sel(c"setLoadAction:"), 2)
+            Rt.v_clear(c, Rt.sel(c"setClearColor:"), col)
+        } else {
+            Rt.v_u(c, Rt.sel(c"setLoadAction:"), 1)
+        }
+    }
+    if depth is .Some(tex) {
+        let a = Rt.o(d, Rt.sel(c"depthAttachment"))
+        attach_texture(a, tex, depth_place)
+        Rt.v_u(a, Rt.sel(c"setStoreAction:"), depth_store.code())
+        if depth_clear is .Some(z) {
+            Rt.v_u(a, Rt.sel(c"setLoadAction:"), 2)
+            Rt.v_f(a, Rt.sel(c"setClearDepth:"), z)
+        } else {
+            Rt.v_u(a, Rt.sel(c"setLoadAction:"), 1)
+        }
+    }
+    if frame.timer_section() is .Some(section) { section.attach(d, name) }
+    d
+}
+
+pub fn Frame.begin_compute_pass(frame: Frame, name: str = "compute", order: DispatchOrder = .Serial, wait_for_writes: bool = true) -> ComputePass needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { return begin_vulkan_compute(frame.vulkan_recorder(), order, name, wait_for_writes) }
+    let d = Rt.o(Rt.cls(c"MTLComputePassDescriptor"), Rt.sel(c"computePassDescriptor"))
+    Rt.v_u(d, Rt.sel(c"setDispatchType:"), match order { .Serial => 0, .Concurrent => 1 })
+    if frame.timer_section() is .Some(section) { section.attach_compute(d, name) }
+    ComputePass { encoder: Rt.o_o(frame.command_buffer(), Rt.sel(c"computeCommandEncoderWithDescriptor:"), d) }
+}
+
+pub fn Frame.generate_mipmaps<T: TextureSource>(frame: Frame, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { generate_vulkan_mipmaps(frame.vulkan_recorder(), texture.as_ref()); return }
+    let b = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
+    Rt.v_o(b, Rt.sel(c"generateMipmapsForTexture:"), .Some(texture.as_ref().id))
+    Rt.v(b, Rt.sel(c"endEncoding"))
+}
+
+// Both textures have the same size and format.
+pub fn Frame.copy_texture<T: TextureSource>(frame: Frame, from: T, to: Texture) needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { copy_vulkan_texture(frame.vulkan_recorder(), from.as_ref(), to.as_ref()); return }
+    let encoder = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
+    Rt.v_oo(encoder, Rt.sel(c"copyFromTexture:toTexture:"), from.as_ref().id, to.id)
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+}
+
+// Reaches a `Private` texture too. All parts go through one staging buffer. It can be released at once, because the command buffer keeps it until the graphics card has read it (Apple, `MTLCommandQueue.makeCommandBuffer`).
+pub fn Frame.upload_texture<T: TextureSource>(frame: Frame, texture: T, data: [u8], parts: [TextureUpload]) needs { Rt } {
+    if parts.len() == 0 { return }
+    let destination = texture.as_ref()
+    let format = destination.format
+    assert destination.samples == 1 && data.len() > 0
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { upload_vulkan_texture(frame.vulkan_recorder(), destination, data, parts); return }
+    let staging = Rt.o_bytes(Rt.o(frame.command_buffer(), Rt.sel(c"device")), Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len(), 0)
+    let encoder = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
+    for part in parts {
+        assert destination.has_place(part.to)
+        let size = destination.level_size(part.to.level)
+        let bytes = format.image_bytes(size.w, size.h)
+        assert part.offset % format.bytes_per_block() == 0 && part.offset + bytes <= data.len()
+        let (slice, z): (u64, u64) = if destination.shape is .Volume(_) { (0, part.to.slice) } else { (part.to.slice, 0) }
+        Rt.v_fill(
+            encoder,
+            Rt.sel(
+                c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+            ),
+            staging, part.offset, format.row_bytes(size.w), bytes, Extent { w: size.w, h: size.h }, destination.id, slice, part.to.level, Origin { x: 0, y: 0, z }
+        )
+    }
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+    Rt.v(staging, Rt.sel(c"release"))
+}
+
+pub fn Frame.copy_buffer<T: BufferSource, U: BufferSource>(frame: Frame, from: T, from_off: u64, to: U, to_off: u64, bytes: u64) needs { Rt } {
+    let source = from.as_ref()
+    let destination = to.as_ref()
+    assert from_off + bytes <= source.bytes && to_off + bytes <= destination.bytes
+    if bytes == 0 { return }
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { copy_vulkan_buffer(frame.vulkan_recorder(), source.id, from_off, destination.id, to_off, bytes); return }
+    let encoder = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
+    Rt.v_ououu(encoder, Rt.sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), source.id, from_off, destination.id, to_off, bytes)
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+}
+
+priv const COMMITTED_STATUS: u64 = 2
+priv const COMPLETED_STATUS: u64 = 4
+
+// Nobody can wait for the part of a worker, because the command buffers before it may still lack their commit.
+pub fn Frame.commit(move frame: Frame, wait: bool) needs { Rt } {
+    if frame.part is .Some(part) {
+        assert !wait
+        let Frame { autorelease_pool, .. } = move frame
+        if std.os.target() is .Windows || part.command_buffer.is_vulkan() { end_recorder(part.command_buffer.memory_address()); return }
+        Rt.v(part.command_buffer, Rt.sel(c"commit"))
+        Rt.pool_pop(autorelease_pool)
+        return
+    }
+    let pending_frame = frame.commit_async()
+    if wait { pending_frame.wait_until_completed() }
+    let PendingFrame { command_buffers } = move pending_frame
+    drop_commands(command_buffers)
+}
+
+pub fn Frame.commit_async(move frame: Frame) -> PendingFrame needs { Rt } {
+    assert frame.part.is_none()
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { return submit_vulkan_frame(move frame) }
+    let Frame { commands, autorelease_pool, .. } = move frame
+    let FrameCommands { command_buffers, drawables, .. } = commands
+    // Metal shows a drawable when the work that it knows of is done (Apple, `MTLDrawable.present`), and it knows of all work only at the last command buffer.
+    let last = Rt.o(command_buffers, Rt.sel(c"lastObject"))
+    for i in 0..Rt.u(drawables, Rt.sel(c"count")) { Rt.v_o(last, Rt.sel(c"presentDrawable:"), .Some(Rt.o_u(drawables, Rt.sel(c"objectAtIndex:"), i))) }
+    for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) {
+        let command_buffer = Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i)
+        if Rt.u(command_buffer, Rt.sel(c"status")) < COMMITTED_STATUS { Rt.v(command_buffer, Rt.sel(c"commit")) }
+    }
+    Rt.v(drawables, Rt.sel(c"release"))
+    Rt.pool_pop(autorelease_pool)
+    PendingFrame { command_buffers }
+}
+
+pub fn PendingFrame.wait(move pending_frame: PendingFrame) -> FrameResult needs { Rt } {
+    let PendingFrame { command_buffers } = move pending_frame
+    if std.os.target() is .Windows || command_buffers.is_vulkan() {
+        let result = wait_for_vulkan_frame(command_buffers)
+        drop_commands(command_buffers)
+        return result
+    }
+    let first_start = std.f64.MAX
+    let last_end = 0.0
+    let first_error: Option<str> = .None
+    for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) {
+        let command_buffer = Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i)
+        Rt.v(command_buffer, Rt.sel(c"waitUntilCompleted"))
+        let start = Rt.f(command_buffer, Rt.sel(c"GPUStartTime"))
+        // Metal gives 0 for a command buffer that never started.
+        if start > 0.0 {
+            first_start = std.f64.min(first_start, start)
+            last_end = std.f64.max(last_end, Rt.f(command_buffer, Rt.sel(c"GPUEndTime")))
+        }
+        let error = Rt.u(command_buffer, Rt.sel(c"error"))
+        if error != 0 && first_error.is_none() { first_error = .Some(error_text(error)) }
+    }
+    drop_commands(command_buffers)
+    FrameResult { gpu_time: std.f64.max(last_end - first_start, 0.0), error: first_error }
+}
+
+// Does not wait.
+pub fn PendingFrame.is_completed(pending_frame: PendingFrame) -> bool needs { Rt } { are_completed(pending_frame.command_buffers) }
+
+// The last command buffer of a frame is not committed before the frame is. So it comes first, and a frame that is still recorded is never taken for a finished one.
+fn are_completed(command_buffers: Id) -> bool needs { Rt } {
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { return vulkan_completed(command_buffers) }
+    let count = Rt.u(command_buffers, Rt.sel(c"count"))
+    for i in 0..count { if Rt.u(Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), count - 1 - i), Rt.sel(c"status")) < COMPLETED_STATUS { return false } }
+    true
+}
+
+// Whoever wants to ask later if a frame is done keeps its command buffers, and drops them after that.
+fn keep_commands(command_buffers: Id) -> Id needs { Rt } {
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { return keep_vulkan_commands(command_buffers) }
+    Rt.o(command_buffers, Rt.sel(c"retain"))
+}
+fn drop_commands(command_buffers: Id) needs { Rt } {
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { drop_vulkan_commands(command_buffers); return }
+    Rt.v(command_buffers, Rt.sel(c"release"))
+}
+
+fn PendingFrame.wait_until_completed(pending_frame: PendingFrame) needs { Rt } {
+    let command_buffers = pending_frame.command_buffers
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { let _ = wait_for_vulkan_frame(command_buffers); return }
+    for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) { Rt.v(Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i), Rt.sel(c"waitUntilCompleted")) }
+}
+
+pub fn Frame.commit_and_measure(move frame: Frame) -> f64 needs { Rt } { frame.commit_async().wait().gpu_time }
+
+pub fn RenderPass.set_pipeline(pass: RenderPass, pipeline: Pipeline) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_pipeline(pass.encoder.memory_address(), pipeline.slot, VK_PIPELINE_BIND_POINT_GRAPHICS); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"setRenderPipelineState:"), .Some(pipeline.state()))
+}
+pub fn RenderPass.set_depth_state(pass: RenderPass, depth_state: DepthState) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_depth_state(pass.encoder.memory_address(), depth_state.id); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"setDepthStencilState:"), .Some(depth_state.id))
+}
+pub fn RenderPass.set_depth_bias(pass: RenderPass, bias: f32, slope: f32) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_depth_bias(pass.encoder.memory_address(), bias, slope); return }
+    Rt.v_fff(pass.encoder, Rt.sel(c"setDepthBias:slopeScale:clamp:"), bias, slope, 0.0)
+}
+
+pub fn RenderPass.set_cull_mode(pass: RenderPass, cull_mode: CullMode) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_cull_mode(pass.encoder.memory_address(), cull_mode); return }
+    Rt.v_u(pass.encoder, Rt.sel(c"setFrontFacingWinding:"), 1)
+    Rt.v_u(pass.encoder, Rt.sel(c"setCullMode:"), match cull_mode { .None => 0, .Front => 1, .Back => 2 })
+}
+
+pub fn RenderPass.set_scissor(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_scissor(pass.encoder.memory_address(), x, y, w, h); return }
+    Rt.v_scissor(pass.encoder, Rt.sel(c"setScissorRect:"), ScissorRect { x, y, w, h })
+}
+pub fn RenderPass.set_viewport(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_viewport(pass.encoder.memory_address(), x, y, w, h); return }
+    Rt.v_viewport(
+        pass.encoder, Rt.sel(c"setViewport:"), Viewport { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64(), near: 0.0, far: 1.0 }
+    )
+}
+pub fn RenderPass.set_vertex_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer(vertex_stage(pass.encoder.memory_address()), at, buffer.as_ref().id, off); return }
+    Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buffer.as_ref().id, off, at)
+}
+// The slot must hold a buffer already.
+pub fn RenderPass.set_vertex_buffer_offset(pass: RenderPass, at: u64, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer_offset(vertex_stage(pass.encoder.memory_address()), at, off); return }
+    Rt.v_uu(pass.encoder, Rt.sel(c"setVertexBufferOffset:atIndex:"), off, at)
+}
+pub fn RenderPass.set_fragment_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer(fragment_stage(pass.encoder.memory_address()), at, buffer.as_ref().id, off); return }
+    Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buffer.as_ref().id, off, at)
+}
+
+priv const MAX_INLINE_FLOATS: u64 = 1024
+
+pub fn RenderPass.set_vertex_data(pass: RenderPass, at: u64, data: [f32]) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { assert data.len() <= MAX_INLINE_FLOATS; set_stage_data(pass.encoder.memory_address(), vertex_stage(pass.encoder.memory_address()), at, data); return }
+    assert data.len() <= MAX_INLINE_FLOATS
+    Rt.v_f32s(pass.encoder, Rt.sel(c"setVertexBytes:length:atIndex:"), data, data.len() * 4, at)
+}
+pub fn RenderPass.set_fragment_data(pass: RenderPass, at: u64, data: [f32]) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { assert data.len() <= MAX_INLINE_FLOATS; set_stage_data(pass.encoder.memory_address(), fragment_stage(pass.encoder.memory_address()), at, data); return }
+    assert data.len() <= MAX_INLINE_FLOATS
+    Rt.v_f32s(pass.encoder, Rt.sel(c"setFragmentBytes:length:atIndex:"), data, data.len() * 4, at)
+}
+pub fn RenderPass.set_vertex_value<T: ShaderData>(pass: RenderPass, at: u64, value: T) needs { Rt } {
+    let floats: [f32; 1024] = [0.0; 1024]
+    let count = value.write_floats(0, mut floats)
+    pass.set_vertex_data(at, floats[0..count])
+}
+pub fn RenderPass.set_fragment_value<T: ShaderData>(pass: RenderPass, at: u64, value: T) needs { Rt } {
+    let floats: [f32; 1024] = [0.0; 1024]
+    let count = value.write_floats(0, mut floats)
+    pass.set_fragment_data(at, floats[0..count])
+}
+pub fn RenderPass.set_vertex_texture<T: TextureSource>(pass: RenderPass, at: u64, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_texture(vertex_stage(pass.encoder.memory_address()), at, texture.as_ref().id); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setVertexTexture:atIndex:"), texture.as_ref().id, at)
+}
+pub fn RenderPass.set_fragment_texture<T: TextureSource>(pass: RenderPass, at: u64, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_texture(fragment_stage(pass.encoder.memory_address()), at, texture.as_ref().id); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentTexture:atIndex:"), texture.as_ref().id, at)
+}
+pub fn RenderPass.set_vertex_sampler(pass: RenderPass, at: u64, sampler: Sampler) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_sampler(vertex_stage(pass.encoder.memory_address()), at, sampler); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setVertexSamplerState:atIndex:"), sampler.id, at)
+}
+pub fn RenderPass.set_fragment_sampler(pass: RenderPass, at: u64, sampler: Sampler) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_sampler(fragment_stage(pass.encoder.memory_address()), at, sampler); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentSamplerState:atIndex:"), sampler.id, at)
+}
+
+priv fn PrimitiveType.code(primitive: PrimitiveType) -> u64 { match primitive { .Points => 0, .Lines => 1, .LineStrip => 2, .Triangles => 3, .TriangleStrip => 4 } }
+
+pub fn RenderPass.draw(pass: RenderPass, primitive: PrimitiveType, first: u64, count: u64, inst: u64, base: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if count > 0 && inst > 0 { draw_vulkan(pass.encoder.memory_address(), primitive, first, count, inst, base) }; return }
+    if count > 0 && inst > 0 {
+        Rt.v_draw(pass.encoder, Rt.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), primitive.code(), first, count, inst, base)
+    }
+}
+
+// In the shader `vertex_id` counts from `base_vertex`, and `instance_id` from `base_instance`.
+pub fn RenderPass.draw_indexed<T: BufferSource>(pass: RenderPass, ix: T, first: u64, count: u64, inst: u64, base_vertex: i64 = 0, base_instance: u64 = 0) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if count > 0 && inst > 0 { draw_vulkan_indexed(pass.encoder.memory_address(), ix.as_ref().id, first, count, inst, base_vertex, base_instance) }; return }
+    if count > 0 && inst > 0 {
+        Rt.v_indexed(
+            pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"), TRIANGLES, count, INDEX_U32, ix.as_ref().id,
+            first * 4, inst, base_vertex, base_instance
+        )
+    }
+}
+
+priv const TRIANGLES: u64 = 3
+priv const INDEX_U32: u64 = 1
+
+// `off` is the place of one `DrawArguments` in bytes, a multiple of 4.
+pub fn RenderPass.draw_indirect<T: BufferSource>(pass: RenderPass, primitive: PrimitiveType, arguments: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { draw_vulkan_indirect(pass.encoder.memory_address(), primitive, arguments.as_ref().id, off); return }
+    Rt.v_uou(pass.encoder, Rt.sel(c"drawPrimitives:indirectBuffer:indirectBufferOffset:"), primitive.code(), arguments.as_ref().id, off)
+}
+
+// `off` is the place of one `IndexedDrawArguments` in bytes, a multiple of 4.
+pub fn RenderPass.draw_indexed_indirect<T: BufferSource, U: BufferSource>(pass: RenderPass, ix: T, arguments: U, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { draw_vulkan_indexed_indirect(pass.encoder.memory_address(), ix.as_ref().id, arguments.as_ref().id, off); return }
+    Rt.v_indexed_indirect(
+        pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"), TRIANGLES, INDEX_U32, ix.as_ref().id, 0,
+        arguments.as_ref().id, off
+    )
+}
+
+// Puts an open pass of the frame aside. After `Frame.reserve` the frame can begin other passes, before and after this one is resumed.
+pub fn RenderPass.set_aside(move pass: RenderPass) -> OpenPass {
+    let RenderPass { encoder, parallel_encoder, autorelease_pool } = move pass
+    // The part of a worker has a pool, and that worker has to end it.
+    assert autorelease_pool.is_none()
+    OpenPass { encoder, parallel_encoder }
+}
+
+// The thread of the frame resumes each pass that was set aside exactly once, and ends it before it commits the frame.
+pub fn OpenPass.resume(open_pass: OpenPass) -> RenderPass { RenderPass { encoder: open_pass.encoder, parallel_encoder: open_pass.parallel_encoder } }
+
+// A worker may record the whole pass and leave its encoder open for the
+// caller. Its Metal pool must be drained on the worker that opened it.
+pub fn OpenPass.resume_on_worker(open_pass: OpenPass) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || open_pass.encoder.is_vulkan() { return open_pass.resume() }
+    RenderPass { encoder: open_pass.encoder, parallel_encoder: open_pass.parallel_encoder, autorelease_pool: .Some(Rt.pool_push()) }
+}
+
+pub fn RenderPass.leave_open(move pass: RenderPass) needs { Rt } {
+    let RenderPass { encoder, parallel_encoder: _, autorelease_pool } = move pass
+    if std.os.target() is .Windows || encoder.is_vulkan() { return }
+    if autorelease_pool is .Some(pool) { Rt.pool_pop(pool) }
+}
+
+pub fn RenderPass.end(move pass: RenderPass) needs { Rt } {
+    let RenderPass { encoder, parallel_encoder, autorelease_pool } = move pass
+    if std.os.target() is .Windows || encoder.is_vulkan() { end_vulkan_rendering(encoder.memory_address(), parallel_encoder); return }
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+    if parallel_encoder is .Some(whole_pass) { Rt.v(whole_pass, Rt.sel(c"endEncoding")) }
+    if autorelease_pool is .Some(pool) { Rt.pool_pop(pool) }
+}
+
+pub fn ComputePass.set_pipeline(pass: ComputePass, pipeline: ComputePipeline) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_pipeline(pass.encoder.memory_address(), pipeline.slot, VK_PIPELINE_BIND_POINT_COMPUTE); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"setComputePipelineState:"), .Some(pipeline.state()))
+}
+pub fn ComputePass.set_buffer<T: BufferSource>(pass: ComputePass, at: u64, buffer: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer(vertex_stage(pass.encoder.memory_address()), at, buffer.as_ref().id, off); return }
+    Rt.v_ouu(pass.encoder, Rt.sel(c"setBuffer:offset:atIndex:"), buffer.as_ref().id, off, at)
+}
+pub fn ComputePass.set_texture<T: TextureSource>(pass: ComputePass, at: u64, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_texture(vertex_stage(pass.encoder.memory_address()), at, texture.as_ref().id); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setTexture:atIndex:"), texture.as_ref().id, at)
+}
+pub fn ComputePass.set_sampler(pass: ComputePass, at: u64, sampler: Sampler) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_sampler(vertex_stage(pass.encoder.memory_address()), at, sampler); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setSamplerState:atIndex:"), sampler.id, at)
+}
+pub fn ComputePass.set_data(pass: ComputePass, at: u64, data: [f32]) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { assert data.len() <= MAX_INLINE_FLOATS; set_stage_data(pass.encoder.memory_address(), vertex_stage(pass.encoder.memory_address()), at, data); return }
+    assert data.len() <= MAX_INLINE_FLOATS
+    Rt.v_f32s(pass.encoder, Rt.sel(c"setBytes:length:atIndex:"), data, data.len() * 4, at)
+}
+pub fn ComputePass.set_value<T: ShaderData>(pass: ComputePass, at: u64, value: T) needs { Rt } {
+    let floats: [f32; 1024] = [0.0; 1024]
+    let count = value.write_floats(0, mut floats)
+    pass.set_data(at, floats[0..count])
+}
+
+// Metal cuts the groups at the edge of the grid, so `threads` needs no multiple of the group.
+pub fn ComputePass.dispatch_threads(pass: ComputePass, threads: Extent, threads_per_group: Extent) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if threads.w > 0 && threads.h > 0 && threads.d > 0 { dispatch_vulkan_threads(pass.encoder.memory_address(), threads) }; return }
+    if threads.w > 0 && threads.h > 0 && threads.d > 0 { Rt.v_extents(pass.encoder, Rt.sel(c"dispatchThreads:threadsPerThreadgroup:"), threads, threads_per_group) }
+}
+
+pub fn ComputePass.dispatch_groups(pass: ComputePass, groups: Extent, threads_per_group: Extent) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if groups.w > 0 && groups.h > 0 && groups.d > 0 { dispatch_vulkan_groups(pass.encoder.memory_address(), groups, threads_per_group) }; return }
+    if groups.w > 0 && groups.h > 0 && groups.d > 0 { Rt.v_extents(pass.encoder, Rt.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads_per_group) }
+}
+
+// `off` is the place of one `DispatchArguments` in bytes, a multiple of 4.
+pub fn ComputePass.dispatch_indirect<T: BufferSource>(pass: ComputePass, arguments: T, off: u64, threads_per_group: Extent) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { dispatch_vulkan_indirect(pass.encoder.memory_address(), arguments.as_ref().id, off, threads_per_group); return }
+    Rt.v_ou_extent(pass.encoder, Rt.sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"), arguments.as_ref().id, off, threads_per_group)
+}
+
+priv const BUFFERS_AND_TEXTURES: u64 = 3
+
+// The next dispatches of a `Concurrent` pass see what the earlier ones wrote.
+pub fn ComputePass.memory_barrier(pass: ComputePass) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { record_ready_barrier(pass.encoder.memory_address(), BARRIER_OF_ALL_WORK); return }
+    Rt.v_u(pass.encoder, Rt.sel(c"memoryBarrierWithScope:"), BUFFERS_AND_TEXTURES)
+}
+
+pub fn ComputePass.end(move pass: ComputePass) needs { Rt } {
+    let ComputePass { encoder } = move pass
+    if std.os.target() is .Windows || encoder.is_vulkan() { end_vulkan_time(encoder.memory_address()); return }
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+}
+
+priv fn RenderStage.code(stage: RenderStage) -> u64 { match stage { .Vertex => 1, .Fragment => 2 } }
+
+// Vulkan has one queue. Barriers before rendering cover waits in the pass,
+// where a barrier would be illegal. Compute can also wait between dispatches.
+pub fn Gpu.create_fence(gpu: Gpu) -> Fence needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Fence { id: gpu.device } }
+    Fence { id: Rt.o(gpu.device, Rt.sel(c"newFence")) }
+}
+pub fn Fence.free(move fence: Fence) needs { Rt } {
+    if std.os.target() is .Windows || fence.id.is_vulkan() { return }
+    Rt.v(fence.id, Rt.sel(c"release"))
+}
+
+// A pass must not wait for a fence that it has updated.
+pub fn ComputePass.wait_for_fence(pass: ComputePass, fence: Fence) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { record_ready_barrier(pass.encoder.memory_address(), BARRIER_OF_ALL_WORK); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"waitForFence:"), .Some(fence.id))
+}
+pub fn ComputePass.update_fence(pass: ComputePass, fence: Fence) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { return }
+    Rt.v_o(pass.encoder, Rt.sel(c"updateFence:"), .Some(fence.id))
+}
+// `before` is the first stage that reads what the other pass wrote.
+pub fn RenderPass.wait_for_fence(pass: RenderPass, fence: Fence, before: RenderStage) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"waitForFence:beforeStages:"), fence.id, before.code())
+}
+pub fn RenderPass.update_fence(pass: RenderPass, fence: Fence, after: RenderStage) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"updateFence:afterStages:"), fence.id, after.code())
+}
+
+// One number for each pixel of a part of a depth texture that the processor can read.
+pub fn Texture.read_depth(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<f32> needs { Rt } {
+    assert texture.format == .Depth32F && x + w <= texture.w && y + h <= texture.h
+    let depths: Vec<f32> = Vec.filled(w * h, 0.0)
+    if std.os.target() is .Windows || texture.id.is_vulkan() {
+        if depths.is_empty() { return depths }
+        let buffer = read_vulkan_texture(texture.id, TextureArea { x, y, w, h }, texture.format)
+        let _ = Rt.f32s_at(mut depths, buffer.address, w * h * 4)
+        buffer.free()
+        return depths
+    }
+    if depths.len() > 0 { Rt.v_read_f32(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut depths, w * 4, Region { x, y, z: 0, w, h, d: 1 }, 0) }
+    depths
+}
+
+// Rows from top to bottom, with the bytes of each pixel in the order of the format.
+pub fn Texture.read_region(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> needs { Rt } {
+    assert texture.format.bytes_per_pixel() == 4 && x + w <= texture.w && y + h <= texture.h
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    if std.os.target() is .Windows || texture.id.is_vulkan() {
+        if !pixels.is_empty() { read_vulkan_bytes(texture.id, TextureArea { x, y, w, h }, texture.format, mut pixels) }
+        return pixels
+    }
+    if pixels.len() > 0 { Rt.v_read(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut pixels, w * 4, Region { x, y, z: 0, w, h, d: 1 }, 0) }
+    pixels
+}
+
+pub fn Texture.read_rgba(texture: Texture) -> Vec<u8> needs { Rt } {
+    let out: Vec<u8> = Vec.filled(texture.w * texture.h * 4, 0)
+    if std.os.target() is .Windows || texture.id.is_vulkan() {
+        read_vulkan_bytes(texture.id, TextureArea { w: texture.w, h: texture.h }, texture.format, mut out)
+    } else {
+        Rt.v_read(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut out, texture.w * 4, Region { x: 0, y: 0, z: 0, w: texture.w, h: texture.h, d: 1 }, 0)
+    }
+    if texture.format is .Bgra8 | .Bgra8Srgb {
+        for i in 0..texture.w * texture.h {
+            let b = out[i * 4]
+            out[i * 4] = out[i * 4 + 2]
+            out[i * 4 + 2] = b
+        }
+    }
+    out
+}

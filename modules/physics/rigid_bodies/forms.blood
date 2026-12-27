@@ -1,0 +1,271 @@
+namespace rigid_bodies
+
+// One convex thing for the narrow phase. A box also gets a hull when it meets one. The corners of the hull count from `origin`, and its axes are those of the world.
+// A step fills the same few forms again and again, so it allocates nothing.
+struct Form { convex: Convex, origin: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, hull: collision.ConvexHull, is_hull: bool = false, has_hull: bool = false }
+
+// The gap from a hull to a form, and for a round form the point of the hull that is nearest to it.
+@derive(Copy) struct FormTouch { gap: collision.HullGap, point: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+// No source: a side with more corners leaves out those that change its area least. Clipped by another side of eight corners it then has at most sixteen, which is what a polygon holds.
+priv const MAX_FACE_CORNERS: u64 = 8
+
+fn Form.new() -> Form { Form { convex: Convex { kind: .Round, center: math.Vec3.ZERO, half_size: math.Vec3.ZERO }, hull: collision.ConvexHull.empty() } }
+
+fn Form.set_convex(mut form: Form, convex: Convex) {
+    form.convex = convex
+    form.origin = convex.center
+    form.is_hull = false
+    form.has_hull = false
+}
+
+fn Form.set_part(mut form: Form, shapes: ShapeStore, part: BodyPart) {
+    form.set_convex(shapes.convex(part.shape, part.position, part.rotation))
+    let .Hull(id) = part.shape else { return }
+    shapes.hulls[id].hull.turn_into(part.rotation, mut form.hull)
+    form.origin = part.position
+    form.is_hull = true
+    form.has_hull = true
+}
+
+fn Form.need_hull(mut form: Form) {
+    if form.has_hull || form.convex.kind != .Box { return }
+    let around_origin = Convex { center: math.Vec3.ZERO, ..form.convex }
+    let half = around_origin.half_size
+    let corners: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    for i in 0..8 { corners[i] = around_origin.corner(if (i & 1) != 0 { half.x } else { -half.x }, if (i & 4) != 0 { half.z } else { -half.z }, (i & 2) != 0) }
+    form.hull.set_six_sides(corners, [form.convex.axis_x.neg(), form.convex.axis_x, form.convex.axis_y.neg(), form.convex.top_normal(), form.convex.axis_z.neg(), form.convex.axis_z])
+    form.has_hull = true
+}
+
+fn Form.support(form: Form, direction: math.Vec3) -> math.Vec3 { if form.has_hull { form.origin.add(form.hull.support(direction)) } else { form.convex.support(direction) } }
+
+fn Form.half_extents(form: Form) -> math.Vec3 { form.convex.half_extents() }
+
+// If both lie farther apart than this along one of the axes of the world.
+fn Form.is_far_from(form: Form, other: Form, margin: f32) -> bool {
+    let gap = form.convex.center.sub(other.convex.center).abs().sub(form.half_extents()).sub(other.half_extents())
+    gap.x > margin || gap.y > margin || gap.z > margin
+}
+
+// With a `front` the hull is a triangle that only its front stops, as `collision.find_hull_gap` says. A box must have its hull by now.
+fn touch_form(hull: collision.ConvexHull, origin: math.Vec3, front: math.Vec3, other: Form, margin: f32) -> FormTouch {
+    if other.has_hull { return FormTouch { gap: collision.find_hull_gap(hull, other.hull, other.origin.sub(origin), front, margin, EDGE_TOLERANCE) } }
+    let convex = other.convex
+    assert convex.kind != .Box
+    let center = convex.center.sub(origin)
+    if convex.kind == .Cylinder {
+        return FormTouch { gap: hull.gap_to_cylinder(collision.TurnedCylinder { center, axis: convex.axis_y, half_height: convex.half_size.y, radius: convex.radius }, front, margin) }
+    }
+    let line = convex.axis_y.scale(convex.half_size.y)
+    let found = hull.gap_to_line(center.sub(line), center.add(line), front)
+    FormTouch { gap: collision.HullGap { distance: found.gap.distance - convex.radius, ..found.gap }, point: origin.add(found.point) }
+}
+
+priv fn Form.face(form: Form, direction: math.Vec3) -> (Polygon, math.Vec3) {
+    if form.has_hull {
+        let side = form.hull.side_facing(direction)
+        return (side_polygon(form.hull, side, form.origin), form.hull.normals[side])
+    }
+    let face = form.convex.face(direction)
+    (face, face.normal(direction))
+}
+
+priv fn side_polygon(hull: collision.ConvexHull, side: u64, origin: math.Vec3) -> Polygon {
+    let corners: [math.Vec3; 32] = [math.Vec3.ZERO; 32]
+    let count = hull.loop_size(side)
+    for k in 0..count { corners[k] = hull.loop_corner(side, k) }
+    while count > MAX_FACE_CORNERS {
+        let (flattest, least) = (0u64, std.f32.INFINITY)
+        for k in 0..count {
+            let area = corners[(k + 1) % count].sub(corners[k]).cross(corners[(k + count - 1) % count].sub(corners[k])).length_sq()
+            if area >= least { continue }
+            flattest = k
+            least = area
+        }
+        count -= 1
+        for k in flattest..count { corners[k] = corners[k + 1] }
+    }
+    let polygon = Polygon.new()
+    for k in 0..count { polygon.add(corners[k].add(origin)) }
+    polygon
+}
+
+priv fn hull_edge(hull: collision.ConvexHull, edge: u64, origin: math.Vec3) -> (math.Vec3, math.Vec3) {
+    (origin.add(hull.corners[hull.edges[edge].from.to_u64()]), origin.add(hull.corners[hull.edges[edge].to.to_u64()]))
+}
+
+// The normals point from the hull to the form. With `needs_overlap` only what lies over the side of the hull counts.
+fn contacts_of_touch(hull: collision.ConvexHull, origin: math.Vec3, other: Form, touch: FormTouch, margin: f32, needs_overlap: bool) -> ContactPoints {
+    let (normal, distance) = (touch.gap.normal, touch.gap.distance)
+    let found = Separation { normal, distance }
+    let side = hull.side_facing(normal)
+    let face = side_polygon(hull, side, origin)
+    let is_round = !other.has_hull && other.convex.kind == .Round
+    if !needs_overlap {
+        let single = ContactPoints.new()
+        if other.has_hull { if touch.gap.feature is .Edges { first, second } {
+            let ((first_from, first_to), (second_from, second_to)) = (hull_edge(hull, first, origin), hull_edge(other.hull, second, other.origin))
+            let closest = math.closest_seg_seg(first_from, first_to, second_from, second_to)
+            single.add(closest.point_a.lerp(closest.point_b, 0.5), normal, distance)
+            return single
+        } }
+        // A capsule that lies on a side touches it with its whole length.
+        if is_round && (hull.normals[side].dot(normal) < STANDING_LIMIT || other.convex.face(normal.neg()).count == 1) {
+            single.add(touch.point.add(normal.scale(distance * 0.5)), normal, distance)
+            return single
+        }
+    }
+    let (other_face, other_normal) = other.face(normal.neg())
+    let (contacts, _) = clip_faces(face, hull.normals[side], other_face, other_normal, found, margin, needs_overlap)
+    if contacts.count == 0 && !needs_overlap {
+        let point = if is_round { touch.point.add(normal.scale(distance)) } else { other.support(normal.neg()) }
+        contacts.add(point.sub(normal.scale(distance * 0.5)), normal, distance)
+    }
+    contacts
+}
+
+fn ContactPoints.turned_around(contacts: ContactPoints) -> ContactPoints {
+    let out = contacts
+    for i in 0..out.count { out.points[i].normal = out.points[i].normal.neg() }
+    out
+}
+
+// The contacts of a thing that stands somewhere in the world, from contacts in its own axes.
+fn ContactPoints.placed(contacts: ContactPoints, position: math.Vec3, rotation: math.Quat) -> ContactPoints {
+    let out = contacts
+    for i in 0..out.count {
+        out.points[i].position = position.add(rotation.mul_vec3(out.points[i].position))
+        out.points[i].normal = rotation.mul_vec3(out.points[i].normal)
+    }
+    out
+}
+
+fn find_hull_contacts(hull: collision.ConvexHull, origin: math.Vec3, mut other: Form, margin: f32) -> ContactPoints {
+    other.need_hull()
+    let touch = touch_form(hull, origin, math.Vec3.ZERO, other, margin)
+    if touch.gap.distance > margin { return ContactPoints.new() }
+    contacts_of_touch(hull, origin, other, touch, margin, false)
+}
+
+// The normals point from the first form to the second one, as in `find_contacts`.
+fn find_form_contacts(mut first: Form, mut second: Form, margin: f32) -> ContactPoints {
+    if (first.is_hull || second.is_hull) && first.is_far_from(second, margin) { return ContactPoints.new() }
+    if first.is_hull { return find_hull_contacts(first.hull, first.origin, mut second, margin) }
+    if second.is_hull { return find_hull_contacts(second.hull, second.origin, mut first, margin).turned_around() }
+    let found = find_separation(first.convex, second.convex, margin)
+    if found.distance > margin { return ContactPoints.new() }
+    find_contacts(first.convex, second.convex, found, margin, false)
+}
+
+fn find_form_separation(mut first: Form, mut second: Form, margin: f32) -> Separation {
+    if (first.is_hull || second.is_hull) && first.is_far_from(second, margin) { return Separation { distance: std.f32.INFINITY } }
+    if first.is_hull {
+        second.need_hull()
+        let gap = touch_form(first.hull, first.origin, math.Vec3.ZERO, second, margin).gap
+        return Separation { normal: gap.normal, distance: gap.distance }
+    }
+    if !second.is_hull { return find_separation(first.convex, second.convex, margin) }
+    first.need_hull()
+    let gap = touch_form(second.hull, second.origin, math.Vec3.ZERO, first, margin).gap
+    Separation { normal: gap.normal.neg(), distance: gap.distance }
+}
+
+fn Form.is_hull_on_top(form: Form, moved: math.Vec3, solid: Convex, seam_height: f32) -> bool {
+    let lowest = form.support(math.Vec3.NEG_Y).add(moved)
+    lowest.y >= solid.top_height(lowest) - seam_height
+}
+
+// `find_solid_contacts` for a body with a hull.
+fn find_solid_hull_contacts(mut solid: Form, body: Form, margin: f32, seam_height: f32) -> ContactPoints {
+    solid.need_hull()
+    let touch = touch_form(body.hull, body.origin, math.Vec3.ZERO, solid, margin)
+    if touch.gap.distance > margin { return ContactPoints.new() }
+    if touch.gap.normal.y.abs() > SIDE_NORMAL_LIMIT || !body.is_hull_on_top(math.Vec3.ZERO, solid.convex, seam_height) {
+        return contacts_of_touch(body.hull, body.origin, solid, touch, margin, false).turned_around()
+    }
+    let normal = solid.convex.top_normal()
+    let distance = normal.dot(body.support(normal.neg()).sub(solid.support(normal)))
+    if distance > margin { return ContactPoints.new() }
+    contacts_of_touch(body.hull, body.origin, solid, FormTouch { gap: collision.HullGap { distance, normal: normal.neg() } }, margin, true).turned_around()
+}
+
+// The side of a still hull that a body stands on, although it touches the hull from beside: it slides over the seam to the next hull. `up` is given in the axes of the hull.
+fn seam_side(hull: collision.ConvexHull, body: Form, moved: math.Vec3, normal: math.Vec3, up: math.Vec3, seam_height: f32) -> Option<u64> {
+    if normal.dot(up).abs() > SIDE_NORMAL_LIMIT || !body.has_hull && body.convex.kind == .Round { return .None }
+    let side = hull.side_facing(up)
+    if hull.normals[side].dot(body.support(up.neg()).add(moved)) - hull.offsets[side] >= -seam_height { .Some(side) } else { .None }
+}
+
+// The contacts of a body with a still hull, in the axes of the hull.
+fn find_still_hull_contacts(hull: collision.ConvexHull, mut body: Form, up: math.Vec3, margin: f32, seam_height: f32) -> ContactPoints {
+    body.need_hull()
+    let touch = touch_form(hull, math.Vec3.ZERO, math.Vec3.ZERO, body, margin)
+    if touch.gap.distance > margin { return ContactPoints.new() }
+    let .Some(side) = seam_side(hull, body, math.Vec3.ZERO, touch.gap.normal, up, seam_height) else { return contacts_of_touch(hull, math.Vec3.ZERO, body, touch, margin, false) }
+    let normal = hull.normals[side]
+    let distance = normal.dot(body.support(normal.neg())) - hull.offsets[side]
+    if distance > margin { return ContactPoints.new() }
+    contacts_of_touch(hull, math.Vec3.ZERO, body, FormTouch { gap: collision.HullGap { distance, normal } }, margin, true)
+}
+
+fn free_still_hull_way(hull: collision.ConvexHull, mut body: Form, up: math.Vec3, travel: math.Vec3, touch_distance: f32, seam_height: f32, mut stats: SweepStats, starts_step: bool) -> f32 {
+    body.need_hull()
+    let way = free_way(hull, math.Vec3.ZERO, math.Vec3.ZERO, body, travel, touch_distance, starts_step)
+    if way.limited { stats.advance_limits += 1; return way.fraction }
+    if way.fraction < 1.0 && seam_side(hull, body, travel.scale(way.fraction), way.normal, up, seam_height).is_some() { 1.0 } else { way.fraction }
+}
+
+fn find_hull_ground_contacts<G: interfaces.Terrain>(ground: G, body: Form, margin: f32) -> ContactPoints {
+    let contacts = ContactPoints.new()
+    for i in 0..body.hull.corner_count {
+        if contacts.count == MAX_POINTS { contacts.keep_outermost() }
+        contacts.add_ground_point(ground, body.origin.add(body.hull.corners[i]), 0.0, margin)
+    }
+    contacts.keep_outermost()
+    contacts
+}
+
+// How much of a way a form is free to go before it touches a hull, and the normal of the hull there.
+@derive(Copy) struct FreeWay { fraction: f32 = 1.0, limited: bool = false, normal: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+
+// Keep the threshold for the entire approach. Otherwise a second probe
+// can mistake the same small positive clearance for a new contact. An
+// existing contact can settle within the solver's overlap allowance.
+fn replay_threshold(distance: f32, overlap: f32) -> f32 {
+    if distance > overlap { return overlap }
+    if distance > 0.0 { return 0.0 }
+    -overlap
+}
+
+fn sweep_target(padding: f32) -> f32 { if padding > 0.0 { padding * 0.5 } else { padding } }
+
+fn free_way(hull: collision.ConvexHull, origin: math.Vec3, front: math.Vec3, body: Form, travel: math.Vec3, touch_distance: f32, starts_step: bool = true) -> FreeWay {
+    let fraction: f32 = 0.0
+    let normal = math.Vec3.Y
+    let padding = touch_distance
+    for pass in 0..SWEEP_PASSES {
+        let gap = touch_form(hull, origin.sub(travel.scale(fraction)), front, body, std.f32.INFINITY).gap
+        let approach = -travel.dot(gap.normal)
+        if !starts_step && pass == 0 { padding = replay_threshold(gap.distance, touch_distance) }
+        if gap.distance <= padding {
+            if pass == 0 && (starts_step || gap.is_behind || gap.distance < -touch_distance - 1.0e-6 || approach < 1.0e-6) { return FreeWay {} }
+            return FreeWay { fraction, normal: gap.normal }
+        }
+        if approach < 1.0e-6 { return FreeWay {} }
+        fraction += (gap.distance - sweep_target(padding)) / approach
+        normal = gap.normal
+        if fraction >= 1.0 { return FreeWay {} }
+    }
+    FreeWay { fraction, normal, limited: true }
+}
+
+fn free_solid_way(mut solid: Form, body: Form, travel: math.Vec3, touch_distance: f32, seam_height: f32, mut stats: SweepStats, starts_step: bool) -> f32 {
+    if !body.is_hull { return free_fraction(solid.convex, body.convex, travel, touch_distance, seam_height, mut stats, starts_step) }
+    solid.need_hull()
+    // Seen from the body the solid comes along the same way backwards.
+    let way = free_way(body.hull, body.origin, math.Vec3.ZERO, solid, travel.neg(), touch_distance, starts_step)
+    if way.limited { stats.advance_limits += 1; return way.fraction }
+    if way.fraction < 1.0 && way.normal.y.abs() <= SIDE_NORMAL_LIMIT && body.is_hull_on_top(travel.scale(way.fraction), solid.convex, seam_height) { return 1.0 }
+    way.fraction
+}

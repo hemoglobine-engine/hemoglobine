@@ -1,11 +1,15 @@
 ---
 name: hemoglobine
-description: Work on the Hemoglobine engine, its samples or a game made with it. Use for any task that touches `.blood` files that import engine modules, `.metal` shaders of the engine, a level, a model, or a running game. Says which tool of the `hemoglobine` MCP server answers which question, and the rules that code of the engine follows.
+description: Work on the Hemoglobine engine, its samples or a game made with it. Use for any task that touches `.blood` files that import engine modules, Slang and Metal shaders of the engine, a level, a model, or a running game. Says which tool of the `hemoglobine` MCP server answers which question, and the rules that code of the engine follows.
 ---
 
 # Working with Hemoglobine
 
 Hemoglobine is a game engine in Blood for macOS. The MCP server `hemoglobine` reaches all of it: the documents, the compiler, the running games. Follow the skill `blood` for the language itself.
+
+## Engine checkpoints
+
+Use the scope of verification requested for this project. The offline path is documented in `docs/engine-checkpoints.md`. It validates both shader targets, the module table, level data, recordings and model payloads. `tools/pack_shaders.sh` runs the standalone shader compiler. `tools/checkpoint.sh` launches games even with no visible window.
 
 ## Which tool answers what
 
@@ -29,7 +33,7 @@ If the server is not there, `tools/agent_server.sh` starts it, and `tools/refere
 
 ## The editor
 
-A person works in the editor, `tools/editor.sh`. It shows the running game and what you do in it. The tool `editor` presses the same buttons: open something there when words are not enough, and leave their selection alone otherwise. With `own` you get an editor without a window for yourself. For facts of a game ask the game, not the editor: that is faster and exact.
+The `editor` tool can show the running game and open supported panels. Leave the person’s selection alone unless a view is needed. Use `own` for an editor session without a window. Ask the game for its state directly. Project creation, manual level changes, asset approvals and other actions listed in `docs/harness.md` require a person in the editor.
 
 ## Rules
 

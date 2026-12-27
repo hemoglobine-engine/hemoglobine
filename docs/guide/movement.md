@@ -67,7 +67,7 @@ for event in events {
 - Call `move_solids` once in each step with all solids that move. A solid that is not in the list stands still in this step.
 - `position` is the middle of the lower side of the solid, and `yaw` is as for `Solid.box`. `solid_pose` answers the present one. `place_solid` moves a solid and carries nobody, for example after a load.
 - A body rides on its floor, turns with it, and takes its speed into a jump. `CharacterBody.floor_velocity` is that speed.
-- Each query looks at every solid that has moved, so keep them to some dozens.
+- A solid that has moved costs a question no more than one that stands still. Each move of more than a few centimetres changes the index, so do not list solids that stand still.
 - Crates of `rigid_bodies` meet a solid where it is now, but they do not ride on it.
 - A volume that is off or has moved away sends `Left`. `set_position` takes the middle of its lower side.
 - `TriggerTracker.reset(who)` forgets where a body was and sends no events. Use it after a jump to a checkpoint.
@@ -238,16 +238,122 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
 - A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
-- A fast body does not go through a wall or the ground. Between two bodies a very fast small one can still slip through.
+- Fast bodies sweep against each other and static shapes. For large turns and reversals, the engine checks the solver's substeps. It checks for separation and a second impact even if two parts touched at the start. A very brief separation between probes can still be missed.
+- On later slices of a fast turn or a redirected path, the engine checks ground, static solids, hulls and mesh triangles even when the body starts closer than the solver’s contact tolerance. A small positive gap stays clear until contact. A point already touching can settle within the allowed overlap. At the limit the sweep checks for inward motion, allowing a micrometre of rounding at the boundary. On a plane it uses the full remaining line segment to detect a shallow descent.
+- On a horizontal plane the cylinder sweep follows the lowest support at each end of each chord. Tilting can put this point between rim samples. If the first support was already within tolerance and rocking lowers the opposite rim too far, the sweep also checks that point from its own starting height. Spinning around the cylinder's own axis leaves its support height unchanged.
+- When a wide body descends across a ridge, the sweep checks whether its underside approaches the shared edge even on the slope facing away from its travel. This works on supplied grids and on ridges represented by the fallback height samples.
+- A landscape reports its grid automatically. Other height functions use 5 cm squares by default. Each square has four triangles meeting at a sampled center. This catches some ridges between corner samples. Smaller features can still fall between probes. For a known grid, return `.Grid { cell_size, origin }` from `Terrain.collision_sampling` or override it with `Config.ground_cells`. These grids keep their original two triangles per cell. A flat plane can return `.Plane`.
 - Call `step` only with fixed steps. The same calls give the same result.
-- `save_state` holds all bodies, and saved handles stay valid. A pile that was awake can settle a little differently after a load.
+- `save_state` preserves handles, sleeping groups, moving targets and the impulses used to resume joints and contacts. Pass the same `Config`, world and fixed step when resuming. Older saves have no per-point impulses, so an awake pile can settle differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
 - `add_moving_solid` adds a solid that the game moves: a lift, a door, the bed of a truck. It carries and pushes bodies, and no body moves it. Call `move_solid` with its new pose before each `step`. Use `set_pose` for a jump to another place. It goes through the ground and through other moving solids. For a loose load in a truck, make one moving solid for each board of its bed.
-- `samples/crates` shows all of this but the save and the moving solids. `samples/driving` has those.
+- In [workshop.blood](../../samples/crates/workshop.blood), a moving solid holds the gate post in place. The gate is a compound attached to the post by a spring hinge with angle limits and a breaking force.
+
+### Reading a sweep
+
+After each fixed step, read `bodies.sweep_stats()`. The counters start fresh each step. A sweep can stop at the last checked pose before the solver reports a `Hit`. Use a smaller step if the limits recur.
+
+- `path_slices` counts the checked portions of a replay. `path_limits` reports motion cut short after 64 recorded substeps or a turn needing more than 32 slices of 22.5° in a substep. The renderer still interpolates between the outer poses. Give `move_solid` intermediate targets for turns over 180°.
+- `sensor_limits` reports reduced sampling, an outer-pose sweep or exhausted re-entry checks. On an ungridded plane, ground sensors use the farthest point toward the plane along its normal. This covers sloped planes too. A turning sensor checks for a dip between clear endpoints at up to 64 intermediate poses. An unresolved arc adds to this counter and falls back to the usual sweep. The body can keep moving. A brief visit may be missed.
+- `axis_limits`, `root_limits` and `advance_limits` count exhausted contact searches. `impact_limits` reports stalled or exhausted impact chains. A body follows at most eight successive contacts per segment. `redirected_stops` counts stops after a carrier changes its path.
+- `sampled_ground` counts uses of the default grid. Invalid or oversized sweep windows stop travel and increment `ground_limits`. Including the border, a sweep window allows 65,536 corner heights and a contact window allows 1,048,576. On the default grid, a window of W × H corners also samples (W − 1) × (H − 1) centers. The resulting limits are 130,561 and 2,095,105 heights per window. `ground_contact_fallbacks` counts fallback contact queries.
+- `ground_refinements` counts searches where the terrain ray reported no hit but the end point was blocked. After twelve refinements a body uses the last clear position. A sensor uses the blocked side to confirm a visit. `chord_limits` counts turns cut short at eight ground chords.
+
+### Choosing sensor visitors
+
+A sensor never blocks motion. Use `add_sensor` for a whole sensor, or set a compound part's `sensor` filter. To enable extra visitors for one owner and all its sensor parts, call `bodies.set_sensor_targets(owner, rigid_bodies.SensorTargets { sensors: true, scenery: true, ground: true })`. Each option defaults to false.
+
+| Visitor | Enable with | Event stream and identity | Filter |
+| --- | --- | --- | --- |
+| Body or moving solid | Default | `sensor_events()` gives a visitor handle | Both filters must meet |
+| Another owner's sensor | `sensors` | `sensor_target_events()` gives `.Sensor { handle, part }` | Both filters must meet. Only the observer needs to opt in |
+| Static solid | `scenery` | `sensor_target_events()` gives `.Solid(id)` | Sensor mask includes a solid layer |
+| Static hull or mesh | `scenery` | `sensor_target_events()` gives `.Shape(id)` | Sensor mask includes a shape layer |
+| Terrain | `ground` | `sensor_target_events()` gives `.Ground` | Sensor mask includes `interfaces.GROUND_LAYER` |
+
+A sensor with no layers sees nothing. Part numbers use the original compound list, with zero for a whole sensor. Read both streams after `step`. A pass through can give `.Begin` then `.End` in one step. A later re-entry can give another begin. For current occupants use `find_visitors` and `find_sensor_targets`.
+
+When a wall stops a body or an impact changes its direction, the engine checks each leg of the motion. A moving sensor and its visitor use the same split times. A touch at a bend can produce a transient visit. Only contact at the final pose keeps the visitor inside.
+
+Turning and compound shapes can leave and return in one slice. The engine checks the union of all eligible parts at the endpoints, seven interior times and the recorded turns and stops. For compound or redirected pairs, forward and reverse sweeps of up to 16 candidate part pairs across the legs identify extra intervals to check. The engine verifies overlap between their boundaries. For scenery and terrain, up to 24 distinct confirmed times per visit survive deduplication. The engine checks between those times and the bends. Hitting either limit increases `sensor_limits` when further checks are needed.
+
+Each gap bracketed by contact produces `.End` and then `.Begin`. Adjacent clear samples belong to one gap. A pass that starts and ends outside retains its original swept event pair even if no sample catches the contact.
+
+An inconclusive ground sample increments `sensor_limits` when no other part confirms contact. Short gaps between probes can be missed. A departing visitor is checked for earlier returns only if the current query still finds the same handles. A removal reports the final `.End` without looking up stale handles. Events are grouped by visit within each stream. They do not give a global impact timeline.
+
+Removing a body or changing a filter can end a visit on the next step. Check `bodies.contains(handle)` before reading a body from an event. A new body in the same slot has a different handle. Save and restore include the chosen options and active visits.
+
+If `set_pose` moves an existing visitor clear, the first slice checks the new starting pose. Only subsequent motion can trigger a new pass. Moving back inside produces `.End`, `.Begin`. Crossing and finishing outside adds one final `.End`. Moving away without another contact gives only the original `.End`. The jump itself has no swept path.
+
+Keep the IDs returned by a custom `Solids` provider stable across steps. By default `find_sensor_solids` uses `find_solids`. Override it if your provider filters out scenery that blocks sight alone or belongs to a game layer. The built-in `StaticWorld` and `Colliders` adapters query enabled scenery with the sensor's mask.
+
+### Baking a breakable wall
+
+Crates loads a wall whose fragments and bonds are already in `assets/wall.json`. After editing [the wall recipe](../../samples/crates/wall.source.json), rebuild the asset from the engine root.
+
+```sh
+blood build bake_fracture.main --release -o out/bake_fracture
+out/bake_fracture samples/crates/wall.source.json samples/crates/assets/wall.json
+```
+
+The importer takes a box `size` in metres and 2 to 64 distinct `sites` strictly inside it, measured from the centre. Each site produces one Voronoi cell. Keep six sites for this sample, one per fragment colour. The importer checks the saved geometry and bonds before replacing the output.
+
+In [fragments.blood](../../samples/crates/fragments.blood), `bodies.add_fracture` turns the baked cells into one compound. After each step, pass only that step’s hits to `wall.apply_hits`. When bonds break, disconnected groups become separate bodies. Draw each cell using its current body handle. For a blast that destroys the entire wall, pass the matching destruction event to `wall.apply_break`.
+
+### Floating crates and cloth
+
+Before each fixed step, call `bodies.float_in(seconds, sample)`. The callback receives a world-space XZ point. Return the wave field’s sample there at the current simulation time, or `.None` outside the water. The solver uses the submerged volume of each solid part for buoyancy and the moving surface for drag and lift. See [tank.blood](../../samples/crates/tank.blood).
+
+For a flag, use `cloth.Sheet.new(grid, fabric, .LeftEdge)`. Use `.TopEdge` for a curtain. The grid counts vertices and its `across` and `down` vectors span the whole sheet. After stepping the bodies, call `sheet.step(bodies, wind, seconds)` with a `rigid_bodies.Wind`. Bodies deflect the cloth. The cloth applies no force back to them. [net.blood](../../samples/crates/net.blood) draws strands between neighbouring vertices.
+
+### Sharing a physics step
+
+With `std.tasks.Tasks` in scope, replace the call to `bodies.step` in the example above with `bodies.step_parallel(world.ground, world, app.steps.seconds, mut hits)`. Both take a fixed step. Use `std.tasks.PoolTasks` at the entry point for a worker pool. The step groups independent contacts and joints so a body gets its impulses in the same order across workers. Smaller groups stay on the calling thread.
+
+`bodies.solver_dispatch()` describes the most recent step. Check `width`, `contact_batches`, `contact_chunks`, `joint_batches` and `joint_chunks`. A batch is a parallel call. A chunk is a slice the pool can schedule. One worker can execute several slices. The counts cover all sweeps in the step. A sleeping world may skip the solver entirely.
+
+For a repeatable measurement without a game, see the [CPU solver profile](../engine-checkpoints.md#cpu-solver-profile). The rollers in that workload have no cargo.
+
+### Comparing fixed steps
+
+For a scripted Crates or Driving replay, set `HEMOGLOBINE_PHYSICS_TRACE='{"first":59,"count":4}'` to capture fixed steps 59 through 62. Steps begin at one. With no setting there is no trace. Use an identical script long enough to reach the final step in every run. Keep this separate from the solver timing run below. The records can be large.
+
+1. Start with `BLOOD_THREADS=1`, then repeat with it unset. Use the same scene options, inputs, fixed step, assets and starting state. For Driving set `HEMOGLOBINE_RIGID_VAN=1`. In Crates use `--yard` for the motor workload. Capture standard error separately for each run.
+2. Repeat with `HEMOGLOBINE_PHYSICS_TRACE='{"first":59,"count":4,"restore_before":61}'`. Just before step 61, the game saves and rebuilds its rigid bodies in memory with the same solver configuration. This keeps the surrounding game, net, fracture and vehicle controller live. File decoding and full game restoration require separate evidence.
+3. Require success and a `physics_config ` header identifying the sample, mode, task pool width and trace settings. A pool width does not establish that multiple workers ran. A malformed setting, out-of-window restore, simultaneous yard profiling or a script ending too early fails the capture.
+4. Compare the JSON records prefixed with `physics `. Verify the exact number and order of `rigid.step` values before comparing the fields, including array order. Keep the headers separate from this comparison. Compare the worker configurations and each restored run against its uninterrupted counterpart.
+
+`rigid.state` includes body and joint generations, sleep state, moving targets, impulses, current contacts and sensor occupancy. Each row also records the fixed step duration, sweep counters, ordered contact and sensor events, broken joints and only the hits added in that step. A gap in the records cannot establish matching behavior.
+
+Crates adds wall cells, remaining bond strength and all net positions, velocities and pins. Driving adds chassis and axle associations, steering, occupant, vehicle save data and live motion fields. In the air the vehicle save uses its last grounded pose. Use the rigid chassis slot for the actual pose and the separate live `wheel_distance` for wheel travel. Unexercised events still need a capture that produces them.
+
+### Capturing the mixed Crates yard
+
+This optional capture launches Crates. From the engine root, build once and run the same scripted yard twice with matching graphics settings. The comparison measures rigid bodies only. Use a separate frame capture at display scale for the Mac frame-rate target.
+
+```sh
+mkdir -p samples/crates/out
+capture=$(mktemp -d "$PWD/samples/crates/out/phases.XXXXXX")
+blood build crates.main --release -o "$capture/crates"
+cd samples/crates
+env BLOOD_THREADS=1 HEMOGLOBINE_SOLVER_PHASES=1 "$capture/crates" --yard --script "wait 4" 2>"$capture/one.log"
+env -u BLOOD_THREADS HEMOGLOBINE_SOLVER_PHASES=1 "$capture/crates" --yard --script "wait 4" 2>"$capture/pool.log"
+```
+
+Look for `Crates phases samples=120` in both logs. The first 24 fixed steps warm up the yard. The next 120 are reported after shutdown, with the median and 95th percentile in microseconds. Repeat in reverse order to check run-to-run variation. Compare the same step numbers, body and constraint counts before comparing times.
+
+To instrument another scene, call `bodies.set_solver_profiling(true)` once and read `bodies.solver_profile()` after each step. Profiling defaults to off. Each row covers the rigid-body step in nanoseconds.
+
+- `prepare_ns` covers moving solids and initial bounds. `pairs_ns` includes repeated searches after waking neighbours. `pairs` counts candidates from the final search. `contacts_ns` covers solver input, joint setup and contact generation.
+- `grouping_ns` covers constraint grouping and scratch space. `solve_ns` includes integration, parallel work, joins and the serial scatter of results. `scatter_ns` is already part of `solve_ns`.
+- `writeback_ns` covers storing motions and joint results. `finish_ns` includes continuous sweeps, events and sleep. `total_ns` spans the rigid-body step. Cloth, buoyancy setup, fracture processing and rendering occur outside it.
+- `active_threads` counts distinct threads that executed chunks, including the caller if it participated. `least_chunks` and `most_chunks` give the range per participating thread. All three are zero on the serial path. The widest group counts are zero when grouping was skipped. These counts cannot establish simultaneous execution or a match in simulation state.
 
 ## A car to drive
 
-`samples/driving` shows all of this section but the water, the traffic and the rig: a van made of boxes, a load of crates, a ramp, a chase camera and headlights.
+The driving sample carries crates in a van with a chase camera and headlights. By default it uses the road model shown below.
+
+Set `HEMOGLOBINE_RIGID_VAN=1` to give the van a compound chassis and wheels on suspension joints. In [game.blood](../../samples/driving/game.blood), `vehicles.RigidVehicle.new` adds them to the same world as the cargo. Each fixed step calls `drive`, steps the bodies once and calls `read_back` to update the van. Skip `van.step` in this mode. Use the rig’s `body` and `wheel` methods with the same interpolation fraction when drawing.
 
 ```blood
 let kind = vehicles.Kind { hull, mass: 1700.0, wheels: move wheels, steering, drive, ground_types: move ground_types, seats: move seats, lamps: move lamps }

@@ -4,7 +4,22 @@ priv const EDITOR_FOLDER: str = "apps/game_editor"
 priv const EDITOR_NAME: str = "Hemoglobine Editor"
 // The editor reads the path of its engine from this file at its start.
 priv const ENGINE_FILE: str = "engine_folder"
+// The word that `application.App` knows, and the end of the files that need it.
+priv const PACK_SHADERS: str = "--pack-shaders"
+priv const SLANG_ENDING: str = ".slang"
+// The folder that `application.App` makes in the app for them, also when it has nothing to compile.
+priv const PACKED_SHADERS_FOLDER: str = "compiled_shaders"
+// A program that does not know the word starts as a game and never ends. slangc has 10 seconds for each entry point, and they run side by side. No source for the limit.
+priv const PACK_SECONDS: u64 = 300
 priv const ICON_SIZES: [u64; 5] = [16, 32, 128, 256, 512]
+
+// The editor and command line reserve the same generated names.
+fn reserved_resource(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.is_empty() { return true }
+    let first = std.text.lower(parts[0])
+    [PROGRAM_FOLDER, PACKED_SHADERS_FOLDER, "icon.icns", "quality.txt", "resource_manifest.json"].any({ reserved => first == reserved })
+}
 
 // A macOS app that does not exist yet. All paths are whole, except for `files`: they lie inside of `folder`, and the app holds them under
 // the same path, where application.App reads them.
@@ -17,6 +32,9 @@ struct AppPlan {
     id: str
     folder: str
     files: Vec<str> = []
+    terrain_presets: str = ""
+    profile_engine: str = ""
+    compiled_shaders: str = ""
     // Names and contents of text files that no folder has.
     texts: Vec<(str, str)> = []
     // A picture, or nothing.
@@ -33,10 +51,6 @@ struct AppPlan {
 // One file on its way into the app.
 struct FileCopy { from: str, to: str, is_program: bool }
 
-fn last_part(path: str) -> str {
-    let parts = std.text.split(path, "/")
-    "${parts[parts.len() - 1]}"
-}
 
 // Where an app with this name goes, or why it cannot have the name.
 priv fn app_place(folder: str, title: str) -> Result<str, str> {
@@ -48,13 +62,13 @@ priv fn app_place(folder: str, title: str) -> Result<str, str> {
 }
 
 priv fn AppPlan.name(plan: AppPlan) -> str {
-    let file = last_part(plan.app)
+    let file = format.last_part(plan.app)
     "${file[..file.len() - 4]}"
 }
 
-priv fn AppPlan.new_app(plan: AppPlan) -> str { "${plan.work}/${last_part(plan.app)}" }
+priv fn AppPlan.new_app(plan: AppPlan) -> str { "${plan.work}/${format.last_part(plan.app)}" }
 
-priv fn AppPlan.resources(plan: AppPlan) -> str { "${plan.new_app()}/Contents/Resources" }
+fn AppPlan.resources(plan: AppPlan) -> str { "${plan.new_app()}/Contents/Resources" }
 
 priv fn AppPlan.iconset(plan: AppPlan) -> str { "${plan.work}/icon.iconset" }
 
@@ -67,11 +81,19 @@ priv fn inner_path(path: str) -> Option<str> {
 // Says why this app cannot be made, or nothing.
 priv fn AppPlan.check(plan: AppPlan) -> Option<str> needs { std.sys.Fs } {
     if plan.files.len() == 0 && plan.texts.len() == 0 { return .Some("The app needs at least one file or folder of the game, such as assets.") }
-    if !plan.replaces && exists(plan.app) { return .Some("${plan.app} is there already. Remove it first.") }
+    if !plan.replaces && exists(plan.app) { return .Some("${plan.app} already exists. Choose another package name to keep the previous build.") }
     if plan.icon != "" && !is_file(plan.icon) { return .Some("There is no picture ${plan.icon}.") }
+    if plan.icon.starts_with("${plan.folder}/") {
+        try {
+            let root = std.sys.Fs.resolve(plan.folder)?
+            let icon = std.sys.Fs.resolve(plan.icon)?
+            if !icon.starts_with("$root/") { return .Some("${plan.icon} leads outside the project.") }
+        } catch { std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}") }
+    }
     for file in plan.files {
         let .Some(inner) = inner_path(file) else { return .Some("$file is not a path inside of ${plan.folder}.") }
         if inner == "" || inner == PROGRAM_FOLDER { return .Some("The folder $file holds the app itself. Name only what the game needs, such as assets.") }
+        if plan.profile_engine != "" && reserved_resource(inner) { return .Some("$inner conflicts with build output.") }
         if !exists("${plan.folder}/$inner") { return .Some("There is no ${plan.folder}/$inner.") }
     }
     .None
@@ -83,30 +105,113 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if followed(path) is .
 
 // The steps from the source to the app at its place.
 fn AppPlan.steps(plan: AppPlan, blood: str, entry: str) -> Vec<Step> {
-    let steps = Build { blood: "$blood", entry: "$entry", program: plan.program.clone(), work: plan.work.clone() }.steps()
+    let steps: Vec<Step> = if entry == "" {
+        [.MakeWorkFolder(plan.work.clone())]
+    } else if plan.profile_engine != "" {
+        [
+            .MakeWorkFolder(plan.work.clone())
+            .Run { about: "Linking macOS", words: [blood.clone(), "build", entry.clone(), "--release", "-o", plan.program.clone()] }
+        ]
+    } else { Build { blood: "$blood", entry: "$entry", program: plan.program.clone(), work: plan.work.clone() }.steps() }
     steps.push(.WriteApp(plan.clone()))
+    steps.push(.WriteAppInfo(plan.clone()))
+    let script = "${plan.profile_engine}/tools/pack_shaders.sh"
+    let command: Vec<str> = if blood == "" { [script.clone()] } else { ["/usr/bin/env", "BLOOD=$blood", script.clone()] }
+    if plan.compiled_shaders == "" && plan.profile_engine != "" {
+        command.push("--install")
+        command.push(plan.resources())
+        steps.push(.Run {
+            about: "Building Metal libraries", limit: PACK_SECONDS
+            words: move command
+        })
+    } else if plan.compiled_shaders == "" { steps.push(.PackShaders(plan.clone())) }
+    else if plan.profile_engine != "" {
+        // A project can override engine files under Resources/shaders.
+        // Check the pack against the sources the app will actually read too.
+        command.push("--verify")
+        command.push("${plan.resources()}/$PACKED_SHADERS_FOLDER")
+        command.push("${plan.resources()}/shaders")
+        steps.push(.Run {
+            about: "Verifying engine shaders", limit: PACK_SECONDS
+            words: move command
+        })
+    }
     if plan.icon != "" {
         for size in ICON_SIZES { for (pixels, name) in [(size, "icon_${size}x${size}.png"), (size * 2, "icon_${size}x${size}@2x.png")] {
             steps.push(.Run { about: "Making the icon", words: ["/usr/bin/sips", "-z", "$pixels", "$pixels", plan.icon.clone(), "--out", "${plan.iconset()}/$name"], is_quiet: true })
         } }
         steps.push(.Run { about: "Making the icon", words: ["/usr/bin/iconutil", "-c", "icns", plan.iconset(), "-o", "${plan.resources()}/icon.icns"], is_quiet: true })
     }
+    if plan.profile_engine != "" { steps.push(.RecordResources(plan.clone())) }
     steps.push(.Run { about: "Signing the app", words: ["/usr/bin/codesign", "--force", "--sign", "-", plan.new_app()], is_quiet: true })
+    steps.push(.Run { about: "Checking the signature", words: ["/usr/bin/codesign", "--verify", "--strict", "--deep", plan.new_app()], is_quiet: true })
     steps.push(.PlaceApp(plan.clone()))
     steps
 }
 
+fn AppPlan.has_slang_shaders(plan: AppPlan) -> bool needs { std.sys.Fs } { holds_file(plan.resources(), SLANG_ENDING) }
+
+priv fn holds_file(folder: str, ending: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => [] }
+    entries.any({ entry => if entry.kind == .Dir { holds_file("$folder/${entry.name}", ending) } else { entry.name.ends_with(ending) } })
+}
+
+// It runs before the app is signed, because the signature covers these files too.
+fn AppPlan.shader_step(plan: AppPlan) -> Step { .Run { about: "Compiling the shaders", words: ["${plan.new_app()}/Contents/MacOS/${format.last_part(plan.program)}", PACK_SHADERS.clone()], is_quiet: true, limit: PACK_SECONDS } }
+
+// A program that does not know the word, or that ends before `App.new`, can end with 0 too.
+fn AppPlan.shader_check(plan: AppPlan) -> Step {
+    .Need { paths: ["${plan.resources()}/$PACKED_SHADERS_FOLDER"], reason: "The app has no compiled shaders. Call App.new from the application module so the program handles $PACK_SHADERS." }
+}
+
 priv fn in_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
 
+// Inspect the staged copy, since the build output can change while files are copied.
+fn AppPlan.write_info(plan: AppPlan) -> Option<str> needs { std.sys.Fs } {
+    let contents = "${plan.new_app()}/Contents"
+    let program = "$contents/MacOS/${format.last_part(plan.program)}"
+    try {
+        let stat = std.sys.Fs.stat(program)?
+        if stat.kind != .File || stat.mode & 0o111 == 0 { return .Some("$program needs execute permission.") }
+        let minimum = match macos_minimum(program, contents) {
+            .Ok(version) => move version
+            .Err(reason) => return .Some(move reason)
+        }
+        std.sys.Fs.write_atomic("$contents/Info.plist", std.bytes.of_str(plan.info(minimum)))?
+    } catch { std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}") }
+    .None
+}
+
 // What macOS reads about the app.
-priv fn AppPlan.info(plan: AppPlan) -> str {
+priv fn AppPlan.info(plan: AppPlan, minimum: str) -> str {
     let entries: Vec<(str, str)> = [
-        ("CFBundleName", plan.name()), ("CFBundleIdentifier", plan.id.clone()), ("CFBundleExecutable", last_part(plan.program)), ("CFBundlePackageType", "APPL")
-        ("CFBundleShortVersionString", plan.version.clone()), ("LSMinimumSystemVersion", "14.0"), ("LSApplicationCategoryType", plan.category.clone())
+        ("CFBundleName", plan.name()), ("CFBundleIdentifier", plan.id.clone()), ("CFBundleExecutable", format.last_part(plan.program)), ("CFBundlePackageType", "APPL")
+        ("CFBundleShortVersionString", plan.version.clone()), ("LSMinimumSystemVersion", minimum.clone()), ("LSApplicationCategoryType", plan.category.clone())
     ]
     if plan.icon != "" { entries.push(("CFBundleIconFile", "icon")) }
     let lines: Vec<str> = ["\t<key>$key</key>\n\t<string>${in_xml(value)}</string>\n" for (key, value) in entries]
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n${std.text.join(lines, "")}\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n"
+}
+
+// The samples borrow resources from one another. Match a folder in this engine,
+// so an independent project with the same name keeps its own files.
+priv fn AppPlan.sample_assets(plan: AppPlan, mut sources: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    let engine: view str = plan.profile_engine
+    if engine == "" || parent_folder(plan.folder) != "$engine/samples" { return .None }
+    let file = "$engine/tools/sample_assets.tsv"
+    let .Some(table) = read_text(file) else { return .Some("Cannot read $file.") }
+    for row in table.split("\n") {
+        if row.trim() == "" || row.starts_with("#") { continue }
+        let fields = row.trim().split("\t")
+        if fields.len() != 2 { return .Some("Invalid row in $file: $row") }
+        if plan.folder != "$engine/samples/${fields[0]}" { continue }
+        let path: view str = fields[1]
+        if !(path.starts_with("assets/") || path.starts_with("samples/")) || path.contains("\\") || inner_path(path) != .Some(path.to_owned()) {
+            return .Some("Invalid path in $file: $path")
+        }
+        sources.push(("$engine/$path", path.to_owned()))
+    }
+    .None
 }
 
 // Makes the folders and the small files of the app in the work folder. The answer is the files that are still to copy, or what went wrong.
@@ -114,30 +219,61 @@ fn AppPlan.write(plan: AppPlan) -> Result<Vec<FileCopy>, str> needs { std.sys.Fs
     let contents = "${plan.new_app()}/Contents"
     let resources = plan.resources()
     if !is_file(plan.program) { return .Err("There is no program ${plan.program}.") }
-    let copies: Vec<FileCopy> = [FileCopy { from: plan.program.clone(), to: "$contents/MacOS/${last_part(plan.program)}", is_program: true }]
+    let copies: Vec<FileCopy> = [FileCopy { from: plan.program.clone(), to: "$contents/MacOS/${format.last_part(plan.program)}", is_program: true }]
     let .Some(work) = followed(plan.work) else { return .Err("There is no folder ${plan.work}.") }
     try {
         std.sys.Fs.make_dir_all("$contents/MacOS")?
         std.sys.Fs.make_dir_all(resources)?
         if plan.icon != "" { std.sys.Fs.make_dir_all(plan.iconset())? }
-        std.sys.Fs.write_atomic("$contents/Info.plist", std.bytes.of_str(plan.info()))?
         for (name, text) in plan.texts { std.sys.Fs.write_atomic("$resources/$name", std.bytes.of_str(text))? }
+        let project = std.sys.Fs.resolve(plan.folder)?
         for file in plan.files {
             let inner = inner_path(file) ?? ""
             std.sys.Fs.make_dir_all(parent_folder("$resources/$inner"))?
-            if add_copies("${plan.folder}/$inner", "$resources/$inner", [work.file_id()], mut copies)? is .Some(reason) { return .Err(move reason) }
+            if add_copies("${plan.folder}/$inner", "$resources/$inner", project, [work.file_id()], mut copies)? is .Some(reason) { return .Err(move reason) }
         }
-    } catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+        let sources: Vec<(str, str)> = []
+        if plan.compiled_shaders != "" { sources.push((plan.compiled_shaders.clone(), PACKED_SHADERS_FOLDER.clone())) }
+        if plan.terrain_presets != "" { sources.push((plan.terrain_presets.clone(), "assets/terrain")) }
+        if plan.profile_engine != "" {
+            sources.push(("${plan.profile_engine}/shaders", "shaders"))
+            sources.push(("${plan.profile_engine}/samples/hello/assets/fonts", "assets/fonts"))
+            if plan.sample_assets(mut sources) is .Some(reason) { return .Err(move reason) }
+        }
+        let included: Map<str, str> = Map.new()
+        if !sources.is_empty() { for file in copies { included.insert(file.to.clone(), file.from.clone()) } }
+        for (folder, inner) in sources {
+            let extra: Vec<FileCopy> = []
+            std.sys.Fs.make_dir_all(parent_folder("$resources/$inner"))?
+            let root = if inner == PACKED_SHADERS_FOLDER || plan.profile_engine == "" { std.sys.Fs.resolve(folder)? } else { std.sys.Fs.resolve(plan.profile_engine)? }
+            if add_copies(folder, "$resources/$inner", root, [work.file_id()], mut extra)? is .Some(reason) { return .Err(move reason) }
+            // Allow only the documented project overrides. Repeating an identical source is harmless.
+            for file in move extra {
+                if included.get_view(file.to) is .Some(old) {
+                    if old == file.from || inner == "assets/terrain" || inner == "assets/fonts" || inner == "shaders" { continue }
+                    return .Err("$old and ${file.from} both supply ${file.to}.")
+                }
+                included.insert(file.to.clone(), file.from.clone())
+                copies.push(move file)
+            }
+        }
+        if plan.profile_engine != "" { plan.link_resources(project, mut copies)? }
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}")
+        data_tables.DataError { message } => return .Err(move message)
+    }
     .Ok(move copies)
 }
 
 // Makes the folders below `to`, and lists the files that go into them. It follows links, so the app needs nothing outside of itself.
 // `above` are the folders on the way to this one. It says what is wrong with the files, or nothing.
-priv fn add_copies(from: str, to: str, above: [Option<std.sys.FileId>], mut copies: Vec<FileCopy>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))?
+priv fn add_copies(from: str, to: str, root: str, above: [Option<std.sys.FileId>], mut copies: Vec<FileCopy>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let actual = std.sys.Fs.resolve(from)?
+    if actual != root && !actual.starts_with("$root/") { return .Some("$from leads outside $root.") }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(actual))?
     if stat.kind == .File {
         // A copy takes no links.
-        copies.push(FileCopy { from: std.sys.Fs.resolve(from)?, to: "$to", is_program: stat.mode & 0o111 != 0 })
+        copies.push(FileCopy { from: move actual, to: "$to", is_program: stat.mode & 0o111 != 0 })
         return .None
     }
     if stat.kind != .Dir { return .Some("$from is no file and no folder.") }
@@ -148,12 +284,13 @@ priv fn add_copies(from: str, to: str, above: [Option<std.sys.FileId>], mut copi
     std.sys.Fs.make_dir_all(to)?
     let next: Vec<Option<std.sys.FileId>> = [folder for folder in above]
     next.push(id)
-    for entry in listing.entries { if add_copies("$from/${entry.name}", "$to/${entry.name}", next, mut copies)? is .Some(reason) { return .Some(move reason) } }
+    for entry in listing.entries { if add_copies("$from/${entry.name}", "$to/${entry.name}", root, next, mut copies)? is .Some(reason) { return .Some(move reason) } }
     .None
 }
 
 // Says what went wrong, or nothing. Everybody may read the files of an app, whoever could read them before.
 fn FileCopy.run(copy: FileCopy) -> Option<str> needs { std.sys.Fs } {
+    if exists(copy.to) { return .Some("Duplicate package destination ${copy.to}. Check spelling and letter case.") }
     try { let _ = std.sys.Fs.copy_file_with(copy.from, copy.to, std.sys.CopyOptions { mode: if copy.is_program { .Preserve } else { .Default } })? } catch { std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}") }
     .None
 }
@@ -175,12 +312,104 @@ priv fn folder_bytes(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.Io
     bytes
 }
 
-priv fn Workbench.pack(mut bench: Workbench, title: str, move plan: AppPlan, entry: str, root: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+fn Workbench.pack(mut bench: Workbench, title: str, move plan: AppPlan, entry: str, root: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if plan.check() is .Some(reason) { return .Err(move reason) }
     let number = bench.take_number()
     plan.work = work_folder(parent_folder(plan.app), number)
+    if plan.profile_engine != "" { plan.program = "${plan.work}/${format.last_part(plan.program)}" }
     bench.jobs.push(Job.start_steps(number, title, plan.steps(bench.blood_path(), entry), root, "", bench.blood_path()))
     .Ok(number)
+}
+
+// Both editor commands and the command line include project-level data.
+fn AppPlan.include_project_data(mut plan: AppPlan, engine: str) needs { std.sys.Fs } {
+    for name in ["rules.json", "terrain.json"] {
+        if !is_file("${plan.folder}/$name") { continue }
+        if !plan.files.any({ file => inner_path(file) == .Some(name.clone()) }) { plan.files.push(name.clone()) }
+        if name == "terrain.json" { plan.terrain_presets = "$engine/assets/terrain" }
+    }
+}
+
+pub struct MacBundle {
+    pub app: str
+    pub program: str
+    pub id: str
+    pub icon: str = ""
+    pub version: str = "0.1"
+    pub category: str = "public.app-category.games"
+    pub compiled: str = ""
+    pub quality: str = ""
+    pub saved_profile: bool = false
+}
+
+// The command-line packer already has its executable. Reuse the editor's
+// copy, shader, icon, signing and final placement steps without a new link.
+pub fn pack_program(engine: str, folder: str, move bundle: MacBundle, files: [str]) -> Result<str, str>
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let MacBundle { app, program, id, icon, version, category, compiled, quality, saved_profile } = move bundle
+    let saved: Option<BuildProfiles> = .None
+    if saved_profile || quality != "" {
+        match profile_source(folder) {
+            .Err(reason) => return .Err(move reason)
+            .Ok(.None) => {}
+            .Ok(.Some(bytes)) => {
+                let settings = std.json.decode_bytes<BuildProfiles>(bytes) catch {
+                    std.json.Bad { field, .. } => return .Err("Cannot read ${field ?? "the profiles"} in $BUILD_PROFILES_FILE.")
+                }
+                if settings.mac.problem() is .Some(reason) { return .Err("$BUILD_PROFILES_FILE: $reason") }
+                saved = .Some(move settings)
+            }
+        }
+    }
+    if saved_profile {
+        let .Some(settings) = saved else { return .Err("Save a Mac profile in $folder/$BUILD_PROFILES_FILE before using --profile.") }
+        let .Some(package) = project_package(folder) else { return .Err("Cannot find the program name in $folder/package.blood.") }
+        if !valid_program_name(package) { return .Err("The package needs a valid program name.") }
+        if program == "" { program = "$PROGRAM_FOLDER/$package" }
+        app = settings.mac.destination(.MacOS)
+        id = mac_identifier(package)
+        quality = settings.mac.quality.clone()
+    }
+    let destination = whole_path(app, folder)
+    if !destination.ends_with(".app") || format.last_part(destination) == ".app" { return .Err("Choose a named .app destination.") }
+    if id == "" || program == "" || (files.is_empty() && quality == "") { return .Err("Give the program, its identifier and the files to pack.") }
+    let plan = AppPlan {
+        app: destination.clone(), folder: folder.clone(), program: whole_path(program, folder), id: move id
+        icon: if icon == "" { "" } else { whole_path(icon, folder) }, version: move version, category: move category
+        work: work_folder(parent_folder(destination), std.sys.Clock.now()), files: [file.clone() for file in files]
+    }
+    if quality != "" {
+        if !QUALITY_NAMES.any({ name => name == quality }) { return .Err("Choose low, medium, high or highest quality.") }
+        if files.is_empty() { plan.files = profile_files(folder) }
+        if saved is .Some(settings) {
+            for resource in settings.mac.resources { plan.files.push(resource.clone()) }
+            if plan.icon == "" && settings.mac.icon != "" { plan.icon = "$folder/${settings.mac.icon}" }
+        }
+        plan.profile_engine = engine.clone()
+        plan.texts.push(("quality.txt", "$quality\n"))
+    }
+    if compiled != "" {
+        let source = whole_path(compiled, folder)
+        if !holds_file(source, ".metal") || !holds_file(source, ".spv") { return .Err("Choose compiled_shaders with both Metal and SPIR-V files.") }
+        for file in files {
+            if inner_path(file) is .Some(path) && (path == PACKED_SHADERS_FOLDER || path.starts_with("$PACKED_SHADERS_FOLDER/")) {
+                return .Err("Give compiled_shaders only once.")
+            }
+        }
+        plan.compiled_shaders = move source
+    }
+    if !is_file(plan.program) { return .Err("There is no program ${plan.program}.") }
+    plan.include_project_data(engine)
+    if plan.check() is .Some(reason) { return .Err(move reason) }
+    let job = Job.start_steps(1, "Packing $app", plan.steps("", ""), folder)
+    while job.is_running() {
+        job.update()
+        if job.is_running() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let passed = job.state == .Passed
+    let report = job.output.clone()
+    Job.drop(move job)
+    if passed { .Ok(move report) } else { .Err(move report) }
 }
 
 // Builds a game and packs it with its files.
@@ -199,6 +428,7 @@ fn Workbench.make_app(mut bench: Workbench, arguments: std.json.Value) -> Result
         app, program: project.program.clone(), id: "local.${project.package.replace("_", "-")}", folder: project.folder.clone()
         files: [file.clone() for file in data_tables.optional_texts(arguments, "files")], icon: if icon == "" { "" } else { whole_path(icon, project.folder) }
     }
+    plan.include_project_data(bench.workspace.engine)
     bench.pack("app of $name", move plan, project.entry, bench.workspace.root.clone())
 }
 
