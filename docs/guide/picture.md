@@ -207,6 +207,50 @@ app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut inst
 - Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
 - Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
 
+## Sharp texels and ordered colour
+
+For close, square texels, add `model_renderer.crisp_texture_header()` to `AppConfig.shader_headers` before creating the app. It applies to textured models, including transparent models and model pictures. The renderer measures both UV derivatives in texels per render pixel before wrapping. It reads the nearest texel when the larger footprint is at most `sqrt(0.5)` texels per pixel. It blends into the usual anisotropic mip filter over the last half mip, reaching full filtering at one texel per pixel. Colour mips still average in linear light. Omit the header for smooth magnification.
+
+The output pass has an independent control. Keep exposure fixed to compare settings.
+
+```blood
+app.renderer.auto_exposure.is_enabled = false
+let settings = flat_renderer.RenderSettings { color_levels: 32, ordered_dither: 0.85 }
+let scene = application.Scene { focus_point, sky, render_settings: settings }
+```
+
+| Levels per channel | Dither strength | Result |
+| --- | --- | --- |
+| 0, the default | Ignored | Standard reconstruction and fine noise |
+| 256 | 0 | Clean eight-bit control |
+| 32 | 0 | Five-bit colour with plain rounding |
+| 32 | 0.85 | Five-bit colour with a fixed 4 × 4 Bayer pattern |
+
+Nonzero levels clamp to 2–256. The pattern uses one threshold across RGB after tone mapping and sRGB encoding. Strength ranges from 0 to 1. The renderer enlarges the resulting world pixels by nearest sampling, then draws outlines and UI. Keep the view at full scale or choose exact integer enlargement for equal blocks. Fractional enlargement repeats some columns and rows more than others. These controls leave the render size unchanged.
+
+## Reflections on a lake
+
+Use the usual `"lake"` shader and `water_view.lake_shader_header()`. Create one pipeline for the lakes that share a renderer.
+
+```blood
+let reflections = water_view.LakeReflections.new(app.renderer.gpu, app.shaders)?
+let style = water_view.LakeStyle { clear_depth: 1.0, absorption: math.Vec3.new(1.90, 0.95, 1.20) }
+let lake = water_view.Lake.new(app.renderer.gpu, app.shaders, land, area, style)?
+```
+
+Request a copy every frame after `app.begin_scene` and before `app.begin_scene_pass`. For a separate surface pass, request it before `app.begin_surface_pass` and draw the water after `app.light_surfaces`.
+
+```blood
+app.renderer.request_refraction()
+let pass = app.begin_scene_pass(context.frame, scene)
+lake.draw_reflected(reflections, pass.pass, app.renderer, wind, rain)
+app.present_scene(mut runner, move context, move pass)
+```
+
+One copy of opaque HDR light and depth serves every lake in the pass. It includes emissive model surfaces. The lake reads the nearest submerged surface along the same camera ray. Each channel retains `exp(-absorption * path_metres / clear_depth)` of that light. An empty depth sample reaches the lit deep colour. A missing request falls back to `lake.draw`, which uses the shallow and deep tints.
+
+The reflected ray looks for visible above-water surfaces up to `reflections.distance` metres (32 by default). It fades to the sky at screen edges and on misses. Set the distance to zero to compare sky alone with the same transmission. Hidden geometry, off-screen objects, glass and later particles are absent from the copy. Use this path with opaque banks and beds. Water can cover overlapping transparent objects drawn earlier. Draw foreground particles after it.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.

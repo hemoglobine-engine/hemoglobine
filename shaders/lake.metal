@@ -38,7 +38,10 @@ static inline float2 rain_ring_slope(float2 place, float time, float rain, float
     return slope * strength * 0.35;
 }
 
-fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, FOG_ARGS, LAKE_FRAGMENT_ARGS) {
+struct LakeLight { float3 direction, illumination, sun; float mirror, shore; };
+
+static inline LakeLight lake_light(LakeFragment in, constant View& view, constant SkyData& sky_colors,
+                                   constant SunShadowData& sun, SunShadowMaps maps, constant LakeData& lake) {
     if (in.depth <= 0) discard_fragment();
     float3 ray = in.world - view.eye.xyz;
     float distance = length(ray);
@@ -49,12 +52,91 @@ fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buff
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
     float3 reflected = reflect(-to_eye, normal);
     reflected.y = abs(reflected.y);
-    float open = sunlight(view, sun, SUN_SHADOW_MAPS, in.world, float3(0, 1, 0), view_depth(view, in.world));
+    float open = sunlight(view, sun, maps, in.world, float3(0, 1, 0), view_depth(view, in.world));
     float3 sun_light = sky_colors.sun.rgb * open, sky_light = mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float3 illumination = sky_light + sun_light * saturate(view.sun.y);
+    float3 sun_shine = sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    return { reflected, illumination, sun_shine, mirror, saturate(in.depth / 0.08) };
+}
+
+fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, FOG_ARGS, LAKE_FRAGMENT_ARGS) {
+    LakeLight light = lake_light(in, view, sky_colors, sun, SUN_SHADOW_MAPS, lake);
     float cover = 1 - exp(-in.depth / lake.clear_depth);
-    float3 body = to_linear(mix(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * (sky_light + sun_light * saturate(view.sun.y));
-    float3 shine = sky_to(view, sky_colors, reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
-    float shore = saturate(in.depth / 0.08), opacity = saturate(cover + mirror) * shore;
-    float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
+    float3 body = to_linear(mix(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * light.illumination;
+    float3 shine = sky_to(view, sky_colors, light.direction) * light.mirror + light.sun;
+    float opacity = saturate(cover + light.mirror) * light.shore;
+    float4 color = float4(body * cover * (1 - light.mirror) * light.shore + shine * light.shore, opacity);
     return fogged(float4(misted(view, sky_colors, settings, in.world, color), color.a), fog, fog_levels, in.world);
+}
+
+// Adapt the engine's projected reflection trace to an above-water hit.
+// Interpolate reverse depth in screen space. Alpha is confidence, with
+// the sky filling misses, clipped rays and the edge of the viewport.
+static inline float4 lake_reflection(constant View& view, LakeFragment surface, float3 way, float reach,
+                                     texture2d<float> color, depth2d<float> depth) {
+    float toward_eye = dot(way, view.back.xyz);
+    float start_depth = view_depth(view, surface.world);
+    if (toward_eye > 0) reach = min(reach, (start_depth - view.near_distance) / toward_eye);
+    if (reach <= 0) return 0;
+    float4 end = to_clip(view, surface.world + way * reach);
+    if (end.w <= 0) return 0;
+    float2 start = surface.position.xy;
+    float2 travel = (end.xy / end.w * float2(0.5, -0.5) + 0.5) * view.size.xy - start;
+    float2 exits = select(start, view.size.xy - start, travel > 0) / max(abs(travel), 1e-5);
+    float limit = min(1.0, min(exits.x, exits.y));
+    float span = max(abs(travel.x), abs(travel.y)) * limit;
+    if (span < 2) return 0;
+    uint count = min(48u, uint(ceil(span / 2)));
+    float first = surface.position.z, last = end.z / end.w;
+    float previous = 0;
+    for (uint i = 1; i <= count; ++i) {
+        float t = limit * i / count;
+        float2 p = start + travel * t;
+        if (any(p < 0) || any(p >= view.size.xy)) break;
+        if (depth.read(uint2(p)) <= mix(first, last, t)) { previous = t; continue; }
+        for (uint j = 0; j < 5; ++j) {
+            float mid = (previous + t) * 0.5;
+            float d = depth.read(uint2(start + travel * mid));
+            if (d <= mix(first, last, mid)) previous = mid;
+            else t = mid;
+        }
+        p = start + travel * t;
+        uint2 pixel = uint2(p);
+        float stored = depth.read(pixel);
+        float gap = view.near_distance * (1 / mix(first, last, t) - 1 / max(stored, 1e-8));
+        if (gap < 0 || gap > 0.15 || length(p - start) < 1.5) break;
+        if (point_at(view, float2(pixel) + 0.5, stored).y < surface.world.y) break;
+        float2 uv = p * view.size.zw, border = min(uv, 1 - uv);
+        float confidence = smoothstep(0.0, 0.05, min(border.x, border.y)) * (1 - smoothstep(0.8, 1.0, t));
+        return float4(color.read(pixel).rgb, confidence);
+    }
+    return 0;
+}
+
+fragment float4 reflected_lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SETTINGS_ARGS,
+                                  SUN_ARGS, FOG_ARGS, LAKE_FRAGMENT_ARGS, LAKE_OPTICS_ARGS) {
+    LakeLight light = lake_light(in, view, sky_colors, sun, SUN_SHADOW_MAPS, lake);
+    uint2 pixel = uint2(in.position.xy);
+    float stored = bed_depth.read(pixel);
+    if (stored > in.position.z) discard_fragment();
+    // Straight-through transmission along the camera ray. The two samples
+    // use the same pixel centre and the same reverse-depth projection.
+    float3 through = 0;
+    if (stored > 0) {
+        float path = max(0.0, length(point_at(view, in.position.xy, stored) - view.eye.xyz) - length(in.world - view.eye.xyz));
+        through = exp(-max(optics.rgb, 0.0) * (path / max(lake.clear_depth, 1e-3)));
+    }
+    float4 hit = lake_reflection(view, in, light.direction, optics.w, bed_color, bed_depth);
+    // Copied light has already received atmospheric haze. Apply the camera
+    // path only to the new contribution, separately in each channel.
+    float3 transmitted = (1 - light.mirror) * through;
+    float reflection = light.mirror * hit.a;
+    float3 weight = (1 - light.mirror) * (1 - through);
+    float3 deep = to_linear(lake.deep_color.rgb) * light.illumination;
+    float3 added = deep * weight + light.sun + sky_to(view, sky_colors, light.direction) * (light.mirror - reflection);
+    float3 haze = misted(view, sky_colors, settings, in.world, float4(0, 0, 0, 1));
+    float3 fresh = misted(view, sky_colors, settings, in.world, float4(added, 0)) + haze * (1 - transmitted - reflection);
+    float3 fog_color = fog.color_scale.rgb * (1 - transmitted - reflection);
+    float3 result = mix(fresh, fog_color, fog_level(fog, fog_levels, in.world)) + transmitted * bed_color.read(pixel).rgb + reflection * hit.rgb;
+    return float4(result * light.shore, light.shore);
 }
