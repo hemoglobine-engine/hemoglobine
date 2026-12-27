@@ -34,6 +34,7 @@ pub struct Renderer {
     priv model_pictures: ModelPictures
     priv probe: Probe = Probe {}
     refraction: Refraction = Refraction {}
+    planar: Planar
 }
 
 pub const SCENE_COLOR_FORMAT: platform.PixelFormat = .Rgba16F
@@ -103,7 +104,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, outlines, scene_depth_state, targets
-        shapes, auto_exposure, model_pictures
+        shapes, auto_exposure, model_pictures, planar: Planar { view: camera.View.new() }
     }
 }
 
@@ -188,6 +189,7 @@ pub fn Renderer.prepare(
     let emissive: Option<u64> = if renderer.model_draws.has_emission() { .Some(renderer.model_draws.cull(renderer.view.frustum(), .Emissive, within, 0.0)) } else { .None }
     let outlined: Option<u64> = if renderer.model_draws.outline_count() > 0 { .Some(renderer.model_draws.cull(renderer.view.frustum(), .Outlined, within, 0.0)) } else { .None }
     let probed = renderer.list_probed()
+    renderer.planar.prepare(renderer.gpu, renderer.view, sky.sun_direction, mut renderer.model_draws, within)
     renderer.model_draws.sort_transparent(renderer.view)
     renderer.model_draws.upload()
     renderer.character_draws.upload()
@@ -241,7 +243,7 @@ pub fn Renderer.begin_surface_pass(renderer: Renderer, frame: platform.Frame, pr
 
     let none = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
     let pass = frame.begin_pass([platform.ColorTarget { texture: targets.normal.as_ref(), clear_color: .Some(none) }, platform.ColorTarget { texture: targets.tint.as_ref(), clear_color: .Some(none) }], .Some(targets.depth.as_ref()), .Some(0.0), "surface")
-    renderer.model_draws.draw(pass, renderer.view, lists.camera, false)
+    renderer.model_draws.draw(pass, renderer.view, lists.camera, false, prepared.settings.two_sided_opaque != 0)
     renderer.character_draws.draw(pass, renderer.view, lists.camera, false)
     pass
 }
@@ -276,14 +278,32 @@ priv fn Renderer.draw_emission(renderer: Renderer, frame: platform.Frame, prepar
     let pass = renderer.open_scene(frame, prepared)
     if prepared.lists.emissive is .Some(list) {
         pass.set_depth_state(renderer.scene_depth_state)
-        renderer.model_draws.draw_shapes(pass, renderer.view, list, renderer.emission_pipeline)
+        renderer.model_draws.draw_shapes(pass, renderer.view, list, renderer.emission_pipeline, prepared.settings.two_sided_opaque != 0)
     }
     pass
+}
+
+// Reuse the forward material paths with only fully opaque instances.
+// A zero alpha clear leaves the reflected sky to the water shader.
+priv fn Renderer.draw_planar(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) needs { platform.Rt } {
+    let plane: view Planar = renderer.planar
+    let .Some(pair) = plane.textures else { return }
+    let .Some(state) = plane.depth_state else { return }
+    let clear = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let pass = frame.begin_pass([platform.ColorTarget { texture: pair.color.as_ref(), clear_color: .Some(clear) }], .Some(pair.depth.as_ref()), .Some(0.0), "planar reflection")
+    renderer.bind_lighting(pass, prepared)
+    pass.set_fragment_value(SETTINGS_SLOT, RenderSettings { mirror_clip: 1.0, mirror_height: plane.height, ..prepared.settings })
+    pass.set_fragment_data(camera.VIEW_SLOT, plane.view.constants)
+    pass.set_fragment_texture(LAST_EXPOSURE_SLOT, renderer.auto_exposure.last_exposure())
+    pass.set_depth_state(state)
+    renderer.model_draws.draw_forward(pass, plane.view, plane.list, renderer.transparent_pipeline, renderer.textured_transparent_pipeline)
+    pass.end()
 }
 
 // The caller ends the pass. Include opaque emission in the water copy.
 // Only split the pass if the copy needs to include emissive objects.
 pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) -> platform.RenderPass needs { platform.Rt } {
+    renderer.draw_planar(frame, prepared)
     let pass = if renderer.refraction.textures is .Some(pair) {
         if prepared.lists.emissive.is_some() { renderer.draw_emission(frame, prepared).end() }
         frame.copy_texture(renderer.targets.light, pair.color)
