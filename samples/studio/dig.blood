@@ -1,0 +1,150 @@
+namespace studio
+
+// The task supplies the complete stroke clock, a soil target and a
+// physical shovel. Use the blade center for loaded depth, then lift
+// and throw the load clear by half the blade width before returning.
+@derive(std.Json) priv struct Dig {
+    kind: str, item: str, grip: str, support: str, tip: str, blade: str
+    seconds: f32, reach: f32, fall: f32
+}
+
+priv struct Spade {
+    tip: math.Vec3, blade: math.Vec3, width: f32
+    bite: f32 = 0.0, lift: f32 = 0.0, toss: f32 = 0.0, fall: f32, seconds: f32, reach: f32
+}
+
+priv fn Spade.of(source: Dig, prop: grip.Prop) -> Spade fails { data_tables.DataError } {
+    let tip = prop.point(source.tip)?.p
+    let blade = prop.point(source.blade)?.p
+    let shape = prop.shapes[GripMark.of(prop, blade)?.shape]
+    if source.seconds <= source.fall || source.fall <= 0.0 || !shape.is_box || tip.z >= blade.z { fail data_tables.make_error("USE-2: bad shovel shape or stroke") }
+    Spade { tip, blade, width: std.f32.max(shape.half.x,shape.half.y), fall: source.fall, seconds: source.seconds, reach: source.reach }
+}
+
+// UPPER-8. Split the supplied work clock by U15 reach times for
+// the actual strokes. At half penetration the tip crosses the soil.
+// The release completes one scene load-fall interval after throw.
+priv fn Spade.clock(spade: Spade, turn: math.Quat) -> Spade {
+    let vertical = 2.0 * turn.mul_vec3(spade.blade.sub(spade.tip)).y
+    let down = compendium_hand.reach_time(vertical, 2.0 * spade.width)
+    let up = compendium_hand.reach_time(std.f32.hypot(vertical, spade.width), 2.0 * spade.width)
+    let back = compendium_hand.reach_time(spade.width, 2.0 * spade.width)
+    let scale = spade.seconds / (down + up + back)
+    Spade { bite: std.f32.pow(0.5, 1.0 / 0.8) * down * scale, lift: down * scale, toss: (down + up) * scale - spade.fall, ..spade }
+}
+
+priv fn shovel_reach(t: f32) -> f32 {
+    compendium_hand.minimum_jerk(std.f32.pow(t, 0.8))
+}
+
+priv fn Spade.at(spade: Spade, turn: math.Quat, time: f32) -> armature.Transform {
+    let tip = turn.mul_vec3(spade.tip)
+    let depth = turn.mul_vec3(spade.blade).y - tip.y
+    let end = spade.toss + spade.fall
+    let lower = if time < spade.lift { shovel_reach(time / spade.lift) }
+        else { 1.0 - shovel_reach((time - spade.lift) / (end - spade.lift)) }
+    let side = if time < spade.lift { 0.0f32 }
+        else if time <= end { shovel_reach((time - spade.lift) / (end - spade.lift)) }
+        else { 1.0 - shovel_reach((time - end) / (spade.seconds - end)) }
+    let point = math.Vec3.new(-spade.width * side, depth * (1.0 - 2.0 * lower), -spade.reach)
+    armature.Transform { p: point.sub(tip), q: turn }
+}
+
+priv fn dig_grip(body: compendium_run.Body, base: armature.Pose, hand: compendium_hand.Hand, side: u64, part: u64, options: [first_person_reload.HeldBar], places: [armature.Transform], corners: [armature.Transform], rate: f32) -> Option<TaskGrip> {
+    let best = std.f32.INFINITY
+    let picked: Option<TaskGrip> = .None
+    let shoulder = base.global[body.sides[side].upper_arm.to_u64()].p
+    let reach = (0.98 * (body.sheet.upper_arm + body.sheet.forearm)).to_f32()
+    let elbow = body.sides[side].lower_arm.to_u64()
+    // UPPER-2. Use a continuous elbow guide through the three
+    // loaded endpoints. Keep one grip throughout the stroke.
+    for pole in [true, false] {
+        for bar in options {
+            if !bar.grasp.valid() || places.any({ p => p.point(bar.wrist.p).distance(shoulder) > reach }) { continue }
+            let h = TaskGrip { side, hand: hand.clone(), held: bar, part }
+            for corner in corners {
+                let p = base.clone()
+                let wrist = corner.mul(bar.wrist)
+                let (miss, strain) = body.brace(mut p, side, wrist.p, wrist.q, true, pole)
+                if miss > 0.00001 || strain > 1.0 { break }
+                h.poles.push(GripPole { origin: corner.p, elbow: p.global[elbow].p.sub(shoulder) })
+            }
+            if h.poles.len() != corners.len() { continue }
+            let cost = 0.0f32
+            let previous = math.Vec3.ZERO
+            let speed = math.Vec3.ZERO
+            for i in 0..places.len() + 2 {
+                let pose = base.clone()
+                cost = std.f32.max(cost, h.cost(body, mut pose, places[i % places.len()]))
+                if cost >= best || cost > 1.0 { break }
+                // TIME-4, GATE-41. Reject any elbow speed change over
+                // 0.5 m/s while selecting a grip, including
+                // the wrap from the end of a stroke into the next one.
+                let point = pose.global[elbow].p
+                let v = point.sub(previous).scale(rate)
+                if i >= 2 && v.distance(speed) > 0.5 { cost = std.f32.INFINITY; break }
+                speed = v
+                previous = point
+            }
+            if cost >= best || cost > 1.0 { continue }
+            best = cost
+            picked = .Some(move h)
+        }
+        if picked.is_some() { break }
+    }
+    move picked
+}
+
+priv fn dig_fit(body: compendium_run.Body, gait: compendium_run.WalkGait, skin: FloorSkin, item: grip.Prop, source: Dig, places: [armature.Transform], corners: [armature.Transform]) -> (armature.Pose, Vec<TaskGrip>) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let top = first_person_reload.HandlePlan.of(right, item, source.grip, false)?
+    let shaft = shaft_at_header(left, first_person_reload.HandlePlan.of(left, item, source.support, false)?, item)
+    let a = top.options(right, rig, item)
+    let b = shaft.options(left, rig, item)
+    // UPPER-15. Half squat, facing the blade. Centre the shoulders
+    // over the tool and search along the USE-5 working grid.
+    let stance = compendium_run.LowStance.planted(body, gait, 90.0)?
+    let quiet = stance.loaded(body, gait, compendium_run.Standing { volume: 0.0 })?
+    let base = task_stance(body, skin, quiet, false, true)?
+    let shoulder = base.global[body.sides[0].upper_arm.to_u64()].p.lerp(base.global[body.sides[1].upper_arm.to_u64()].p, 0.5)
+    let pivot = places[0].point(shaft.bar.center.lerp(top.bar.center, 0.5))
+    let rows = std.f32.ceil((body.sheet.upper_arm + body.sheet.forearm).to_f32()/0.03).to_u64()
+    let rate = places.len().to_f32() / source.seconds
+    for step in 0..=rows {
+        let pose = base.clone()
+        pose.root.z += pivot.z - shoulder.z + (rows-step).to_f32()*0.03
+        pose.root.x += pivot.x - shoulder.x
+        rig.globals(mut pose)
+        let .Some(r) = dig_grip(body, pose, right, 1, top.part, a, places, corners, rate) else { continue }
+        let .Some(l) = dig_grip(body, pose, left, 0, shaft.part, b, places, corners, rate) else { continue }
+        std.sys.Stdio.eprintln("USE-3/5: clearance ${(rows-step)*3} cm, roll ${l.held.roll}/${r.held.roll}, pivot ${l.held.pivot}/${r.held.pivot}")
+        return (move pose, [r.clone(), l.clone()])
+    }
+    fail data_tables.make_error("USE-3: no complete shovel grip")
+}
+
+fn compile_dig(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Dig = data_tables.load(path)?
+    if source.kind != "shovel" || name != "dig" { fail data_tables.make_error("$name: invalid digging task") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let kit = authoring.Kit.load(assets, HUMAN)?
+    let item: view grip.Prop = kit.props[kit.prop(source.item)?]
+    let raw = Spade.of(source, item)?
+    let spans = std.f64.ceil(raw.seconds.to_f64() * 2.0 * LEAST_RATE).to_u64()
+    let turn = math.Quat.from_rotation_x(-std.f32.PI / 2.0)
+    let spade = raw.clock(turn)
+    std.sys.Stdio.eprintln("UPPER-8: bite ${spade.bite}, lift ${spade.lift}, throw ${spade.toss}")
+    let places = [spade.at(turn, i.to_f32() * spade.seconds / spans.to_f32()) for i in 0..spans]
+    let corners = [spade.at(turn, t) for t in [0.0f32, spade.lift, spade.toss + spade.fall]]
+    let (base, hands) = dig_fit(body, gait, skin, item, source, places, corners)?
+    let events: Vec<animation.Event> = [
+        animation.Event { name: "bite", time: spade.bite }
+        animation.Event { name: "lift", time: spade.lift }
+        animation.Event { name: "throw", time: spade.toss }
+    ]
+    tool_clip(assets, kit, body, skin, folder, name, item, spade.seconds.to_f64(), [move base], places, hands, events, true)?
+}
