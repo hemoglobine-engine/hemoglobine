@@ -91,6 +91,17 @@ The stream charges each outgoing resource once against the last recorded frame t
 
 `retiring_bytes` in the counters and peaks is separate from the current GPU payload. The prop counters track Metal allocation excess in `padding_bytes` for live groups and `retiring_padding_bytes` for outgoing ones. Their sum plus current and retiring payload gives `combined_bytes`. Padding follows the same lifetime as its owning buffer or image. The reported excess does not cover internal driver bookkeeping. For finite retirement budgets, `device_bytes` reports total allocations on the device, including other rendering work. Do not add it to the payload counters.
 
+## Checking a replacement
+
+Use the harness `values` command in Forest, Mountains or Hills. In Hills set `HEMOGLOBINE_STREAM_CELLS=1`. These are snapshots. A short upload or cancellation can finish between samples.
+
+- In `prop_stream_cells`, follow a zero-based `slot` and its `ticket` within one stream. The ticket changes on a new request. Zero means the slot has no current or retained request. `awaiting` marks a selected slot without published content. A cancelled read can still be `draining` when the slot is selected again. Check `failed` before retrying.
+- A ready cell can display an old texture while `pending_mip` uploads the next level. Lower numbers mean finer detail. `prop_stream.refining` counts these pending replacements. `mip_swaps` counts completed changes on that ticket, including changes that finished within one update. A fallback keeps its published image and discards unfinished replacements when deselected.
+- For selected, ready cells, `mip_demand.requested_level` gives the distance target before clamping to each map's available levels. `mismatched_maps` counts published maps short of the target or still too detailed. `budget_blocked` means no next change fits the cell's memory allowance and required reversal space. A frame running out of copy time or bytes does not set this flag.
+- `prop_stream_retiring` identifies old groups and images still charged to recorded frames. Match `slot` and `ticket` even after slot reuse. A `mip` identifies the image and level change. An absent `mip` means a group. `until_frame` counts frame records in this stream's retirement queue. The row and its payload and padding charges disappear together when that record and all earlier ones are collected. Custom callers can enable this snapshot by calling `cells.observe_retirements()` before the first update.
+
+For a drain check, stop moving and allow frame submission to continue. Compare successive samples. Require no outstanding requests, loading, draining, waiting for the GPU, uploads, refinements or retirement charges. Check for failed and awaiting slots separately. Verify the same resident set, stable swap counts and no outstanding mip changes. Report any budget-limited demand explicitly. A stationary frame between two swaps can have zero pending uploads.
+
 ## Order of calls
 
 1. Create a `CellWorker`. In a task scope, fork `worker.run()` for interactive loading when the task pool has another worker.
