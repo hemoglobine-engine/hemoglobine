@@ -1,0 +1,178 @@
+namespace vespers
+
+const MOVE: character_controller.MoveConfig = character_controller.MoveConfig { walk_speed: 5.7, radius: 0.34, speed_smoothing_time: 0.05 }
+const EYE: f32 = 1.58
+const COOLDOWN: f32 = 0.43
+
+fn raised(p: math.Vec2, y: f32) -> math.Vec3 { math.Vec3.new(p.x, y, p.y) }
+
+@derive(Copy) struct Fiend {
+    at: math.Vec2
+    kind: Breed = .Skull
+    locked: math.Vec2 = math.Vec2.ZERO
+    stun: f32 = 0.0
+    life: f32 = 1.0
+    attack: f32 = 1.8
+    flash: f32 = 0.0
+    age: f32 = 0.0
+    offset: f32 = 0.0
+}
+
+fn Fiend.center(f: Fiend) -> math.Vec3 { raised(f.at, EYE + 0.13 * std.f32.sin(f.age * 3.0 + f.offset)) }
+fn Fiend.size(f: Fiend) -> f32 { match f.kind { .Skull => 1.0, .Harpy => 1.19, .Lance => 1.07, .Seraph => 2.15 } }
+
+struct Swarm { list: Vec<Fiend> = [] }
+
+impl interfaces.Damageable for Swarm {
+    fn part_count(swarm: Swarm, who: u64) -> u64 { 1 }
+    fn part(swarm: Swarm, who: u64, part: u64) -> interfaces.HitPart {
+        let f = swarm.list[who]
+        interfaces.HitPart { position: f.center(), radius: 0.51 * f.size() }
+    }
+    fn apply_hit(mut swarm: Swarm, who: u64, hit: interfaces.Hit) -> interfaces.HitResult {
+        swarm.list[who].life -= hit.damage
+        swarm.list[who].flash = 0.14
+        if swarm.list[who].life <= 0.0 { .Destroyed } else { .Damaged }
+    }
+}
+
+@derive(Copy) struct Bolt { at: math.Vec2, speed: math.Vec2, left: f32 }
+@derive(Copy) struct Spark { at: math.Vec3, speed: math.Vec3, left: f32 }
+
+struct Round {
+    player: character_controller.CharacterBody
+    rig: camera_rig.Rig
+    rng: rand.GameRandom
+    swarm: Swarm = Swarm {}
+    bolts: Vec<Bolt> = []
+    sparks: Vec<Spark> = []
+    court: Court = .Cloister
+    pickups: Vec<Pickup> = []
+    fury: f32 = 0.0
+    ward: f32 = 0.0
+    healed: f32 = 0.0
+    since_shot: f32 = 1.0
+    hp: i32 = 100
+    kills: u64 = 0
+    arena_kills: u64 = 0
+    wave: u64 = 1
+    remaining: u64 = 2
+    spawn_in: f32 = 2.6
+    rest: f32 = 0.0
+    cooldown: f32 = 0.0
+    hurt: f32 = 0.0
+    hit: f32 = 0.0
+    sounds: u32 = 0
+}
+
+fn Round.new(seed: u64) -> Round {
+    let at = math.Vec2.new(0.0, 8.5)
+    let rig = camera_rig.Rig.new_third_person(camera_rig.Config { first_person: camera_rig.FirstPersonConfig { min_pitch: -35.0, max_pitch: 35.0 } }, at, 0.0)
+    rig.set_first_person(true)
+    rig.set_rotation(0.0, 0.0)
+    let r = Round {
+        player: character_controller.CharacterBody.new(at), rig: move rig, rng: rand.GameRandom.new(seed)
+    }
+    r.enter()
+    r
+}
+
+fn Round.aim(r: Round) -> math.Vec3 { camera_rig.backward_direction(r.rig.yaw, r.rig.third_person.pitch).scale(-1.0) }
+fn Round.eye(r: Round) -> math.Vec3 { raised(r.player.position, EYE) }
+
+fn Round.burst(mut r: Round, at: math.Vec3, amount: u64) {
+    for _ in 0..amount {
+        let speed = math.Vec3.new(r.rng.range(-3.5, 3.5), r.rng.range(-2.2, 4.0), r.rng.range(-3.5, 3.5))
+        r.sparks.push(Spark { at, speed, left: r.rng.range(0.15, 0.52) })
+    }
+}
+
+// The central pellet also bursts incoming bolts along its unobstructed path.
+fn Round.intercept(mut r: Round, eye: math.Vec3, aim: math.Vec3, far: f32) {
+    for b in mut r.bolts {
+        let delta = raised(b.at, EYE).sub(eye)
+        let t = delta.dot(aim)
+        if t > 0.0 && t < far && delta.sub(aim.scale(t)).length_sq() < 0.085 {
+            b.left = 0.0
+            r.hit = 0.12
+            r.sounds |= 2
+        }
+    }
+}
+
+// Trace the spread against cover first. Each pellet can hit only the nearest enemy.
+fn Round.fire(mut r: Round) {
+    r.sounds |= 1
+    r.since_shot = 0.0
+    r.cooldown += if r.fury > 0.0 { 0.17 } else { COOLDOWN }
+    let eye = r.eye()
+    let aim = r.aim()
+    let side = aim.cross(math.Vec3.Y).normalize_or_zero()
+    let ids = [i for i in 0..r.swarm.list.len()]
+    let hits: Vec<combat.HitEvent> = []
+    for shift in [0.0f32, -0.042, 0.042, -0.085, 0.085] {
+        let dir = aim.add(side.scale(shift)).normalize_or_zero()
+        let way = geometry.xz(dir)
+        let far = r.court.clear_distance(r.player.position, way.normalize_or_zero()) / way.length()
+        if dir.y < -0.001 { far = std.f32.min(far, -eye.y / dir.y) }
+        let end = eye.add(dir.scale(far))
+        let shot = combat.Shot { start: eye, end, shooter_id: std.u64.MAX, damage: if shift == 0.0 { 1.0 } else { 0.4 }, radius: 0.08 }
+        if shot.fire(mut r.swarm, ids, mut hits) is .Some(on) {
+            far = eye.distance(on.position)
+            r.hit = 0.12
+            r.burst(on.position, 3)
+        } else { r.burst(end.sub(dir.scale(0.06)), 2) }
+        if shift == 0.0 { r.intercept(eye, aim, far) }
+    }
+    for f in r.swarm.list {
+        if f.life <= 0.0 {
+            r.kills += 1
+            r.sounds |= 2
+            r.burst(f.center(), 28)
+            r.drop_from(f.at)
+        }
+    }
+    r.swarm.list.retain { f => f.life > 0.0 }
+}
+
+fn Round.harm(mut r: Round, amount: i32) {
+    if r.hurt > 0.0 || r.ward > 0.0 { return }
+    r.hp = std.num.max(0, r.hp - amount)
+    r.hurt = 0.52
+    r.sounds |= 4
+}
+
+fn Round.step(mut r: Round, direction: math.Vec2, fire: bool) {
+    let wish = r.rig.rotate_to_world(direction.scale(1.0 / std.f32.max(1.0, direction.length())))
+    let _ = r.player.advance(r.court, MOVE, character_controller.Input { direction: wish, speed_scale: std.f32.min(1.0, direction.length()) }, STEP)
+    r.since_shot += STEP
+    r.collect()
+    r.hurt = std.f32.max(0.0, r.hurt - STEP)
+    r.hit = std.f32.max(0.0, r.hit - STEP)
+    if r.cooldown > 0.0 {
+        let last = r.cooldown
+        r.cooldown -= STEP
+        if last > 0.18 && r.cooldown <= 0.18 { r.sounds |= 8 }
+    }
+    if r.cooldown <= 0.0 && fire { r.fire() }
+    r.advance_wave()
+    r.hunt()
+    for i in 0..r.bolts.len() {
+        let b = r.bolts[i]
+        b.left -= STEP
+        if b.left > 0.0 {
+            b.at = b.at.add(b.speed.scale(STEP))
+            if r.court.free_place(b.at, 0.14) != b.at { b.left = 0.0 }
+            else if b.at.distance(r.player.position) < 0.46 { r.harm(13); b.left = 0.0 }
+        }
+        if b.left <= 0.0 { r.burst(raised(b.at, EYE), 9) }
+        r.bolts[i] = b
+    }
+    r.bolts.retain { b => b.left > 0.0 }
+    for s in mut r.sparks {
+        s.at = s.at.add(s.speed.scale(STEP))
+        s.speed.y -= STEP * 13.0
+        s.left -= STEP
+    }
+    r.sparks.retain { s => s.left > 0.0 && s.at.y > 0.0 }
+}
