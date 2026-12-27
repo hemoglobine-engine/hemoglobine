@@ -1,0 +1,364 @@
+namespace first_person_reload
+
+// WORK-2, HAND-8. The left hand owns the measured bow throughout.
+// The right hand holds its named round string at first and then
+// anchors the palm on the cheek. No arrow, moving string mesh,
+// spring constant or projectile path is available on this prop.
+@derive(Copy) pub struct Draw {
+    pub site: math.Vec3, pub axis: math.Vec3, pub radius: f32
+    pub top: math.Vec3, pub bottom: math.Vec3, pub rest: math.Vec3
+    pub in_hand: armature.Transform, pub above: f32, pub below: f32
+    pub leave: f32
+}
+
+priv fn string_shape(a: math.Vec3, b: math.Vec3, radius: f32) -> grip.Shape {
+    grip.Shape { a, b, radius, half: math.Vec3.ZERO, is_box: false, turn: math.Quat.IDENTITY }
+}
+
+priv fn wire_shape(parts: Vec<grip.Shape>) -> grip.Prop {
+    grip.Prop { name: "string", model: "", mass: 0.0, points: [], grips: [], attachments: [], shapes: parts.clone() }
+}
+
+// HAND-2. The straight portion is exactly the extent of the closed
+// hand along the named tangent. The two free legs run to the actual
+// tips. This is contact geometry only, not a rendered string.
+pub fn Draw.segments(info: Draw, bow: armature.Transform, wrist: armature.Transform) -> grip.Prop {
+    let mark = wrist.mul(info.in_hand)
+    let up = mark.point(info.axis.scale(info.above))
+    let down = mark.point(info.axis.scale(-info.below))
+    wire_shape([
+        string_shape(down, up, info.radius)
+        string_shape(up, bow.point(info.top), info.radius)
+        string_shape(down, bow.point(info.bottom), info.radius)
+    ])
+}
+
+priv fn Draw.fitted(info: Draw, rig: armature.Skeleton, right: compendium_hand.Hand, hold: HeldBar) -> Draw {
+    let angles = rig.rest_angles()
+    right.write(rig, hold.digits, mut angles)
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    let (above, below) = (0.0f32, 0.0f32)
+    for c in hand_skin(rig, pose, right.wrist, hold.wrist) {
+        for (point, radius) in [(c.a, c.ra), (c.b, c.rb)] {
+            let x = point.dot(info.axis)
+            above = std.f32.max(above, x + radius)
+            below = std.f32.max(below, radius - x)
+        }
+    }
+    Draw { in_hand: hold.wrist.inverse(), above, below, ..info }
+}
+
+priv fn string_grips(info: Draw, rig: armature.Skeleton, hand: compendium_hand.Hand, skin: (armature.Pose) -> bool) -> Vec<HeldBar> fails { data_tables.DataError } {
+    let line = info.axis
+    let low = info.bottom.sub(info.site).dot(line)
+    let high = info.top.sub(info.site).dot(line)
+    if low >= 0.0 || high <= 0.0 || info.radius <= 0.0 { fail data_tables.make_error("HAND-4: invalid string size or tips") }
+    let wire = wire_shape([string_shape(line.scale(low), line.scale(high), info.radius)])
+    let options: Vec<HeldBar> = []
+    // A roll of a round line does not change its shape in the
+    // hand. Fit HAND-5 and HAND-6 together once per pivot, then
+    // recheck each transformed grip against the finite line.
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    for j in 0..=6 {
+        let pivot = j.to_f32() * 10.0 - 30.0
+        let ref = compendium_hand.Bar.of(hand, math.Vec3.ZERO, line, math.Vec3.NEG_Z, info.radius)
+        let plan = HandlePlan { part: 0, bar: ref, width: 2.0 * info.radius, trigger: false }
+        let first = plan.at(hand, rig, wire, 0.0, pivot) catch { _ => continue }
+        let solid = compendium_hand.Solid { shape: .Shape(wire.shapes[0]), frame: first.frame }
+        let digits = clear_closure(rig, hand, first.digits, solid, false, { candidate =>
+            hand.grasp(rig, candidate, first.wrist, wire, 0).valid() && skin(candidate)
+        }) catch { _ => continue }
+        hand.write(rig, digits, mut angles)
+        rig.apply(angles, mut pose)
+        for axis in [line, line.neg()] {
+            let bar = compendium_hand.Bar.of(hand, math.Vec3.ZERO, axis, math.Vec3.NEG_Z, info.radius)
+            for r in 0..TILT_WAYS {
+                let roll = r.to_f32() * 360.0 / TILT_WAYS.to_f32()
+                let frame = bar.rolled(roll).at(pivot)
+                let wrist = frame.wrist(hand.rest)
+                let grasp = hand.grasp(rig, pose, wrist, wire, 0)
+                if grasp.valid() { options.push(HeldBar { frame, wrist, digits, pivot, roll, grasp }) }
+            }
+        }
+    }
+    if options.is_empty() { fail data_tables.make_error("HAND-6: no opposed hold on the named string") }
+    options
+}
+
+// UPPER-1/2 and USE-3. The line from the string through the rest
+// is forward. The free hand anchors its palm on the cheek, which
+// fixes the line through the grip. Solve the common interval of
+// the two reach spheres before the draw, then extend the holding
+// arm as far as the final constrained wrist allows.
+@derive(Copy) priv struct BowPose {
+    turn: f32, handle: HeldBar, string: HeldBar
+    ray: math.Vec3, start: f32, stop: f32, cheek: u32, palm: math.Vec3
+}
+
+priv fn BowPose.goals(pair: BowPose, rig: armature.Skeleton, pose: armature.Pose, info: Draw) -> (armature.Transform, armature.Transform, armature.Transform, armature.Transform) {
+    let mark = rig.site_at(pose, pair.cheek).p
+    let draw = armature.Transform { p: mark.sub(pair.string.wrist.turn(pair.palm)), q: pair.string.wrist.q }
+    let to = draw.mul(pair.string.wrist.inverse()).p
+    let origin = to.sub(info.site)
+    let a = armature.Transform { p: origin.add(pair.ray.scale(pair.start)), q: math.Quat.IDENTITY }
+    let b = armature.Transform { p: origin.add(pair.ray.scale(pair.stop)), q: math.Quat.IDENTITY }
+    let take = armature.Transform { p: draw.p.add(pair.ray.scale(pair.start)), q: draw.q }
+    (a.mul(pair.handle.wrist), b.mul(pair.handle.wrist), take, draw)
+}
+
+// UPPER-2. A wrist line within 10 degrees of either end of
+// the elbow direction becomes unstable even if wrist strain passes.
+priv fn open_plane(rig: armature.Skeleton, arms: Arms, index: u64, pose: armature.Pose, wrist: math.Vec3) -> bool {
+    let pole = pose.global[arms.chest].turn(if index == arms.left { arms.left_arm.bend } else { arms.right_arm.bend })
+    let line = wrist.sub(pose.global[rig.limbs[index].root.to_u64()].p)
+    std.f32.abs(line.normalize_or_zero().dot(pole.normalize_or_zero())) <= std.f32.cos(10.0 * DEGREE)
+}
+
+priv fn bow_fits(body: compendium_run.Body, mut arms: Arms, index: u64, base: [f32], start: armature.Pose, at: armature.Transform) -> bool {
+    let rig: view armature.Skeleton = body.rig
+    let limb: view armature.Limb = rig.limbs[index]
+    if start.global[limb.root.to_u64()].p.distance(at.p) > arm_length(rig, limb) * REACH_SHARE - EXACT { return false }
+    if !open_plane(rig, arms, index, start, at.p) { return false }
+    let angles = base.to_vec()
+    let pose = start.clone()
+    let (miss, strain, open) = stationary_arm(body, mut arms, index, mut angles, mut pose, at)
+    miss < EXACT && strain <= 1.0 && open && arms.bends_forward(rig, index, pose)
+}
+
+priv fn BowPose.duration(pair: BowPose, handle: f32, wire: f32) -> f32 {
+    let seconds = std.f32.max(reach_seconds(pair.stop - pair.start, handle), reach_seconds(pair.start, wire))
+    std.f32.ceil(seconds / STEP) * STEP
+}
+
+// USE-3. A stationary two-bone fit can miss the peak when the
+// elbow follows the moving target. Test the spring through the draw.
+priv fn BowPose.follows(pair: BowPose, rig: armature.Skeleton, base: [f32], arms: Arms, info: Draw, lift: RibLift, width: f32) -> bool {
+    let trial = arms.clone()
+    trial.playing = true
+    let pose = rig.rest_pose()
+    let previous = [math.Vec3.ZERO; 2]
+    let speed = [math.Vec3.ZERO; 2]
+    let draw = pair.duration(width, 2.0 * info.radius)
+    let steps = std.f32.round((2.0 * BEFORE_AND_AFTER + draw) / STEP).to_u64()
+    for i in 0..=steps {
+        let time = i.to_f32() * STEP
+        let angles = base.to_vec()
+        lift.apply(mut angles, breath(time))
+        rig.apply(angles, mut pose)
+        let (a, b, take, final) = pair.goals(rig, pose, info)
+        let share = reach_share((time - BEFORE_AND_AFTER) / draw)
+        for (arm, from, to, rest) in [(trial.left, a, b, trial.left_rest), (trial.right, take, final, trial.right_rest)] {
+            let limb: view armature.Limb = rig.limbs[arm]
+            let shoulder = pose.global[limb.root.to_u64()].p
+            let wrist = reach_arc(from, to, shoulder, wrist_progress(from.p, to.p, shoulder, share))
+            if !open_plane(rig, trial, arm, pose, wrist.p) { return false }
+            if trial.reach(rig, arm, mut angles, mut pose, wrist) > EXACT { return false }
+            // TIME-4. Reject the first GATE-41 condition at
+            // source. A cluster of spikes can mask one another
+            // in the five-times-neighbour comparison.
+            let side: u64 = if arm == trial.left { 0 } else { 1 }
+            let elbow = pose.global[limb.joint.to_u64()].p
+            let velocity = elbow.sub(previous[side]).scale(FRAMES_A_SECOND)
+            if i > 1 && velocity.distance(speed[side]) > 0.5 { return false }
+            speed[side] = velocity
+            previous[side] = elbow
+            let actual = rest.at(pose.global[limb.end.to_u64()])
+            if actual.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain() > 1.0 { return false }
+        }
+    }
+    trial.longest <= REACH_SHARE && trial.error < EXACT
+}
+
+priv fn bow_fit(body: compendium_run.Body, mut arms: Arms, info: Draw, cheek: u32, palm: math.Vec3, width: f32, handles: [HeldBar], grips: [HeldBar]) -> BowPose fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let (l, r) = (arms.left, arms.right)
+    let ray = info.rest.sub(info.site).normalize_or_zero()
+    let lift = RibLift.of(rig, body)?
+    let (at_face, across, started, farthest) = (0u64, 0u64, 0u64, 0u64)
+    for twist in 0..=MOST_TURN {
+        let turn = twist.to_f32()
+        let base = turned(body, turn)?
+        rig.apply(base, mut pose)
+        let anchor = rig.site_at(pose, cheek)
+        let left = compendium_hand.Arm { shoulder: pose.global[rig.limbs[l].root.to_u64()].p, ..arms.left_arm }
+        let right = compendium_hand.Arm { shoulder: pose.global[rig.limbs[r].root.to_u64()].p, ..arms.right_arm }
+        // USE-5. Test the centre of the common range first.
+        // This maximises the smaller of the two wrist excursions
+        // before making concessions for strain or contact.
+        for step in 0..GUN_CHECKS - 1 {
+            let shift = (step + 1) / 2
+            let j = if step % 2 == 0 { GUN_CHECKS / 2 + shift } else { GUN_CHECKS / 2 - shift }
+            for grip in grips {
+                let wrist = armature.Transform { p: anchor.p.sub(grip.wrist.turn(palm)), q: grip.wrist.q }
+                if !bow_fits(body, mut arms, r, base, pose, wrist) { continue }
+                at_face += 1
+                let wire = wrist.mul(grip.wrist.inverse()).p
+                let initial = extent(right, wrist.p, ray)
+                if initial <= 0.0 { continue }
+                for handle in handles {
+                    if !handle.grasp.valid() { continue }
+                    let hold = wire.sub(info.site).add(handle.wrist.p)
+                    let stop = extent(left, hold, ray)
+                    if stop <= 0.0 { continue }
+                    across += 1
+                    let pair = BowPose { turn, handle, string: grip, ray, start: 0.0, stop, cheek, palm }
+                    pair.start = std.f32.min(initial, stop) * (GUN_CHECKS-j).to_f32() / GUN_CHECKS.to_f32()
+                    let (a, _, take, _) = pair.goals(rig, pose, info)
+                    if !bow_fits(body, mut arms, l, base, pose, a) || !bow_fits(body, mut arms, r, base, pose, take) { continue }
+                    started += 1
+                    for k in 0..GUN_CHECKS {
+                        pair.stop = std.f32.lerp(stop, pair.start, k.to_f32() / GUN_CHECKS.to_f32())
+                        let (_, b, _, _) = pair.goals(rig, pose, info)
+                        if !bow_fits(body, mut arms, l, base, pose, b) { continue }
+                        farthest += 1
+                        let valid = true
+                        for i in 1..GUN_CHECKS {
+                            let u = i.to_f32() / GUN_CHECKS.to_f32()
+                            let x = reach_arc(a, b, left.shoulder, u)
+                            let y = reach_arc(take, wrist, right.shoulder, u)
+                            if !bow_fits(body, mut arms, l, base, pose, x) || !bow_fits(body, mut arms, r, base, pose, y) { valid = false; break }
+                        }
+                        if valid && pair.follows(rig, base, arms, info, lift, width) { return pair }
+                    }
+                }
+            }
+        }
+    }
+    fail data_tables.make_error("UPPER-1/USE-3: ${handles.len()} handle and ${grips.len()} wire fits, $at_face cheeks, $across opposite, $started taking, $farthest full")
+}
+
+// HAND-9 opens at rest in the hand. The clip has no frame for
+// an unparented arrow or a free string. End the line measurement
+// at release and retain the bow and the cheek contact.
+pub fn bow_motion(kit: authoring.Kit, source: SignalSource, skin: (armature.Pose) -> bool) -> Palms fails { data_tables.DataError } {
+    let name = source.kind.clone()
+    let release = name == "bow_loose"
+    if (!release && name != "bow_draw") || source.item != "bow" || source.grip != "hold" || source.mark != "string" ||
+        source.right != "cheek_r" || source.rest != "arrow_rest" || source.top != "tip_top" || source.bottom != "tip_bottom" {
+        fail data_tables.make_error("WORK-2: missing bow landmarks")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let l = kit.hand("l")?
+    let r = kit.hand("r")?
+    let arms = Arms.of(rig, l, r)?
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let bow: view grip.Prop = kit.props[kit.prop(source.item)?]
+    let point = bow.points.find_index({ p => p.name == source.mark }) ?? fail data_tables.make_error("HAND-4: missing string")
+    let line: view grip.Point = bow.points[point]
+    let wire = Draw {
+        site: line.at.p, axis: line.along, radius: line.radius, in_hand: armature.Transform.IDENTITY
+        top: bow.point(source.top)?.p, bottom: bow.point(source.bottom)?.p, rest: bow.point(source.rest)?.p
+        above: 0.0, below: 0.0, leave: BEFORE_AND_AFTER
+    }
+    let plan = HandlePlan.of(left, bow, source.grip, false)?
+    let handles = plan.options(left, rig, bow)
+    let grips = string_grips(wire, rig, right, skin)?
+    let palm = rig.sites[rig.hands[r].palm.to_u64()].local.p
+    let pair = bow_fit(body, mut arms, wire, rig.site(source.right)?, palm, plan.width, handles, grips)?
+    let handle = compendium_hand.Solid { shape: .Shape(bow.shapes[plan.part]), frame: pair.handle.frame }
+    let handle_at = pair.handle.wrist
+    pair.handle.digits = clear_closure(rig, left, pair.handle.digits, handle, false, { pose =>
+        left.grasp(rig, pose, handle_at, bow, plan.part).valid() && skin(pose)
+    })?
+    let info = wire.fitted(rig, right, pair.string)
+    let base = turned(body, pair.turn)?
+    let lift = RibLift.of(rig, body)?
+    let pose = rig.rest_pose()
+    left.write(rig, pair.handle.digits, mut base)
+    right.write(rig, pair.string.digits, mut base)
+    rig.apply(base, mut pose)
+    let clear_grip = skin(pose)
+    let open = right.open_pose(pair.string.digits, 2.0 * info.radius + 0.046)
+    let draw = pair.duration(plan.width, 2.0 * info.radius)
+    let settle = std.f32.round(0.38 / STEP) * STEP // HAND-11
+    let steps = std.f32.round((2.0 * BEFORE_AND_AFTER + (if release { OPENING + settle } else { draw })) / STEP).to_u64()
+    let end = steps.to_f32() * STEP
+    let event = if release { "loose" } else { "full_draw" }
+    let contact = if release { BEFORE_AND_AFTER } else { BEFORE_AND_AFTER + draw }
+    let at = pair.handle.wrist.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: STEP, count: steps + 1, width: rig.dofs.len()
+        angles: [], roots: [], events: [animation.Event { name: event.clone(), time: contact }]
+        held: [held_prop(source.item, l, 0.0, end, at)]
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    let (miss, depth, hold, load, cheek, touch, trunk) = (0.0f32, 0.0f32, 0u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (worst, crossing) = (0u64, 0u64)
+    arms.playing = true
+    for j in 0..=steps {
+        let now = j.to_f32() * STEP
+        let time = if release { now + 2.0 * BEFORE_AND_AFTER + draw } else { now }
+        let angles = base.clone()
+        lift.apply(mut angles, breath(time))
+        let t = now - BEFORE_AND_AFTER
+        if release {
+            let digits = if t < OPENING { pair.string.digits.mix(open, minimum_jerk(t / OPENING)) }
+                else { open.mix(right.relaxed(), minimum_jerk((t - OPENING) / settle)) }
+            // HAND-11. Keep the wrist anchored on cheek_r. The
+            // long fingers settle in order after the string clears.
+            if t >= OPENING {
+                for i in 1..5 {
+                    let delay = DIGIT_DELAY * i.to_f32()
+                    let s = minimum_jerk((t - OPENING - delay) / settle)
+                    digits.flex[i] = open.mix(right.relaxed(), s).flex[i]
+                }
+            }
+            right.write(rig, digits, mut angles)
+        }
+        rig.apply(angles, mut pose)
+        let (start, full, initial, final) = pair.goals(rig, pose, info)
+        let part = if release { 1.0f32 } else { reach_share(t / draw) }
+        for (arm, from, to) in [(arms.left, start, full), (arms.right, initial, final)] {
+            let shoulder = pose.global[rig.limbs[arm].root.to_u64()].p
+            let progress = wrist_progress(from.p, to.p, shoulder, part)
+            let target = reach_arc(from, to, shoulder, progress)
+            let (error, strain, _) = stationary_arm(body, mut arms, arm, mut angles, mut pose, target)
+            miss = std.f32.max(miss, error)
+            load = std.f32.max(load, strain)
+            if !arms.bends_forward(rig, arm, pose) { crossing += 1 }
+        }
+        rig.apply(angles, mut pose)
+        let hand = pose.global[left.wrist.to_u64()]
+        let hooked = pose.global[right.wrist.to_u64()]
+        let placed = hand.mul(at)
+        let old = depth
+        for index in [arms.left, arms.right] { trunk = std.f32.max(trunk, forearm_depth(body, pose, index)) }
+        let parent = left.grasp(rig, pose, at.inverse(), bow, plan.part)
+        if !parent.valid() { hold += 1 }
+        let other = right.grasp(rig, pose, placed.inverse().mul(hooked), bow, plan.part)
+        for shape in [parent, other] { depth = std.f32.max(depth, std.f32.max(shape.depth, shape.skin_depth)) }
+        if !release || now <= contact {
+            let parts = info.segments(placed, hooked)
+            let hit = right.grasp(rig, pose, hooked, parts, 0)
+            if !hit.valid() { hold += 1 }
+            let away = left.grasp(rig, pose, hand, parts, 0)
+            for shape in [hit, away] { depth = std.f32.max(depth, std.f32.max(shape.depth, shape.skin_depth)) }
+        }
+        if old < depth { worst = j }
+        if !release && t <= 0.0 {
+            touch = std.f32.max(touch, placed.point(info.site).distance(hooked.mul(info.in_hand).p))
+        }
+        if release || now >= contact {
+            cheek = std.f32.max(cheek, hooked.point(palm).distance(rig.site_at(pose, pair.cheek).p))
+        }
+        for v in angles { clip.angles.push(v) }
+        clip.roots.push(animation.Root {})
+    }
+    let report: Vec<str> = [
+        "HAND-4/6: ${plan.width*1000.0} mm bow grip, ${2.0*info.radius*1000.0} mm string. ${grips.len()} opposed grips, $hold lost contacts, initial skin clear $clear_grip"
+        "HAND-5: depth ${depth*1000.0} mm at $worst. HAND-8: string error ${touch*1000.0} mm, cheek error ${cheek*1000.0} mm"
+        "UPPER-1/2/3: chest ${pair.turn} degrees, reach ${100.0 * arms.longest}%, wrist error ${miss*1000.0} mm, $crossing reversed elbows, depth ${trunk*1000.0} mm. USE-3 strain $load"
+        "UPPER-8: draw ${pair.start*1000.0} mm at the string, ${(pair.stop-pair.start)*1000.0} mm at the handle in $draw s"
+        "HAND-9/11: release opening ${OPENING} s (NO SOURCE), settle $settle s with $DIGIT_DELAY s between fingers (NO SOURCE). Contact line only while held. No free string, bow deformation, flight or force model."
+        POLE_SOURCE
+    ]
+    if !release { info.leave = end }
+    let is_solved = clear_grip && arms.error <= EXACT && arms.longest <= REACH_SHARE && miss <= EXACT && load <= 1.0 && hold == 0 &&
+        crossing == 0 && depth <= PALM_SKIN && touch <= PALM_SKIN && cheek <= PALM_SKIN && trunk <= 0.01 * rig.bones[body.head.to_u64()].rest.y
+    Palms { clip: move clip, report: move report, is_solved, draw: .Some(info) }
+}
