@@ -678,3 +678,44 @@ Use the studio motion command with `--partner-over idle`, then `--partner-over w
 The two sorting contacts use separate prop identifiers so GATE-37 can measure each transfer. All 13 body and 32 hand checks passed in the combined exporter. For hide_body the 452 mm reaches peaked at 37.71% and 38.56% of the time, at 0.844 and 0.847 m/s. The wrist missed its computed path by at most 0.138 mm. The minimum UPPER-16 balance margin was 21.43 mm. All 14 body and nine hand checks passed over 708 samples.
 
 Kneeling speech now uses the work request and its clock. Snare restraint uses the engine clock because the combat request supplies no elapsed playback time. The downed rifle uses its own shoulder and ground contacts. The minimum margins were 41.92, 33.85 and 52.77 mm respectively. Each build and dependency record matched the integrated compiler. Healing uses a left-leg support and pressure cycle. The request identifies treatment without a wound location. The 2,700 pressure samples missed by at most 0.02742 mm. The 1,350 poses passed 13 body and nine hand checks with no distinct digit crossings. HAND-5 still reports a 5.038 mm overlap at the base of the little finger. There are 6,750 continuous web readings and 1,350 ambiguous lines with no internal surface hit. Retain these as unresolved.
+
+## Dwar production checks
+
+The original list has 148 human and 60 animal sources. Its speed and direction variants produce 164 human and 70 animal files. Nine former Dwar stand-ins and the separate knee-to-crouch transfer add ten human files. The two standalone examples remain outside both totals. For a fresh checkout, unpack the engine revision selected by the game with its own `tools/engine.sh`. From the engine root run the following with the two checkout paths and the supplied archive.
+
+```sh
+python3 -B tools/compendium_inventory.py --dwar "$DWAR" --installed
+python3 -B tools/compendium_rebuild.py --studio "$PWD/samples/studio/out/studio" --runner "$T" --out "$D/rebuilt"
+python3 -B tools/compendium.py --book "$BOOK" --runner "$T" --jobs 2 --skin --out "$D/measured"
+```
+
+The inventory checks all required mappings, names, loops, events, warp windows and the exact bytes of both files for each installed clip. A stale or open build now fails the rebuild audit before comparison starts. An incremental run with `--since` only reuses a successful prior comparison if both files still agree. Changes in compiler code also require a fresh build of the families that use it. The motion command plays every key, placing any extra samples between keys. Loops run for three cycles. The two original checkers and the engine's volume and triangle measurements retain separate results.
+
+### Feet, clocks and support changes
+
+F1 averages the pelvis projection with adjacent samples before applying RIG-5 at each actual pose. TIME-6 closes the WALK-9 shoulder cycle. POSE-5 places the elbow after the shoulder. A loaded or swinging ankle can reach either side of the rotation limit when stepping backwards. P2 and FEET-6 roll about the same point on the sole, and then revisit the other ankle after the change to pelvis height. This removed a 100.214% cone reading from the backward crouch. The fitted ankle differed from the independently reconstructed plan by at most 0.0005 mm across 71 sample pairs. The other nine crouch clips retained identical bytes and dependency records. At 244.8 Hz the forward crouch covered 816 frames, with 2.8 mm maximum contact drift, no opposing leg crossings and no distinct finger crossings. Same-side folds remain visible in the geometry report.
+
+The prone and supine movements require different first poses. The prone entry and its crouching counterpart share the exact knee pose. The second segment lasts 3.1841378 s. Retain its final sample even when the controller crosses the endpoint between ticks. In Dwar only the loaded copy of the three recovery movements is fitted to the actor's boots. F1 and FEET-14 preserve the prints on both sides of the knee. While both knees are fully bent, resolve common toe error by horizontal root projection. A folded leg must also retain its measured swing clearance beside a planted foot.
+
+Dwar measurements on level ground used the hero in a denim jacket and work boots, with height offsets of −16%, 0 and +16%. Nine exits from the supine pose and four ordinary stance changes passed the twelve body checks per capture. The supine toe drift fell from 171.0 to 3.8 mm. The largest contact drift across the static exits was 4.7 mm. Two additional returns to standing passed. While the character stays low, the recovered actor retains the measured displacement. At normal height that was 429.07 mm. The return to standing takes steps to recover this distance. Forcing the return sooner had made a stationary character start crawling.
+
+### Hands during actions
+
+HAND-11 closes the four fingers against a virtual 10 mm bar seated against the fitted palm, with the thumb last. The digit timing uses the suggestion in HAND-11. The reference marks that timing as unmeasured. The live gait and stored clips use the same fitted grip. In a separate replay including the virtual bar, all five digits touched with opposition on each hand and no penetration of the bar. The run and sprint covered 252 and 216 samples. There were no distinct digit crossings. Retain the raw 4.878 mm capsule overlap in the continuous web between the ring and little fingers.
+
+The pistol reload uses its own prop, trigger, magazine seat and supporting hand. The six fitted model checks at 30, 60 and 120 Hz found no visibility mismatches, no mounted drift and a maximum 1.048 mm magazine handoff error. The world pistol took 7.8 seconds. GATE-39 retains two warnings on its magazine and three on the rifle. USE-1 permits the familiar pouch to be found by touch. UPPER-4 assigns only part of a gaze change to the head. The rig has an eye site without independent eyeball joints, so the checker sees only the actual head turn.
+
+On a shove, measure two moving bodies at the same instant. The 28 combinations covered heights, clothing and display rates. Across 600 palm contacts the largest separation was 0.261 mm. The release from an armed or raised-hand pose uses UPPER-15 and TIME-9 to preserve wrist velocity through an interrupted reach. The peak on the pistol release fell from 15.3 to 1.466 m/s, and on surrender from 6.28 to 1.189 m/s.
+
+### Full-body support where neither shoe is on the ground
+
+The unchanged GATE-06 uses only the feet to infer unsupported flight. Keep all six raw failures and compare the actual supports separately.
+
+| Motion | Independent check |
+|---|---|
+| Carried | The receiving shoulder supports the body. The shoulder separation was 0.00012 mm and the combined balance margin was 42.24 mm. |
+| Shoved | The floor supports the back, side and elbows through the roll. Use the full-surface check above, including the rotation into prone. |
+| Get in and get out | In each 481-sample vehicle trace the seat alone supported 191 samples. Minimum balance margins were 15.60 and 15.76 mm. The ball of the planted foot moved at most 0.103 and 0.258 mm respectively. |
+| Swim and tread water | Three UPPER-6 cycles at 31 breaths per minute gave 708 samples per clip. The mouth stayed 87.20 and 102.00 mm above the water. UPPER-16 projected support margins were 192.62 and 69.34 mm. |
+
+USE-9 directs the eyes to the road. The two wheel and two handlebar warnings in GATE-39 ask for a look at a grasp point. The measured road direction was within 0.00002 degrees in the car and 0.00005 degrees on the bike. Retain these four warnings alongside the five reload warnings. The remaining ordinary-walk comparisons flag swing knees in the crouch and limp, the limp duty factor, and pelvis excursion in limp and directional walks.
