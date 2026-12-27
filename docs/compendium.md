@@ -4,7 +4,7 @@ Every animation and every frame must come from the supplied animation compendium
 
 ## What the checker covers
 
-The archive SHA-256 is `f791798bf952193826904cc35dcdbb6768be57262979a29b22f343f77d1a69f9`. The runner verifies it and compares the installed human table byte for byte. Both Python gates run unchanged. No playback window is needed.
+By default the runner checks the recorded audit manifest and all 45 listed files in `docs/animation-compendium`. Only those verified bytes enter the temporary reference directory. It also accepts the original zip. The archive SHA-256 is `f791798bf952193826904cc35dcdbb6768be57262979a29b22f343f77d1a69f9`. The runner verifies it and compares the installed human table byte for byte. Both Python gates run unchanged. No playback window is needed.
 
 - Compare the body plan with the reference program, including both contacts and the loop seam. For running, also record the change from a hinge on the sole to the measured hinge.
 - Measure the built clip after conversion to joint rotations. Check the scalar limits, combined swing cones, contact intervals, actual sole positions and capsule clearances. A solved build record describes the compiler result only.
@@ -33,9 +33,11 @@ For WALK-3, record the measured arm clearance across the five walks as one rig v
 
 ## Repeating the measurements
 
-From the engine root set `BOOK` to the original zip and `T` to the local command scheduler. Keep the build in a separate output folder. Start with a clip whose compendium source exists.
+From the engine root set `DWAR` to the absolute path of the game checkout. Use the checked-in book or set `BOOK` to the supplied zip. Keep the build in a separate output folder. Start with a clip whose compendium source exists.
 
 ```sh
+BOOK="$PWD/docs/animation-compendium"
+T="$DWAR/tools/turn.sh"
 D="$PWD/out/gait-check"
 mkdir -p "$D"
 "$T" samples/studio/run.sh build walk_f run_f --out "$D" --trace
@@ -681,15 +683,36 @@ Kneeling speech now uses the work request and its clock. Snare restraint uses th
 
 ## Dwar production checks
 
-The original list has 148 human and 60 animal sources. Its speed and direction variants produce 164 human and 70 animal files. Nine former Dwar stand-ins and the separate knee-to-crouch transfer add ten human files. The two standalone examples remain outside both totals. For a fresh checkout, unpack the engine revision selected by the game with its own `tools/engine.sh`. From the engine root run the following with the two checkout paths and the supplied archive.
+The original list has 148 human and 60 animal sources. Its speed and direction variants produce 164 human and 70 animal files. Nine former Dwar stand-ins and the separate knee-to-crouch transfer add ten human files. The two standalone examples remain outside both totals. Use the same engine revision in both checkouts. Run Dwar's `tools/engine.sh` to unpack the revision selected by `tools/engine.version`. From the engine root, set `DWAR` as above and use a new output directory.
 
 ```sh
+T="$DWAR/tools/turn.sh"
+mkdir -p out
+D=$(mktemp -d "$PWD/out/coverage-XXXXXXXX")
+"$T" samples/studio/run.sh --help
 python3 -B tools/compendium_inventory.py --dwar "$DWAR" --installed
 python3 -B tools/compendium_rebuild.py --studio "$PWD/samples/studio/out/studio" --runner "$T" --out "$D/rebuilt"
-python3 -B tools/compendium.py --book "$BOOK" --runner "$T" --jobs 2 --skin --out "$D/measured"
+python3 -B tools/compendium_animals.py --runner "$T" --out "$D/animals"
+python3 -B tools/compendium.py --runner "$T" --jobs 2 --production --skin --out "$D/measured"
 ```
 
-The inventory checks all required mappings, names, loops, events, warp windows and the exact bytes of both files for each installed clip. A stale or open build now fails the rebuild audit before comparison starts. An incremental run with `--since` only reuses a successful prior comparison if both files still agree. Changes in compiler code also require a fresh build of the families that use it. The motion command plays every key, placing any extra samples between keys. Loops run for three cycles. The two original checkers and the engine's volume and triangle measurements retain separate results.
+The motion command prints its new batch directory on the first line. Preserve raw failures. Exit 1 means a completed measurement found failures. Exit 2 means the evidence is incomplete. After a complete run, generate a separate report for each playback rate.
+
+```sh
+for BATCH in "$D"/measured/batch-*; do
+  for rate in native dense; do
+    python3 -B tools/compendium_coverage.py --rates "$BATCH/rates.tsv" --pass "$rate" \
+      --animals "$D/animals/animals.tsv" --rebuild "$D/rebuilt" --dwar "$DWAR" \
+      --out "$D/coverage-$rate.tsv"
+  done
+done
+```
+
+The inventory checks names, mappings, loops, events and warp windows. The coverage reports compare every installed clip and solved source record byte for byte with its rebuild. Each report retains its own human gate results. The animal manifest verifies playback and reported joint limits. Keep the separate chapter 12 measurements for each gait and contact.
+
+Rebuild Studio after changing a solver. The `--since` option takes a prior successful comparison directory. Reuse requires a matching Studio binary, compiler source tree, manifests and both output files. A missing or different compiler record triggers a full rebuild. Archived measurements from before these records are identified separately.
+
+A full scan automatically checks the native clock and four equal subdivisions of every interval. For selected clips, use `--production` to require both. Each loop plays three times. Add `--fps` for further rates. Studio rounds up to whole subdivisions and records the actual rate. A midpoint alone leaves too few neighbouring samples for GATE-41 to check the final change of speed. Keep the original body and hand gates separate from the additional capsule and triangle checks.
 
 ### Feet, clocks and support changes
 
@@ -707,7 +730,9 @@ Eight controller sequences covered an ordinary walk, starting directly at speed,
 
 C15 and C33 describe the sharp reversal as a plant, a pivot through the centre and a push. MOVE-3 carries the saved prints into the new facing frame. MOVE-4 limits the angle of each step. F22 uses the projected horizontal distance from the hip to the ankle to schedule release of a short print. For FEET-3 the transition occurs at the actual stride boundary or duty fraction. At display time, split the interval there and evaluate the held yaw and the swing separately. Recording the next fixed step's plan throughout that interval used to assign its contacts up to four display frames early. The corrected reversal measured 0.016° maximum rotation on the ground and a 75.00007° largest step. MOVE-4 checks those at one and three decimal places respectively. The largest contact timing error was 2.16% of the cycle against the 3% limit.
 
-The direct 6 and 7.35 m/s sequences also ran at 120 and 300 Hz. Their 5,973 poses passed the original 13 body and nine hand checks at both speeds and rates. The separate HAND-5 capsule finding was 5.291 mm. RUN-5 and FEET-6 roll the braking foot about its loaded point. F1 projects the free leg onto the reach of the fitted knee, with neighbouring samples taken on the source clock. The stored sprint launch passed at 120, 240, 360, 480 and 600 Hz. The 240 Hz change in ankle velocity fell from 4.40 to 2.39 m/s. At 120 and 240 Hz the triangle checks found no opposing-leg intersections. They recorded same-side folds on 116 of 316 and 233 of 631 frames. The 106–119° braking knee comparison in notes/02 §9 describes a 180° cut. A straight stop cannot establish that result.
+The direct 6 and 7.35 m/s sequences also ran at 120 and 300 Hz. Their 5,973 poses passed the original 13 body and nine hand checks at both speeds and rates. The separate HAND-5 capsule finding was 5.291 mm. RUN-5 and FEET-6 roll the braking foot about its loaded point. F1 projects the free leg onto the reach of the fitted knee, with neighbouring samples taken on the source clock. The 106–119° braking knee comparison in notes/02 §9 describes a 180° cut. A straight stop cannot establish that result.
+
+For all five sprint launches, TIME-4 and TIME-11 keep the complete 2.617865 s pressure plan on 314 equal intervals. The previous last interval covered just 1.198 ms of movement in 8.333 ms. Speed fell from 5.997 to 0.862 m/s, and GATE-41 detected a 5.6 m/s finger speed change. Final speed now remains 5.997 m/s. The straight and turning starts preserve their strikes, releases and 11.4925 m of forward travel during acceleration. The original body and hand checks passed at one through five times the measured 119.945 Hz rate. The straight launch recorded 116 same-side folds in 315 poses and 232 in 629 with midpoints included. Neither pass showed opposing-leg intersections. Retain the separate HAND-5 and RIG-8 flags.
 
 During crouching, FEET-2 projects the hip against the reachable ankle before solving both legs. Slide on the ordinary crouch fell from 76.8 to 3.0 mm. Seven fitted crouch and recovery captures stayed within 4.4 mm. For crawling, alternate the loaded diagonal pair and measure the boot that actually bears weight. Across 16 captures the largest slide fell from 1.45 m to 1.6 mm. The probes included both height extremes, 0.56 and 1.77 m/s, turns in both directions, stopping and getting up. The 23 recovery sequences passed their body and hand checks. Following the chest during the press reduced the two largest elbow speed changes from 2.85 to 0.157 m/s and from 0.649 to 0.116 m/s.
 
@@ -724,7 +749,7 @@ python3 -B tools/compendium_feed.py --book "$BOOK" "$D/feed.json"
 
 ### Hands during actions
 
-The supplemental HAND-5 capsule comparison flags every human clip at the bases of adjacent fingers. The fitted surface check covers 374,717 poses. Of 2,247,406 measured lines, 2,243,659 pass the continuous web test and none show a gap. The full-line parity test is inconclusive on 3,747 lines from 12 clips. Independently, all 3,747 have an entering surface before the segment, an exiting surface beyond it and no surface hit inside the segment, in both rest and posed geometry. Keep the full-line and local measurements separate. No distinct fingers crossed. The 116 hold intervals in 57 clips had no failed prop mesh check.
+The supplemental HAND-5 capsule comparison flags every human clip at the bases of adjacent fingers. The fitted surface check covers 374,710 poses. Of 2,247,364 measured lines, 2,243,617 pass the continuous web test and none show a gap. The full-line parity test is inconclusive on 3,747 lines from 12 clips. Independently, all 3,747 have an entering surface before the segment, an exiting surface beyond it and no surface hit inside the segment, in both rest and posed geometry. Keep the full-line and local measurements separate. No distinct fingers crossed. The 116 hold intervals in 57 clips had no failed prop mesh check.
 
 HAND-11 closes the four fingers against a virtual 10 mm bar seated against the fitted palm, with the thumb last. The digit timing uses the suggestion in HAND-11. The reference marks that timing as unmeasured. The live gait and stored clips use the same fitted grip. In a separate replay including the virtual bar, all five digits touched with opposition on each hand and no penetration of the bar. The run and sprint covered 252 and 216 samples. There were no distinct digit crossings. Retain the raw 4.878 mm capsule overlap in the continuous web between the ring and little fingers.
 
