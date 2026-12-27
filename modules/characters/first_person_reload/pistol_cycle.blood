@@ -1,0 +1,397 @@
+namespace first_person_reload
+
+// VIEW-10. The runtime has one object named magazine. The two
+// physical boxes use the same geometry, swapping visible instances
+// only while both rest in the pocket.
+priv struct PlateCycle {
+    ready: armature.Transform, up: armature.Transform
+    take: Exchange, change: Exchange, back: Exchange
+    old: MagazineWay, fresh: MagazineWay
+    fingers: compendium_hand.Fingers, fire: armature.Transform, shoulder: math.Vec3
+    a: Span, b: Span, c: Span, d: Span, e: Span
+}
+
+priv fn plate_hold(rig: armature.Skeleton, hand: compendium_hand.Hand, at: armature.Transform, fingers: compendium_hand.Fingers,
+    center: math.Vec3, width: f32, shape: grip.Shape) -> Hold fails { data_tables.DataError } {
+    let frame = hand.rest.at(at)
+    let solid = compendium_hand.Solid { frame, shape: .Shape(shape) }
+    let way = hand.way_in(fingers, width, center, .Some(solid))?
+    let grasp = HeldBar { frame, wrist: at, digits: fingers, roll: 0.0, pivot: 0.0, grasp: compendium_hand.Grasp {} }
+    let closed = rig.rest_angles()
+    hand.write(rig, fingers, mut closed)
+    Hold { hand: at, width, closed: move closed, gap: hand.opening(way.wide), grasp, way, rest: hand.rest }
+}
+
+priv fn plate_duration(distance: f32, width: f32, carry: bool) -> f32 {
+    let seconds = reach_seconds(distance, width)
+    // HAND-9 and UPPER-8. The derivative of min_jerk(t^0.8)
+    // peaks at t^0.8 = 7/15. Clip the reach time to the admissible
+    // interval for the measured path in whole WORK-5 samples.
+    let peak = 24.0 * std.f32.pow(7.0/15.0, 1.75) * (8.0/15.0) * (8.0/15.0)
+    let speed = peak * distance
+    let (least, most) = (0.0f32, std.f32.INFINITY)
+    if carry && distance >= 0.6 && distance <= 1.07 {
+        least = std.f32.max(1.32, speed / 1.47)
+        most = std.f32.min(1.68, speed / 0.90)
+    } else if distance >= 0.38 && distance <= 0.85 {
+        least = std.f32.max(0.63, speed / 1.47)
+        most = std.f32.min(1.10, speed / 0.82)
+    }
+    std.f32.clamp(std.f32.round(seconds * FRAMES_A_SECOND), std.f32.ceil(least * FRAMES_A_SECOND), std.f32.floor(most * FRAMES_A_SECOND)) * STEP
+}
+
+priv fn plan_reach(a: armature.Transform, b: armature.Transform, fire: armature.Transform) -> f32 {
+    a.point(fire.p).distance(b.point(fire.p))
+}
+
+priv fn transfer(a: armature.Transform, first: Hold, b: armature.Transform, last: Hold) -> Exchange {
+    let way = HandWay.between(a, first, b, last)
+    let path = Exchange.of(way)
+    path.way.seconds = OPENING + plate_duration(path.lengths[path.lengths.len()-1], last.width, false)
+    move path
+}
+
+priv fn next_span(previous: Span, seconds: f32, delay: f32 = 0.0) -> Span {
+    Span { from: std.f32.round((previous.to() + delay) * FRAMES_A_SECOND) * STEP, seconds }
+}
+
+priv fn PlateCycle.at(plan: PlateCycle, time: f32) -> (armature.Transform, armature.Transform, compendium_hand.Fingers) {
+    let ret = plan.e.travel()
+    ret.from += NEXT_PART_LATER
+    ret.seconds -= NEXT_PART_LATER
+    let out = plan.a.travel()
+    out.seconds -= NEXT_PART_LATER
+    let turn = reach_share(out.share(time)) - reach_share(ret.share(time))
+    let gun = reach_arc(plan.ready.mul(plan.fire), plan.up.mul(plan.fire), plan.shoulder, turn).mul(plan.fire.inverse())
+    let (target, digits) = if time <= plan.a.to() { plan.take.at(plan.a.share(time)) }
+        else if time <= plan.b.to() { (plan.old.at(plan.up, reach_share(plan.b.share(time))), plan.fingers) }
+        else if time <= plan.c.to() { plan.change.at(plan.c.share(time)) }
+        else if time <= plan.d.to() { (plan.fresh.at(plan.up, 1.0 - reach_share(plan.d.share(time))), plan.fingers) }
+        else { plan.back.at(plan.e.share(time)) }
+    let wrist = if time <= plan.a.to() || time > plan.d.to() { gun.mul(target) } else { target }
+    (gun, wrist, digits)
+}
+
+fn pistol_cycle(kit: authoring.Kit, body: compendium_run.Body, mut arms: Arms, prop: grip.Prop, magazine: grip.Prop,
+    fire: Hold, fit: PlateFit, left: compendium_hand.Hand, right: compendium_hand.Hand, well: armature.Transform,
+    axis: math.Vec3, length: f32, layout: Pouch, clasp: (armature.Transform, Clasp), name: str, check: (armature.Pose) -> (u64, u64)) -> Reload fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let (l, r) = (kit.hand("l")?,kit.hand("r")?)
+    let fixed = grip.finger_dofs(rig, r)
+    let grip = fit.grasp
+    let slot = fit.gun.mul(well)
+    let hold = plate_hold(rig, left, grip.hand, grip.pinch.pose, grip.pinch.center, grip.width, magazine.shapes[0])?
+    let cs = clasp.1.clone()
+    fit_support(body, mut arms, left, right, fire, mut cs, clasp.0, fit.turn, check)?
+    let support = plate_hold(rig, left, cs.at, cs.fingers, cs.seat, cs.width, prop.shapes[1])?
+    let free = hold.clone()
+    plate_release(rig, left, right, fire, mut hold, well.mul(grip.hand), grip.pinch.center, prop, magazine, well, true)
+    plate_release(rig, left, right, fire, mut support, cs.at, cs.seat, prop, magazine, well, false)
+    fit_aperture(rig, left, mut support, hold, check)?
+    let target = well.mul(grip.hand)
+    let origin = cs.at
+    let take = transfer(origin, support, target, hold)
+    let back = transfer(target, hold, origin, support)
+    let (pouch, change) = box_exchange(rig, left, magazine, free, layout, arms.left_arm.upper + arms.left_arm.fore)?
+    let old = MagazineWay { well: well.mul(grip.hand), axis, clear: length, pouch: pouch.old.mul(grip.hand), depth: pouch.depth }
+    let fresh = MagazineWay { pouch: pouch.next.mul(grip.hand), ..old }
+    // The trigger hand carries the gun. The other wrist follows
+    // that moving target every frame. UPPER-8 and HAND-8.
+    let duration = plate_duration(plan_reach(clasp.0, fit.gun, fire.hand), fire.width, false) + OPENING
+    take.way.seconds = duration
+    back.way.seconds = duration
+    let a = Span { from: BEFORE_AND_AFTER, seconds: take.way.seconds }
+    // USE-4 after taking. HAND-9 shares a key at handoff.
+    let b = next_span(a, plate_duration(old.length(fit.gun), grip.width, true), 0.1)
+    let c = next_span(b, change.way.seconds)
+    let d = next_span(c, plate_duration(fresh.length(fit.gun), grip.width, true), 0.1)
+    let e = next_span(d, back.way.seconds, STEP)
+    let baseline = turned(body, fit.turn)?
+    let pose = rig.rest_pose()
+    rig.apply(baseline, mut pose)
+    let plan = PlateCycle {
+        shoulder: pose.global[rig.limbs[arms.right].root.to_u64()].p, fire: fire.hand
+        ready: clasp.0, up: fit.gun, take: move take, change: move change, back: move back
+        old, fresh, fingers: grip.pinch.pose, a, b, c, d, e
+    }
+    let eye = animation.eye(rig, pose).p
+    let gaze = HeadLook.of(rig, l, eye, slot, clasp.0, hold, support, a, e)?
+    let steps = std.f32.ceil((std.f32.max(gaze.ahead.to(), e.to()) + BEFORE_AND_AFTER)*FRAMES_A_SECOND).to_u64()
+    let end = steps.to_f32()*STEP
+    let click = d.to()
+    let transfer = fire.hand.inverse().mul(well)
+    let wrist = grip.hand.inverse()
+    let opening = b.when(1.0-pouch.depth/plan.old.length(fit.gun))
+    let clear = d.when(pouch.depth/plan.fresh.length(fit.gun))
+    let push = d.when(1.0-PUSH/plan.fresh.length(fit.gun))
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: []
+        held: [
+            held_prop(prop.name,r,0.0,end,fire.hand.inverse()),held_prop("magazine",r,0.0,a.to(),transfer)
+            held_prop("magazine",l,a.to(),b.to(),wrist), held_prop("magazine",l,c.to(),click,wrist),held_prop("magazine",r,click,end,transfer)
+        ]
+        events: [
+            animation.Event { time: a.to(), name: "magazine_out" },animation.Event { time: opening,name: "magazine_at_opening" }
+            animation.Event { time: b.to(),name: "magazine_stored" },animation.Event { time: c.to(),name: "magazine_taken" }
+            animation.Event { time: clear,name: "magazine_clear" },animation.Event { time: push,name: "magazine_push" }
+            animation.Event { time: click,name: "magazine_in" }
+        ]
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    let lift = RibLift.of(rig, body)?
+    for i in 0..rig.dofs.len() { if fixed[i] { baseline[i] = fire.closed[i] } }
+    let worst = [0.0f32; 8]
+    let when = [0u64; 8]
+    let missing: u64 = 0
+    let crossing: u64 = 0
+    let zones = [0.0f32; 9]
+    let frame = [0u64; 9]
+    let trace = ""
+    arms.playing = true
+    for i in 0..=steps {
+        let time = i.to_f32()*STEP
+        let (gun, hand, digits) = plan.at(time)
+        let angles = baseline.clone()
+        left.write(rig, digits, mut angles)
+        lift.apply(mut angles, breath(time))
+        rig.apply(angles, mut pose)
+        gaze.apply(rig, time, pose, mut angles)
+        rig.apply(angles, mut pose)
+        let (dr, sr, cr) = stationary_arm(body, mut arms, arms.right, mut angles, mut pose, gun.mul(fire.hand))
+        let (dl, sl, cl) = stationary_arm(body, mut arms, arms.left, mut angles, mut pose, hand)
+        rig.apply(angles, mut pose)
+        if i == 0 || time > a.from && time <= a.to() || time > e.from && time <= e.to() {
+            let (x, y) = check(pose)
+            if x != 0 && y != 0 { trace = "$trace $i:$x/$y" }
+        }
+        let actual = pose.global[right.wrist.to_u64()].mul(fire.hand.inverse())
+        let palm = pose.global[left.wrist.to_u64()]
+        let relation = support_contacts(rig, pose, left, right.wrist)
+        let f = left.grasp(rig, pose, actual.inverse().mul(palm), prop, 1)
+        let depth = std.f32.max(f.depth, f.skin_depth)
+        let own = 0.0f32
+        let guard = -guard_gap(rig, l, pose, actual, prop)
+        let old_at = if time < a.to() { actual.mul(well) } else if time < b.to() { palm.mul(wrist) } else { pouch.old }
+        let new_at = if time < c.to() { pouch.next } else if time < click { palm.mul(wrist) } else { actual.mul(well) }
+        if (time <= a.from || time >= e.to()) && !relation.valid() { missing += 1 }
+        for (at, active) in [(old_at, time >= a.to() && time <= b.to()), (new_at, time >= c.to() && time <= e.from)] {
+            let test_l = left.grasp(rig, pose, at.inverse().mul(palm), magazine, 0)
+            let test_r = right.grasp(rig, pose, at.inverse().mul(pose.global[right.wrist.to_u64()]), magazine, 0)
+            if active && !test_l.valid() { missing += 1 }
+            for state in [test_l, test_r] { own = std.f32.max(own, std.f32.max(state.depth, state.skin_depth)) }
+        }
+        if !cl || !cr || !arms.bends_forward(rig, arms.left, pose) || !arms.bends_forward(rig, arms.right, pose) { crossing += 1 }
+        let band: u64 = if time <= a.to() { 0 } else if time >= e.from { 2 } else { 1 }
+        let row = [dl, dr, sl, sr, relation.depth, depth, own, guard]
+        for j in 0..3 {
+            let key = 3*band+j
+            if row[j+4]>zones[key] { zones[key] = row[j+4]; frame[key]=i }
+        }
+        for j in 0..row.len() { if row[j] > worst[j] { worst[j] = row[j]; when[j]=i } }
+        for v in angles { clip.angles.push(v) }
+        clip.roots.push(animation.Root {})
+    }
+    let contacts = ReloadContacts {
+        left: l, right: r, trigger: palm_at(rig, r, fire.hand), support: palm_at(rig, l, support.hand), grip: grip.point
+        old: pouch.old, fresh: pouch.next, leave_support: a.from, return_support: std.f32.round(e.to()*FRAMES_A_SECOND)*STEP, stored: b.to(), taken: c.to(), leave_new: e.from
+    }
+    let report: Vec<str> = [
+        "RIG-8: trigger pivot ${fire.grasp.pivot} degrees. Distinct digits crossing during transfer [$trace]"
+        "HAND-7: opening ${hold.gap*1000.0} mm, spread ${support.way.wide.spread[1]} degrees, pocket spacing ${1000.0*pouch.old.p.distance(pouch.next.p)} mm"
+        "WORK-10: HAND-3 lateral limit, HAND-7 reach shares, HAND-9 0.25 s opening and VIEW-10 tilt range have NO SOURCE in the book"
+        "WORK-10: HAND-10 uses the solved pinch on the measured base. The book has NO SOURCE for measured pinch angles"
+        "HAND-10: plate ${1000.0*grip.width} mm, gap ${1000.0*grip.pinch.gap} mm, facing ${grip.pinch.facing} degrees"
+        "VIEW-10: ${fit.tilt} degrees, carries ${plan.old.length(fit.gun)} / ${plan.fresh.length(fit.gun)} m"
+        "UPPER-1: ${fit.turn} degrees, reach ${arms.longest}, ${1000.0*worst[0]} at ${when[0]} l, ${1000.0*worst[1]} at ${when[1]} r mm. $crossing crossings"
+        "USE-3: ${worst[2]} at ${when[2]} l, ${worst[3]} at ${when[3]} r"
+        "HAND-5: hands ${1000.0*worst[4]} at ${when[4]}, gun ${1000.0*worst[5]} at ${when[5]}, magazine ${1000.0*worst[6]} at ${when[6]}, guard ${1000.0*worst[7]} at ${when[7]}. $missing missed contacts"
+        "HAND-9: ${a.from}/${a.to()} ${b.from}/${b.to()} ${c.from}/${c.to()} ${d.from}/${d.to()} ${e.from}/${e.to()}"
+        POLE_SOURCE
+    ]
+    for k in 0..3 {
+        let j = k*3
+        report.push("HAND-5: phase $k hands ${1000.0*zones[j]} at ${frame[j]}, gun ${1000.0*zones[j+1]} at ${frame[j+1]}, plate ${1000.0*zones[j+2]} at ${frame[j+2]}")
+    }
+    let is_solved = trace.is_empty() && arms.longest <= REACH_SHARE && arms.error < EXACT && missing == 0 && crossing == 0 && worst[0] <= EXACT && worst[1] <= EXACT && worst[2] <= 1.0 && worst[3] <= 1.0 && worst[4] <= PALM_SKIN && worst[5] <= PALM_SKIN && worst[6] <= PALM_SKIN && worst[7] <= 0.0
+    Reload { clip: move clip, eye, report: move report, is_solved, contacts }
+}
+
+// HAND-5/7. The occupied side on approach includes the fingers
+// around the pistol grip, the plate and the body of the weapon.
+priv fn plate_depth(rig: armature.Skeleton, left: compendium_hand.Hand, pose: armature.Pose, at: armature.Transform,
+    prop: grip.Prop, magazine: grip.Prop, well: armature.Transform, skin: [armature.Capsule]) -> f32 {
+    let contact = contact_pair(left, hand_skin(rig, pose, left.wrist, at), skin)
+    let box = left.grasp(rig, pose, well.inverse().mul(at), magazine, 0)
+    let gun = left.grasp(rig, pose, at, prop, 1)
+    // Keep one UPPER-1 wrist tolerance available on inter-hand contact.
+    let depth = if contact.depth > 0.0 { contact.depth + EXACT } else { 0.0f32 }
+    std.f32.max(depth, std.f32.max(std.f32.max(box.depth, box.skin_depth), std.f32.max(gun.depth, gun.skin_depth)))
+}
+
+priv fn plate_release(rig: armature.Skeleton, left: compendium_hand.Hand, right: compendium_hand.Hand, fire: Hold,
+    mut hold: Hold, at: armature.Transform, center: math.Vec3, prop: grip.Prop, magazine: grip.Prop, well: armature.Transform, pinch: bool) {
+    let pose = rig.rest_pose()
+    let angles = fire.closed.clone()
+    rig.apply(angles, mut pose)
+    let skin = hand_skin(rig, pose, right.wrist, fire.hand)
+    let closed = hold.grasp.digits
+    let best = std.f32.INFINITY
+    for more in [0.0f32, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, 5.0, 6.0] {
+        let target = left.open_pose(closed, hold.width + 0.046 + 0.01 * more)
+        target.spread = left.relaxed().spread
+        // HAND-10 leaves the other three fingers relaxed.
+        if pinch { for digit in 2..5 { target.flex[digit] = closed.flex[digit] } }
+        left.write(rig, closed, mut angles)
+        rig.apply(angles, mut pose)
+        let limit = std.f32.max(plate_depth(rig, left, pose, at, prop, magazine, well, skin), PALM_SKIN - EXACT)
+        let wide = closed
+        for digit in [1u64, 2, 3, 4, 0] {
+            let trial = wide
+            for i in 1..=60 {
+                let next = closed.mix(target, i.to_f32()/60.0)
+                trial.flex[digit] = next.flex[digit]
+                trial.spread[digit] = next.spread[digit]
+                left.write(rig, trial, mut angles)
+                rig.apply(angles, mut pose)
+                if plate_depth(rig, left, pose, at, prop, magazine, well, skin) > limit { break }
+                wide = trial
+            }
+        }
+        left.write(rig, wide, mut angles)
+        rig.apply(angles, mut pose)
+        let frame = left.rest.at(at)
+        let paths = [left.points(wide, i) for i in 0..5]
+        for i in 0..=36 {
+            let angle = 5.0*i.to_f32() * DEGREE
+            let direction = math.Vec3.new(std.f32.cos(angle), std.f32.sin(angle), 0.0)
+            let far = std.f32.NEG_INFINITY
+            for chain in paths { for p in chain { far = std.f32.max(far, p.sub(center).dot(direction)) } }
+            far += 0.5*hold.width + 2.0*left.radius
+            if far <= 0.0 { continue }
+            let depth = 0.0f32
+            for n in 1..=12 {
+                let shift = frame.turn(direction).scale(far*n.to_f32()/12.0)
+                let wrist = armature.Transform { p: at.p.sub(shift), ..at }
+                depth = std.f32.max(depth, plate_depth(rig, left, pose, wrist, prop, magazine, well, skin))
+                if depth > best { break }
+            }
+            if depth < best || depth == best && far < hold.way.distance {
+                hold.way = compendium_hand.Approach { wide, direction, distance: far, room: -depth }
+                hold.gap = left.opening(wide)
+                best = depth
+            }
+        }
+        if best < PALM_SKIN - EXACT { break }
+    }
+}
+
+// HAND-5. Increase the tangent spacing only if the open hand
+// would enter either box. Both pockets remain on the same line.
+priv fn box_exchange(rig: armature.Skeleton, left: compendium_hand.Hand, prop: grip.Prop, hold: Hold,
+    layout: Pouch, reach: f32) -> (Pouch, Exchange) fails { data_tables.DataError } {
+    let direction = layout.next.p.sub(layout.old.p).normalize_or_zero()
+    let middle = layout.old.p.lerp(layout.next.p, 0.5)
+    let width = layout.old.p.distance(layout.next.p)
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    while width < 2.0*reach {
+        let step = direction.scale(width*0.5)
+        let old = armature.Transform { p: middle.sub(step), ..layout.old }
+        let next = armature.Transform { p: middle.add(step), ..layout.next }
+        let path = transfer(old.mul(hold.hand), hold, next.mul(hold.hand), hold)
+        let intervals = 3 * std.f32.round(path.way.seconds * FRAMES_A_SECOND).to_u64()
+        let clear = true
+        for i in 1..intervals {
+            let (at, digits) = path.at(i.to_f32() / intervals.to_f32())
+            left.write(rig, digits, mut angles)
+            rig.apply(angles, mut pose)
+            for place in [old, next] {
+                let own = left.grasp(rig, pose, place.inverse().mul(at), prop, 0)
+                if own.depth > PALM_SKIN || own.skin_depth > PALM_SKIN { clear = false; break }
+            }
+            if !clear { break }
+        }
+        if clear { return (Pouch { old, next, ..layout }, move path) }
+        width += SPACING_STEP
+    }
+    fail data_tables.make_error("HAND-5: no pocket spacing within reach")
+}
+
+// HAND-5 and RIG-8. Close only until the other hand's skin touches.
+// The one degree search step and joint proportions follow close_digit.
+priv fn open_digit(mut pose: compendium_hand.Fingers, digit: u64) fails { data_tables.DataError } {
+    let v = pose.flex[digit]
+    let maximum = std.f32.max(v[0], std.f32.max(v[1], v[2]))
+    if maximum <= 1.0 { fail data_tables.make_error("HAND-5: no clear closure") }
+    for k in 0..3 { pose.flex[digit][k] *= (maximum - 1.0) / maximum }
+}
+
+priv fn fit_trigger(body: compendium_run.Body, mut arms: Arms, left: compendium_hand.Hand, right: compendium_hand.Hand,
+    mut fire: Hold, fit: PlateFit, prop: grip.Prop, magazine: grip.Prop, well: armature.Transform, check: (armature.Pose) -> (u64, u64)) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let angles = turned(body, fit.turn)?
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    let grip = fit.grasp
+    let at = well.mul(grip.hand)
+    let _ = stationary_arm(body, mut arms, arms.right, mut angles, mut pose, fit.gun.mul(fire.hand))
+    let _ = stationary_arm(body, mut arms, arms.left, mut angles, mut pose, fit.gun.mul(at))
+    let hold = plate_hold(rig, left, grip.hand, grip.pinch.pose, grip.pinch.center, grip.width, magazine.shapes[0])?
+    plate_release(rig, left, right, fire, mut hold, at, grip.pinch.center, prop, magazine, well, true)
+    for step in 0..=12 {
+        let fingers = hold.way.wide.mix(grip.pinch.pose, step.to_f32()/12.0)
+        left.write(rig, fingers, mut angles)
+        loop {
+            right.write(rig, fire.grasp.digits, mut angles)
+            rig.apply(angles, mut pose)
+            let (x, y) = check(pose)
+            if x == 0 { break }
+            let d = std.num.max(x, y)
+            if d < 7 { fail data_tables.make_error("HAND-5 at the well: $x/$y") }
+            open_digit(mut fire.grasp.digits, d-6)?
+        }
+    }
+    fire.grasp.grasp = right.grasp(rig, pose, fire.hand, prop, 1)
+    if !fire.grasp.grasp.valid() { fail data_tables.make_error("HAND-6: lost trigger opposition") }
+    right.write(rig, fire.grasp.digits, mut fire.closed)
+}
+
+priv fn fit_support(body: compendium_run.Body, mut arms: Arms, left: compendium_hand.Hand, right: compendium_hand.Hand,
+    fire: Hold, mut cs: Clasp, ready: armature.Transform, turn: f32, check: (armature.Pose) -> (u64, u64)) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let angles = turned(body, turn)?
+    let pose = rig.rest_pose()
+    right.write(rig, fire.grasp.digits, mut angles)
+    rig.apply(angles, mut pose)
+    let _ = stationary_arm(body, mut arms, arms.right, mut angles, mut pose, ready.mul(fire.hand))
+    let _ = stationary_arm(body, mut arms, arms.left, mut angles, mut pose, ready.mul(cs.at))
+    loop {
+        left.write(rig, cs.fingers, mut angles)
+        rig.apply(angles, mut pose)
+        let (x, y) = check(pose)
+        if x == 0 { break }
+        let d = std.num.min(x, y)
+        if d < 2 || d > 5 { fail data_tables.make_error("HAND-5 clasp: $x/$y") }
+        open_digit(mut cs.fingers, d-1)?
+    }
+    if !support_contacts(rig,pose,left,right.wrist).valid() { fail data_tables.make_error("HAND-6: lost clasp opposition") }
+}
+
+// HAND-3. The joint at the base can spread up to 20 degrees.
+// Test the whole hand shape change at the HAND-7 subdivisions.
+priv fn fit_aperture(rig: armature.Skeleton, left: compendium_hand.Hand, mut start: Hold, end: Hold, check: (armature.Pose) -> (u64, u64)) fails { data_tables.DataError } {
+    let angles = rig.rest_angles()
+    let pose = rig.rest_pose()
+    for i in 0..=24 {
+        loop {
+            let digits = start.way.wide.mix(end.way.wide, i.to_f32()/24.0)
+            left.write(rig, digits, mut angles)
+            rig.apply(angles, mut pose)
+            let (x, y) = check(pose)
+            if x == 0 { break }
+            let d = std.num.min(x, y)
+            if d < 2 || std.num.max(x,y) > 5 || start.way.wide.spread[d-1] >= 20.0 { fail data_tables.make_error("HAND-3: no free aperture $x/$y") }
+            start.way.wide.spread[d-1] += 1.0
+        }
+    }
+}
