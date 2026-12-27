@@ -1,5 +1,7 @@
 # Hemoglobine engine update
 
+For the Mac follow-up, see the [current report](mac-engine/README.md), [45-task checklist](mac-engine/checklist.html) and [offline evidence](mac-engine/evidence.html). The earlier results below cover `5f748aa1`.
+
 Large scenes can use more CPU cores. When files change or the camera moves, the editor and level loader discard outdated results before they reach the scene.
 
 ## What changed and why
