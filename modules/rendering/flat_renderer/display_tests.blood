@@ -1,0 +1,80 @@
+namespace flat_renderer
+
+// Exercise the production output pass without a scene or a window.
+priv fn display_pixels(gpu: platform.Gpu, pipeline: platform.Pipeline, inputs: [platform.TextureRef], settings: RenderSettings, side: u64) -> Vec<u8> needs { platform.Rt } {
+    let camera_view = camera.View.new()
+    camera_view.set(camera.Camera.orbit(math.Vec3.ZERO, 0.0, 0.0, 1.0, 60.0), math.Vec3.Y, 1.0, inputs[0].w, inputs[0].h, 1.0, 0.0)
+    let target = gpu.create_texture(.Bgra8, side, side, true, false)
+    let frame = gpu.begin_frame()
+    let pass = shader_library.begin_fullscreen_pass(frame, pipeline, target.as_ref(), inputs)
+    pass.set_fragment_data(0, camera_view.constants)
+    pass.set_fragment_value(SETTINGS_SLOT, settings)
+    let size = side.to_f32()
+    pass.set_fragment_data(OUTPUT_SLOT, [size, size, 1.0 / size, 1.0 / size])
+    shader_library.draw_fullscreen(move pass)
+    frame.commit(true)
+    let pixels = target.read_rgba()
+    target.free()
+    move pixels
+}
+
+test "ordered display levels keep neutral greys and expand the finished scene pixel" {
+    provide { platform.Rt, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let gpu = platform.Gpu.open()
+        let shaders = load_shaders(["shaders"], [])?
+        shaders.precompile(gpu, ["flat_renderer"])?
+        let pipeline = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "show_fs", color_formats: [.Bgra8] })?
+        let light = gpu.create_texture(.Rgba32F, 16, 16, false, false)
+        let halo = gpu.create_texture(.Rgba8, 4, 4, false, false)
+        let exposure = gpu.create_texture(.R32F, 1, 1, false, false)
+        let inputs = [light.as_ref(), halo.as_ref(), exposure.as_ref()]
+        halo.write_level(0, 4, 4, [0u8; 64])
+        exposure.write_region_f32(0, 0, 1, 1, [1.0])
+        let settings = RenderSettings { color_levels: 32, ordered_dither: 0.85, halo_strength: 0.0 }
+
+        // Each 4x4 tile moves the rounding threshold by one rank. Undo sRGB
+        // and the 0.04 that fits subtracts here to supply linear scene light.
+        let ranks = [0u64, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+        let samples: Vec<f32> = []
+        for i in 0..256u64 {
+            let tile = i / 64 * 4 + i % 16 / 4
+            let encoded = (15.5 + settings.ordered_dither * (0.5 - tile.to_f32() / 16.0)) / 31.0
+            let linear = std.f32.pow((encoded + 0.055) / 1.055, 2.4) + 0.04
+            for _ in 0..4 { samples.push(linear) }
+        }
+        light.write_region_f32(0, 0, 16, 16, samples)
+        let gray = display_pixels(gpu, pipeline, inputs, settings, 16)
+        for i in 0..256u64 {
+            // Tile eight encodes to 0.5, split evenly between 15/31 and 16/31.
+            let tile = i / 64 * 4 + i % 16 / 4
+            let expected: u8 = if ranks[i / 16 % 4 * 4 + i % 4] < tile { 123 } else { 132 }
+            for k in 0..3u64 { assert gray[4 * i + k] == expected }
+            assert gray[4 * i + 3] == 255
+        }
+
+        // A monotone ramp from black to a saturated highlight without dither.
+        let ramp: Vec<f32> = [(i / 4).to_f32() / (256 - i / 4).to_f32() for i in 0..1024u64]
+        light.write_region_f32(0, 0, 16, 16, ramp)
+        let reduced = display_pixels(gpu, pipeline, inputs, RenderSettings { color_levels: 32, halo_strength: 0.0 }, 16)
+        let clean = display_pixels(gpu, pipeline, inputs, RenderSettings { color_levels: 256, halo_strength: 0.0 }, 16)
+        assert reduced[0] == 0 && reduced[255 * 4] == 255
+        let count = 1u64
+        for i in 1..256u64 {
+            assert reduced[i * 4] >= reduced[(i - 1) * 4]
+            if reduced[i * 4] != reduced[(i - 1) * 4] { count += 1 }
+        }
+        assert count == 32 && clean != reduced
+
+        // Vary both light and halo so interpolation in either input breaks a block.
+        halo.write_level(0, 4, 4, [if i / 4 % 2 == 0 { 0u8 } else { 255u8 } for i in 0..64u64])
+        let mixed = RenderSettings { halo_strength: 0.25, ..settings }
+        let scene = display_pixels(gpu, pipeline, inputs, mixed, 16)
+        let expanded = display_pixels(gpu, pipeline, inputs, mixed, 32)
+        for y in 0..32u64 { for x in 0..32u64 {
+            for k in 0..4u64 { assert expanded[(32 * y + x) * 4 + k] == scene[(16 * (y / 2) + x / 2) * 4 + k] }
+        } }
+        light.free()
+        halo.free()
+        exposure.free()
+    }
+}

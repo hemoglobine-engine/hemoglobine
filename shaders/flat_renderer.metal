@@ -195,11 +195,28 @@ static inline float3 grown(texture2d<float> t, float2 uv) {
     return max(sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
 }
 
+// A centred Bayer threshold in encoded colour. The same rank on all three
+// channels keeps greys neutral. The pattern stays fixed on the scene grid.
+constant uint BAYER_RANKS[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+static inline float3 display_levels(float3 color, uint2 pixel, constant RenderSettings& settings) {
+    float steps = float(clamp(settings.color_levels, 2u, 256u) - 1u);
+    float rank = BAYER_RANKS[(pixel.y % 4) * 4 + pixel.x % 4];
+    float offset = saturate(settings.ordered_dither) * ((rank + 0.5) / 16 - 0.5);
+    return saturate(floor(color * steps + 0.5 + offset) / steps);
+}
+
 fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SETTINGS_ARGS, OUTPUT_ARGS,
                         texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]], texture2d<float> exposure [[texture(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 uv = in.at.xy * out.zw;
-    float3 c = all(out.xy == v.size.xy) ? light.read(uint2(in.at.xy)).rgb : grown(light, uv);
+    uint2 pixel = uint2(in.at.xy);
+    if (settings.color_levels != 0) {
+        pixel = min(uint2(uv * v.size.xy), uint2(v.size.xy) - 1u);
+        uv = (float2(pixel) + 0.5) * v.size.zw;
+    }
+    float3 c = settings.color_levels != 0 || all(out.xy == v.size.xy) ? light.read(pixel).rgb : grown(light, uv);
     c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure * exposure.read(uint2(0)).r));
+    if (settings.color_levels != 0) return float4(display_levels(c, pixel, settings), 1);
     return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
 }
