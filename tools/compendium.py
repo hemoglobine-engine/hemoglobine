@@ -28,12 +28,16 @@ EXAMPLES = {"walk": ["1.3"], "run": ["3.5"], "cup": [], "pull": [], "push": [], 
 
 
 def unpack(archive, directory):
-    data = archive.read_bytes()
-    if hashlib.sha256(data).hexdigest() != EDITION:
-        raise ValueError(f"{archive} is not the recorded edition of the compendium")
-    with zipfile.ZipFile(io.BytesIO(data)) as book:
-        book.extractall(directory)
-    root = directory / "animation-compendium"
+    if archive.is_dir():
+        from compendium_book import stage_book
+        root = stage_book(archive, directory)
+    else:
+        data = archive.read_bytes()
+        if hashlib.sha256(data).hexdigest() != EDITION:
+            raise ValueError(f"{archive} is not the recorded edition of the compendium")
+        with zipfile.ZipFile(io.BytesIO(data)) as book:
+            book.extractall(directory)
+        root = directory / "animation-compendium"
     if (root / "tables/human.json").read_bytes() != (ANIMATION / "compendium/human.json").read_bytes():
         raise ValueError("The engine's human table differs from the compendium")
     return root / "code"
@@ -244,8 +248,9 @@ def palm_check_input(source, destination):
     print(f"GATE-34 has no solids to measure. Check palm contacts in the full trace with {tool}.")
 
 
-def check_motion(code, path, hands):
-    motion = json.loads(path.read_text())
+def check_motion(code, path, hands, motion=None):
+    if motion is None:
+        motion = json.loads(path.read_text())
     coverage(motion, hands)
     points_only = (hands and motion.get("holds") == [] and "view" not in motion
                    and any("trunk" in f for f in motion["frames"])
@@ -276,9 +281,14 @@ def check_motion(code, path, hands):
     return rows
 
 
-def measure(source, args, code, out):
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def measure(source, args, code, out, label, target, native):
     name = source.stem
     rows = []
+    rate = {"motion": name, "pass": label, "requested_fps": target}
     try:
         if args.examples:
             hands = not EXAMPLES[name]
@@ -294,12 +304,24 @@ def measure(source, args, code, out):
                 raise ValueError("Expected a CHECK-7 hand export")
             rows.extend(check_motion(code, file, hands))
         else:
+            rate["clip_sha256"] = digest(source)
+            if native and rate["clip_sha256"] != native["clip_sha256"]:
+                raise ValueError("Stored clip changed since native playback")
+            if label == "dense":
+                if "actual_fps" not in native:
+                    raise ValueError("Dense playback requires the measured native clock")
+                target = rate["requested_fps"] = 2 * native["actual_fps"]
             info = clip_info(source)
             if info["name"] != name or info["skeleton"] != "humanoid":
                 raise ValueError(f"Expected humanoid/{name}, got {info['skeleton']}/{info['name']}")
             for kind in ("body", "hands"):
                 path = out / f"{name}.{kind}.json"
                 command = [*args.prefix, args.studio, "motion", source, path]
+                if label != "native":
+                    # Studio rounds up to whole subdivisions. Allow the two f32
+                    # roundings of step and duration at an exact multiple (e.g.
+                    # 119.99999 Hz x 2). Verify the exported clock and spans below.
+                    command.extend(["--fps", str(target * (1 - 2**-22))])
                 if kind == "hands":
                     command.append("--hands")
                     if args.skin:
@@ -308,22 +330,66 @@ def measure(source, args, code, out):
                     command.append("--legs")
                 log = out / f"{name}.{kind}.studio.log"
                 invoke(command, STUDIO, log, leg_dump=path if kind == "body" and args.legs else None)
-                rows.extend(check_motion(code, path, kind == "hands"))
+                data = path.read_bytes()
+                rate[kind + "_sha256"] = hashlib.sha256(data).hexdigest()
+                motion = json.loads(data)
+                del data
+                rate[kind + "_samples"] = len(motion["frames"])
+                if kind == "body":
+                    rate["actual_fps"] = motion["fps"]
+                rows.extend(check_motion(code, path, kind == "hands", motion))
                 if kind == "body" and args.legs:
-                    rows.extend(leg_report(log, json.loads(path.read_bytes())))
+                    rows.extend(leg_report(log, motion))
                 if kind == "hands":
-                    hands = json.loads(path.read_bytes())
-                    if args.skin and "skin_crossings" not in hands:
+                    hands_fps = motion["fps"]
+                    if args.skin and "skin_crossings" not in motion:
                         raise ValueError("RIG-8 requested but no hand triangles were exported")
-                    rows.extend(check_scene(info, hands))
+                    rows.extend(check_scene(info, motion))
+                del motion
+            if digest(source) != rate["clip_sha256"]:
+                raise ValueError("Stored clip changed during playback")
+            if rate["actual_fps"] != hands_fps or rate["body_samples"] != rate["hands_samples"]:
+                raise ValueError("Body and hands have different playback clocks")
+            actual = rate["actual_fps"]
+            if actual < target and not math.isclose(actual, target, rel_tol=2**-22):
+                raise ValueError(f"Requested {target} Hz, measured only {actual} Hz")
+            if label == "dense":
+                endpoint = 0 if info["loops"] else 1
+                if rate["body_samples"] - endpoint != 2 * (native["body_samples"] - endpoint):
+                    raise ValueError("Dense playback must bisect every native interval")
     except (OSError, ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
         rows.append(["ERROR", "export", str(exc).replace("\n", " ")])
-    return name, rows
+    return name, rows, rate
+
+
+def write_gates(out, reports):
+    with (out / "gates.tsv").open("w", newline="") as table:
+        writer = csv.writer(table, delimiter="\t")
+        writer.writerow(["motion", "result", "gate", "measurement"])
+        for name, rows in reports.items():
+            for row in rows:
+                writer.writerow([name, *row])
+                if row[0] != "PASS":
+                    print(name, *row)
+    for prefix in ("body", "hands"):
+        gates = Counter(g for rows in reports.values() for g in
+                        {gate for status, gate, _ in rows if status == "FAIL"}
+                        if (g.startswith("HAND-") or (g.startswith("GATE-") and int(g.split("-")[1]) >= 31)) == (prefix == "hands"))
+        if gates:
+            print(prefix, dict(sorted(gates.items())))
+    counts = Counter(status for rows in reports.values() for status in {r[0] for r in rows})
+    print(f"{len(reports)} motions, {counts['FAIL']} with failures, {counts['WARN']} with warnings, {counts['ERROR']} incomplete")
+    return 2 if counts["ERROR"] else int(bool(counts["FAIL"]))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--book", type=Path, required=True, help="Unmodified animation-compendium.zip")
+    parser.add_argument("--book", type=Path, default=ROOT / "docs/animation-compendium",
+                        help="Checked-in Compendium directory or unmodified animation-compendium.zip")
+    parser.add_argument("--production", action="store_true",
+                        help="Require both native playback and a second pass bisecting every native interval")
+    parser.add_argument("--fps", type=int, action="append", default=[],
+                        help="Add a playback rate (at least 60, repeatable). Studio rounds up to whole subdivisions.")
     parser.add_argument("--out", type=Path, default=ROOT / "out/measurements")
     parser.add_argument("--studio", type=Path, default=STUDIO / "out/studio", help="Built studio executable")
     parser.add_argument("--runner", type=Path, help="Run the studio through a local command scheduler")
@@ -347,6 +413,10 @@ def main():
         files = sorted(built.glob("*.clip"))
     if not files or len({f.stem for f in files}) != len(files) or any(f.name in (".json", ".clip") for f in files):
         parser.error("Expected at least one motion with a unique name per file")
+    if any(fps < 60 for fps in args.fps):
+        parser.error("--fps must be at least 60")
+    if (args.production or args.fps) and any(f.suffix != ".clip" for f in files):
+        parser.error("--production and --fps require stored .clip inputs")
     if (args.legs or args.skin) and any(f.suffix != ".clip" for f in files):
         parser.error("Mesh measurements require .clip inputs")
     outputs = [key for f in files for key in ([f.stem + ".body", f.stem + ".hands"] if f.suffix == ".clip" else [f.stem])]
@@ -362,24 +432,33 @@ def main():
             args.studio = Path(shutil.copy2(args.studio, Path(directory) / "studio"))
             (out / "studio.sha256").write_text(hashlib.sha256(args.studio.read_bytes()).hexdigest() + "\n")
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            reports = dict(pool.map(lambda f: measure(f, args, code, out), files))
-    with (out / "gates.tsv").open("w", newline="") as table:
-        writer = csv.writer(table, delimiter="\t")
-        writer.writerow(["motion", "result", "gate", "measurement"])
-        for name, rows in reports.items():
-            for row in rows:
-                writer.writerow([name, *row])
-                if row[0] != "PASS":
-                    print(name, *row)
-    for prefix in ("body", "hands"):
-        gates = Counter(g for rows in reports.values() for g in
-                        {gate for status, gate, _ in rows if status == "FAIL"}
-                        if (g.startswith("HAND-") or (g.startswith("GATE-") and int(g.split("-")[1]) >= 31)) == (prefix == "hands"))
-        if gates:
-            print(prefix, dict(sorted(gates.items())))
-    counts = Counter(status for rows in reports.values() for status in {r[0] for r in rows})
-    print(f"{len(reports)} motions, {counts['FAIL']} with failures, {counts['WARN']} with warnings, {counts['ERROR']} incomplete")
-    return 2 if counts["ERROR"] else int(bool(counts["FAIL"]))
+            passes = [("native", 60)]
+            if args.production:
+                passes.append(("dense", None))
+            passes.extend((f"fps-{fps}", fps) for fps in dict.fromkeys(args.fps))
+            status, native, rates = 0, {}, []
+            for label, target in passes:
+                folder = out if label == "native" else out / label
+                if len(passes) > 1:
+                    print(f"Playback {label}", flush=True)
+                folder.mkdir(exist_ok=True)
+                batch = list(pool.map(lambda f: measure(f, args, code, folder, label, target, native.get(f.stem)), files))
+                status = max(status, write_gates(folder, {name: rows for name, rows, _ in batch}))
+                gates = digest(folder / "gates.tsv")
+                for source, (name, _, rate) in zip(files, batch):
+                    if source.suffix == ".clip":
+                        rate["gates_sha256"] = gates
+                        rates.append(rate)
+                        if label == "native":
+                            native[name] = rate
+    if rates:
+        with (out / "rates.tsv").open("w", newline="") as table:
+            fields = ("motion pass requested_fps actual_fps body_samples hands_samples "
+                      "clip_sha256 body_sha256 hands_sha256 gates_sha256")
+            writer = csv.DictWriter(table, fieldnames=fields.split(), delimiter="\t")
+            writer.writeheader()
+            writer.writerows(rates)
+    return status
 
 
 if __name__ == "__main__":
