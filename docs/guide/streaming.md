@@ -102,6 +102,17 @@ Use the harness `values` command in Forest, Mountains or Hills. In Hills set `HE
 
 For a drain check, stop moving and allow frame submission to continue. Compare successive samples. Require no outstanding requests, loading, draining, waiting for the GPU, uploads, refinements or retirement charges. Check for failed and awaiting slots separately. Verify the same resident set, stable swap counts and no outstanding mip changes. Report any budget-limited demand explicitly. A stationary frame between two swaps can have zero pending uploads.
 
+### Switching authored displays in Hills
+
+With the harness attached and `HEMOGLOBINE_STREAM_CELLS=1`, press **1**, **2** or **3** to load just the near, middle or far display from its level file. The corresponding slots are 0, 1 and 2. Press **0** for normal distance selection. **R** retries failures. The ground, collision and worker stay in place. This exercises changing streamed content within one world. Whole-world teardown is a separate check.
+
+1. Press **1** and wait until `prop_stream_selection.active_slots` contains only slot 0. Check that `hills_switch_available` is true. Inline loading can switch displays but cannot interrupt a background read.
+2. Press **L** to arm one interruption, then **2**. As soon as the stream has an outstanding request, Hills requests the next slot instead. For a read of slot 1 this selects slot 2. **L** again cancels the armed interruption. Check `hills_switch_armed`. A result may have reached the inbox before the switch.
+3. Read `prop_stream_selection` with the cell and retirement snapshots. Its `serial` increases on each accepted selection change. `requested_slot` is absent or null during normal travel. `queued` stays true until the stream can process the selection within its retirement allowance. `cancelled_slot` and `cancelled_ticket` identify an invalidated request. `cancelled_uploads` counts discarded uploads that had never been bound.
+4. Confirm that the invalidated ticket never becomes ready. While the new display loads or if it fails, the old display remains in `active_slots`. After success, only the requested slot should remain. Follow the old charges to completion and repeat the drain check.
+
+For an authored stream with a spare replacement slot, `cells.select_cell(.Some(index))` requests a specific group. Use `cells.select_cell(.None)` to resume normal travel. An unchanged choice, invalid index or missing replacement reserve returns false.
+
 ## Order of calls
 
 1. Create a `CellWorker`. In a task scope, fork `worker.run()` for interactive loading when the task pool has another worker.

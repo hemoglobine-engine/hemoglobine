@@ -83,7 +83,20 @@ priv struct CellSlot {
     mip: Option<model_renderer.MipReplacement>
 }
 
+// Keep the last switch visible even when its reply drained between samples.
+// The published snapshot also lists the old displays still serving as fallback.
+@derive(std.Json) priv struct CellSelection {
+    serial: u64 = 0
+    requested_slot: Option<u64> = .None
+    queued: bool = false
+    cancelled_slot: Option<u64> = .None
+    cancelled_ticket: u64 = 0
+    cancelled_uploads: u64 = 0
+    active_slots: Vec<u64> = []
+}
+
 pub struct LevelStream {
+    priv selection: CellSelection = CellSelection {}
     priv track_retirements: bool = false
     priv retiring: Vec<RetiringCell> = []
     priv slots: Vec<CellSlot>
@@ -148,6 +161,28 @@ priv fn LevelStream.drop_request(mut cells: LevelStream) {
     cells.draining_slot = cells.reading.take()
 }
 
+// Select a single authored cell regardless of distance. None restores
+// normal travel. Never discard a displayed group to make room for a switch.
+// Queue selection until update has checked the GPU retirement allowance.
+pub fn LevelStream.select_cell(mut cells: LevelStream, slot: Option<u64>) -> bool {
+    if !cells.budget.reserve_replacement || slot == cells.selection.requested_slot { return false }
+    if slot is .Some(i) {
+        if i >= cells.slots.len() { return false }
+    }
+    cells.selection = CellSelection { serial: cells.selection.serial + 1, requested_slot: slot, queued: true }
+    if cells.reading is .Some(i) {
+        cells.selection.cancelled_slot = .Some(i)
+        cells.selection.cancelled_ticket = cells.slots[i].ticket
+        cells.drop_request()
+        // Reading and draining have identical loading and reservation charges.
+        cells.stats.draining = true
+    }
+    true
+}
+
+// A dispatched read can already have a reply waiting in its private inbox.
+pub fn LevelStream.reading_slot(cells: LevelStream) -> Option<u64> { cells.reading }
+
 priv fn StreamBudget.capacity(budget: StreamBudget) -> u64 {
     budget.gpu_bytes / budget.cell_bytes - (if budget.reserve_replacement { 1 } else { 0 })
 }
@@ -198,6 +233,12 @@ priv fn LevelStream.reclaim(mut cells: LevelStream, mut renderer: flat_renderer.
 // An incomplete or failed destination may still need the previous display.
 // As soon as a replacement publishes, give back that fallback's slot.
 priv fn LevelStream.trim(mut cells: LevelStream, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    if cells.selection.requested_slot is .Some(i) {
+        // The spare slot holds the entire incoming group. Keep every old
+        // display until the new one is bound, including across a failed read.
+        let .Some(target) = cells.slots[i].content else { return }
+        if !target.stream.is_ready() { return }
+    }
     let demand: u64 = 0
     let ready: u64 = 0
     for slot in cells.slots {
@@ -214,11 +255,46 @@ priv fn LevelStream.trim(mut cells: LevelStream, mut renderer: flat_renderer.Ren
 // Keep a loaded cell beyond its load distance to avoid repeated reads at
 // an edge. A closer cell gets the slot if there is no more room.
 priv fn LevelStream.select(mut cells: LevelStream, eye: math.Vec2, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    let switching = cells.selection.queued
+    let target = cells.selection.requested_slot
+    let cancelled: u64 = 0
     for slot in mut cells.slots {
         slot.distance = eye.sub(slot.source.center).length()
         slot.selected = false
-        if slot.distance > slot.source.keep_distance { slot.problem = "" }
+        if switching || target.is_none() && slot.distance > slot.source.keep_distance { slot.problem = "" }
+        if switching && slot.cancel_upload(mut renderer) { cancelled += 1 }
     }
+    if switching {
+        cells.selection.cancelled_uploads = cancelled
+        cells.selection.queued = false
+    }
+    if target is .Some(i) {
+        cells.slots[i].selected = cells.slots[i].problem == ""
+    } else { cells.select_nearby() }
+    if cells.reading is .Some(i) && !cells.slots[i].selected { cells.drop_request() }
+    if !switching {
+        for slot in mut cells.slots {
+            if !slot.selected { let _ = slot.cancel_upload(mut renderer) }
+        }
+    }
+    cells.trim(mut renderer)
+}
+
+// Discard only unbound uploads. Keep a fallback's published image and
+// geometry intact until the replacement has been bound to the renderer.
+priv fn CellSlot.cancel_upload(mut slot: CellSlot, mut renderer: flat_renderer.Renderer) -> bool needs { platform.Rt } {
+    let .Some(old) = move slot.content.take() else { return false }
+    if !old.stream.is_ready() {
+        model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances)
+        return true
+    }
+    let pending = old.stream.pending_mip().is_some()
+    old.stream.cancel_replacement()
+    slot.content = .Some(move old)
+    pending
+}
+
+priv fn LevelStream.select_nearby(mut cells: LevelStream) {
     let capacity = cells.budget.capacity()
     for _ in 0..std.num.min(cells.slots.len(), capacity) {
         let nearest = std.f32.INFINITY
@@ -232,17 +308,6 @@ priv fn LevelStream.select(mut cells: LevelStream, eye: math.Vec2, mut renderer:
         let .Some(index) = candidate else { break }
         cells.slots[index].selected = true
     }
-    if cells.reading is .Some(i) && !cells.slots[i].selected { cells.drop_request() }
-    for slot in mut cells.slots {
-        if slot.selected { continue }
-        let .Some(old) = move slot.content.take() else { continue }
-        if old.stream.is_ready() {
-            // A fallback stays visible but receives no further upload time.
-            old.stream.cancel_replacement()
-            slot.content = .Some(move old)
-        } else { model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances) }
-    }
-    cells.trim(mut renderer)
 }
 
 priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
@@ -310,7 +375,7 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut render
     let ticket = cells.generation.with({ value => value.fetch_add(1, .AcqRel) }) + 1
     cells.slots[index].ticket = ticket
     let request = cells.slots[index].source.request(index, cells.budget, ticket)
-    if !background || worker.inline_run.load(.Acquire) != 0 {
+    if !background || worker.runs_inline() {
         cells.reading = .Some(index)
         // Inline reads release their reservation before the next measurement.
         cells.measure_reservations()
@@ -454,7 +519,13 @@ pub fn LevelStream.publish_usage(cells: LevelStream, mut app: App) {
     app.publish("prop_stream", cells.stats)
     app.publish("prop_stream_peaks", cells.peaks)
     if app.link.wants_values {
-        app.publish("prop_stream_cells", cells.cell_samples())
+        let samples = cells.cell_samples()
+        if cells.selection.serial > 0 {
+            let selection = cells.selection.clone()
+            for sample in samples { if sample.ready { selection.active_slots.push(sample.slot) } }
+            app.publish("prop_stream_selection", selection)
+        }
+        app.publish("prop_stream_cells", samples)
         if cells.track_retirements { app.publish("prop_stream_retiring", cells.retiring) }
     }
 }
