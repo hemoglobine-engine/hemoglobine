@@ -113,12 +113,23 @@ With the harness attached and `HEMOGLOBINE_STREAM_CELLS=1`, press **1**, **2** o
 
 For an authored stream with a spare replacement slot, `cells.select_cell(.Some(index))` requests a specific group. Use `cells.select_cell(.None)` to resume normal travel. An unchanged choice, invalid index or missing replacement reserve returns false.
 
+### Switching playable levels in Hills
+
+Set `HEMOGLOBINE_STREAM_CELLS=worlds` with the window harness. Hills opens the near level first. **1**, **2** and **3** select the same three authored files as separate playable levels. **L** arms the interruption above and **R** retries. Distance selection is disabled. The usual barrels and rolling terrain belong to the original sample.
+
+[Level entry](../../samples/hills/levels.blood) replaces the static world, player and camera when `cells.published_level()` returns a new ticket. All objects in the new level receive box colliders from their placed bounds. The shared floor mesh moves to the level center at the lowest object height. The collision floor uses the same height. The player starts three metres in front of the objects. The app, worker, stream and floor mesh stay allocated. These levels have no navigation tiles.
+
+1. Wait for `hills_level.slot=0`, two `hills_solids` and no outstanding work. Record the level ticket and serial. Walk into the crate to check collision.
+2. With `hills_switch_available=true`, press **L**, then **2**. The request for slot 1 should be cancelled and replaced by slot 2. The selection serial should rise by two. Until slot 2 publishes, check that slot 0 still owns the collision and player. A failure should leave the current world usable through retry.
+3. The gameplay serial should rise just once. Require slot 2, four solids and a ticket matching the newly ready cell. Compare `hills_player` to the spawn and floor values while stationary. Walk into the new crate. Verify that later mip swaps leave the player and serial alone.
+4. Press **2** without arming the interruption and check three solids. Return to **1**, require a fresh ticket and repeat the drain check. Keep the old ticket's retirement record until its last GPU consumer finishes. Check the return to the original resident set separately from the stream's historical peaks.
+
 ## Order of calls
 
 1. Create a `CellWorker`. In a task scope, fork `worker.run()` for interactive loading when the task pool has another worker.
 2. Call `cells.update_for_frame(worker, mut app.renderer, eye_xz, background)` before `app.next_frame`. If a harness or window skips the frame, the next attempt keeps the previous upload count and spends no more bytes. Set `background` to true only when the load worker is running. Scripts and single-worker callers can use false to read synchronously, keeping the same upload limits. If the pool runs the fork on the issuing thread, the worker drains any queued request and switches later reads to this synchronous path. Cancellation is checked between load stages and between parallel batches of up to one file per pool worker. A decode or packing operation already in progress can still finish.
 3. When `app.next_frame` returns a frame, call `cells.record_frame(context.frame)` before passing the frame to `app.present`. Do this even when no cells are ready. It renews the copy allowance for the next frame. Callers with their own scheduling can still call `cells.update` directly once per frame.
-4. When switching levels, release the old stream after submitting its last frame and before using its groups in a new one. Release waits for recorded consumers to finish. The worker can stay alive. The old job’s send handle keeps its own channel alive until the worker releases it.
+4. For a pinned level in a shared stream, switch gameplay only on a new published ticket, before advancing the next frame. When replacing the entire stream, release the old stream after submitting its last frame and before using its groups in a new one. Release waits for recorded consumers to finish. The worker can stay alive. The old job’s send handle keeps its own channel alive until the worker releases it.
 5. On exit, stop the worker and join its task. Release the worker, then call `application.LevelStream.release(move cells, mut app.renderer)` before stopping the app. This also frees partial uploads.
 
 For a single group without a level file, run `model_renderer.prepare_models` on a task. On the rendering thread, create a `ModelStream` with the prepared group and its slot size. Advance it once per frame and add instances when `advance` first returns true. Call `ModelStream.release` to remove the group and its instances.
