@@ -1,0 +1,89 @@
+namespace studio
+
+@derive(std.Json) priv struct WireCut {
+    kind: str, item: str, grip: str, point: str, height: f32, reach: f32
+    seconds: f32, strands: f32, opens: f32, closes: f32
+}
+
+// The wire lies across the actor. Keep the jaw normal to the
+// strand, allowing pitch around that axis and either handle up.
+priv fn wire_place(seat: math.Vec3, aim: math.Quat, jaw: grip.Shape, share: f32) -> armature.Transform {
+    let retreat = aim.mul_vec3(math.Vec3.Z).scale(jaw.a.distance(jaw.b))
+    let curve = aim.mul_vec3(math.Vec3.Y).scale(jaw.radius)
+    let p = seat.add(retreat.scale(share)).add(curve.scale(4.0*share*(1.0-share)))
+    armature.Transform { p, q: aim }
+}
+
+fn compile_wire(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let task: WireCut = data_tables.load(path)?
+    if task.kind != "wire_cutters" || name != "cut_wire" || task.strands <= 0.0 || task.seconds <= 0.0 || task.opens <= 0.0 || task.opens >= task.closes || task.closes > 1.0 {
+        fail data_tables.make_error("$name: invalid wire task")
+    }
+    let kit = authoring.Kit.load(assets, HUMAN)?
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let item: view grip.Prop = kit.props[kit.prop(task.item)?]
+    let seconds = (task.seconds / task.strands).to_f64()
+    let spans = std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let target = math.Vec3.new(0.0, task.height, -task.reach)
+    let tip = item.point(task.point)?.p
+    let jaw = item.shapes[GripMark.of(item, tip)?.shape]
+    let moment = skin.kneeling(body, gait).targets(gait, 0.0)
+    let base = task_stance(body, skin, body.sequence_pose(moment), false)?
+    let shoulder = base.global[body.sides[1].upper_arm.to_u64()].p
+    let hand = compendium_hand.Hand.of(rig, "r")?
+    let plan = first_person_reload.HandlePlan.of(hand, item, task.grip, false)?
+    let holds = plan.options(hand, rig, item)
+    let best = std.f32.INFINITY
+    let picked: Option<(TaskGrip, armature.Transform, f32)> = .None
+    for tilt in 0..=36 {
+        let pitch = (tilt.to_f32()-18.0) * std.f32.PI/36.0
+        for flip in [0.0f32, std.f32.PI] {
+            let aim = math.Quat.from_rotation_x(pitch).mul(math.Quat.from_rotation_z(flip))
+            let seat = target.sub(aim.mul_vec3(tip))
+            let place = wire_place(seat, aim, jaw, 0.0)
+            for held in holds {
+                if !held.grasp.valid() { continue }
+                // USE-5. Position the base for the midpoint of the
+                // working range, then hold both loaded prints fixed.
+                let arm = place.mul(held.wrist).p.sub(shoulder)
+                let span = 0.85*(body.sheet.upper_arm+body.sheet.forearm).to_f32()
+                let square = span*span-arm.x*arm.x-arm.y*arm.y
+                if square <= 0.0 { continue }
+                let shift = arm.z + std.f32.sqrt(square)
+                let h = TaskGrip { side: 1, hand: hand.clone(), held, part: plan.part }
+                let cost = 0.0f32
+                for share in [0.0f32,1.0f32,0.5f32] {
+                    let trial = base.clone()
+                    trial.root.z += shift
+                    rig.globals(mut trial)
+                    cost = std.f32.max(cost, h.cost(body, mut trial, wire_place(seat, aim, jaw, share)))
+                    if cost >= best || cost > 1.0 { break }
+                    let (overlaps, hip_only) = body.capsule_report(static_load(rig, trial, name))
+                    if !overlaps.is_empty() && !hip_only { cost = std.f32.INFINITY; break }
+                }
+                if cost < best && cost <= 1.0 {
+                    best = cost
+                    picked = .Some((move h, place, shift))
+                }
+            }
+        }
+    }
+    let .Some((h, place, shift)) = picked else { fail data_tables.make_error("USE-3: no wire grip") }
+    base.root.z += shift
+    rig.globals(mut base)
+    std.sys.Stdio.eprintln("USE-3/5: stance $shift m, wire grip roll ${h.held.roll}, pivot ${h.held.pivot}, load $best")
+    // UPPER-8. Back out by the jaw length and return while open.
+    // The full turn boundary marks completion of the strand.
+    let places: Vec<armature.Transform> = []
+    for i in 0..spans {
+        let phase = i.to_f32()/spans.to_f32()
+        let out = phase <= task.opens
+        let u = if out { phase/task.opens } else { (phase-task.opens)/(task.closes-task.opens) }
+        let share = compendium_hand.minimum_jerk(std.f32.pow(std.f32.clamp(u,0.0,1.0),0.8))
+        places.push(wire_place(place.p, place.q, jaw, if out { share } else { 1.0-share }))
+    }
+    let events: Vec<animation.Event> = [animation.Event { name: "snap", time: seconds.to_f32() }]
+    tool_clip(assets, kit, body, skin, folder, name, item, seconds, [move base], places, [move h], events, false)?
+}
