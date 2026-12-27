@@ -1,0 +1,142 @@
+namespace studio
+
+// USE-2. The right hand follows a material point just inside the
+// near blanket bevel. The left remains on bare ground. The supplied
+// scene clock drives contact between the approach and departure.
+@derive(std.Json) priv struct Bedroll {
+    kind: str, action: str, seconds: f32, start: f32, end: f32
+    distance: f32, half: f32, packed: f32, rise: f32
+    center: f32, length: f32, width: f32, surface: f32, bevel: f32
+}
+
+priv fn Bedroll.point(b: Bedroll, length: f32, inset: f32) -> math.Vec3 {
+    let edge = b.distance - b.half
+    let depth = b.half + b.center - b.length/2.0 + b.bevel + inset
+    math.Vec3.new(0.0, b.surface * (1.0 + b.rise * (1.0-length)), -edge-depth*length)
+}
+
+priv fn Bedroll.extent(b: Bedroll, t: f32) -> f32 {
+    let u = std.f32.clamp((t-b.start)/(b.end-b.start), 0.0, 1.0)
+    std.f32.max(b.packed, if b.action == "roll_bedroll" { 1.0-u } else { u })
+}
+
+priv fn Bedroll.contact(b: Bedroll, t: f32) -> bool {
+    t >= b.start && t <= b.end
+}
+
+priv fn Bedroll.path(b: Bedroll, t: f32, inset: f32) -> math.Vec3 {
+    let low = b.point(1.0, inset)
+    let high = b.point(b.packed, inset)
+    let packing = b.action == "roll_bedroll"
+    if (packing && t < b.start) || (!packing && t > b.end) {
+        let share = if packing { t/b.start } else { (b.seconds-t)/(b.seconds-b.end) }
+        let u = compendium_hand.minimum_jerk(std.f32.pow(std.f32.clamp(share,0.0,1.0),0.8))
+        // UPPER-8. Clear the bevel on the free arc.
+        return high.lerp(low, u).add(math.Vec3.Y.scale(4.0*b.bevel*u*(1.0-u)))
+    }
+    b.point(b.extent(t), inset)
+}
+
+priv fn Bedroll.fit(b: Bedroll, body: compendium_run.Body, gait: compendium_run.WalkGait, skin: FloorSkin, palms: [Vec<u64>; 2], inset: f32) -> (armature.Pose, Vec<GroundArm>) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let moment = skin.kneel_both(body, gait)
+    let hands = [compendium_hand.Hand.of(rig,"l")?,compendium_hand.Hand.of(rig,"r")?]
+    let low = b.point(1.0,inset)
+    let high = b.point(b.packed,inset)
+    for degree in 0..=90 {
+        let rest = body.turn_to_knee(moment, -std.f64.PI*degree.to_f64()/180.0,0.0,0.0)
+        let shoulder = rest.global[body.sides[0].upper_arm.to_u64()].p
+        if shoulder.y > b.surface + (body.sheet.upper_arm+body.sheet.forearm).to_f32() + hands[0].digits[2].base.x { continue }
+        let base = task_stance(body, skin, rest, false)?
+        let .Some(l) = ground_arm(body, skin, base, 0, palms[0], hands[0]) else { continue }
+        let .Some(r) = ground_arm(body, skin, base, 1, palms[1], hands[1], b.surface, high.sub(low)) else { continue }
+        // UPPER-16. The free left hand braces on bare ground
+        // before the near edge, throughout approach and release.
+        let shift = low.z - r.at.z
+        if l.at.z + shift < -b.distance + b.half + inset { continue }
+        if std.f32.abs(r.at.x)+inset > b.width/2.0 { continue }
+        base.root.z += shift
+        rig.globals(mut base)
+        let fit = true
+        for j in 0..=32 {
+            let at = low.lerp(high, j.to_f32()/32.0)
+            let pose = base.clone()
+            let wrist = r.print.p.add(math.Vec3.Z.scale(shift)).add(at.sub(low))
+            let (miss, cost) = body.brace(mut pose,1,wrist,r.print.q,true,true)
+            if miss > 0.00001 || cost > 1.0 || ground_strain(r.hand,body.sides[1],pose) > 1.0 { fit = false; break }
+        }
+        if !fit { continue }
+        std.sys.Stdio.eprintln("R35: blanket at $degree degrees, base depth adjustment $shift m")
+        let planted = l.clone()
+        planted.at.z += shift
+        planted.print.p.z += shift
+        return (move base,[move planted,r.clone()])
+    }
+    fail data_tables.make_error("USE-3: no supported blanket reach")
+}
+
+fn compile_bedroll(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let b: Bedroll = data_tables.load(path)?
+    if b.kind != "bedroll" || b.action != name || (name != "roll_bedroll" && name != "unroll_bedroll") ||
+        b.start <= 0.0 || b.start >= b.end || b.end >= b.seconds || b.packed <= 0.0 || b.packed >= 1.0 {
+        fail data_tables.make_error("$name: invalid bedroll timing")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0,table)?
+    let skin = FloorSkin.load(assets,body)?
+    let palms = skin.palms(body)
+    let inset = body.palm_radius()?
+    let (base, arms) = b.fit(body,gait,skin,palms,inset)?
+    let spans = std.f64.round(b.seconds.to_f64()*LEAST_RATE*2.0).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, count: spans+1
+        step: b.seconds/spans.to_f32(), width: rig.dofs.len()
+        angles: [], roots: [], events: [], held: [], contacts: []
+    }
+    let cost = 0.0f32
+    let error = 0.0f64
+    for i in 0..=spans {
+        let at = b.path((i%spans).to_f32()*clip.step,inset)
+        let pose = base.clone()
+        for h in arms {
+            let target = if h.side == 0 { h.at } else { math.Vec3.new(h.at.x,at.y,at.z) }
+            let wrist = h.print.p.add(target.sub(h.at))
+            let (miss, share) = body.brace(mut pose,h.side,wrist,h.print.q,true,true)
+            cost = std.f32.max(cost,share)
+            error = std.f64.max(error,miss)
+            body.open_brace(mut pose,h.hand)
+        }
+        for a in rig.angles_of(pose) { clip.angles.push(a) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let pose = rig.rest_pose()
+    let gap = 0.0f32
+    let below = 0.0f32
+    let rows: Vec<PressureSample> = []
+    let count: u64 = 0
+    for i in 0..played.frames {
+        let t = played.time(i)
+        let at = b.point(b.extent(t),inset)
+        played.pose(rig,i,mut pose)
+        for h in arms {
+            let point = skin.lowest(rig,pose,palms[h.side])
+            let limb: view compendium_run.Side = body.sides[h.side]
+            let target = if h.side == 0 { h.at } else { math.Vec3.new(h.at.x,at.y,at.z) }
+            let site = armature.Transform { p: target, q: armature.frame_of(math.Vec3.Y,math.Vec3.NEG_Z) }
+            let row = PressureSample.at(t,limb.name,h.side == 0 || b.contact(t),point,site)
+            if row.touching { count += 1; gap = std.f32.max(gap,row.gap) }
+            below = std.f32.max(below,target.y-point.y)
+            cost = std.f32.max(cost,ground_strain(h.hand,limb,pose))
+            rows.push(move row)
+        }
+    }
+    std.sys.Stdio.eprintln("USE-2/3: $count touches within ${gap*1000.0} mm, depth ${below*1000.0} mm, load $cost, wrist error ${error*1000.0} mm")
+    if flag("--trace") { std.sys.write_text("$folder/$name.press.json",std.json.encode(rows))? }
+    let (overlaps,hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig,clip)
+    let supported = skin.check_recovery(body,played,folder,name,0,true)?
+    let clear = check_leg_skin(assets,body,played,true)?
+    (clip.encode(), cost <= 1.0 && gap <= 0.002 && below <= 0.002 && error <= 0.00001 && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}
