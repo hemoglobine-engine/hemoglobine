@@ -24,6 +24,7 @@ pub struct Renderer {
     priv static_sun_request: Option<(u64, bool)> = .None
     priv previous_sun_revision: Option<u64> = .None
     priv previous_instance_revision: u64 = 0
+    priv previous_skip_glow: bool = false
     priv lighting_pipeline: platform.Pipeline
     priv point_pipeline: platform.Pipeline
     priv halo_pipeline: platform.Pipeline
@@ -70,7 +71,7 @@ priv fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
     halo.free()
 }
 
-@derive(Copy) priv struct DrawLists { camera: u64, static_casters: Option<u64>, dynamic_casters: Option<u64>, first_sky: u64, skylight: [u64; 24], first_lamp: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
+@derive(Copy) priv struct DrawLists { camera: u64, static_casters: Option<u64>, dynamic_casters: Option<u64>, first_sky: u64, skylight: [u64; 24], first_lamp: u64, lamp_cells: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
 
 @derive(Copy) pub struct PreparedFrame { priv lists: DrawLists, priv sky: skylight.SkyData, priv settings: RenderSettings }
 
@@ -165,10 +166,17 @@ pub fn Renderer.set_view(mut renderer: Renderer, camera: camera.Camera, width: u
 
 pub fn Renderer.depth_texture(renderer: Renderer) -> platform.TextureRef { renderer.targets.depth.as_ref() }
 
+pub fn Renderer.set_static_shadow_size(mut renderer: Renderer, size: u64) needs { platform.Rt } {
+    if renderer.sun_shadows.static_map.w == size { return }
+    renderer.sun_shadows.set_static_size(renderer.gpu, size)
+    renderer.previous_sun_revision = .None
+}
+
 // Request before each prepare, only for scenes with no external shadow draws.
 // Change revision whenever caster geometry, transforms, visibility, LOD or poses
 // change. Set previous_submitted only if the immediately preceding prepare's
-// shadow pass was encoded and submitted. A missed request invalidates reuse.
+// shadow pass was encoded and submitted, including the surface pass when
+// using reserved point lights. A missed request invalidates reuse.
 pub fn Renderer.request_static_sun(mut renderer: Renderer, revision: u64, previous_submitted: bool) {
     renderer.static_sun_request = .Some((revision, previous_submitted))
 }
@@ -234,7 +242,10 @@ pub fn Renderer.prepare(
         renderer.character_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within)
     }
     let first_lamp: u64 = 0
-    for i in 0..renderer.lights.used_cells {
+    let skip_glow = render_settings.diffuse_lighting > 0.0
+    let same_casters = std.mem.replace(mut renderer.previous_skip_glow, skip_glow) == skip_glow
+    let lamp_cells = if reuse_sun && same_casters && renderer.lights.reuse_shadow_cells() { 0u64 } else { renderer.lights.used_cells }
+    for i in 0..lamp_cells {
         let cell = renderer.lights.shadow_cells[i]
         let list = renderer.model_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within, 0.0)
         if i == 0 { first_lamp = list }
@@ -248,7 +259,7 @@ pub fn Renderer.prepare(
     renderer.model_draws.upload()
     renderer.character_draws.upload()
     renderer.auto_exposure.prepare(renderer.view.time)
-    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, first_sky, skylight: above, first_lamp, emissive, outlined, probed }
+    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, first_sky, skylight: above, first_lamp, lamp_cells, emissive, outlined, probed }
     PreparedFrame { lists, sky: sky.shader_data(), settings: render_settings }
 }
 
@@ -290,11 +301,15 @@ pub fn Renderer.begin_surface_pass(renderer: Renderer, frame: platform.Frame, pr
         }
         pass.end()
     }
-    if renderer.lights.used_cells > 0 {
+    if lists.lamp_cells > 0 {
         let pass = frame.begin_pass([], .Some(renderer.lights.shadow_map.as_ref()), .Some(0.0), "lamp shadows")
-        for i in 0..renderer.lights.used_cells {
+        for i in 0..lists.lamp_cells {
             pass.set_viewport(renderer.lights.shadow_cells[i].x, renderer.lights.shadow_cells[i].y, lighting.SHADOW_CELL_SIZE, lighting.SHADOW_CELL_SIZE)
-            renderer.model_draws.draw(pass, renderer.lights.shadow_cells[i].view, lists.first_lamp + i, true)
+            if prepared.settings.diffuse_lighting > 0.0 {
+                renderer.model_draws.draw_lamp_casters(pass, renderer.lights.shadow_cells[i].view, lists.first_lamp + i)
+            } else {
+                renderer.model_draws.draw(pass, renderer.lights.shadow_cells[i].view, lists.first_lamp + i, true)
+            }
             renderer.character_draws.draw(pass, renderer.lights.shadow_cells[i].view, lists.first_lamp + i, true)
         }
         pass.end()
@@ -314,7 +329,7 @@ pub fn Renderer.draw_light(renderer: Renderer, frame: platform.Frame, prepared: 
     if prepared.lists.first_sky == 0 {
         renderer.ambient_sky.draw(frame, renderer.view, prepared.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref())
     }
-    let simple = prepared.lists.first_sky > 0 && renderer.lights.only_unshadowed_points()
+    let simple = prepared.lists.first_sky > 0 && renderer.lights.only_points()
     let pipeline = if simple { renderer.point_pipeline } else { renderer.lighting_pipeline }
     let pass = shader_library.begin_fullscreen_pass(frame, pipeline, targets.light.as_ref(), [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref()], "lighting")
     renderer.bind_lighting(pass, prepared)
@@ -358,7 +373,7 @@ priv fn Renderer.draw_planar(renderer: Renderer, frame: platform.Frame, prepared
     pass.set_fragment_data(camera.VIEW_SLOT, plane.view.constants)
     pass.set_fragment_texture(LAST_EXPOSURE_SLOT, renderer.auto_exposure.last_exposure())
     pass.set_depth_state(state)
-    let points = prepared.lists.first_sky > 0 && renderer.lights.only_unshadowed_points()
+    let points = prepared.lists.first_sky > 0 && renderer.lights.only_points()
     pass.set_vertex_data(CLIP_SLOT, [1.0, -plane.height, if points { 1.0 } else { 0.0 }, 0.0])
     renderer.model_draws.draw_forward(pass, plane.view, plane.list, renderer.forward_pipeline, renderer.textured_forward_pipeline)
     pass.end()

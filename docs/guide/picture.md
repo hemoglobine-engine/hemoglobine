@@ -275,6 +275,33 @@ Dry diffuse scenes with explicit ambient light retain the overhead sky view for 
 
 For fixed geometry with no external shadow draws, set `full_detail: true` on the model instances to keep their finest meshes independent of distance. Before each prepare, call `renderer.request_static_sun(revision, previous_submitted)`. Supply a new revision when the caster set or geometry changes. Pass false on the first frame and after any frame whose shadow pass was not submitted. Reuse requires an unchanged sun projection, revision and instance collection. Characters, posed or moving casters, distance-dependent detail and missed requests force a new shadow draw. Leave this option off when using external shadow geometry.
 
+### Static sun and local shadows
+
+For a fixed, detailed environment, configure the maps once before preparing the first frame.
+
+```blood
+app.renderer.set_static_shadow_size(4096)
+app.renderer.lights.reserve_point_shadows(app.renderer.gpu, 6)
+```
+
+The default static sun map is 2048 square. The 4096 option costs another 48 MiB, moves in whole texels, and adjusts each filtered depth comparison to the receiving surface. Moving shadows stay at 2048. Set the static size back to 2048 to restore the default.
+
+Reserve between one and nine static sources. Each omnidirectional light needs six 768-square depth cells. Six sources use a 3072 by 6912 atlas (81 MiB). Zero restores the original 3072 by 2304 atlas. With a reservation, the nearest static shadow sources take priority over the frustum and brightness sort. The light list still holds at most twelve lights. In mixed scenes a cone or a dynamic shadow can also consume atlas space.
+
+For a lamp with a fixed position and flickering intensity, submit a light like this before preparing each frame.
+
+```blood
+app.renderer.lights.add_dynamic(lighting.Light {
+    position, direction: math.Vec3.Y, color, range: 7.5, cone_angle: 0.0,
+    is_omnidirectional: true, is_static: true, is_fire: false
+})
+app.renderer.request_static_sun(revision, previous_submitted)
+```
+
+The `is_fire` flag excludes a light from shadow allocation. In diffuse mode, luminous model faces are excluded from the lamp caster pass so a flame shell can surround its source. Opaque housings still block light. Use `contact_strength: 2.0` for twelve short-range depth comparisons against the receiver plane. This screen-space effect fades at image boundaries and only sees surfaces in the direct depth buffer. Values from zero through one retain the original contact filter.
+
+For reserved lights, count a previous frame as submitted only if it included the surface pass with its lamp shadows. A change of colour alone allows reuse. Changing a face projection, owner, range, caster, diffuse mode or atlas allocation forces a redraw. The same static geometry and submission conditions as the sun cache apply. An unsubmitted frame must pass `false` on the next request.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.

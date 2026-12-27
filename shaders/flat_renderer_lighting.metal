@@ -102,6 +102,37 @@ static inline float3 diffuse_emission(SurfacePoint s, float3 to_eye, float time,
     return light;
 }
 
+static inline float point_open(constant LightList& lamps, constant LightData& lamp, depth2d<float> map, float3 r) {
+    float3 a = abs(r);
+    float distance = max(max(a.x, a.y), a.z);
+    if (distance < 2 * LIGHT_SHADOW_NEAR) return 1;
+    float2 face;
+    int index = int(lamp.first_shadow_cell);
+    if (a.y == distance) {
+        if (r.y > 0 && lamp.is_omnidirectional < 0.5) return 1;
+        face = float2(r.x, r.y > 0 ? -r.z : r.z);
+        index += r.y > 0 ? 5 : 0;
+    } else if (a.x == distance) {
+        face = float2(r.x > 0 ? r.z : -r.z, -r.y);
+        index += r.x > 0 ? 1 : 2;
+    } else {
+        face = float2(r.z > 0 ? -r.x : r.x, -r.y);
+        index += r.z > 0 ? 3 : 4;
+    }
+    // The padded 1.02 face leaves over seven texels at each edge,
+    // wider than the four bilinear comparisons, even at a face seam.
+    float scale = distance * lamp.shadow_tan_half;
+    float2 grid = float2(LIGHT_SHADOW_CELLS.x, lamps.reserved > 0 ? lamps.reserved : LIGHT_SHADOW_CELLS.y);
+    int cols = int(LIGHT_SHADOW_CELLS.x);
+    float2 uv = (float2(index % cols, index / cols) + 0.5 + face * (0.5 / scale)) / grid;
+    float2 radius = clamp(0.006 / distance, 0.75 * lamps.uv_texel, 2 * lamps.uv_texel) / grid;
+    float z = LIGHT_SHADOW_NEAR / max(distance - 0.004 - 3 * scale * lamps.uv_texel, LIGHT_SHADOW_NEAR);
+    constexpr sampler tap(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
+    float2 opposite = float2(radius.x, -radius.y);
+    return 0.25 * (map.sample_compare(tap, uv - radius, z) + map.sample_compare(tap, uv + radius, z)
+                 + map.sample_compare(tap, uv - opposite, z) + map.sample_compare(tap, uv + opposite, z));
+}
+
 static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunShadowMaps sun_maps,
                                constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false) {
     float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
@@ -118,7 +149,9 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
 
     float facing = dot(n, v.sun.xyz);
     if (facing > 0) {
-        float open = sunlight(v, sun, sun_maps, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p));
+        // The fine static map already offsets each comparison on the receiver plane.
+        float3 receiver = sun.static_uv_texel < sun.uv_texel ? p : p + n * (1.5 * sun.static_texel * (1 - facing));
+        float open = sunlight(v, sun, sun_maps, receiver, n, view_depth(v, p));
         if (!diffuse) open *= smoothstep(0.0, 0.08, facing);
         light += sky_colors.sun.rgb * facing * open;
         if (!diffuse) shine += sky_colors.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
@@ -135,9 +168,13 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
             constant LightData& lamp = lamps.all[i];
             float3 r = p - lamp.position_range.xyz;
             float squared = dot(r, r), range = lamp.position_range.w;
-            if (range <= 0) continue;
-            float on = saturate(dot(n, -r / sqrt(squared + 0.0001)));
-            float fade = saturate(1 - squared / (range * range));
+            if (range <= 0 || squared >= range * range || dot(n, r) >= 0) continue;
+            float on = saturate(dot(n, -r) * rsqrt(squared + 0.0001));
+            float fade = 1 - squared / (range * range);
+            if (lamp.first_shadow_cell >= 0) {
+                float offset = 0.006 + 0.004 * sqrt(squared) + 0.016 * sqrt(1 - on * on);
+                on *= point_open(lamps, lamp, lamp_map, r + n * offset);
+            }
             float3 c = lamp.color.rgb * lamps.night * (fade * fade);
             light += c * (on / (squared + 0.22));
         }

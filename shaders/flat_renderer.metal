@@ -25,6 +25,41 @@ static inline float contact_light(depth2d<float> depth, int2 pixel, float axial,
     return 1 - 0.074 * blocked;
 }
 
+// contact_strength > 1 selects near-field contact. Keep twelve depth
+// reads, but test each tap against the receiver plane independently so a
+// depth break on one side cannot cancel a nearby blocker on the other.
+static inline float near_contact_light(depth2d<float> depth, int2 pixel, float axial, float3 n, constant View& v) {
+    const float2 arms[6] = {
+        float2(0.15, 0), float2(0, 0.24), float2(-0.35, 0.20),
+        float2(0.29, 0.50), float2(-0.39, 0.68), float2(0.87, 0.50)
+    };
+    float radius = clamp(v.pixels_per_meter_at_1m * 0.18 / axial, 2.0, 48.0);
+    // Keep the two taps equidistant even at the screen boundary. Clamping
+    // just the depth lookup would project an invented slope onto the edge.
+    float2 room = min(float2(pixel), v.size.xy - 1 - float2(pixel));
+    radius = min(radius, min(room.x, room.y));
+    float step = 1 / v.pixels_per_meter_at_1m;
+    float2 ray = (float2(pixel) + 0.5 - 0.5 * v.size.xy) * step;
+    float2 plane = float2(dot(n, v.right.xyz), -dot(n, v.up.xyz));
+    float facing = dot(plane, ray) - dot(n, v.back.xyz);
+
+    // Project a pair of depth differences onto the receiver normal.
+    // A smooth depth cutoff keeps distant silhouettes from darkening the surface.
+    float2 blocked = 0;
+    constexpr sampler edge(coord::pixel, filter::nearest, address::clamp_to_edge);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 6; ++i) {
+        float2 offset = round(arms[i] * radius);
+        float2 center = float2(pixel) + 0.5;
+        float2 z = v.near_distance / max(float2(depth.sample(edge, center - offset), depth.sample(edge, center + offset)), 1e-7);
+        float2 gap = z - axial;
+        float2 rise = facing * gap + float2(-1, 1) * dot(plane * step, offset) * z;
+        float2 weight = saturate(1 - gap * gap * (1 / (0.26 * 0.26)));
+        blocked += saturate((rise - 0.006) * 14) * weight * weight;
+    }
+    return 1 - 0.06 * (blocked.x + blocked.y);
+}
+
 static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings,
                                  depth2d<float> depth, texture2d<float> normals, texture2d<float> tints, texture2d<float> skylight,
                                  constant SunShadowData& sun, SunShadowMaps maps, constant LightList& lamps, depth2d<float> lamp_map,
@@ -48,7 +83,8 @@ static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sk
     if (!points_only && (settings.diffuse_lighting <= 0 || surface.glows <= 0)) surface = weathered(settings, surface, sky.all);
     float contact = 1;
     if (settings.diffuse_lighting > 0 && settings.contact_strength > 0)
-        contact = mix(1.0, contact_light(depth, int2(at), v.near_distance / z, v), saturate(settings.contact_strength));
+        contact = settings.contact_strength > 1 ? near_contact_light(depth, int2(at), v.near_distance / z, n, v)
+            : mix(1.0, contact_light(depth, int2(at), v.near_distance / z, v), saturate(settings.contact_strength));
     float3 color = lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, contact, points_only);
     color += lamp_halo(v, lamps, (p - v.eye.xyz) / dist, dist, halo);
     return fogged(float4(color, 1), fog, fog_levels, p);

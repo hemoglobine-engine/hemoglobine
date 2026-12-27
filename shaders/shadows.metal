@@ -4,13 +4,15 @@ struct SunShadowMaps { depth2d<float> static_map, dynamic_map; };
 
 static inline float3 shadow_map_point(constant float4 (&matrix)[4], float3 position) { return (matrix[0] * position.x + matrix[1] * position.y + matrix[2] * position.z + matrix[3]).xyz; }
 
-static inline float sample_shadow(depth2d<float> shadow_map, float3 point, float texel_size) {
+static inline float sample_shadow(depth2d<float> shadow_map, float3 point, float texel_size, float2 slope = float2(0)) {
     constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
     float2 texel = point.xy / texel_size - 0.5, cell = floor(texel), fraction = texel - cell, inverse = 1 - fraction;
     float2 w0 = inverse * inverse * inverse / 6, w1 = (3 * fraction * fraction * fraction - 6 * fraction * fraction + 4) / 6, w3 = fraction * fraction * fraction / 6, low_weight = w0 + w1, high_weight = 1 - low_weight;
     float2 low_uv = (cell - 0.5 + w1 / low_weight) * texel_size, high_uv = (cell + 1.5 + w3 / high_weight) * texel_size;
-    return low_weight.y * (low_weight.x * shadow_map.sample_compare(shadow_sampler, low_uv, point.z) + high_weight.x * shadow_map.sample_compare(shadow_sampler, float2(high_uv.x, low_uv.y), point.z))
-         + high_weight.y * (low_weight.x * shadow_map.sample_compare(shadow_sampler, float2(low_uv.x, high_uv.y), point.z) + high_weight.x * shadow_map.sample_compare(shadow_sampler, high_uv, point.z));
+    // Each bilinear comparison follows the receiver plane at its own UV.
+    float2 low = (low_uv - point.xy) * slope, high = (high_uv - point.xy) * slope;
+    return low_weight.y * (low_weight.x * shadow_map.sample_compare(shadow_sampler, low_uv, point.z + low.x + low.y) + high_weight.x * shadow_map.sample_compare(shadow_sampler, float2(high_uv.x, low_uv.y), point.z + high.x + low.y))
+         + high_weight.y * (low_weight.x * shadow_map.sample_compare(shadow_sampler, float2(low_uv.x, high_uv.y), point.z + low.x + high.y) + high_weight.x * shadow_map.sample_compare(shadow_sampler, high_uv, point.z + high.x + high.y));
 }
 
 constant float SUN_ANGULAR_SIZE = 0.0093;
@@ -42,17 +44,26 @@ constant float SUN_ANGULAR_SIZE = 0.0093;
     return light_sum / weight_sum;
 }
 
-struct StaticShadowPoint { float3 position; float fade; };
+struct StaticShadowPoint { float3 position; float fade; float2 slope; };
 
 static inline StaticShadowPoint static_shadow_point(constant View& view, constant SunShadowData& sun, float3 position, float3 normal, float depth) {
-    if (view.shadow_strength <= 0 || depth >= sun.static_range) return { float3(0), 1 };
-    float3 point = shadow_map_point(sun.static_matrix, position + normal * (sun.static_texel * (1 - saturate(dot(normal, view.sun.xyz)))));
-    if (any(point.xy <= 0) || any(point.xy >= 1)) return { float3(0), 1 };
-    return { point + float3(0, 0, sun.static_bias), smoothstep(0.9, 1.0, depth / sun.static_range) };
+    if (view.shadow_strength <= 0 || depth >= sun.static_range) return { float3(0), 1, float2(0) };
+    float facing = dot(normal, view.sun.xyz);
+    float3 point = shadow_map_point(sun.static_matrix, position + normal * (sun.static_texel * (1 - saturate(facing))));
+    if (any(point.xy <= 0) || any(point.xy >= 1)) return { float3(0), 1, float2(0) };
+    float2 slope = 0;
+    point.z += sun.static_bias;
+    if (sun.static_uv_texel < sun.uv_texel) {
+        float2 across = sun.static_matrix[0].xy * normal.x + sun.static_matrix[1].xy * normal.y + sun.static_matrix[2].xy * normal.z;
+        slope = across * sun.static_slope_scale / max(facing, 1.0 / 6.0);
+        // Cover the depth variation inside a bilinear footprint.
+        point.z += sun.static_uv_texel * (abs(slope.x) + abs(slope.y));
+    }
+    return { point, smoothstep(0.9, 1.0, depth / sun.static_range), slope };
 }
 
 static inline float static_sunlight(constant SunShadowData& sun, depth2d<float> static_map, StaticShadowPoint point) {
-    return point.fade >= 1 ? 1 : mix(sample_shadow(static_map, point.position, sun.uv_texel), 1.0, point.fade);
+    return point.fade >= 1 ? 1 : mix(sample_shadow(static_map, point.position, sun.static_uv_texel, point.slope), 1.0, point.fade);
 }
 
 static inline float dynamic_sunlight(constant View& view, constant SunShadowData& sun, depth2d<float> dynamic_map, float3 position, float depth) {

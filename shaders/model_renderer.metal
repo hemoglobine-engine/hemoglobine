@@ -2,11 +2,12 @@
 #include "model_textures.metal"
 #include "model_vertices.metal"
 
-struct CastV { float4 at [[position]]; };
-vertex CastV solid_cast_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS) {
+struct CastV { float4 at [[position]]; float clip [[clip_distance]][1]; };
+vertex CastV solid_cast_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, constant float& skip_glow [[buffer(1)]]) {
     float3 n;
     CastV o;
     o.at = to_clip(v, placed(stands[shown[k]], bones, verts + i * 9, n));
+    o.clip[0] = skip_glow > 0 && (tints[i] >> 24) > 128 ? -1.0 : 1.0;
     return o;
 }
 
