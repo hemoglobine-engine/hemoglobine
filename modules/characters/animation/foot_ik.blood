@@ -50,11 +50,12 @@ pub struct FootLock {
     normal: math.Vec3 = math.Vec3.Y
     natural: f32 = 0.0
     pub goal: armature.Transform = armature.Transform.IDENTITY
+    projected: math.Vec3 = math.Vec3.ZERO
     soles: Vec<math.Vec3> = []
     is_rolling: bool = false
 }
 
-pub struct FootIk { pub data: FootIkData, pub feet: Vec<FootLock>, pub slope: math.Vec3 = math.Vec3.Y, pelvis: Spring = Spring {}, share: Spring = Spring {}, root_y: f32 = 0.0, fresh: bool = true }
+pub struct FootIk { probe: Vec<f32> = [], pub data: FootIkData, pub feet: Vec<FootLock>, pub slope: math.Vec3 = math.Vec3.Y, pelvis: Spring = Spring {}, share: Spring = Spring {}, root_y: f32 = 0.0, fresh: bool = true }
 
 pub const PROBES: u64 = 2
 priv const AHEAD: f32 = 0.13
@@ -91,7 +92,7 @@ pub fn FootIk.probes(feet_ik: FootIk, pose: armature.Pose, root: armature.Transf
     }
 }
 
-priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: armature.Pose, root: armature.Transform, wanted: bool, waits: bool, fresh: bool, dt: f32, planned: bool) {
+priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: armature.Pose, root: armature.Transform, wanted: bool, waits: bool, fresh: bool, dt: f32, planned: bool, low_step: bool) {
     foot.requested = wanted
     let p = root.point(pose.global[foot.bone].point(foot.contact))
     let (yaw, _) = facing(root.q.mul(pose.global[foot.bone].q))
@@ -128,6 +129,12 @@ priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: armature.Pose
                 foot.x = Decay {}
                 foot.z = Decay {}
                 foot.yaw = Decay {}
+            } else if low_step {
+                // MOVE-2 and FEET-14. A swing out of the crouched print
+                // begins at the fixed contact in the new root frame.
+                foot.x = Decay.start(off.x, 0.0, data.release)
+                foot.z = Decay.start(off.z, 0.0, data.release)
+                foot.yaw = Decay.start(off.yaw, 0.0, data.release)
             } else if planned || data.planted_release {
                 // MOVE-3 and FEET-14. Start the swing at the last corrected print. The new frame already moves.
                 foot.x = Decay.start(foot.offset.x, 0.0, data.release)
@@ -269,7 +276,7 @@ pub fn FootIk.step(mut feet_ik: FootIk, rig: armature.Skeleton, mut limbs: ik.Li
         let enough: f32 = if feet_ik.feet[i].locked { 0.4 } else { 0.6 }
         let wanted = feet_ik.data.lock && stands && planted[i] > enough
         let waits = feet_ik.other_steps(i)
-        feet_ik.feet[i].track(feet_ik.data, pose, root, wanted, waits, fresh, dt, planned)
+        feet_ik.feet[i].track(feet_ik.data, pose, root, wanted, waits, fresh, dt, planned, keep_plane)
         feet_ik.feet[i].aim(feet_ik.data, rig, pose, root, rig.feet[i].points, grounds[i * PROBES], grounds[i * PROBES + 1], fresh || !stands, dt, planned)
         miss = std.f32.max(miss, feet_ik.feet[i].goal.p.distance(pose.global[feet_ik.feet[i].bone].p))
         if stands && planted[i] > 0.3 { drop = std.f32.min(drop, feet_ik.feet[i].height.at - root.p.y - feet_ik.rise_to(feet_ik.feet[i].shown, root.p)) }
@@ -313,6 +320,27 @@ pub fn FootIk.step(mut feet_ik: FootIk, rig: armature.Skeleton, mut limbs: ik.Li
     if share <= 0.0 { return }
     angles[1] += feet_ik.pelvis.at * share
     rig.apply(angles, mut pose)
+    // FEET-2. Find the feasible printed targets and the shared pelvis
+    // correction on the trial angles before solving either output leg.
+    let shift = math.Vec3.ZERO
+    if keep_plane && share == 1.0 {
+        let supports = 0u64
+        if feet_ik.probe.len() != angles.len() { feet_ik.probe = Vec.filled(angles.len(), 0.0f32) }
+        for i in 0..feet_ik.feet.len() {
+            if !feet_ik.feet[i].locked || rig.feet[i].points.len() == 0 { continue }
+            let .Some(limb) = feet_ik.feet[i].limb else { continue }
+            for j in 0..angles.len() { feet_ik.probe[j] = angles[j] }
+            shift = shift.add(feet_ik.feet[i].project_print(rig, mut limbs, limb, rig.feet[i].points, root, mut feet_ik.probe, mut pose))
+            supports += 1
+        }
+        if supports > 0 {
+            shift = root.q.conjugate().mul_vec3(shift.scale(1.0 / supports.to_f32()))
+            angles[0] += shift.x
+            angles[1] += shift.y
+            angles[2] += shift.z
+            rig.apply(angles, mut pose)
+        }
+    }
     for i in 0..feet_ik.feet.len() {
         let waits = feet_ik.other_steps(i)
         let .Some(limb) = feet_ik.feet[i].limb else { continue }
@@ -321,6 +349,10 @@ pub fn FootIk.step(mut feet_ik: FootIk, rig: armature.Skeleton, mut limbs: ik.Li
         let turn = pose.global[bone].q.slerp(goal.q, share)
         if planned || keep_plane {
             let swing = keep_plane || feet_ik.feet[i].swing_share.is_some() && !feet_ik.feet[i].requested
+            if keep_plane && share == 1.0 {
+                if feet_ik.feet[i].locked && rig.feet[i].points.len() > 0 { goal.p = feet_ik.feet[i].projected }
+                goal.p = goal.p.add(shift)
+            }
             limbs.reach(rig, limb, mut angles, mut pose, goal, share, math.Vec3.ZERO, std.f32.INFINITY, swing)
         }
         else { reach_softly(rig, mut limbs, mut angles, mut pose, limb, goal, share, feet_ik.feet[i].natural, feet_ik.data.softness, feet_ik.feet[i].contact) }
@@ -328,4 +360,39 @@ pub fn FootIk.step(mut feet_ik: FootIk, rig: armature.Skeleton, mut limbs: ik.Li
         feet_ik.feet[i].strained = feet_ik.feet[i].locked && share > 0.9 && feet_ik.feet[i].misses(feet_ik.data, pose.global[bone], waits)
     }
     rig.apply(angles, mut pose)
+}
+
+// F1 and FEET-6. A flexion limit changes which part of the sole carries
+// the load. Project on the fitted pivot while retaining the knee plane.
+priv fn FootLock.project_print(mut foot: FootLock, rig: armature.Skeleton, mut limbs: ik.LimbSolvers, limb: u64, points: [u32], root: armature.Transform, mut angles: [f32], mut pose: armature.Pose) -> math.Vec3 {
+    let goal = foot.goal
+    let load = if foot.toe is .Some(toe) { goal.q.mul(rig.bones[toe].turn(angles)) } else { goal.q }
+    let floor = std.f32.INFINITY
+    for sole in foot.soles { floor = std.f32.min(floor, foot.above_slope(sole)) }
+    let previous = std.f32.INFINITY
+    let residual = math.Vec3.ZERO
+    for _ in 0..8 {
+        limbs.reach(rig, limb, mut angles, mut pose, goal, 1.0, math.Vec3.ZERO, std.f32.INFINITY, true)
+        if foot.toe is .Some(toe) {
+            let _ = turn_bone(rig, mut angles, toe, pose.global[foot.bone].q, load)
+            rig.apply_bone(angles, mut pose, toe.to_u32())
+        }
+        let low = std.f32.INFINITY
+        let error = math.Vec3.ZERO
+        for j in 0..points.len() {
+            let at = root.point(rig.site_at(pose, points[j]).p)
+            let height = foot.above_slope(at)
+            if height >= low { continue }
+            low = height
+            error = foot.soles[j].sub(at)
+        }
+        error.y = floor - low
+        if error.length() >= previous { break }
+        foot.projected = pose.global[foot.bone].p
+        residual = error
+        previous = error.length()
+        if previous < 0.0001 { break }
+        goal.p = goal.p.add(root.q.conjugate().mul_vec3(error))
+    }
+    residual
 }
