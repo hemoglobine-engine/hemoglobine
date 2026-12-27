@@ -5,7 +5,7 @@ namespace rigid_bodies
 // segment. Extra visitor classes use the opt-in sensor_target_events stream.
 
 // `part` is the place of the sensor in the list of `add_compound`, and 0 for a body that is a sensor as a whole. At the end one of the two can be gone, so ask `contains` first.
-@derive(Copy) pub struct SensorEvent { pub kind: EventKind, pub sensor: BodyHandle, pub visitor: BodyHandle, pub part: u64 = 0 }
+@derive(Copy, std.Json) pub struct SensorEvent { pub kind: EventKind, pub sensor: BodyHandle, pub visitor: BodyHandle, pub part: u64 = 0 }
 
 @derive(Copy, Eq, std.Json) pub struct SensorVisit { pub sensor: BodyHandle, pub part: u64, pub visitor: BodyHandle }
 
@@ -88,12 +88,12 @@ fn RigidBodies.update_sensors<G: interfaces.Terrain, S: Solids>(mut bodies: Rigi
     // A sensor of several parts can see a body with each of them.
     bodies.visits.dedup()
     bodies.crossings.dedup()
-    bodies.report_visits()
-    bodies.sensed.finish()
+    bodies.report_visits(mut scratch)
+    bodies.report_targets(ground, solids, mut scratch)
 }
 
 // Both lists are sorted, so one walk along them finds what only one of them has.
-priv fn RigidBodies.report_visits(mut bodies: RigidBodies) {
+priv fn RigidBodies.report_visits(mut bodies: RigidBodies, mut scratch: Scratch) {
     for visit in bodies.crossings {
         if holds_visit(bodies.visits, visit) { continue }
         bodies.sensor_events.push(visit.event(.Begin))
@@ -112,6 +112,13 @@ priv fn RigidBodies.report_visits(mut bodies: RigidBodies) {
                 now += 1
             }
             .Equal => {
+                let visit = bodies.visits[now]
+                let own = bodies.visit_parts(visit.sensor.index, visit.part, true)
+                let other = bodies.visit_parts(visit.visitor.index, 0, false)
+                for _ in 0..bodies.pair_reentries(own, other, mut scratch) {
+                    bodies.sensor_events.push(visit.event(.End))
+                    bodies.sensor_events.push(visit.event(.Begin))
+                }
                 last += 1
                 now += 1
             }
@@ -163,6 +170,92 @@ priv fn RigidBodies.sense<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBod
             bodies.crossings.push(visit)
         }
     }
+}
+
+// Reconstruct the union for one deduplicated visit. A whole sensor's
+// solid members and a listed sensor at index zero can share the same key.
+// A regular visitor contributes only its solid members.
+struct VisitParts { index: u64, part: u64, way: Way, solids: u64, count: u64 }
+
+fn RigidBodies.visit_parts(bodies: RigidBodies, index: u64, part: u64, sensing: bool) -> VisitParts {
+    let body = bodies.slots[index].body
+    let solids = if !sensing || body.is_sensor && part == 0 { bodies.shapes.part_count(body.shape) } else { 0u64 }
+    let count = solids
+    if sensing && body.shape is .Compound(id) && bodies.shapes.compounds[id].parts[part].sensor.is_some() { count += 1 }
+    VisitParts { index, part, way: bodies.way_of(index), solids, count }
+}
+
+fn RigidBodies.visit_member(bodies: RigidBodies, parts: VisitParts, k: u64) -> (MovingPart, Filter) {
+    let body = bodies.slots[parts.index].body
+    if k == parts.solids && body.shape is .Compound(id) && bodies.shapes.compounds[id].parts[parts.part].sensor is .Some(filter) {
+        return (bodies.shapes.listed_moving_part(body, parts.way, id, parts.part), filter)
+    }
+    (bodies.shapes.moving_part(body, parts.way, k), body.filter)
+}
+
+fn RigidBodies.visit_turns(bodies: RigidBodies, parts: VisitParts) -> bool {
+    if parts.way.from.rotation == parts.way.to.rotation { return false }
+    if parts.count > 1 { return true }
+    let (member, _) = bodies.visit_member(parts, 0)
+    member.turn > 0.0 && member.swing_radius > 0.0
+}
+
+// A carried body can turn a corner. Interpolate the checked legs, because
+// their endpoint chord can pass through an entirely different region.
+fn Scratch.visit_pose(scratch: Scratch, index: u64, member: MovingPart, time: f32) -> BodyPart {
+    if scratch.redirects.is_empty() || time <= 0.0 || time >= 1.0 { return member.at(time) }
+    let way = member.way
+    for point in scratch.redirects {
+        if point.index != index { continue }
+        if time <= point.time && point.time > way.start {
+            let leg = MovingPart { way: Way { from: way.from, to: point.pose }, ..member }
+            return leg.at((time - way.start) / (point.time - way.start))
+        }
+        way.from = point.pose
+        way.start = point.time
+    }
+    let rest = MovingPart { way, ..member }
+    rest.at(time)
+}
+
+// Recheck the endpoints after teleports and filter changes. Count each
+// observed departure and return in time order. A gap narrower than a
+// probe interval can be missed, but adjacent clear samples are one gap.
+fn visit_samples() -> [f32; 9] { [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] }
+
+fn RigidBodies.pair_reentries(bodies: RigidBodies, own: VisitParts, other: VisitParts, mut scratch: Scratch) -> u64 {
+    if !bodies.slots[own.index].body.is_awake && !bodies.slots[other.index].body.is_awake { return 0 }
+    // Straight translation of two convex shapes has a single overlap interval.
+    let carried = scratch.redirects.any({ point => point.index == own.index || point.index == other.index })
+    if !carried && !bodies.visit_turns(own) && !bodies.visit_turns(other) {
+        if own.count == 1 && other.count == 1 { return 0 }
+        if own.way.to.position.sub(own.way.from.position) == other.way.to.position.sub(other.way.from.position) { return 0 }
+    }
+    let gaps: u64 = 0
+    let outside = false
+    for time in visit_samples() {
+        let inside = false
+        for i in 0..own.count {
+            let (first, filter) = bodies.visit_member(own, i)
+            let place = scratch.visit_pose(own.index, first, time)
+            scratch.first.set_part(bodies.shapes, place)
+            for k in 0..other.count {
+                let (second, candidate) = bodies.visit_member(other, k)
+                if !filter.meets(candidate) { continue }
+                let visitor = scratch.visit_pose(other.index, second, time)
+                scratch.second.set_part(bodies.shapes, visitor)
+                if find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0 {
+                    inside = true
+                    break
+                }
+            }
+            if inside { break }
+        }
+        if !inside && (time == 0.0 || time == 1.0) { return 0 }
+        if inside && outside { gaps += 1 }
+        outside = !inside
+    }
+    gaps
 }
 
 // If the first form of the scratch overlaps a body.
