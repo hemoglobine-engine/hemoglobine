@@ -1,6 +1,8 @@
 """Recompile current compendium candidates and compare their bytes without replacing stored clips."""
 import argparse
 import csv
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -9,12 +11,58 @@ import built_clips as clips
 from compendium_inventory import EXAMPLES, TRANSFERS, sources, state
 
 
+def provenance(studio):
+    # A clip's .sources covers its data, not the code that interpreted it.
+    # Include uncommitted solvers and new modules as well as the selected binary.
+    root = clips.ROOT
+    files = [root / "package.blood", root / "package.lock", root / "workspace.blood",
+             root / "assets/animation/compendium.json"]
+    files.extend((root / "modules").rglob("*.blood"))
+    folder = root / "samples/studio"
+    files.extend(p for p in folder.rglob("*.blood") if "out" not in p.relative_to(folder).parts)
+    source = hashlib.sha256()
+    for path in sorted(files):
+        source.update(path.relative_to(root).as_posix().encode() + b"\0")
+        source.update(hashlib.sha256(path.read_bytes()).digest())
+    return json.dumps({"studio_sha256": hashlib.sha256(studio.read_bytes()).hexdigest(),
+                       "source_sha256": source.hexdigest()}, indent=2) + "\n"
+
+
+def previous_pairs(folder, compiler):
+    if not folder:
+        return set()
+    stamp = folder / "provenance.json"
+    report = folder / "comparison.tsv"
+    if not stamp.is_file() or stamp.read_bytes() != compiler.encode() or not report.is_file():
+        print("Missing or different build provenance, rebuilding all pairs", flush=True)
+        return set()
+    with report.open(newline="") as previous:
+        return {(row["rig"], row["clip"]) for row in csv.DictReader(previous, delimiter="\t")
+                if row["result"] == "identical"}
+
+
+def reuse_pair(previous, folder, creature, name):
+    # Keep each successful output self-contained for the next --since run.
+    pair = {}
+    for ext in (".clip", ".sources"):
+        filename = name + ext
+        prior = previous / creature / filename
+        if not prior.is_file():
+            return False
+        pair[filename] = prior.read_bytes()
+        if pair[filename] != (clips.folder_of(creature) / "built" / filename).read_bytes():
+            return False
+    for filename, data in pair.items():
+        (folder / filename).write_bytes(data)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--studio", required=True, type=Path)
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--since", type=Path, help="Skip unchanged pairs already verified in a previous build directory")
+    parser.add_argument("--since", type=Path, help="Reuse verified pairs built with the same Studio and source tree")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -33,26 +81,24 @@ def main():
         print("Fix missing, stale or unresolved production builds before comparison")
         return 1
     expected = sum(map(len, jobs.values()))
-    if args.since:
-        # Only skip if both artifacts still match the prior successful build.
-        with (args.since/"comparison.tsv").open(newline="") as previous:
-            for row in csv.DictReader(previous, delimiter="\t"):
-                rig, name = row["rig"], row["clip"]
-                if row["result"] != "identical" or name not in jobs.get(rig, ()):
-                    continue
-                if all((args.since/rig/(name + ext)).read_bytes() ==
-                       (clips.folder_of(rig)/"built"/(name + ext)).read_bytes()
-                       for ext in (".clip", ".sources")):
-                    jobs[rig].remove(name)
+    compiler = provenance(args.studio)
+    previous = previous_pairs(args.since, compiler)
     with (out/"comparison.tsv").open("w", newline="") as report:
         writer = csv.writer(report, delimiter="\t")
         writer.writerow(["rig", "clip", "result"])
         for creature, pending in jobs.items():
-            names = sorted(pending)
-            if not names:
+            if not pending:
                 continue
             folder = out/creature
             folder.mkdir()
+            names = []
+            for name in sorted(pending):
+                if (creature, name) in previous and reuse_pair(args.since, folder, creature, name):
+                    writer.writerow([creature, name, "identical"])
+                else:
+                    names.append(name)
+            if not names:
+                continue
             command = [args.runner.resolve(), args.studio.resolve(), "build", *names, "--out", folder]
             if creature != clips.HUMAN:
                 command.extend(["--creature", creature])
@@ -73,7 +119,13 @@ def main():
             report.flush()
             print(creature, len(names), "compared", flush=True)
     print(total, "rebuilt,", expected - total, "matched previous pairs,", different, "differences")
-    return int(failed or expected == 0 or different != 0)
+    if failed or not expected or different:
+        return 1
+    if compiler != provenance(args.studio):
+        print("Studio or compiler sources changed during comparison, rerun the audit")
+        return 1
+    (out / "provenance.json").write_text(compiler)
+    return 0
 
 
 if __name__ == "__main__":
