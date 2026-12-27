@@ -59,6 +59,9 @@ for name in table.keys() & texts.keys():
         wrong.append(f"{name}: its row names {other}, but the code does not use it")
 for path in [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]:
     for block, span in EXAMPLE.findall(path.read_text()):
+        # Inline examples in the supplied book refer to its own Python objects.
+        if span and path.is_relative_to(ROOT / "docs/animation-compendium"):
+            continue
         for module, word in USE.findall(QUIET.sub("", block or span)):
             if module in public and word not in public[module] and word not in FILE_ENDINGS:
                 wrong.append(f"{path.relative_to(ROOT)}: an example uses {module}.{word}, which does not exist")
