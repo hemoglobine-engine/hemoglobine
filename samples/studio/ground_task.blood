@@ -1,0 +1,183 @@
+namespace studio
+
+// R35. The ground-work request has no named prop. Both knees,
+// toes and open hands support a complete quiet breath. Fit the real
+// skinned hands before recording either of the two palm prints.
+@derive(std.Json) priv struct GroundTask { kind: str }
+priv struct GroundArm {
+    hand: compendium_hand.Hand, side: u64, print: armature.Transform
+    at: math.Vec3, cost: f32
+}
+
+priv fn ground_strain(hand: compendium_hand.Hand, side: compendium_run.Side, pose: armature.Pose) -> f32 {
+    let root = pose.global[side.upper_arm.to_u64()].p
+    let middle = pose.global[side.lower_arm.to_u64()].p
+    hand.rest.at(pose.global[side.hand.to_u64()]).wrist_angles(root, middle).strain()
+}
+
+priv fn ground_arm(body: compendium_run.Body, skin: FloorSkin, base: armature.Pose, side: u64, palm: [u64], hand: compendium_hand.Hand) -> Option<GroundArm> {
+    let rig: view armature.Skeleton = body.rig
+    let limb: view compendium_run.Side = body.sides[side]
+    let shoulder = base.global[limb.upper_arm.to_u64()].p
+    let reach = (body.sheet.upper_arm + body.sheet.forearm).to_f32()
+    let picked: Option<GroundArm> = .None
+    let heights: Vec<f32> = []
+    let open = base.clone()
+    body.open_brace(mut open, hand)
+    rig.globals(mut open)
+    for tilt in 0..=18 {
+        let pitch = math.Quat.from_rotation_x(-tilt.to_f32()*std.f32.PI/36.0)
+        let q = compendium_run.turn_onto(hand.rest.palm, hand.rest.fingers, pitch.mul_vec3(math.Vec3.NEG_Y), pitch.mul_vec3(math.Vec3.NEG_Z))
+        body.crawl_wrist(mut open, side, q)
+        heights.push(open.global[limb.hand.to_u64()].p.y - skin.lowest(rig, open, palm).y)
+    }
+    let best = std.f32.INFINITY
+    // USE-5. Select the farthest working distance on the 3 cm
+    // grid, then the lowest wrist load within the finger headings.
+    for step in 0..=std.f32.ceil(reach/0.03).to_u64() {
+        let distance = (std.f32.ceil(reach/0.03) - step.to_f32()) * 0.03
+        for tilt in 0..=18 {
+            for roll in 0..=16 {
+                let turn = (roll.to_f32()-8.0) * std.f32.PI / 36.0
+                let forward = math.Quat.from_rotation_y(turn).mul_vec3(math.Vec3.NEG_Z)
+                let axis = math.Vec3.Y.cross(forward).normalize_or_zero()
+                let pitch = math.Quat.from_axis_angle(axis, tilt.to_f32() * std.f32.PI/36.0)
+                let q = compendium_run.turn_onto(hand.rest.palm, hand.rest.fingers, pitch.mul_vec3(math.Vec3.NEG_Y), pitch.mul_vec3(forward))
+                let y = heights[tilt]
+                let point = math.Vec3.new(shoulder.x, y, shoulder.z-distance)
+                let d = point.distance(shoulder)
+                if d > 0.90*reach || d < 0.80*reach { continue }
+                let pose = base.clone()
+                let (miss, cost) = body.brace(mut pose, side, point, q, true, true)
+                if miss > 0.00001 || cost > 1.0 { continue }
+                body.open_brace(mut pose, hand)
+                rig.globals(mut pose)
+                point.y -= skin.lowest(rig, pose, palm).y
+                let ratio = point.distance(shoulder)/reach
+                if ratio < 0.8 || ratio > 0.9 { continue }
+                let (error, share) = body.brace(mut pose, side, point, q, true, true)
+                if error > 0.00001 || share > 1.0 { continue }
+                let low = skin.lowest(rig, pose, palm)
+                let strain = std.f32.max(share, ground_strain(hand, limb, pose))
+                if strain >= best || strain > 1.0 || std.f32.abs(low.y) > 0.002 { continue }
+                best = strain
+                picked = .Some(GroundArm { hand: hand.clone(), side, print: armature.Transform { p: point, q }, at: low, cost: strain })
+            }
+            if picked.is_some() { break }
+        }
+        if picked.is_some() { break }
+    }
+    move picked
+}
+
+priv fn ground_breath(body: compendium_run.Body, mut pose: armature.Pose, upright: math.Quat, phase: f64) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    // UPPER-6. The rib markers are local to the leaning trunk.
+    // Solve in that frame and restore the measured supports.
+    let root = pose.local[0]
+    pose.local[0] = upright.mul(root).normalize_or_identity()
+    rig.globals(mut pose)
+    body.breathe_at(mut pose, phase)?
+    pose.local[0] = root
+    rig.globals(mut pose)
+}
+
+priv fn ground_base(body: compendium_run.Body, skin: FloorSkin, gait: compendium_run.WalkGait, palms: [Vec<u64>; 2]) -> (armature.Pose, Vec<GroundArm>, f32) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let moment = skin.kneel_both(body, gait)
+    let hands = [compendium_hand.Hand.of(body.rig, "l")?, compendium_hand.Hand.of(body.rig, "r")?]
+    for degree in 0..=90 {
+        let rest = body.turn_to_knee(moment, -std.f64.PI * degree.to_f64()/180.0, 0.0, 0.0)
+        let shoulder = rest.global[body.sides[0].upper_arm.to_u64()].p
+        if shoulder.y > (body.sheet.upper_arm + body.sheet.forearm).to_f32() + hands[0].digits[2].base.x { continue }
+        // RIG-8. Redistribute flexion across the hips and spine
+        // as in the single-knee task, preserving both planted legs.
+        for delta in 0..=degree {
+            let angle = delta.to_f32()*std.f32.PI/180.0
+            let base = rest.clone()
+            base.local[0] = math.Quat.from_rotation_x(angle).mul(rest.local[0])
+            for side in body.sides {
+                let i = side.thigh.to_u64()
+                base.local[i] = base.local[0].conjugate().mul(rest.global[i].q)
+            }
+            for (bone, share) in body.spine_shares() {
+                base.local[bone.to_u64()] = math.Quat.from_rotation_x(-angle * share).mul(rest.local[bone.to_u64()])
+            }
+            let thigh = body.sides[0].thigh.to_u64()
+            body.rig.globals(mut base)
+            base.root = base.root.add(rest.global[thigh].p.sub(base.global[thigh].p))
+            body.rig.globals(mut base)
+            let .Some(left) = ground_arm(body, skin, base, 0, palms[0], hands[0]) else { break }
+            let .Some(right) = ground_arm(body, skin, base, 1, palms[1], hands[1]) else { continue }
+            let lean = degree.to_f32()*std.f32.PI/180.0
+            // Probe the extremes of the actual rib motion. A static
+            // clear thigh can fold under the spine during inhalation.
+            let clear = true
+            for phase in [0.0f64, 0.41, 0.5] {
+                let pose = base.clone()
+                ground_breath(body, mut pose, math.Quat.from_rotation_x(lean), phase)?
+                let angles = body.rig.angles_of(pose)
+                body.rig.apply(angles, mut pose)
+                if !clear_leg_pose(body, skin.surface, pose) { clear = false; break }
+            }
+            if !clear { continue }
+            std.sys.Stdio.eprintln("R35: ground work at $degree degrees, pelvis adjusted $delta degrees, USE-3 shares ${left.cost}, ${right.cost}")
+            return (move base, [left.clone(), right.clone()], lean)
+        }
+    }
+    fail data_tables.make_error("USE-3: no ground palms within working range")
+}
+
+fn compile_ground_task(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: GroundTask = data_tables.load(path)?
+    if source.kind != "ground_task" || name != "set_trap" { fail data_tables.make_error("$name: invalid ground task") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let palms = skin.palms(body)
+    let (base, arms, lean) = ground_base(body, skin, gait, palms)?
+    let upright = math.Quat.from_rotation_x(lean)
+    let spans = std.f64.round(compendium_run.SEATED_PERIOD * LEAST_RATE).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, count: spans+1, width: rig.dofs.len()
+        step: (compendium_run.SEATED_PERIOD/spans.to_f64()).to_f32()
+        angles: [], roots: [], events: [], held: [], contacts: []
+    }
+    let cost = 0.0f32
+    let error = 0.0f64
+    for i in 0..=spans {
+        let pose = base.clone()
+        ground_breath(body, mut pose, upright, (i % spans).to_f64()/spans.to_f64())?
+        for h in arms {
+            let (miss, strain) = body.brace(mut pose, h.side, h.print.p, h.print.q, true, true)
+            cost = std.f32.max(cost, strain)
+            error = std.f64.max(error, miss)
+            body.open_brace(mut pose, h.hand)
+        }
+        for value in rig.angles_of(pose) { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let rows: Vec<PressureSample> = []
+    let gap = 0.0f32
+    let pose = rig.rest_pose()
+    for i in 0..played.frames {
+        played.pose(rig, i, mut pose)
+        for h in arms {
+            let low = skin.lowest(rig, pose, palms[h.side])
+            let support = armature.Transform { p: math.Vec3.new(h.at.x, 0.0, h.at.z), q: armature.frame_of(math.Vec3.Y, math.Vec3.NEG_Z) }
+            let limb: view compendium_run.Side = body.sides[h.side]
+            let point = PressureSample.at(played.time(i), limb.name, true, low, support)
+            gap = std.f32.max(gap, point.gap)
+            cost = std.f32.max(cost, ground_strain(h.hand, limb, pose))
+            rows.push(move point)
+        }
+    }
+    std.sys.Stdio.eprintln("UPPER-1: wrist error ${1000.0*error} mm, USE-3 worst cost $cost, ${rows.len()} ground contacts within ${1000.0*gap} mm")
+    if flag("--trace") { std.sys.write_text("$folder/$name.press.json", std.json.encode(rows))? }
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let supported = skin.check_recovery(body, played, folder, name)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    (clip.encode(), inside && supported && clear && gap <= 0.002 && error <= 0.00001 && cost <= 1.0 && (overlaps.is_empty() || hip_only))
+}
