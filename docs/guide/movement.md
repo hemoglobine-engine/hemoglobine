@@ -282,6 +282,8 @@ An inconclusive ground sample increments `sensor_limits` when no other part conf
 
 Removing a body or changing a filter can end a visit on the next step. Check `bodies.contains(handle)` before reading a body from an event. A new body in the same slot has a different handle. Save and restore include the chosen options and active visits.
 
+If `set_pose` moves an existing visitor clear, the first slice checks the new starting pose. Only subsequent motion can trigger a new pass. Moving back inside produces `.End`, `.Begin`. Crossing and finishing outside adds one final `.End`. Moving away without another contact gives only the original `.End`. The jump itself has no swept path.
+
 Keep the IDs returned by a custom `Solids` provider stable across steps. By default `find_sensor_solids` uses `find_solids`. Override it if your provider filters out scenery that blocks sight alone or belongs to a game layer. The built-in `StaticWorld` and `Colliders` adapters query enabled scenery with the sensor's mask.
 
 ### Baking a breakable wall
