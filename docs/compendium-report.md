@@ -15,7 +15,7 @@
 | Water and fishing | Swimming and treading water have their own body support. Five rod actions cover waiting, casting, setting the hook, reeling and fighting a fish. The reel follows the actual grip. Both hands remain on the rod through the final key. |
 | Archery and disarming | Bow draw ends on the exact starting pose for release. The string reaches the cheek. The two sides of a disarm agree on when hands meet and when possession changes. |
 | Boarding and climbing | Entry and exit track the door and wheel. Mounting uses the seat and controls. The slope has fixed palm and toe prints and no longer borrows the ladder grip. |
-| Ground work | Picking up, gathering, setting a trap, cooking and cutting wire follow the measured contact positions. Rolling and opening a bedroll use their two different game clocks. Lying down plays the same measured rise backward. |
+| Ground work | Picking up, gathering, setting a trap, cooking and cutting wire follow the measured contact positions. Rolling and opening a bedroll use their two different game clocks. |
 
 ## Verification boundaries
 
@@ -25,7 +25,7 @@ The original checker results remain visible even where a separate physical measu
 
 ## Remaining original work
 
-Seven original sources remain in progress. These are sorting, digging, both throws, the two active hauling motions and hiding a body. The separate consumer check resolves 109 of 123 Dwar human requests. Five declared substitutes still need dedicated work on kneeling speech, snare restraint, healing, downed rifle and pistol reload. Three other previous substitutes now have their own recordings and lying down follows the verified descending clock. The two inventories count different things and overlap.
+Seven original sources remain in progress. These are sorting, digging, both throws, the two active hauling motions and hiding a body. The separate consumer check resolves 108 of 123 Dwar human requests. Six declared substitutes still need dedicated work on kneeling speech, snare restraint, healing, downed rifle, pistol reload and prone transitions. Three previous substitutes now have dedicated clips. The reverse clock check matched every rise key, but the prone handoff requires a face-down endpoint. The two inventories count different things and overlap.
 
 ## Backlog of new ideas
 
