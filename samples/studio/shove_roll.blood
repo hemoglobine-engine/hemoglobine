@@ -1,0 +1,121 @@
+namespace studio
+
+// WORK-2. The shoved actor hits the ground on the back, then
+// rolls to the two elbows and toes of the actual crawl rest.
+// The caller turns the actor half a turn at the stance change.
+@derive(std.Json) struct RollContact {
+    angle: f32, radius: f32, vertex: u64, gap: f32, slip: f32
+    x: f32, z: f32
+}
+
+priv fn FloorSkin.roll_point(skin: FloorSkin, rig: armature.Skeleton, pose: armature.Pose) -> (u64, math.Vec3) {
+    let index = 0u64
+    let low = skin_point(rig, pose, skin.surface, 0)
+    for i in 1..skin.surface.points.len() {
+        let p = skin_point(rig, pose, skin.surface, i)
+        if p.y < low.y { low = p; index = i }
+    }
+    (index, low)
+}
+
+// JUMP-10. Roll without sliding about the current lowest mesh
+// point. At a support change, integrate both ends of the step.
+fn FloorSkin.turn_prone(skin: FloorSkin, body: compendium_run.Body, gait: compendium_run.WalkGait, back: armature.Pose, mut clip: animation.Clip, first: u64, folder: str) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
+    let rig: view armature.Skeleton = body.rig
+    let front = body.downed(gait, skin.prone(body, gait)?, false).supported(body, 0.0)?
+    let target = math.Quat.from_rotation_y(std.f32.PI).mul(front.local[0]).normalize_or_identity()
+    let flat = math.Quat.from_rotation_z(-std.f32.PI).mul(target).normalize_or_identity()
+    let (a, b) = (rig.angles_of(back), rig.angles_of(front))
+    // UPPER-8. The arm passing underneath must clear the floor by
+    // the side support. Measure the wrist transfer relative to the trunk.
+    let duration = 0.0f32
+    for limb in body.sides {
+        let hand = compendium_hand.Hand.of(rig, limb.name)?
+        let k = hand.wrist.to_u64()
+        let start = back.global[0].inverse().point(back.global[k].p)
+        let end = front.global[0].inverse().point(front.global[k].p)
+        let seconds = compendium_hand.reach_time(start.distance(end), 2.0 * hand.radius) / 1.75 // U15 quick reach
+        duration = std.f32.max(duration, seconds)
+    }
+    clip.count = first + 2 * std.f32.ceil(duration / clip.step).to_u64() + 1
+    std.sys.Stdio.eprintln("UPPER-8: roll reach $duration s, total ${clip.duration()} s")
+    let arms: Vec<u64> = []
+    for k in 3..clip.width {
+        let bone = rig.dofs[k].bone
+        if rig.under(bone, body.sides[0].upper_arm) || rig.under(bone, body.sides[1].upper_arm) { arms.push(k) }
+    }
+    let pose = rig.rest_pose()
+    let old = back.clone()
+    let rows: Vec<RollContact> = []
+    let (vertex, point) = skin.roll_point(rig, old)
+    let (travel, depth, miss) = (0.0f32, 0.0f32, 0.0f32)
+    let twist = rig.bones[0].dofs[2].to_u64()
+    let angles = a.clone()
+    let last = 0.0f32
+    for i in first..clip.count {
+        let t = (i - first).to_f32() / (clip.count - 1 - first).to_f32()
+        // TIME-11, UPPER-8. Rest at either end. Reach before half a turn.
+        let share = t * t * (3.0 - 2.0 * t)
+        let angle = std.f32.PI * share
+        if i > first {
+            let heading = angles[twist]
+            for k in 3..clip.width { angles[k] = std.f32.lerp(a[k], b[k], share) }
+            let reach = compendium_hand.minimum_jerk(std.f32.pow(2.0 * t, 0.8))
+            for k in arms { angles[k] = std.f32.lerp(a[k], b[k], reach) }
+            let q = math.Quat.from_rotation_z(angle).mul(back.local[0].slerp(flat, share)).normalize_or_identity()
+            rig.bones[0].angles(q, mut angles)
+            let circle = 2.0 * std.f32.PI
+            angles[twist] += circle * std.f32.round((heading - angles[twist]) / circle)
+            rig.clamp(mut angles)
+        }
+        rig.apply(angles, mut pose)
+        let (next, here) = skin.roll_point(rig, pose)
+        let p = skin_point(rig, pose, skin.surface, vertex)
+        let q = skin_point(rig, old, skin.surface, next)
+        let d = point.sub(p).lerp(q.sub(here), 0.5)
+        d.y = -here.y
+        if i == first { d = math.Vec3.ZERO }
+        angles[0] += d.x
+        angles[1] += d.y
+        angles[2] += d.z
+        rig.apply(angles, mut pose)
+        let diff = point.sub(p.add(d))
+        let slip = math.Vec3.new(diff.x, 0.0, diff.z).length()
+        miss = std.f32.max(miss, slip)
+        depth = std.f32.min(depth, here.y + d.y)
+        travel += (angle - last) * 0.5 * (old.root.y + pose.root.y)
+        rows.push(RollContact { angle, radius: pose.root.y, vertex: next, gap: here.y + d.y, slip, x: pose.root.x, z: pose.root.z })
+        if i != first {
+            for v in angles { clip.angles.push(v) }
+            clip.roots.push(animation.Root {})
+        }
+        old = pose.clone()
+        last = angle
+        vertex = next
+        point = here.add(d)
+    }
+    // GATE-06 assumes flight when both shoes lift. Measure every
+    // ground support between the keys on the posed mesh as well.
+    let gap = 0.0f32
+    let samples = 3 * (clip.count - 1 - first)
+    for i in 0..=samples {
+        let at = first.to_f32() + i.to_f32() / 3.0
+        clip.pose_at(rig, at * clip.step, mut pose)
+        let (_, low) = skin.roll_point(rig, pose)
+        gap = std.f32.max(gap, std.f32.abs(low.y))
+    }
+    let delta = old.root.add(front.root)
+    let turn = math.Quat.from_rotation_y(std.f32.PI)
+    let offset = math.Vec3.new(delta.x, 0.0, delta.z)
+    let seam = 0.0f32
+    for k in 0..rig.bones.len() {
+        let end = turn.mul_vec3(front.global[k].p).add(offset)
+        seam = std.f32.max(seam, end.distance(pose.global[k].p))
+    }
+    std.sys.Stdio.eprintln("JUMP-10: ${samples+1} playback supports, gap ${gap*1000.0} mm, exit error ${seam*1000.0} mm")
+    let x = back.root.x - old.root.x
+    std.sys.Stdio.eprintln("JUMP-10: radius integral $travel, lateral $x, worst slip ${miss*1000.0} mm, minimum height ${depth*1000.0} mm")
+    std.sys.Stdio.eprintln("POSE-1: exit back ${delta.z}, left ${-delta.x}, vertical ${old.root.y-front.root.y}")
+    if flag("--trace") { std.sys.write_text("$folder/shoved.roll.json",std.json.encode(rows))? }
+    std.f32.abs(travel - x) <= 0.1 * travel && depth >= -0.005 && miss <= 0.005 && gap <= 0.005 && seam <= 0.005
+}
