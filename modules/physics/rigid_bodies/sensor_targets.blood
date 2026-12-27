@@ -27,10 +27,13 @@ pub fn RigidBodies.find_sensor_targets(bodies: RigidBodies, sensor: BodyHandle, 
     for visit in bodies.sensed.active { if visit.sensor == sensor && visit.part == part { out.push(visit.target) } }
 }
 
+@derive(Copy) struct WorldTouch { visit: SensorTargetVisit, time: f32 }
+
 struct TargetVisits {
     active: Vec<SensorTargetVisit> = []
     previous: Vec<SensorTargetVisit> = []
     crossed: Vec<SensorTargetVisit> = []
+    confirmed: Vec<WorldTouch> = []
     events: Vec<SensorTargetEvent> = []
 }
 
@@ -65,6 +68,7 @@ fn TargetVisits.begin(mut visits: TargetVisits) {
     std.mem.swap(mut visits.previous, mut visits.active)
     visits.active.clear()
     visits.crossed.clear()
+    visits.confirmed.clear()
 }
 
 fn TargetVisits.sort_active(mut visits: TargetVisits) {
@@ -76,6 +80,12 @@ fn RigidBodies.report_targets<G: interfaces.Terrain, S: Solids>(mut bodies: Rigi
     bodies.sensed.sort_active()
     bodies.sensed.crossed.sort_unstable_by { a, b => a.order(b) }
     bodies.sensed.crossed.dedup()
+    bodies.sensed.confirmed.sort_unstable_by { a, b =>
+        if a.visit != b.visit { a.visit.order(b.visit) }
+        else if a.time < b.time { .Less }
+        else if a.time > b.time { .Greater }
+        else { .Equal }
+    }
     // A compound can be inside with one part and crossing with another.
     // End removed generations before reporting any new uses of their slots.
     for k in 0..bodies.sensed.previous.len() {
@@ -117,14 +127,39 @@ priv fn RigidBodies.target_reentries<G: interfaces.Terrain, S: Solids>(mut bodie
     let own = bodies.visit_parts(now.sensor.index, now.part, true)
     match now.target {
         .Sensor { handle, part } => bodies.pair_reentries(own, bodies.visit_parts(handle.index, part, true), mut scratch)
-        _ => bodies.world_reentries(ground, solids, own, now.target, mut scratch)
+        _ => bodies.world_reentries(ground, solids, own, now, mut scratch)
     }
+}
+
+// Keep swept observations even when several parts or legs share a visit
+// key. VisitTimes inserts them in chronological order and coalesces ties.
+fn TargetVisits.world_times(visits: TargetVisits, visit: SensorTargetVisit, mut stats: SweepStats) -> VisitTimes {
+    let times = VisitTimes { count: 0 }
+    let low: u64 = 0
+    let high = visits.confirmed.len()
+    while low < high {
+        let i = (low + high) / 2
+        if visits.confirmed[i].visit.order(visit) == .Less { low = i + 1 }
+        else { high = i }
+    }
+    for i in low..visits.confirmed.len() {
+        let hit = visits.confirmed[i]
+        if hit.visit != visit { break }
+        times.add(hit.time)
+        // 10 endpoints and bends + 24 contacts + 33 midpoints + 7 probes.
+        if times.count > 24 {
+            times.count = 24
+            stats.sensor_limits += 1
+            break
+        }
+    }
+    times
 }
 
 // Sensors have no broad-phase layers. Compare sensor parts directly, including
 // the full offset of parts that lie outside the solid owner's bounding box.
 fn RigidBodies.sense_others(mut bodies: RigidBodies, sensor: u64, part: u64, own: MovingPart, filter: Filter, mut scratch: Scratch) {
-    let box = bodies.shapes.box_of_way(own)
+    let box = scratch.visit_box(bodies.shapes, sensor, own)
     let handle = bodies.handle_at(sensor)
     for other in 0..bodies.slots.len() {
         if other == sensor || !bodies.slots[other].is_used { continue }
@@ -153,20 +188,37 @@ fn RigidBodies.sense_others(mut bodies: RigidBodies, sensor: u64, part: u64, own
 }
 
 priv fn RigidBodies.sense_pair(mut bodies: RigidBodies, visit: SensorTargetVisit, own: MovingPart, box: math.Aabb, other: MovingPart, mut scratch: Scratch) {
-    if !box.intersects(bodies.shapes.box_of_way(other)) { return }
+    let .Sensor { handle, .. } = visit.target else { return }
+    if !box.intersects(scratch.visit_box(bodies.shapes, handle.index, other)) { return }
     scratch.first.set_part(bodies.shapes, own.at(1.0))
     scratch.second.set_part(bodies.shapes, other.at(1.0))
     if find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0 {
         bodies.sensed.active.push(visit)
         return
     }
-    if bodies.sensed.previous.contains(visit) || bodies.shapes.crossed_sensor(own, other, mut scratch) { bodies.sensed.crossed.push(visit) }
+    if bodies.sensed.previous.contains(visit) || bodies.shapes.crossed_sensor(visit.sensor.index, own, handle.index, other, mut scratch) { bodies.sensed.crossed.push(visit) }
+}
+
+// Intersect the two paths on the same clock. A stop changes the relative
+// speed even when neither member changes its direction.
+fn ShapeStore.crossed_sensor(shapes: ShapeStore, owner: u64, first: MovingPart, visitor: u64, second: MovingPart, mut scratch: Scratch) -> bool {
+    if !scratch.redirects.any({ point => point.index == owner || point.index == visitor }) {
+        return shapes.crossed_leg(first, second, mut scratch)
+    }
+    let legs = scratch.visit_times(owner, visitor)
+    for k in 1..legs.count {
+        let (start, end) = (legs.times[k - 1], legs.times[k])
+        let a = scratch.visit_leg(owner, first, start, end)
+        let b = scratch.visit_leg(visitor, second, start, end)
+        if shapes.box_of_way(a).intersects(shapes.box_of_way(b)) && shapes.crossed_leg(a, b, mut scratch) { return true }
+    }
+    false
 }
 
 // Use the same surface as the endpoint check. A grazing pass over a narrow
 // part can be shallower than the solver's allowed penetration. Confirm
 // overlap because a conservative stop can still be short of contact.
-fn ShapeStore.crossed_sensor(shapes: ShapeStore, first: MovingPart, second: MovingPart, mut scratch: Scratch) -> bool {
+priv fn ShapeStore.crossed_leg(shapes: ShapeStore, first: MovingPart, second: MovingPart, mut scratch: Scratch) -> bool {
     let time = match shapes.time_of_touch(first, second, 0.0, 1.0, 0.0, mut scratch) {
         .Never => return false
         .FromStart => return true

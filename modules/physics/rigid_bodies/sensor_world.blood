@@ -36,8 +36,9 @@ priv fn Scratch.touches_shape(mut scratch: Scratch, shapes: ShapeStore, place: B
 // Only current targets reach here, so a removed target is never dereferenced.
 // A grid or a mesh may have a valley between two contacts even on a straight path.
 fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
-    mut bodies: RigidBodies, ground: G, solids: S, own: VisitParts, target: SensorTarget, mut scratch: Scratch
+    mut bodies: RigidBodies, ground: G, solids: S, own: VisitParts, visit: SensorTargetVisit, mut scratch: Scratch
 ) -> u64 {
+    let target = visit.target
     if !bodies.slots[own.index].body.is_awake { return 0 }
     let bends = bodies.visit_turns(own) || scratch.redirects.any({ point => point.index == own.index })
     if !bends && own.way.from.position == own.way.to.position { return 0 }
@@ -53,7 +54,22 @@ fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
         }
     }
     let gaps = VisitGaps {}
-    for time in visit_samples() {
+    let samples = scratch.visit_times(own.index, own.index)
+    let confirmed = bodies.sensed.world_times(visit, mut scratch.sweeps)
+    for i in 0..confirmed.count { samples.add(confirmed.times[i]) }
+    let legs = samples.clone()
+    for k in 1..legs.count { samples.add((legs.times[k - 1] + legs.times[k]) * 0.5) }
+    for time in visit_samples() { samples.add(time) }
+    let next: u64 = 0
+    for sample in 0..samples.count {
+        let time = samples.times[sample]
+        // A confirmed contact can be thinner than the rounding error when
+        // mapping the leg back onto the slice. Keep its original result.
+        if next < confirmed.count && confirmed.times[next] == time {
+            gaps.observe(true)
+            next += 1
+            continue
+        }
         let inside = false
         let uncertain = false
         for k in 0..own.count {
@@ -79,12 +95,6 @@ fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
                     // A positive support sample confirms contact. A negative
                     // fallback cannot prove a gap. Check the other members too.
                     if !inside && scratch.sweeps.ground_contact_fallbacks != before { uncertain = true }
-                    // A cylinder can touch a sloping plane between rim samples.
-                    if !inside && time > 0.0 && time < 1.0 && cells.is_none() {
-                        let slope = ground.slope(math.Vec2.ZERO)
-                        let down = math.Vec3.new(slope.x, -1.0, slope.y).normalize_or_zero()
-                        inside = -bodies.shapes.highest_along(place, down) <= -down.y * ground.height(math.Vec2.ZERO)
-                    }
                 }
                 .Sensor { .. } => return 0
             }
@@ -99,7 +109,23 @@ fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
     gaps.count
 }
 
-fn RigidBodies.sense_scenery<S: Solids>(mut bodies: RigidBodies, solids: S, sensor: u64, part: u64, own: MovingPart, filter: Filter, mut scratch: Scratch) {
+@derive(Copy) struct VisitSpan { start: f32, end: f32 }
+
+// Each sweep reports a fraction of a single leg. Convert to slice time
+// while the leg is still known, before deduplicating the public visit.
+priv fn TargetVisits.cross_at(mut visits: TargetVisits, visit: SensorTargetVisit, span: VisitSpan, share: f32) {
+    visits.crossed.push(visit)
+    let time = span.start + (span.end - span.start) * share
+    if time > 0.0 && time < 1.0 { visits.confirmed.push(WorldTouch { visit, time }) }
+}
+
+// Contact at a bend can confirm a transient visit. Only the end of the
+// final leg determines membership after this slice.
+priv fn TargetVisits.touch_at_end(mut visits: TargetVisits, visit: SensorTargetVisit, last: bool) {
+    if last { visits.active.push(visit) } else { visits.crossed.push(visit) }
+}
+
+fn RigidBodies.sense_scenery<S: Solids>(mut bodies: RigidBodies, solids: S, sensor: u64, part: u64, own: MovingPart, filter: Filter, span: VisitSpan, mut scratch: Scratch) {
     let box = bodies.shapes.box_of_way(own)
     let handle = bodies.handle_at(sensor)
     let moves = bodies.slots[sensor].body.is_awake
@@ -112,14 +138,14 @@ fn RigidBodies.sense_scenery<S: Solids>(mut bodies: RigidBodies, solids: S, sens
         let visit = SensorTargetVisit { sensor: handle, part, target: .Solid(id) }
         let convex = solid_convex(solid)
         if scratch.touches_solid(bodies.shapes, own.at(1.0), convex) {
-            bodies.sensed.active.push(visit)
+            bodies.sensed.touch_at_end(visit, span.end == 1.0)
         } else if moves {
-            if bodies.sensed.previous.contains(visit) { bodies.sensed.crossed.push(visit); continue }
+            if bodies.sensed.previous.contains(visit) { bodies.sensed.crossed.push(visit) }
             let time = if scratch.touches_solid(bodies.shapes, own.at(0.0), convex) { 0.0f32 } else { scratch.turn_at_solid(bodies.shapes, own, convex, config, 1.0) }
             if time >= 1.0 { continue }
             for sample in inside_samples(time) {
                 if !scratch.touches_solid(bodies.shapes, own.at(sample), convex) { continue }
-                bodies.sensed.crossed.push(visit)
+                bodies.sensed.cross_at(visit, span, sample)
                 break
             }
         }
@@ -131,25 +157,32 @@ fn RigidBodies.sense_scenery<S: Solids>(mut bodies: RigidBodies, solids: S, sens
         let still = scene.get(id)
         let visit = SensorTargetVisit { sensor: handle, part, target: .Shape(id) }
         if scratch.touches_shape(bodies.shapes, own.at(1.0), scene, still) {
-            bodies.sensed.active.push(visit)
+            bodies.sensed.touch_at_end(visit, span.end == 1.0)
         } else if moves {
-            if bodies.sensed.previous.contains(visit) { bodies.sensed.crossed.push(visit); continue }
+            if bodies.sensed.previous.contains(visit) { bodies.sensed.crossed.push(visit) }
             let time = if scratch.touches_shape(bodies.shapes, own.at(0.0), scene, still) { 0.0f32 } else { scratch.turn_at_shape(bodies.shapes, own, scene, still, config, 1.0) }
             if time >= 1.0 { continue }
             for sample in inside_samples(time) {
                 if !scratch.touches_shape(bodies.shapes, own.at(sample), scene, still) { continue }
-                bodies.sensed.crossed.push(visit)
+                bodies.sensed.cross_at(visit, span, sample)
                 break
             }
         }
     }
 }
 
+// Project both the shape and the plane along the normal. Sampling the
+// rim of a cylinder can leave the lowest point between two samples.
+priv fn sensor_plane<G: interfaces.Terrain>(ground: G) -> (math.Vec3, f32) {
+    let slope = ground.slope(math.Vec2.ZERO)
+    let down = math.Vec3.new(slope.x, -1.0, slope.y).normalize_or_zero()
+    (down, -down.y * ground.height(math.Vec2.ZERO))
+}
+
 priv fn Scratch.touches_ground<G: interfaces.Terrain>(mut scratch: Scratch, ground: G, cells: Option<ContactGrid>, shapes: ShapeStore, place: BodyPart, mut heights: Vec<f32>) -> bool {
-    // Match the arc check at both endpoints. A tilted cylinder can touch
-    // between the rim samples used to construct a solver contact manifold.
-    if cells.is_none() && ground.slope(math.Vec2.ZERO) == math.Vec2.ZERO {
-        return -shapes.highest_along(place, math.Vec3.NEG_Y) <= ground.height(math.Vec2.ZERO)
+    if cells.is_none() {
+        let (down, height) = sensor_plane(ground)
+        return -shapes.highest_along(place, down) <= height
     }
     scratch.first.set_part(shapes, place)
     let center = scratch.first.convex.center
@@ -168,16 +201,17 @@ priv fn Scratch.touches_ground<G: interfaces.Terrain>(mut scratch: Scratch, grou
 // A point on a turning part can dip below the chord between two clear
 // poses. Bound the dip with the solver's arc margin and confirm every
 // visit against the actual support of the shape, including convex hulls.
-priv fn ShapeStore.crossed_flat_ground(shapes: ShapeStore, own: MovingPart, height: f32, mut stats: SweepStats) -> bool {
+priv fn ShapeStore.crossed_plane(shapes: ShapeStore, own: MovingPart, down: math.Vec3, height: f32, mut stats: SweepStats) -> Option<f32> {
     // A local work limit, one endpoint plus at most 64 bisections.
     let ends: [f32; 65] = [1.0; 65]
     let lows: [f32; 65] = [0.0; 65]
     let pending: u64 = 1
     let splits: u64 = 0
     let start = own.way.start
-    let low = -shapes.highest_along(own.at(start), math.Vec3.NEG_Y)
-    lows[0] = -shapes.highest_along(own.at(1.0), math.Vec3.NEG_Y)
-    if low <= height || lows[0] <= height { return true }
+    let low = -shapes.highest_along(own.at(start), down)
+    lows[0] = -shapes.highest_along(own.at(1.0), down)
+    if low <= height { return .Some(start) }
+    if lows[0] <= height { return .Some(1.0) }
     let limited = false
     while pending > 0 {
         let end = ends[pending - 1]
@@ -187,8 +221,8 @@ priv fn ShapeStore.crossed_flat_ground(shapes: ShapeStore, own: MovingPart, heig
             let middle = (start + end) * 0.5
             if splits >= 64 { limited = true; break }
             if middle > start && middle < end {
-                let y = -shapes.highest_along(own.at(middle), math.Vec3.NEG_Y)
-                if y <= height { return true }
+                let y = -shapes.highest_along(own.at(middle), down)
+                if y <= height { return .Some(middle) }
                 ends[pending] = middle
                 lows[pending] = y
                 pending += 1
@@ -202,27 +236,27 @@ priv fn ShapeStore.crossed_flat_ground(shapes: ShapeStore, own: MovingPart, heig
         pending -= 1
     }
     if limited { stats.sensor_limits += 1 }
-    false
+    .None
 }
 
-fn RigidBodies.sense_ground<G: interfaces.Terrain>(mut bodies: RigidBodies, ground: G, sensor: u64, part: u64, own: MovingPart, mut scratch: Scratch) {
+fn RigidBodies.sense_ground<G: interfaces.Terrain>(mut bodies: RigidBodies, ground: G, sensor: u64, part: u64, own: MovingPart, span: VisitSpan, mut scratch: Scratch) {
     let visit = SensorTargetVisit { sensor: bodies.handle_at(sensor), part, target: .Ground }
     let cells = bodies.config.cells_for(ground, mut scratch.sweeps)
     if scratch.touches_ground(ground, cells, bodies.shapes, own.at(1.0), mut bodies.ground_heights) {
-        bodies.sensed.active.push(visit)
+        bodies.sensed.touch_at_end(visit, span.end == 1.0)
         return
     }
     if !bodies.slots[sensor].body.is_awake { return }
-    if bodies.sensed.previous.contains(visit) { bodies.sensed.crossed.push(visit); return }
+    if bodies.sensed.previous.contains(visit) { bodies.sensed.crossed.push(visit) }
     if scratch.touches_ground(ground, cells, bodies.shapes, own.at(0.0), mut bodies.ground_heights) {
         bodies.sensed.crossed.push(visit)
         return
     }
-    // Only an ungridded plane with zero slope has this one support height.
     // The ordinary trace remains available if the arc check is inconclusive.
-    if cells.is_none() && own.turn > 0.0 && own.swing_radius > 0.0 && ground.slope(math.Vec2.ZERO) == math.Vec2.ZERO {
-        if bodies.shapes.crossed_flat_ground(own, ground.height(math.Vec2.ZERO), mut scratch.sweeps) {
-            bodies.sensed.crossed.push(visit)
+    if cells.is_none() && own.turn > 0.0 && own.swing_radius > 0.0 {
+        let (down, height) = sensor_plane(ground)
+        if bodies.shapes.crossed_plane(own, down, height, mut scratch.sweeps) is .Some(share) {
+            bodies.sensed.cross_at(visit, span, share)
             return
         }
     }
@@ -233,7 +267,7 @@ fn RigidBodies.sense_ground<G: interfaces.Terrain>(mut bodies: RigidBodies, grou
     if time >= 1.0 { return }
     for sample in inside_samples(time) {
         if !scratch.touches_ground(ground, cells, bodies.shapes, own.at(sample), mut bodies.ground_heights) { continue }
-        bodies.sensed.crossed.push(visit)
+        bodies.sensed.cross_at(visit, span, sample)
         return
     }
 }
