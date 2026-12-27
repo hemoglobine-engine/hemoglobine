@@ -4,6 +4,10 @@ namespace flat_renderer
 // camera, but uses the same instance upload and world-space shadow maps.
 struct Planar {
     requested: Option<f32> = .None
+    priv bounds: Option<PlanarBounds> = .None
+    priv mask: Option<platform.Texture> = .None
+    priv mask_pipeline: platform.Pipeline
+    priv block_pipeline: platform.Pipeline
     height: f32 = 0.0
     view: camera.View
     list: u64 = 0
@@ -14,10 +18,22 @@ struct Planar {
 struct PlanarTextures { color: platform.Texture, depth: platform.Texture }
 @derive(Copy) pub struct PlanarView { pub color: platform.TextureRef, pub height: f32 }
 
+// A consumer may restrict the mirror to visible receivers on its plane.
+// uv_shift bounds the displacement from the vertically flipped screen UV.
+// max_depth is axial camera depth, or zero for an unlimited receiver.
+@derive(Copy) pub struct PlanarBounds { pub uv_shift: math.Vec2, pub max_depth: f32 }
+
+fn Planar.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Planar needs { platform.Rt } fails { platform.GpuError } {
+    let mask_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "planar_mask_fs", color_formats: [.R8] })?
+    let block_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "planar_block_vs", fragment_function: "planar_block_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+    Planar { view: camera.View.new(), mask_pipeline, block_pipeline }
+}
+
 // Request before prepare. Other lake levels still use the opaque scene.
-pub fn Renderer.request_planar_reflection(mut renderer: Renderer, height: f32) {
+pub fn Renderer.request_planar_reflection(mut renderer: Renderer, height: f32, bounds: Option<PlanarBounds> = .None) {
     renderer.request_refraction()
     renderer.planar.requested = .Some(height)
+    renderer.planar.bounds = bounds
 }
 
 // The texture is valid during this frame's scene pass only.
@@ -33,6 +49,14 @@ fn Planar.prepare(mut plane: Planar, gpu: platform.Gpu, eye: camera.View, sun: m
     let needed = height is .Some(y) && eye.cam.eye.y > y
     let w = eye.w.to_u64()
     let h = eye.h.to_u64()
+    // One mask sample for each 16x16 block in reflected screen coordinates.
+    let cols = (w + 15) / 16
+    let rows = (h + 15) / 16
+    let masked = needed && plane.bounds.is_some() && eye.cam.eye.y - (height ?? 0.0) > 0.02
+    if plane.mask is .Some(mask) && (!masked || mask.w != cols || mask.h != rows) {
+        if plane.mask.take() is .Some(old) { old.free() }
+    }
+    if masked && plane.mask.is_none() { plane.mask = .Some(gpu.create_texture(.R8, cols, rows, true, false, .Private)) }
     if plane.textures is .Some(pair) && (!needed || pair.color.w != w || pair.color.h != h) {
         if plane.textures.take() is .Some(old) {
             let PlanarTextures { color, depth } = move old
@@ -51,4 +75,27 @@ fn Planar.prepare(mut plane: Planar, gpu: platform.Gpu, eye: camera.View, sun: m
     plane.height = height ?? 0.0
     // eye.w and eye.h already include the render scale.
     plane.view.set(eye.cam.mirrored_y(plane.height), sun, 1.0, w, h, eye.pixel_scale, eye.time)
+}
+
+fn Planar.find_receivers(plane: Planar, frame: platform.Frame, eye: camera.View, depth: platform.TextureRef) needs { platform.Rt } {
+    let .Some(mask) = plane.mask else { return }
+    let .Some(bounds) = plane.bounds else { return }
+    let pass = shader_library.begin_fullscreen_pass(frame, plane.mask_pipeline, mask.as_ref(), [depth], "planar coverage")
+    pass.set_fragment_data(camera.VIEW_SLOT, eye.constants)
+    pass.set_fragment_data(1, [plane.height, bounds.max_depth])
+    shader_library.draw_fullscreen(move pass)
+}
+
+fn Planar.block_unused(plane: Planar, pass: platform.RenderPass) needs { platform.Rt } {
+    let .Some(mask) = plane.mask else { return }
+    let .Some(bounds) = plane.bounds else { return }
+    // Add a pixel for bilinear sampling and one for rounding.
+    let pad_x = ((std.f32.min(bounds.uv_shift.x.abs(), 1.0) * plane.view.w + 2.0) / 16.0).ceil()
+    let pad_y = ((std.f32.min(bounds.uv_shift.y.abs(), 1.0) * plane.view.h + 2.0) / 16.0).ceil()
+    let cols = (mask.w + 3) / 4
+    let rows = (mask.h + 3) / 4
+    pass.set_pipeline(plane.block_pipeline)
+    pass.set_vertex_data(0, [plane.view.w, plane.view.h, pad_x, pad_y])
+    pass.set_vertex_texture(0, mask)
+    pass.draw(.TriangleStrip, 0, 4, cols * rows, 0)
 }

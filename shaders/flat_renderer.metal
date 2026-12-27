@@ -5,6 +5,57 @@
 #include "flat_renderer_outlines.metal"
 #include "flat_renderer_weather.metal"
 
+// The plane's reverse depth is affine in screen pixels. Use the nearest
+// corner of each 16x16 block as a conservative upper bound. Evaluate the
+// direct view with Y reversed, so the result already has mirror orientation.
+fragment float planar_mask_fs(Full in [[stage_in]], constant View& v [[buffer(VIEW_SLOT)]],
+                              constant float2& plane [[buffer(1)]], depth2d<float> depth [[texture(0)]]) {
+    float2 origin = floor(in.at.xy) * 16;
+    float2 gradient = float2(v.right.y, v.up.y) / v.projection_scale;
+    float2 center = (origin + 8) * v.size.zw * 2 - 1;
+    float down = v.back.y - dot(gradient, center) + dot(abs(gradient), 16 * v.size.zw);
+    // Include the lake height tolerance and round outward on the near side.
+    float nearest = v.near_distance * (down + 0.0001) / (v.eye.y - plane.x - 0.001);
+    if (nearest <= 0 || (plane.y > 0 && nearest < v.near_distance / plane.y)) return 0;
+    // Linear depth comparison returns a positive value if any of the four
+    // adjacent samples can see this plane, including clear depth and ties.
+    constexpr sampler compare(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
+    float any_water = 0;
+    #pragma clang loop unroll(full)
+    for (uint y = 1; y < 16; y += 2) {
+        #pragma clang loop unroll(full)
+        for (uint x = 1; x < 16; x += 2) {
+            float2 uv = (origin + float2(x, y)) * v.size.zw;
+            any_water += depth.sample_compare(compare, float2(uv.x, 1 - uv.y), nearest);
+        }
+    }
+    return any_water > 0 ? 1 : 0;
+}
+
+// Cover only unused 64x64 tiles at depth 1. The subsequent opaque mirror
+// draw keeps its viewport, projections and material derivatives intact.
+vertex Full planar_block_vs(uint i [[vertex_id]], uint k [[instance_id]],
+                            constant float4& grid [[buffer(0)]], texture2d<float> mask [[texture(0)]]) {
+    uint cols = (mask.get_width() + 3) / 4;
+    uint2 base = uint2(k % cols, k / cols) * 4;
+    int2 pad = int2(grid.zw);
+    int2 first = max(int2(base) - pad, int2(0));
+    int2 limit = min(int2(base) + 4 + pad, int2(mask.get_width(), mask.get_height()));
+    float2 step = 1.0 / float2(mask.get_width(), mask.get_height());
+    constexpr sampler mask_tap(filter::linear, address::clamp_to_edge);
+    float sum = 0;
+    for (int y = first.y; y < limit.y; y += 2) {
+        for (int x = first.x; x < limit.x; x += 2) {
+            sum += mask.sample(mask_tap, float2(x + 1, y + 1) * step, level(0.0)).r;
+        }
+    }
+    if (sum > 0) return { float4(2, 2, 1, 1) };
+    float2 pixel = float2(base) * 16 + float2(i & 1, i >> 1) * 64;
+    return { float4(pixel / grid.xy * float2(2, -2) + float2(-1, 1), 1, 1) };
+}
+
+fragment float4 planar_block_fs() { return float4(0); }
+
 // Opposite samples cancel a locally planar slope. Use a 13 cm radius
 // projected at the surface and reject pairs across large depth jumps.
 static inline float contact_light(depth2d<float> depth, int2 pixel, float axial, constant View& v) {
@@ -63,10 +114,10 @@ static inline float near_contact_light(depth2d<float> depth, int2 pixel, float a
 static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings,
                                  depth2d<float> depth, texture2d<float> normals, texture2d<float> tints, texture2d<float> skylight,
                                  constant SunShadowData& sun, SunShadowMaps maps, constant LightList& lamps, depth2d<float> lamp_map,
-                                 constant FogData& fog, const device float* fog_levels, bool points_only) {
+                                 constant FogData& fog, const device float* fog_levels, bool points_only, bool quads = false) {
     uint2 at = uint2(in.at.xy);
     float z = depth.read(at);
-    float halo = settings.lamp_halo;
+    float halo = quads ? 0.0 : settings.lamp_halo;
     if (z <= 0) {
         float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
         float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
@@ -91,7 +142,7 @@ static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sk
 }
 
 // Specialize the common lighting calculation for dry diffuse surfaces
-// with unshadowed point lights. Other scenes keep the full material path.
+// with point lights. Other scenes keep the full material path.
 #define LIGHT_INPUTS Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, \
     depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]], \
     texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS, FOG_ARGS
@@ -101,7 +152,58 @@ fragment float4 light_fs(LIGHT_INPUTS) {
 fragment float4 point_light_fs(LIGHT_INPUTS) {
     return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true);
 }
+fragment float4 point_surface_fs(LIGHT_INPUTS) {
+    return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true, true);
+}
 #undef LIGHT_INPUTS
+
+// Restrict the depth-limited Gaussian to its projected sphere. Bounds
+// are projected from tangents, or conservatively clipped at the eye.
+struct LampQuad { float4 at [[position]]; float3 delta [[flat]]; float3 energy [[flat]]; };
+
+vertex LampQuad lamp_quad_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], constant LightList& lamps [[buffer(LAMP_SLOT)]], SETTINGS_ARGS) {
+    constant LightData& lamp = lamps.all[k];
+    float3 delta = lamp.position_range.xyz - v.eye.xyz;
+    float3 energy = lamp.color.rgb * (settings.lamp_halo * lamps.night);
+    float peak = max(max(abs(energy.x), abs(energy.y)), abs(energy.z));
+    float z = -dot(delta, v.back.xyz);
+    // Beyond one metre the broad Gaussian times 0.03 bounds both
+    // terms. Keep the combined tail below 1e-6 linear intensity per lamp.
+    float r = sqrt(max(1.0, log(max(1.0, 0.03 * 1e6 * peak)) / 1.8));
+    if (peak <= 0 || z <= -r || lamp.is_omnidirectional < 0.5 || lamp.direction_cone.w != LIGHT_NO_CONE)
+        return {float4(-2, -2, 0, 1), 0, 0};
+    float2 p = float2(dot(delta, v.right.xyz), dot(delta, v.up.xyz));
+    float2 lo, hi;
+    float d = z * z - r * r;
+    if (z > r && d > 0.0001) {
+        float2 span = r * sqrt(p * p + d);
+        lo = (p * z - span) * v.projection_scale / d;
+        hi = (p * z + span) * v.projection_scale / d;
+    } else {
+        float2 q = abs(p);
+        float2 span = r * sqrt(max(p * p + d, 0.0));
+        float2 edge = (p * p - r * r) * v.projection_scale / max(q * z + span, 1e-6);
+        lo = select(float2(-1), edge, p > r);
+        hi = select(float2(1), -edge, p < -r);
+    }
+    float2 xy = clamp(select(lo, hi, bool2((i & 1) != 0, i >= 2)), -1.0, 1.0);
+    return {float4(xy, 0, 1), float3(p.x, -p.y, z), energy};
+}
+
+fragment float4 lamp_quad_fs(LampQuad in [[stage_in]], constant View& v [[buffer(0)]], depth2d<float> depth [[texture(0)]], FOG_ARGS) {
+    float z = depth.read(uint2(in.at.xy));
+    float3 ray = float3((in.at.xy - 0.5 * v.size.xy) / v.pixels_per_meter_at_1m, 1);
+    float inv = rsqrt(dot(ray, ray));
+    ray *= inv;
+    float along = dot(in.delta, ray);
+    if (along < 0 || (along - 0.21) * z * inv > v.near_distance) return 0;
+    float3 radial = in.delta - ray * along;
+    float w = exp(-1.8 * dot(radial, radial)), w2 = w * w;
+    float power = w * (0.029 + 0.128 * w2 * w2);
+    if (fog.cols > 0 && z > 0) power *= 1 - fog_level(fog, fog_levels, point_at(v, in.at.xy, z));
+    // Premultiplied alpha with zero alpha adds light without changing coverage.
+    return float4(in.energy * power, 0);
+}
 
 struct EmissionVertex { float4 at [[position]]; float3 position; float3 emissive [[flat]]; float4 flash [[flat]]; };
 

@@ -302,6 +302,16 @@ The `is_fire` flag excludes a light from shadow allocation. In diffuse mode, lum
 
 For reserved lights, count a previous frame as submitted only if it included the surface pass with its lamp shadows. A change of colour alone allows reuse. Changing a face projection, owner, range, caster, diffuse mode or atlas allocation forces a redraw. The same static geometry and submission conditions as the sun cache apply. An unsubmitted frame must pass `false` on the next request.
 
+For point-only diffuse lighting, the renderer groups the active light spheres into 64 intervals along their longest world axis. Both cameras use these intervals to skip lights outside a surface's range. The remaining lights keep their original order and exact distance and normal checks. Halo intensity follows the same depth test, drawn inside a projected rectangle in the lighting pass. The shader limits the omitted Gaussian tail to less than 0.000001 linear intensity per source. Half-float blending can change a pixel by one display step.
+
+When one horizontal lake is the only consumer of the mirror, request it through the lake optics before the surface pass.
+
+```blood
+reflections.request_planar_reflection(mut app.renderer, height, rain)
+```
+
+Keep the height, rain, plane limit and ripple strength unchanged until `draw_reflected`. The renderer checks opaque depth in 16 by 16 pixel blocks and skips shading mirror tiles that no visible water sample can reach. It expands the bounds for waves and bilinear filtering. Both views retain the original pixel scale. Rain and a camera within two centimetres of the plane fall back to the full mirror when above water. Keep `app.renderer.request_planar_reflection(height)` for other consumers and for a full comparison view.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.

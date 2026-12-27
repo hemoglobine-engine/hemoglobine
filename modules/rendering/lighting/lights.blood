@@ -36,7 +36,8 @@ pub struct Lights {
 pub fn Lights.new(gpu: platform.Gpu) -> Lights needs { platform.Rt } {
     let lights = Lights {
         static_lights: [], static_ids: [], static_enabled: [], dynamic_lights: Vec.with_capacity(64), sorted_lights: Vec.with_capacity(128), shadow_cells: [],
-        data: LightList { count: 0.0, night: 0.0, uv_texel: 1.0 / SHADOW_CELL_SIZE.to_f32(), reserved: SHADOW_CELL_ROWS.to_f32(), all: [NO_LIGHT_DATA; 12] },
+        data: LightList { count: 0.0, night: 0.0, uv_texel: 1.0 / SHADOW_CELL_SIZE.to_f32(), reserved: SHADOW_CELL_ROWS.to_f32(),
+                         all: [NO_LIGHT_DATA; 12], axis: std.simd.f32x4.splat(0.0), masks: [0; 64] },
         shadow_map: gpu.create_texture(.Depth32F, SHADOW_CELL_SIZE * SHADOW_CELL_COLUMNS, SHADOW_CELL_SIZE * SHADOW_CELL_ROWS, true, false, .Private), used_cells: 0, enabled: true
     }
     lights.init_shadow_cells(SHADOW_CELL_ROWS)
@@ -65,6 +66,7 @@ pub fn Lights.reserve_point_shadows(mut lights: Lights, gpu: platform.Gpu, count
     }
     lights.point_reservation = count
     lights.data.reserved = rows.to_f32()
+    lights.data.masks = [0; 64]
     lights.data.count = 0.0
     lights.used_cells = 0
     lights.static_cells = false
@@ -76,6 +78,14 @@ pub fn Lights.is_empty(lights: Lights) -> bool { lights.data.count < 1.0 }
 pub fn Lights.bind(lights: Lights, pass: platform.RenderPass) needs { platform.Rt } {
     pass.set_fragment_value(DATA_SLOT, lights.data)
     pass.set_fragment_texture(SHADOW_MAP_SLOT, lights.shadow_map)
+}
+
+// The fragment lighting pass binds this list already. Its companion
+// halo draw projects one conservative rectangle per source in the vertex stage.
+pub fn Lights.draw_halos(lights: Lights, pass: platform.RenderPass) needs { platform.Rt } {
+    if lights.is_empty() { return }
+    pass.set_vertex_value(DATA_SLOT, lights.data)
+    pass.draw(.TriangleStrip, 0, 4, lights.data.count.to_u64(), 0)
 }
 
 pub fn Lights.add_static(mut lights: Lights, id: str, light: Light) {
@@ -128,6 +138,7 @@ pub fn Lights.update(mut lights: Lights, view: camera.View, focus: math.Vec3, ni
     lights.static_cells = reserve
     lights.used_cells = 0
     lights.dropped_count = 0
+    lights.data.masks = [0; 64]
     lights.data.count = 0.0
     lights.data.night = night
     lights.sorted_lights.clear()
@@ -191,6 +202,7 @@ pub fn Lights.update(mut lights: Lights, view: camera.View, focus: math.Vec3, ni
             is_fire: if x.is_fire { 1.0 } else { 0.0 }, is_omnidirectional: if x.is_omnidirectional { 1.0 } else { 0.0 }
         }
     }
+    if lights.supports_point_pass() { lights.bin_points() }
     lights.unchanged_cells = lights.unchanged_cells && lights.static_cells && lights.used_cells == previous_count
 }
 
@@ -220,3 +232,31 @@ priv fn Lights.add_shadow_cell(mut lights: Lights, light: Light, right: math.Vec
     lights.shadow_cells[used].view.set_shadow_camera(cam, view, SHADOW_CELL_SIZE)
 }
 
+// Project the light spheres onto the longest world axis. Every bit keeps
+// its original lamp index so direct and reflected views accumulate in
+// the same order. A candidate must still pass exact range and facing tests.
+priv fn Lights.bin_points(mut lights: Lights) {
+    let axis = math.Vec3.X
+    let span = 0.01f32
+    let origin = 0.0f32
+    for direction in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        let lo = 1e30f32
+        let hi = -1e30f32
+        for (_, light, _) in lights.sorted_lights {
+            let center = light.position.dot(direction)
+            lo = std.f32.min(lo, center - light.range)
+            hi = std.f32.max(hi, center + light.range)
+        }
+        if hi - lo > span { axis = direction; span = hi - lo; origin = lo }
+    }
+    let scale = 64.0 / span
+    lights.data.axis = platform.float4_from(axis.scale(scale), origin)
+    for i in 0..lights.sorted_lights.len() {
+        let x = lights.sorted_lights[i].1
+        if x.range <= 0.0 { continue }
+        let center = x.position.dot(axis) - origin
+        let a = std.f32.clamp((center - x.range) * scale - 0.01, 0.0, 63.0).to_u64()
+        let b = std.f32.clamp((center + x.range) * scale + 0.01, 0.0, 63.0).to_u64()
+        for j in a..(b + 1) { lights.data.masks[j] |= 1u32 << i.to_u32() }
+    }
+}

@@ -27,6 +27,7 @@ pub struct Renderer {
     priv previous_skip_glow: bool = false
     priv lighting_pipeline: platform.Pipeline
     priv point_pipeline: platform.Pipeline
+    priv glow_pipeline: platform.Pipeline
     priv halo_pipeline: platform.Pipeline
     priv output_pipeline: platform.Pipeline
     priv transparent_pipeline: platform.Pipeline
@@ -98,7 +99,8 @@ pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> sh
 pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> Renderer needs { platform.Rt } fails { platform.GpuError } {
     let library = shaders.library("flat_renderer")?
     let lit = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "light_fs", color_formats: [.Rgba16F] })?
-    let point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "point_light_fs", color_formats: [.Rgba16F] })?
+    let point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "point_surface_fs", color_formats: [.Rgba16F] })?
+    let glow_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "lamp_quad_vs", fragment_function: "lamp_quad_fs", color_formats: [.Rgba16F], blend: .PremultipliedAlpha })?
     let spread = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "halo_fs", color_formats: [.Rgba16F] })?
     let shown = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "show_fs", color_formats: [.Bgra8] })?
     let transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
@@ -121,11 +123,12 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let auto_exposure = AutoExposure.new(gpu, library)?
     let model_pictures = ModelPictures.new(gpu, shaders)?
     let targets = RenderTargets.new(gpu, 16, 16)
+    let planar = Planar.new(gpu, library)?
     Renderer {
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, outlines, scene_depth_state, targets
-        shapes, auto_exposure, model_pictures, planar: Planar { view: camera.View.new() }, forward_pipeline, textured_forward_pipeline, point_pipeline
+        shapes, auto_exposure, model_pictures, planar, forward_pipeline, textured_forward_pipeline, point_pipeline, glow_pipeline
     }
 }
 
@@ -324,6 +327,9 @@ pub fn Renderer.begin_surface_pass(renderer: Renderer, frame: platform.Frame, pr
 
 pub fn Renderer.draw_light(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) needs { platform.Rt } {
     let targets: view RenderTargets = renderer.targets
+    // Start the mask before lighting so its depth reads can finish before
+    // the mirror vertex stage needs to decide which tiles to skip.
+    renderer.planar.find_receivers(frame, renderer.view, targets.depth.as_ref())
     renderer.decals.draw(frame, renderer.view, targets.tint.as_ref(), targets.depth.as_ref(), targets.normal.as_ref())
 
     if prepared.lists.first_sky == 0 {
@@ -333,7 +339,14 @@ pub fn Renderer.draw_light(renderer: Renderer, frame: platform.Frame, prepared: 
     let pipeline = if simple { renderer.point_pipeline } else { renderer.lighting_pipeline }
     let pass = shader_library.begin_fullscreen_pass(frame, pipeline, targets.light.as_ref(), [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref()], "lighting")
     renderer.bind_lighting(pass, prepared)
-    shader_library.draw_fullscreen(move pass)
+    pass.draw(.Triangles, 0, 3, 1, 0)
+    if simple && prepared.settings.lamp_halo > 0.0 {
+        pass.set_pipeline(renderer.glow_pipeline)
+        pass.set_vertex_data(camera.VIEW_SLOT, renderer.view.constants)
+        pass.set_vertex_value(SETTINGS_SLOT, prepared.settings)
+        renderer.lights.draw_halos(pass)
+    }
+    pass.end()
 }
 
 pub fn Renderer.bind_lighting(renderer: Renderer, pass: platform.RenderPass, prepared: PreparedFrame) needs { platform.Rt } {
@@ -373,6 +386,7 @@ priv fn Renderer.draw_planar(renderer: Renderer, frame: platform.Frame, prepared
     pass.set_fragment_data(camera.VIEW_SLOT, plane.view.constants)
     pass.set_fragment_texture(LAST_EXPOSURE_SLOT, renderer.auto_exposure.last_exposure())
     pass.set_depth_state(state)
+    plane.block_unused(pass)
     let points = prepared.lists.first_sky > 0 && renderer.lights.supports_point_pass()
     pass.set_vertex_data(CLIP_SLOT, [1.0, -plane.height, if points { 1.0 } else { 0.0 }, 0.0])
     renderer.model_draws.draw_forward(pass, plane.view, plane.list, renderer.forward_pipeline, renderer.textured_forward_pipeline)

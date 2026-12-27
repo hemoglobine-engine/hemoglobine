@@ -162,9 +162,12 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
         }
     }
     if (points_only) {
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < int(sizeof(lamps.all) / sizeof(LightData)); ++i) {
-            if (i >= int(lamps.count)) continue;
+        // Subtract before scaling, matching the CPU even far from the origin.
+        uint cell = uint(clamp(dot(lamps.axis.xyz, p - lamps.axis.w), 0.0, 63.0));
+        uint mask = lamps.masks[cell];
+        while (mask) {
+            uint i = ctz(mask);
+            mask &= mask - 1;
             constant LightData& lamp = lamps.all[i];
             float3 r = p - lamp.position_range.xyz;
             float squared = dot(r, r), range = lamp.position_range.w;
