@@ -1,0 +1,134 @@
+namespace character_animator
+
+// WORK-3, FEET-1. A neck mask cannot borrow the lowered hips of the
+// standing graze. Pivot about both hip sockets before FEET-2 terrain IK.
+@derive(Copy) struct FeedPlan {
+    slot: u64, clip: u64
+    left: u64, right: u64, low: u64, middle: u64, high: u64, head: u64
+    pivot: math.Vec3, bill: math.Vec3, reach: f32
+}
+
+struct FeedState {
+    share: f32 = 0.0, release: f32 = 0.0, at: f32 = 0.0
+    weight: f32 = 0.0, angles: Vec<f32> = []
+}
+
+fn FeedPlan.active(plan: FeedPlan, slot: animation.SlotState) -> bool {
+    slot.is_playing() && slot.clip.to_u64() == plan.clip && !slot.options.additive && slot.options.weight > 0.0
+}
+
+priv fn pitch(v: math.Vec3) -> f32 { std.f32.atan2(-v.z, v.y) }
+priv fn flex(x: f32) -> math.Quat { math.Quat.from_rotation_x(-x) }
+
+// Keep both outer hinges on the sampled UPPER-6 breath. With these
+// fixed, the hip-to-head path is exactly two rigid links (FEET-8).
+priv fn FeedPlan.links(plan: FeedPlan, rig: armature.Skeleton, first: f32, last: f32) -> (math.Vec3, math.Vec3) {
+    let a = rig.bones[plan.low].offset.sub(plan.pivot).add(flex(first).mul_vec3(rig.bones[plan.middle].offset))
+    let b = flex(first).mul_vec3(rig.bones[plan.high].offset.add(flex(last).mul_vec3(rig.bones[plan.head].offset)))
+    (a,b)
+}
+
+fn FeedPlan.find(rig: armature.Skeleton, set: animation.AnimationSet) -> Option<FeedPlan> fails { data_tables.DataError } {
+    if rig.name != "goose" { return .None }
+    let .Some(slot) = set.graph.find_slot("neck") else { return .None }
+    let .Some(clip) = set.library.find("graze") else { return .None }
+    let left = rig.bone("thigh_l")?.to_u64()
+    let right = rig.bone("thigh_r")?.to_u64()
+    let low = rig.bone("neck_1")?.to_u64()
+    let middle = rig.bone("neck_2")?.to_u64()
+    let high = rig.bone("neck_3")?.to_u64()
+    let head = rig.bone("head")?.to_u64()
+    let pivot = rig.bones[left].offset.lerp(rig.bones[right].offset, 0.5)
+    let bill = rig.sites[rig.site("mouth")?.to_u64()].local.p
+    let plan = FeedPlan { slot, clip, left, right, low, middle, high, head, pivot, bill, reach: 0.0 }
+    // RIG-5. The shortest horizontal reach that never needs a tighter
+    // fold than the middle hinge allows, across every key of the breath.
+    let graze: view animation.Clip = set.library.clips[clip]
+    let fold = flex(rig.dofs[rig.bones[middle].dofs[0].to_u64()].hi)
+    for i in 0..graze.count {
+        let first = graze.angles[i*graze.width+rig.bones[low].dofs[0].to_u64()]
+        let last = graze.angles[i*graze.width+rig.bones[high].dofs[0].to_u64()]
+        let (a,b) = plan.links(rig, first, last)
+        plan.reach = std.f32.max(plan.reach,a.add(fold.mul_vec3(b)).length())
+    }
+    .Some(plan)
+}
+
+// BEAST-8 Q26. Two thrusts per stride. Subtract the analytic minimum
+// of the TIME-11 curve (6u(1-u) = active) to stay within the fold.
+priv fn thrust(speed: f32, phase: f32, stride: f32) -> f32 {
+    let hold = std.f32.max(0.0, 0.59-0.31*speed)
+    if hold == 0.0 { return 0.0 }
+    let t = std.f32.rem_euclid(2.0*phase,1.0)
+    let active = 1.0-hold
+    let u = 0.5*(1.0-std.f32.sqrt(1.0-2.0*active/3.0))
+    let least = std.f32.smoothstep(0.0,1.0,u)-u*active
+    0.5*stride*(std.f32.smoothstep(0.0,active,t)-t-least)
+}
+
+fn CharacterAnimator.graze_near_ground<G: Ground>(mut body: CharacterAnimator, rig: armature.Skeleton, animations: CharacterAnimations, plan: FeedPlan, request: Request, ground: G, root: armature.Transform, dt: f32) {
+    let slot: view animation.SlotState = body.animator.slots[plan.slot]
+    if !request.is_on_feet() { body.feed.share = 0.0; return }
+    if plan.active(slot) {
+        body.feed.weight = std.f32.min(1.0, slot.options.weight)
+        body.feed.share = if slot.options.blend_in > 0.0 { std.f32.min(1.0,body.feed.share+dt/slot.options.blend_in) } else { 1.0f32 }
+        body.feed.release = slot.options.blend_out
+        body.feed.at = slot.to
+    } else {
+        body.feed.share = if body.feed.release > 0.0 { std.f32.max(0.0,body.feed.share-dt/body.feed.release) } else { 0.0f32 }
+    }
+    if body.feed.share == 0.0 { return }
+    let share = body.feed.weight*std.f32.smoothstep(0.0,1.0,body.feed.share)
+    if body.feed.angles.len() == 0 { body.feed.angles = rig.rest_angles() }
+    animations.set.library.clips[plan.clip].sample(body.feed.at, mut body.feed.angles)
+    let first = body.feed.angles[rig.bones[plan.low].dofs[0].to_u64()]
+    let last = body.feed.angles[rig.bones[plan.high].dofs[0].to_u64()]
+    let (a,b) = plan.links(rig,first,last)
+    let hip = body.local_pose.global[0].point(plan.pivot)
+    let stride = 0.0f32
+    if body.animator.root_span is .Some(span) {
+        let gait: view animation.Clip = animations.set.library.clips[span.clip.to_u64()]
+        stride = std.f32.abs(gait.roots[gait.count-1].z-gait.roots[0].z)
+    }
+    let forward = plan.reach+thrust(request.velocity.length(),body.animator.machine.phase,stride)
+    let floor = ground.foot_ground(root.point(hip.sub(math.Vec3.Z.scale(forward))))
+    let goal = math.Vec3.new(0.0,floor.height-root.p.y+plan.bill.length()-hip.y,-forward)
+    let cosine = (goal.length_sq()-a.length_sq()-b.length_sq())/(2.0*a.length()*b.length())
+    let bend = std.f32.acos(std.f32.clamp(cosine,-1.0,1.0))+pitch(a)-pitch(b)
+    let trunk = pitch(goal)-pitch(a.add(flex(bend).mul_vec3(b)))
+    let face = std.f32.atan2(-plan.bill.z,-plan.bill.y)-trunk-first-bend-last
+
+    // BEAST-8 Q29. Keep the gait baked at 10 degrees back. Its
+    // fixed hip height puts the muzzle above the floor, so the
+    // feeding layer adds only the pitch needed for the contact.
+    let pelvis = body.local_pose.local[0]
+    let current = -2.0*std.f32.atan2(pelvis.x,pelvis.w)
+    let turn = flex((trunk-current)*share)
+    body.local_pose.local[0] = pelvis.mul(turn).normalize_or_identity()
+    body.local_pose.root = hip.sub(body.local_pose.local[0].mul_vec3(plan.pivot))
+    for leg in [plan.left,plan.right] {
+        body.local_pose.local[leg] = turn.conjugate().mul(body.local_pose.local[leg]).normalize_or_identity()
+    }
+    for (bone,angle) in [(plan.low,first),(plan.middle,bend),(plan.high,last),(plan.head,face)] {
+        body.local_pose.local[bone] = body.local_pose.local[bone].slerp(flex(angle),share)
+    }
+    rig.read_angles(body.local_pose,mut body.joint_angles)
+    // RIG-5. Keep the fitted range even if an uneven patch of ground
+    // lies outside the chain. FEET-2 then places both legs as usual.
+    for bone in [0u64,plan.low,plan.middle,plan.high,plan.head,plan.left,plan.right] {
+        rig.clamp_bone(mut body.joint_angles,bone)
+    }
+    rig.apply(body.joint_angles,mut body.local_pose)
+}
+
+// FEET-3/10. The web has no independent ball or toe to peel off.
+// Retain the recorded path, with the F22 §5 clearance envelope at
+// the FEET-10 upper clearance under a swinging flat sole. A print stays down.
+fn CharacterAnimator.clear_webbed_feet(mut body: CharacterAnimator) {
+    let step = std.f32.rem_euclid(2.0*body.animator.machine.phase,1.0)
+    let lift = 0.020 * compendium_run.low_lift(step.to_f64())
+    for i in 0..body.planted.len() {
+        if body.planted[i] > 0.0 { continue }
+        body.foot_ik.feet[i].swing_clearance = std.f32.max(body.foot_ik.feet[i].swing_clearance,lift.to_f32())
+    }
+}
