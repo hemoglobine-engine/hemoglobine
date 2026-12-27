@@ -1,5 +1,7 @@
 # Animation and characters
 
+For Dwar production motion, start with [the animation compendium](#the-animation-compendium). Every pose, interval and transition must follow the supplied compendium. Measure bodies, props and the requested interaction on the actual rig. The older goal editor and style learner described below remain available for inspecting older material. They do not supply Dwar motion.
+
 An author never writes the angle of a joint. The author writes goals: which hand holds which thing, which foot stands, where the weight is, and when. One solver makes the poses. A clip is solved, or it is impossible as it is written.
 
 ## Decisions
@@ -26,7 +28,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 `samples/animation` shows it in the first and in the third person. `samples/studio` is the tool.
 
-## Add an animation
+## Legacy goal editor
 
 **A bone moves only if a key names it.** Each other bone keeps the exact angles of the key before, in each frame.
 
@@ -402,7 +404,15 @@ The free depth is the depth at which a strap of that length hangs between those 
 
 ## The animation compendium
 
-`assets/animation/compendium/` holds the recorded tables of the compendium, unchanged, and one small file for each clip that is made from them. `run_compendium.json` says only the kind and the speed.
+Each production request names a movement and its inputs. Human requests are in `assets/animation/compendium/`. Animals use `assets/animation/SPECIES/compendium/`. The shared `assets/animation/compendium.json` lists the compiler and its required measurements for each kind. Keep the supplied tables unchanged. Record the rule behind every choice in the implementation. When the book gives a suggestion without a measurement, preserve that qualification. Do not add an invented pose, timing or transition.
+
+1. Build into a fresh folder with `samples/studio/run.sh build NAME --trace --out FOLDER`. Add `--creature SPECIES` for an animal. Check the joint limits, contacts and the support of each phase.
+2. Play the stored joint rotations through the studio. Run both supplied human checkers or the corresponding chapter 12 measurements for an animal. Check the final fitted animator separately for transitions and contact with other bodies. Retain the raw results when a more specific support test is needed.
+3. Store the solved `.clip` and matching `.sources` together under the corresponding `built/` directory. Verify the game request, events, slots, contact windows and installed files. See [the production checks](compendium.md#dwar-production-checks) and [the coverage report](compendium-report.md).
+
+### Standalone examples
+
+Build the following examples into a separate folder. The third-person game loads the production library as a whole.
 
 - `samples/studio/run.sh build run_compendium --out FOLDER` computes the clip. The solver, the style and the gaits of the engine take no part in it.
 - `samples/studio/run.sh motion CLIP FILE` writes the joints of any built human clip as `motion.json` for `code/check.py` of the compendium. `CLIP` is a name in `assets/animation/built/` or the path of a `.clip` file. A relative path counts from `samples/studio/`.
@@ -413,5 +423,5 @@ The free depth is the depth at which a strap of that length hangs between those 
 
 - `samples/studio/run.sh build rifle_reload_first_person --out FOLDER` computes the clip and prints what it found: the stance, the time of each reach, how far each hand misses its place, and how deep it goes into a thing.
 - The hand is exact where it touches the gun or a magazine that slides in the gun or the pouch. In the air the target gives way, never the joint.
-- The compendium has no numbers for a reload. The places of the grips and the clearance of a hand come from the engine. The largest distance between two magazines in the pouch has no source.
+- UPPER-8 sets reach timing. USE-1 allows the familiar pouch to be found by touch. The distance between magazines follows from the measured hand and magazine clearance, bounded by the reach of the same arm under UPPER-1.
 - `samples/studio/run.sh eye CLIP FILE` draws ten moments from the eye of the player, and `film CLIP FOLDER` draws each frame.
