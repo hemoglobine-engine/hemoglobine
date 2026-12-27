@@ -13,12 +13,16 @@ pub struct ModelStream {
     // Includes a mip swap that starts and finishes within one advance.
     pub transfer_peak: u64 = 0
     pub retired_bytes: u64 = 0
+    pub retired_padding_bytes: u64 = 0
     priv packed: Option<PackedModels>
     priv images: Vec<TextureImage>
     priv offsets: Vec<Vec<u64>>
     priv levels: Vec<u64>
     priv geometry: GeometryUpload = GeometryUpload {}
     priv maps: Vec<platform.Texture> = []
+    // One entry per completed image, independent of the number of bindings.
+    priv map_padding: Vec<u64> = []
+    priv total_map_padding: u64 = 0
     priv pending: Option<MipUpload> = .None
     priv next_map: u64 = 0
     priv retained: u64
@@ -64,6 +68,17 @@ pub fn ModelStream.reserved_bytes(stream: ModelStream) -> u64 {
     stream.reserved
 }
 
+// Only allocated resources contribute padding, even while the full group
+// is reserved. Geometry charges survive the handoff of buffers to the renderer.
+pub fn ModelStream.padding_bytes(stream: ModelStream) -> u64 {
+    let pending = if stream.pending is .Some(map) { map.padding } else { 0u64 }
+    stream.geometry.padding + stream.total_map_padding + pending
+}
+
+pub fn ModelStream.published_padding_bytes(stream: ModelStream) -> u64 {
+    if stream.is_ready() { stream.geometry.padding + stream.total_map_padding } else { 0 }
+}
+
 // Swap every binding of the image before retiring the old resource. A
 // material can reference the same map in more than one slot.
 priv fn Renderer.replace_map(mut renderer: Renderer, handle: ModelHandle, index: u64, move replacement: platform.Texture) needs { platform.Rt } {
@@ -102,7 +117,7 @@ priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u
         if next > room || !shrinking && stream.scratch > room - next + old { continue }
         let width = std.num.max(stream.images[i].width >> start.to_u32(), 1)
         if stream.images[i].format.row_bytes(width) > left { continue }
-        stream.pending = .Some(MipUpload.new(gpu, stream.images[i], i, start))
+        stream.pending = .Some(MipUpload.new(gpu, stream.images[i], i, start, next))
         stream.transfer_peak = std.num.max(stream.transfer_peak, stream.reserved + next)
         stream.next_map = (i + 1) % stream.images.len()
         return
@@ -125,6 +140,9 @@ priv fn ModelStream.refine(mut stream: ModelStream, mut renderer: Renderer, gpu:
     if !map.write(stream.images[i], stream.offsets[i], mut left) { stream.pending = .Some(move map); return }
     let old = tail_bytes(stream.offsets[i], stream.levels[i])
     let next = tail_bytes(stream.offsets[i], map.start)
+    stream.retired_padding_bytes = stream.map_padding[i]
+    stream.total_map_padding = stream.total_map_padding - stream.retired_padding_bytes + map.padding
+    stream.map_padding[i] = map.padding
     stream.reserved = stream.reserved - old + next
     stream.levels[i] = map.start
     if next > old {
@@ -147,6 +165,7 @@ priv fn ModelStream.refine(mut stream: ModelStream, mut renderer: Renderer, gpu:
 pub fn ModelStream.advance(mut stream: ModelStream, mut renderer: Renderer, gpu: platform.Gpu, wanted: u64, mut left: u64) -> bool needs { platform.Rt } fails { platform.GpuError } {
     stream.transfer_peak = stream.reserved_bytes()
     stream.retired_bytes = 0
+    stream.retired_padding_bytes = 0
     if left == 0 { return false }
     if stream.is_ready() {
         if !renderer.is_loaded(stream.handles[0]) { fail platform.GpuError { message: "The streamed group ${stream.group} was unloaded" } }
@@ -158,12 +177,17 @@ pub fn ModelStream.advance(mut stream: ModelStream, mut renderer: Renderer, gpu:
     if !stream.geometry.write(packed, gpu, mut left) { stream.packed = .Some(move packed); return false }
     while stream.maps.len() < stream.images.len() {
         let i = stream.maps.len()
-        let transfer = if move stream.pending.take() is .Some(map) { move map } else { MipUpload.new(gpu, stream.images[i], i, stream.levels[i]) }
+        let transfer = if move stream.pending.take() is .Some(map) { move map } else {
+            let start = stream.levels[i]
+            MipUpload.new(gpu, stream.images[i], i, start, tail_bytes(stream.offsets[i], start))
+        }
         if !transfer.write(stream.images[i], stream.offsets[i], mut left) {
             stream.pending = .Some(move transfer)
             stream.packed = .Some(move packed)
             return false
         }
+        stream.total_map_padding += transfer.padding
+        stream.map_padding.push(transfer.padding)
         stream.maps.push(move transfer.texture)
     }
     stream.handles = renderer.install_models(stream.group, move packed, stream.images, std.mem.take(mut stream.geometry.buffers), std.mem.take(mut stream.maps))
