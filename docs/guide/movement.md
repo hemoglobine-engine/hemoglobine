@@ -270,9 +270,9 @@ A sensor never blocks motion. Use `add_sensor` for a whole sensor, or set a comp
 
 A sensor with no layers sees nothing. Part numbers use the original compound list, with zero for a whole sensor. Read both streams after `step`. A pass through can give `.Begin` then `.End` in one step. A later re-entry can give another begin. For current occupants use `find_visitors` and `find_sensor_targets`.
 
-When the same visit is active at both ends of a motion slice, a turning or compound shape can leave and return. So can a visitor crossing a valley in a mesh or terrain grid. The engine checks the combined overlap of all matching parts at the endpoints and seven intermediate poses. A gap followed by contact produces `.End` and then `.Begin`. Adjacent clear samples belong to one gap. For a body redirected by an impact these checks follow the individual legs of its path.
+Turning and compound shapes can leave and return in the same motion slice. So can a sensor crossing a valley in a mesh or terrain grid. For active and swept-through visits, the engine checks the combined overlap of all matching parts at the endpoints and seven intermediate poses. Each gap bracketed by contact produces `.End` and then `.Begin`. Adjacent clear samples belong to one gap. A pass that starts and ends outside retains its original swept event pair even if no sample catches the contact. For a body stopped by a wall or redirected by an impact the extra checks follow the individual legs of its path.
 
-An inconclusive ground sample increments `sensor_limits` when no other part confirms contact. Short gaps between probes can be missed. Crossings that start and end outside still report at most one pass per visit per slice.
+An inconclusive ground sample increments `sensor_limits` when no other part confirms contact. Short gaps between probes can be missed. A departing visitor is checked for earlier returns only if the current query still finds the same handles. A removal reports the final `.End` without looking up stale handles. Events are grouped by visit within each stream. They do not give a global impact timeline.
 
 Removing a body or changing a filter can end a visit on the next step. Check `bodies.contains(handle)` before reading a body from an event. A new body in the same slot has a different handle. Save and restore include the chosen options and active visits.
 
