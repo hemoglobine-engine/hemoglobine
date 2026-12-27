@@ -14,6 +14,7 @@ pub struct ModelStream {
     pub transfer_peak: u64 = 0
     pub retired_bytes: u64 = 0
     pub retired_padding_bytes: u64 = 0
+    pub mip_swaps: u64 = 0
     priv packed: Option<PackedModels>
     priv images: Vec<TextureImage>
     priv offsets: Vec<Vec<u64>>
@@ -57,6 +58,16 @@ pub fn ModelStream.new(move prepared: PreparedModels, gpu: platform.Gpu, limit: 
 pub fn ModelStream.retained_mip_bytes(stream: ModelStream) -> u64 { stream.retained }
 
 pub fn ModelStream.is_ready(stream: ModelStream) -> bool { !stream.handles.is_empty() }
+
+// A smaller starting level gives finer detail. First uploads are not swaps.
+@derive(Copy, std.Json) pub struct MipReplacement { pub image: u64, pub from_level: u64, pub to_level: u64 }
+
+pub fn ModelStream.pending_mip(stream: ModelStream) -> Option<MipReplacement> {
+    if stream.is_ready() && stream.pending is .Some(map) {
+        return .Some(MipReplacement { image: map.index, from_level: stream.levels[map.index], to_level: map.start })
+    }
+    .None
+}
 
 // An unfinished upload has never been bound to a draw.
 pub fn ModelStream.published_bytes(stream: ModelStream) -> u64 {
@@ -102,6 +113,40 @@ priv fn Renderer.replace_map(mut renderer: Renderer, handle: ModelHandle, index:
     assert false
 }
 
+// The caller has already checked that the next level exists. Use the
+// same replacement and reversal headroom for scheduling and inspection.
+priv fn ModelStream.mip_step(stream: ModelStream, i: u64, shrinking: bool) -> Option<(u64, u64)> {
+    let current = stream.levels[i]
+    let start = if shrinking { current + 1 } else { current - 1 }
+    let next = tail_bytes(stream.offsets[i], start)
+    let old = tail_bytes(stream.offsets[i], current)
+    let room = stream.limit - stream.reserved
+    if next > room || !shrinking && stream.scratch > room - next + old { return .None }
+    .Some((start, next))
+}
+
+@derive(Copy, std.Json) pub struct MipDemand {
+    pub requested_level: u64
+    pub mismatched_maps: u64 = 0
+    pub budget_blocked: bool = false
+}
+
+// Compare published levels, including transfers that have not yet swapped.
+// A fresh frame can renew the copy allowance, but cannot expand the cell.
+pub fn ModelStream.mip_demand(stream: ModelStream, wanted: u64) -> MipDemand {
+    let demand = MipDemand { requested_level: wanted }
+    let can_change = false
+    for i in 0..stream.images.len() {
+        let target = std.num.min(wanted, stream.images[i].level_count - 1)
+        let current = stream.levels[i]
+        if target == current { continue }
+        demand.mismatched_maps += 1
+        if !can_change && stream.mip_step(i, target > current).is_some() { can_change = true }
+    }
+    demand.budget_blocked = demand.mismatched_maps > 0 && !can_change
+    demand
+}
+
 // Start one change at a time, freeing detail before adding it. Leave room
 // for the largest smaller copy so every promotion can be reversed later.
 priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u64, left: u64) needs { platform.Rt } {
@@ -110,11 +155,7 @@ priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u
         let target = std.num.min(wanted, stream.images[i].level_count - 1)
         let current = stream.levels[i]
         if target == current || (target > current) != shrinking { continue }
-        let start = if shrinking { current + 1 } else { current - 1 }
-        let next = tail_bytes(stream.offsets[i], start)
-        let old = tail_bytes(stream.offsets[i], current)
-        let room = stream.limit - stream.reserved
-        if next > room || !shrinking && stream.scratch > room - next + old { continue }
+        let .Some((start, next)) = stream.mip_step(i, shrinking) else { continue }
         let width = std.num.max(stream.images[i].width >> start.to_u32(), 1)
         if stream.images[i].format.row_bytes(width) > left { continue }
         stream.pending = .Some(MipUpload.new(gpu, stream.images[i], i, start, next))
@@ -161,6 +202,7 @@ priv fn ModelStream.refine(mut stream: ModelStream, mut renderer: Renderer, gpu:
         }
     }
     renderer.replace_map(stream.handles[0], i, move map.texture)
+    stream.mip_swaps += 1
     stream.retired_bytes = old
 }
 

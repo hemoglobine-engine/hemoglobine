@@ -30,6 +30,7 @@ namespace application
     pub ready: u64 = 0
     pub failed: u64 = 0
     pub loading: u64 = 0
+    pub refining: u64 = 0
     pub waiting_for_gpu: bool = false
     pub draining: bool = false
     pub padding_bytes: u64 = 0
@@ -63,6 +64,8 @@ namespace application
 priv struct ResidentCell { stream: model_renderer.ModelStream, placements: Vec<CellPlacement> }
 priv struct CellSlot {
     source: LevelCell
+    // Keep the issued ticket through acceptance and logical cancellation.
+    ticket: u64 = 0
     distance: f32 = 0.0
     selected: bool = false
     problem: str = ""
@@ -74,7 +77,7 @@ pub struct LevelStream {
     priv budget: StreamBudget
     priv replies: std.sync.Channel<CellResponse>
     priv reading: Option<u64> = .None
-    priv draining: bool = false
+    priv draining_slot: Option<u64> = .None
     priv generation: std.sync.Shared<std.sync.Atomic<u64>>
     priv first: u64 = 0
     priv awaiting_frame: bool = false
@@ -129,8 +132,7 @@ priv fn LevelStream.reject(mut cells: LevelStream, index: u64, message: str) {
 // worker has dropped its decode or handed the result to the old inbox.
 priv fn LevelStream.drop_request(mut cells: LevelStream) {
     let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
-    cells.reading = .None
-    cells.draining = true
+    cells.draining_slot = cells.reading.take()
 }
 
 priv fn StreamBudget.capacity(budget: StreamBudget) -> u64 {
@@ -234,13 +236,13 @@ priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, 
 }
 
 priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut renderer: flat_renderer.Renderer, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
-    if cells.draining {
+    if cells.draining_slot.is_some() {
         // The job owns the only sink. Wait without blocking the frame and
         // discard a send that won the race with cancellation, even if the
         // same cell was selected again or the caller switched to inline.
         if !cells.replies.is_closed() { return }
         let _ = cells.replies.try_recv()
-        cells.draining = false
+        cells.draining_slot = .None
     }
     if cells.reading is .Some(i) {
         // The last sink closes the channel after sending. Sample the closed
@@ -274,6 +276,7 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut render
     }
     let .Some(index) = candidate else { return }
     let ticket = cells.generation.with({ value => value.fetch_add(1, .AcqRel) }) + 1
+    cells.slots[index].ticket = ticket
     let request = cells.slots[index].source.request(index, cells.budget, ticket)
     if !background || worker.inline_run.load(.Acquire) != 0 {
         cells.reading = .Some(index)
@@ -296,10 +299,15 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut render
     } else { cells.reading = .Some(index) }
 }
 
-priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.Renderer, distance: f32, source: LevelCell, mut bytes: u64) needs { platform.Rt } fails { platform.GpuError } {
+priv fn LevelCell.requested_mip(source: LevelCell, distance: f32) -> u64 {
     let desired: u64 = 0
     let range = source.detail_distance
     while distance > range { desired += 1; range *= 2.0 }
+    desired
+}
+
+priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.Renderer, distance: f32, source: LevelCell, mut bytes: u64) needs { platform.Rt } fails { platform.GpuError } {
+    let desired = source.requested_mip(distance)
     if cell.stream.advance(mut renderer.model_draws, renderer.gpu, desired, mut bytes)? {
         source.use_detail(cell.stream, mut renderer.instances, true)
         for place in cell.placements {
@@ -313,7 +321,7 @@ priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.
 priv fn LevelStream.measure_reservations(mut cells: LevelStream) {
     let budget = cells.budget
     let charge = StreamReservations {}
-    if cells.reading.is_some() || cells.draining {
+    if cells.reading.is_some() || cells.draining_slot.is_some() {
         charge.requests = 1
         if budget.decode_bytes != std.u64.MAX { charge.decode_bytes = budget.decode_bytes }
         if budget.geometry_bytes_per_cell != std.u64.MAX { charge.geometry_bytes = budget.geometry_bytes_per_cell }
@@ -335,12 +343,12 @@ priv fn LevelStream.measure_reservations(mut cells: LevelStream) {
 
 priv fn LevelStream.measure(mut cells: LevelStream) {
     cells.stats = StreamStats {
-        draining: cells.draining
+        draining: cells.draining_slot.is_some()
         retiring_bytes: cells.retirement.pending_bytes(), retiring_padding_bytes: cells.retirement.pending_padding_bytes()
     }
     cells.measure_reservations()
     cells.peaks.retiring_bytes = std.num.max(cells.peaks.retiring_bytes, cells.stats.retiring_bytes)
-    if cells.reading.is_some() || cells.draining { cells.stats.loading += 1 }
+    if cells.reading.is_some() || cells.stats.draining { cells.stats.loading += 1 }
     for slot in cells.slots {
         if slot.problem != "" { cells.stats.failed += 1 }
         let .Some(cell) = slot.content else { continue }
@@ -348,8 +356,10 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
         cells.stats.padding_bytes += cell.stream.padding_bytes()
         cells.stats.retained_mip_bytes += cell.stream.retained_mip_bytes()
         cells.stats.retained_geometry_bytes += cell.stream.work.retained_geometry_bytes
-        if cell.stream.is_ready() { cells.stats.ready += 1 }
-        else {
+        if cell.stream.is_ready() {
+            cells.stats.ready += 1
+            if cell.stream.pending_mip().is_some() { cells.stats.refining += 1 }
+        } else {
             cells.stats.loading += 1
             cells.stats.staging_bytes += cell.stream.work.staging_bytes + cell.placements.len() * std.mem.size_of<CellPlacement>()
         }
@@ -364,11 +374,54 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
     cells.peaks.retiring_padding_bytes = std.num.max(cells.peaks.retiring_padding_bytes, cells.stats.retiring_padding_bytes)
 }
 
+// Snapshot only slots that have demand, a request, an error or a payload.
+// A selected slot awaiting admission has no ticket until dispatch.
+@derive(std.Json) priv struct CellSample {
+    slot: u64
+    ticket: u64
+    selected: bool
+    reading: bool
+    draining: bool
+    failed: bool
+    ready: bool = false
+    awaiting: bool = false
+    pending_mip: Option<model_renderer.MipReplacement> = .None
+    mip_demand: Option<model_renderer.MipDemand> = .None
+    mip_swaps: u64 = 0
+    published_bytes: u64 = 0
+}
+
+priv fn LevelStream.cell_samples(cells: LevelStream) -> Vec<CellSample> {
+    let samples: Vec<CellSample> = []
+    for i in 0..cells.slots.len() {
+        let slot: view CellSlot = cells.slots[i]
+        let reading = cells.reading == .Some(i)
+        let draining = cells.draining_slot == .Some(i)
+        let failed = slot.problem != ""
+        let issued = reading || draining || failed || slot.content.is_some()
+        if !issued && !slot.selected { continue }
+        let sample = CellSample { slot: i, ticket: if issued { slot.ticket } else { 0 }, selected: slot.selected, reading, draining, failed }
+        if slot.content is .Some(cell) {
+            sample.ready = cell.stream.is_ready()
+            sample.pending_mip = cell.stream.pending_mip()
+            if slot.selected && sample.ready {
+                sample.mip_demand = .Some(cell.stream.mip_demand(slot.source.requested_mip(slot.distance)))
+            }
+            sample.mip_swaps = cell.stream.mip_swaps
+            sample.published_bytes = cell.stream.published_bytes()
+        }
+        sample.awaiting = slot.selected && !sample.ready
+        samples.push(move sample)
+    }
+    move samples
+}
+
 // Use the same fields for authored cells and the two procedural routes.
 pub fn LevelStream.publish_usage(cells: LevelStream, mut app: App) {
     app.publish("prop_stream_budget", cells.budget)
     app.publish("prop_stream", cells.stats)
     app.publish("prop_stream_peaks", cells.peaks)
+    if app.link.wants_values { app.publish("prop_stream_cells", cells.cell_samples()) }
 }
 
 // Record on the issuing thread before presenting a frame that can use the cells.
