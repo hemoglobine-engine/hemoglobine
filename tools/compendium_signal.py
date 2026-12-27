@@ -410,25 +410,59 @@ def drinking(clip, motion, paths):
           "No fluid surface or animated jaw supplied.")
 
 
-def loading(clip, motion):
+def loading(clip, motion, body):
     from use import press
     from compendium_view import head_report, reach_report, carry_speed
     frames, fps = motion["frames"], motion["fps"]
     rate, rem = divmod(len(frames) - 1, clip["count"] - 1)
     if clip["loops"] or not rate or rem or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6):
         raise ValueError("WORK-5: expected the complete round loading action")
-    if len(clip["held"]) != 1 or clip["held"][0]["prop"] != "pistol":
+    # UPPER-3. Retain GATE-14's radii, coordinate system and
+    # tolerance, but also measure the full segment between its probes.
+    from check_hands import segments
+    rest = body["rest"]
+    height = rest["head"][1] - min(rest[key][1] for key in ("heel_l", "ball_l", "toe_l"))
+    combined = body["radii"]["trunk"] + body["radii"]["forearm"]
+    depth, frame, side = max(
+        (combined - segments(f["pelvis"], f["chest"], f["elbow_" + s], f["wrist_" + s]), i, s)
+        for i, f in enumerate(body["frames"]) for s in "lr")
+    print(f"UPPER-3: full forearm depth {1000*depth:.3f} mm at {frame} {side}, tolerance {10*height:.3f} mm.")
+    if depth > .01 * height:
+        raise ValueError("UPPER-3: forearm enters trunk between GATE-14 probes")
+    rifle = clip["name"] == "load_rounds_rifle"
+    if len(clip["held"]) != 1 or clip["held"][0]["prop"] != ("rifle" if rifle else "pistol"):
         raise ValueError("HAND-8: missing trigger parent")
-    trigger, = motion["holds"]
+    trigger, = [h for h in motion["holds"] if h["hand"] == "r"]
+    grips = [h for h in motion["holds"] if h["hand"] == "l"]
+    if len(grips) != (2 if rifle else 0):
+        raise ValueError("HAND-8: missing or additional left holds")
     if trigger["hand"] != "r" or trigger["from"] != 0 or trigger["to"] != len(frames) - 1:
         raise ValueError("HAND-8: incomplete trigger hold")
     reach_report(frames)
     head_report(motion)
     reach = round((.63 + 1.10) * .5 / clip["step"]) * clip["step"]
-    take = .5 + reach
+    depart = .5 + (.25 if rifle else 0)
+    take = depart + reach
     start = take + .1 + reach
     finish = start + 3 * .45
-    home = finish + reach
+    home = (len(frames) - 1) / fps - .5
+    if rifle:
+        first, last = grips
+        if (first["thing"] != last["thing"] or first["from"] != 0 or last["to"] != len(frames) - 1
+                or abs(first["to"] / fps - .5) > 1 / fps or abs(last["from"] / fps - home) > 1 / fps):
+            raise ValueError("HAND-8/9: incorrect support retention")
+        # HAND-7. Recover the measured fore-end width and wrist
+        # travel independently from the played weapon and hand.
+        from hand import reach_time
+        half = frames[0]["things"][first["thing"]]["box"][4]
+        width = 2 * min(half)
+        length = math.dist(frames[round(finish * fps)]["l"]["wrist"], frames[-1]["l"]["wrist"])
+        required = reach_time(length, width)
+        if abs(home - finish - required) > .5 * clip["step"] + 1e-5:
+            raise ValueError("HAND-7: wrong return time for the measured grip")
+        print(f"HAND-7: {1000*length:.3f} mm to the {1000*width:.3f} mm fore-end in {home - finish:.5f} s.")
+    elif abs(home - finish - reach) > 1e-5:
+        raise ValueError("UPPER-8: inaccurate pistol return")
     events = [(e["name"], e["time"]) for e in clip["events"]]
     expected = [("rounds_taken", take)] + [(f"round_{i+1}", start + .45*i + .75*.30) for i in range(3)]
     if len(events) != len(expected) or any(n != m or not math.isclose(t, u, abs_tol=1e-6)
@@ -440,7 +474,7 @@ def loading(clip, motion):
         t = i / fps
         fixed = max(fixed, math.dist(marks["control"], frames[0]["marks"]["control"]))
         load = max(load, *(wrist_strain(frame, side) for side in "lr"))
-        if t <= .5 or t >= home:
+        if not rifle and (t <= .5 or t >= home):
             gap = max(gap, math.dist(marks["palm_l"], marks["belly"]))
         if take <= t <= take + .1:
             gap = max(gap, math.dist(marks["palm_l"], marks["pocket_l"]))
@@ -453,8 +487,25 @@ def loading(clip, motion):
           f"USE-4: palm error {1000*gap:.4f} mm. USE-10: three index touches, worst path error {1000*peak:.4f} mm.")
     if load > 1 or max(fixed, gap, peak) > .002 or motion["mesh_overlaps"]["prop"]["failed"]:
         raise ValueError("HAND-5/8 or USE-3/4/10: loading contact failed")
-    for i, t in enumerate((.5, take + .1, finish)):
-        a, b = (round(u / clip["step"]) for u in (t, t + reach))
+    for i, (t, end) in enumerate(((depart, take), (take + .1, start), (finish, home))):
+        a, b = (round(u / clip["step"]) for u in (t, end))
+        if rifle and i == 2:
+            # HAND-7 (hand.py reach). Wrist movement ends at 0.30+0.62.
+            # Check the stationary closing portion separately, including
+            # every interpolated sample. Count speed peaks during travel.
+            stop = a + math.ceil((.30 + .62) * (b - a))
+            drift = max(math.dist(f["l"]["wrist"], frames[b * rate]["l"]["wrist"])
+                        for f in frames[stop * rate:b * rate + 1])
+            if drift > .001:
+                raise ValueError("HAND-7: wrist moves during the final closing phase")
+            goal = frames[-1]["marks"][last["thing"]]
+            from measure import angle_deg, sub
+            gaze = max(angle_deg(sub(f["look"]["at"], f["look"]["eye"]), sub(goal, f["look"]["eye"]))
+                       for f in frames)
+            print(f"HAND-7: final closure drift {drift*1000:.5f} mm. USE-1: stationary fore-end, gaze within {gaze:.3f} degrees.")
+            if gaze > 2:
+                raise ValueError("UPPER-4: fore-end outside the held gaze")
+            b = stop
         print(f"UPPER-8: trip {i+1}, {carry_speed(frames, fps, rate, a, b, i, hand='l', reach=True)}.")
 
 
@@ -476,8 +527,8 @@ def main():
             sites(clip, motion)
         elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
-        elif clip["name"] == "load_rounds_pistol":
-            loading(clip, motion)
+        elif clip["name"] in ("load_rounds_pistol", "load_rounds_rifle"):
+            loading(clip, motion, body)
         elif clip["name"] == "drink":
             drinking(clip, motion, args)
         elif clip["name"] == "smoke":

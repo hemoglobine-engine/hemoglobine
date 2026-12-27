@@ -24,7 +24,7 @@ pub fn Control.press(control: Control, time: f32) -> (math.Vec3, f32) {
 }
 
 @derive(Copy) struct Finger {
-    pad: math.Vec3, normal: math.Vec3, fingers: math.Vec3
+    pad: math.Vec3, normal: math.Vec3, fingers: math.Vec3, digits: compendium_hand.Fingers
 }
 
 fn point_index(hand: compendium_hand.Hand, rig: armature.Skeleton, mut angles: [f32], mut pose: armature.Pose) -> Finger fails { data_tables.DataError } {
@@ -37,7 +37,7 @@ fn point_index(hand: compendium_hand.Hand, rig: armature.Skeleton, mut angles: [
     hand.write(rig, digits, mut angles)
     rig.apply(angles, mut pose)
     let pad = pose.global[hand.wrist.to_u64()].inverse().point(hand.digits[1].pad_skin(rig, pose))
-    Finger { pad, normal: hand.rest.turn(normal), fingers: hand.rest.fingers }
+    Finger { pad, digits, normal: hand.rest.turn(normal), fingers: hand.rest.fingers }
 }
 
 @derive(Copy) struct Tap {
@@ -70,7 +70,7 @@ priv fn taps(hand: compendium_hand.Hand, rig: armature.Skeleton, pose: armature.
 
 struct TapPair {
     angles: Vec<f32>, gun: armature.Transform, turn: f32
-    trigger: armature.Transform, tap: Tap
+    trigger: armature.Transform, tap: Tap, digits: compendium_hand.Fingers, support: Option<Hold> = .None
 }
 
 // UPPER-3. Keep the full forearm segment outside the trunk instead
@@ -105,6 +105,10 @@ fn choose_control(kit: authoring.Kit, source: WeaponSource, body: compendium_run
     let press_start = control.press(0.0).0.sub(control.button)
     let press_stop = control.inward.scale(control.depth)
     let feeding = source.kind.starts_with("load_rounds_")
+    let rifle = source.kind == "load_rounds_rifle"
+    let supports: Vec<Hold> = if rifle { holds_for(rig, prop, source.support, "l", false)? } else { [] }
+    let valid: Vec<Vec<u64>> = if rifle { rifle_paths(hand, rig, prop, finger.digits, supports, options, press_start) } else { [] }
+    if rifle && !valid.any({ row => !row.is_empty() }) { fail data_tables.make_error("HAND-5: no path from ${options.len()} tap rolls to ${supports.len()} supports") }
     let normal = prop.normal(control.button)
     // USE-5. Face the stationary control towards the working
     // hand, then search round the barrel if that is unreachable.
@@ -125,17 +129,32 @@ fn choose_control(kit: authoring.Kit, source: WeaponSource, body: compendium_run
         let start = turned(body, turn.to_f32())?
         rig.apply(start, mut pose)
         let anchor = rig.site_at(pose, chest).p
+        let start_chest = pose.global[arms.chest]
         let center = pose.global[spine.to_u64()].point(trunk.a.lerp(trunk.b, 0.5))
         let left_arm = compendium_hand.Arm { shoulder: pose.global[rig.limbs[arms.left].root.to_u64()].p, ..arms.left_arm }
         let right_arm = compendium_hand.Arm { shoulder: pose.global[rig.limbs[arms.right].root.to_u64()].p, ..arms.right_arm }
-        for j in 0..TILT_WAYS {
+        // A rifle has a second hand position. Aim its fore-end
+        // across the chest by the angle that brings the supported
+        // barrel line over the working shoulder.
+        let yaw = if rifle {
+            let support = prop.grips[prop.grip(source.support)?].palm.p
+            std.f32.asin(std.f32.clamp((left_arm.shoulder.x - anchor.x) / (support.z - trigger.z), -1.0, 1.0))
+        } else { 0.0f32 }
+        // RIG-5. A long stock also admits pitch about the
+        // trigger. Search the forward hemisphere in the same
+        // numerical bins as the receiver roll.
+        let pitches = if rifle { TILT_WAYS / 2 + 1 } else { 1u64 }
+        for i in 0..pitches { for j in 0..TILT_WAYS {
+            let pitch = ((i + 1) / 2).to_f32() * (if i % 2 == 0 { -15.0f32 } else { 15.0f32 })
             let angle = ((j + 1) / 2).to_f32() * (if j % 2 == 0 { -15.0f32 } else { 15.0f32 })
-            let q = math.Quat.from_rotation_z(facing + angle * DEGREE)
+            let q = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_x(pitch * DEGREE)).mul(math.Quat.from_rotation_z(facing + angle * DEGREE))
             let origin = armature.Transform { p: anchor.sub(q.mul_vec3(trigger)), q }
             for fire in triggers {
                 let reach = extent(right_arm, origin.point(fire.hand.p), ray)
                 if reach <= 0.0 { continue }
-                for tap in options {
+                for index in 0..options.len() {
+                    if rifle && valid[index].is_empty() { continue }
+                    let tap = options[index]
                     let far = reach
                     for offset in [press_start, press_stop] {
                         far = std.f32.min(far, extent(left_arm, origin.point(tap.at.p.add(offset)), ray))
@@ -145,6 +164,26 @@ fn choose_control(kit: authoring.Kit, source: WeaponSource, body: compendium_run
                         let distance = far * (GUN_CHECKS - k).to_f32() / GUN_CHECKS.to_f32()
                         let gun = armature.Transform { p: origin.p.add(ray.scale(distance)), q }
                         if prop.clearance(gun.inverse().point(center)) < radius { continue }
+                        if rifle {
+                            // UPPER-1. Reject impossible support positions
+                            // before the more expensive two-arm solve.
+                            let possible = false
+                            let span = REACH_SHARE * (left_arm.upper + left_arm.fore) - EXACT
+                            for i in valid[index] {
+                                let hold: view Hold = supports[i]
+                                let grasp = gun.mul(hold.hand)
+                                if left_arm.shoulder.distance(grasp.p) > span { continue }
+                                let exit = grasp.p.sub(hold.rest.at(grasp).turn(hold.way.direction).scale(hold.way.distance))
+                                if left_arm.shoulder.distance(exit) <= span { possible = true; break }
+                            }
+                            if !possible { continue }
+                            // USE-3. Test the fixed trigger hand with the
+                            // book's two-bone solver before constrained IK.
+                            let arm = compendium_hand.Arm { bend: start_chest.turn(right_arm.bend), ..right_arm }
+                            let state = compendium_hand.Swing {}
+                            let bar = compendium_hand.Bar.fixed(arms.right_rest.at(gun.mul(fire.hand)), true)
+                            if state.arm(arm, bar, 0.0, PRESS_STEP).wrist.strain() > 1.0 { continue }
+                        }
                         let base = start.clone()
                         for i in 0..base.len() {
                             if r[i] { base[i] = fire.closed[i] }
@@ -163,6 +202,11 @@ fn choose_control(kit: authoring.Kit, source: WeaponSource, body: compendium_run
                             rig.apply(angles, mut pose)
                             if !clear_body(rig, pose, arms, height) { fits = false; break }
                             if support_contacts(rig, pose, hand, rig.hands[right].bone).depth > PALM_SKIN { fits = false; break }
+                        }
+                        let support: Option<Hold> = .None
+                        if fits && rifle {
+                            support = resting_rifle(body, mut arms, ribs, base, gun, supports, valid[index])
+                            if !support.is_some() { continue }
                         }
                         if fits && feeding {
                             let raised = base.clone()
@@ -198,11 +242,11 @@ fn choose_control(kit: authoring.Kit, source: WeaponSource, body: compendium_run
                             arms.error = 0.0
                             arms.longest = 0.0
                         }
-                        if fits { return TapPair { angles: move base, gun, turn: turn.to_f32(), trigger: fire.hand, tap } }
+                        if fits { return TapPair { angles: move base, gun, turn: turn.to_f32(), trigger: fire.hand, tap, digits: finger.digits, support: move support } }
                     }
                 }
             }
-        }
+        } }
     }
     fail data_tables.make_error("UPPER-1: closest left wrist error $best m on ${options.len()} rolls")
 }
