@@ -1,10 +1,11 @@
 namespace studio
 
 @derive(Copy) struct GripMark { shape: u64, point: math.Vec3 }
-@derive(Copy) struct ReloadScene {
+struct ReloadScene {
     gun: u64, magazine: u64, player: bool
     trigger: GripMark, support: GripMark, grip: GripMark
     contacts: first_person_reload.ReloadContacts
+    clasp: bool, left: compendium_hand.Hand, right: u32
 }
 
 fn GripMark.of(prop: grip.Prop, palm: math.Vec3) -> GripMark fails { data_tables.DataError } {
@@ -36,17 +37,22 @@ fn reload_scene(assets: str, kit: authoring.Kit, clip: animation.Clip) -> Option
     if !std.sys.Fs.exists(file)? { return .None }
     let entry = data_tables.open_table(file)?
     let kind = entry.text("kind")?
-    if kind != "first_person_reload" && kind != "rifle_reload" { return .None }
+    let clasp = kind == "reload_pistol"
+    if !clasp && kind != "first_person_reload" && kind != "rifle_reload" { return .None }
     let source: first_person_reload.ReloadSource = data_tables.load(file)?
-    let made = first_person_reload.compile(kit, source, name)?
+    let made = build_reload(assets, kit, source, name)?
     match_source_clip(made.clip, clip)?
     let c = made.contacts
     let gun = kit.prop(source.gun)?
     let magazine = kit.prop(source.part)?
     let trigger = GripMark.of(kit.props[gun], c.trigger)?
     let support = GripMark.of(kit.props[gun], c.support)?
-    if trigger.shape == support.shape { fail data_tables.make_error("CHECK-7 needs a distinct mark for each grip on $name") }
-    .Some(ReloadScene { gun, magazine, player: kind == "first_person_reload", trigger, support, grip: GripMark.of(kit.props[magazine], c.grip)?, contacts: c })
+    if !clasp && trigger.shape == support.shape { fail data_tables.make_error("CHECK-7 needs a distinct mark for each grip on $name") }
+    let mark = if clasp { GripMark { shape: 0, point: c.grip } } else { GripMark.of(kit.props[magazine], c.grip)? }
+    .Some(ReloadScene {
+        gun, magazine, clasp, left: compendium_hand.Hand.of(kit.rig, "l")?, right: kit.rig.hands[c.right].bone
+        player: kind == "first_person_reload", trigger, support, grip: mark, contacts: c
+    })
 }
 
 fn held_place(rig: armature.Skeleton, pose: armature.Pose, held: animation.Held) -> armature.Transform {
@@ -70,7 +76,7 @@ fn ReloadScene.frame(scene: ReloadScene, kit: authoring.Kit, clip: animation.Cli
         if !held_at(held, time, clip.duration()) { continue }
         let at = held_place(kit.rig, pose, held)
         if held.prop == gun.name { gun_at = .Some(at) }
-        if held.prop == magazine.name {
+        if held.prop == magazine.name || scene.clasp && held.prop == "magazine" {
             if time < c.stored { old = at } else if time >= c.taken { fresh = at }
         }
     }
@@ -78,7 +84,17 @@ fn ReloadScene.frame(scene: ReloadScene, kit: authoring.Kit, clip: animation.Cli
     let frame = HandFrame {}
     frame.add_prop("weapon", gun, at)
     frame.mark("weapon", scene.trigger, at)
-    frame.mark("weapon", scene.support, at)
+    if scene.clasp {
+        frame.marks.push("\"clasp\":${hand_point(at.point(c.support))}")
+        let well = magazine.point("well")?.p
+        let base = magazine.point("base")?.p
+        let axis = magazine.point("shaft_bottom")?.p.normalize_or_zero()
+        frame.marks.push("\"well\":${hand_point(at.point(well))}")
+        frame.marks.push("\"seat\":${hand_point(at.point(well.add(base)))}")
+        frame.marks.push("\"slot_axis\":${hand_point(at.turn(axis))}")
+        frame.marks.push("\"base_old\":${hand_point(old.point(base))}")
+        frame.marks.push("\"base_new\":${hand_point(fresh.point(base))}")
+    } else { frame.mark("weapon", scene.support, at) }
     frame.add_prop("magazine_old", magazine, old)
     frame.mark("magazine_old", scene.grip, old)
     frame.add_prop("magazine_new", magazine, fresh)
@@ -100,9 +116,9 @@ fn ReloadScene.holds(scene: ReloadScene, kit: authoring.Kit, playing: Playing) -
         if time <= c.leave_support { leave = f }
         if time >= c.return_support { back = std.num.min(back, f) }
     }
-    holds.push(CheckedHold { hand: "l", thing: left.clone(), from: 0, to: leave })
+    if !scene.clasp { holds.push(CheckedHold { hand: "l", thing: left.clone(), from: 0, to: leave }) }
     for held in playing.clip.held {
-        if held.hand.to_u64() != c.left || held.prop != kit.props[scene.magazine].name { continue }
+        if held.hand.to_u64() != c.left || held.prop != kit.props[scene.magazine].name && !(scene.clasp && held.prop == "magazine") { continue }
         // After insertion the magazine follows the weapon while the left hand
         // stays closed on it until Work.left_hand starts the return journey.
         let old = held.from < c.stored
@@ -119,7 +135,7 @@ fn ReloadScene.holds(scene: ReloadScene, kit: authoring.Kit, playing: Playing) -
         let part = if old { "magazine_old" } else { "magazine_new" }
         holds.push(CheckedHold { hand: "l", thing: "${part}_${scene.grip.shape}", from: first, to: end })
     }
-    holds.push(CheckedHold { hand: "l", thing: left.clone(), from: back, to: last })
+    if !scene.clasp { holds.push(CheckedHold { hand: "l", thing: left.clone(), from: back, to: last }) }
     holds
 }
 
@@ -137,7 +153,24 @@ fn ReloadScene.view_text(scene: ReloadScene, kit: authoring.Kit) -> str {
     "\"view\":{\"fov\":$horizontal,\"aspect\":$aspect,\"near\":$EYE_NEAR,\"free\":$AIM_CLEAR_DEGREES,\"own\":${std.json.encode(own)}},"
 }
 
-fn ReloadScene.eye_text(scene: ReloadScene, rig: armature.Skeleton, pose: armature.Pose) -> str {
+fn ReloadScene.eye_text(scene: ReloadScene, rig: armature.Skeleton, pose: armature.Pose, time: f32) -> str {
+    if scene.clasp {
+        let look = world_look(rig, pose)
+        let contact = first_person_reload.support_contacts(rig, pose, scene.left, scene.right)
+        let supporting = time <= scene.contacts.leave_support || time >= scene.contacts.return_support
+        let index: view compendium_hand.Digit = scene.left.digits[1]
+        let thumb: view compendium_hand.Digit = scene.left.digits[0]
+        let (a, n) = index.actual_pad(rig, pose)
+        let (b, m) = thumb.actual_pad(rig, pose)
+        let gap = a.distance(b) - index.radius - thumb.radius
+        let facing = std.f32.atan2(n.cross(m).length(), -n.dot(m)) * 180.0 / std.f32.PI
+        let axis = b.sub(a).normalize_or_zero()
+        let center = hand_point(a.add(axis.scale(gap * 0.5 + index.radius)))
+        let first = std.f32.atan2(n.cross(axis).length(), n.dot(axis)) * 180.0 / std.f32.PI
+        let second = std.f32.atan2(m.cross(axis).length(), -m.dot(axis)) * 180.0 / std.f32.PI
+        let pinch = "{\"gap\":$gap,\"center\":$center,\"facing\":$facing,\"index\":$first,\"thumb\":$second}"
+        return "$look,\"clasp\":${std.json.encode(contact)},\"supporting\":$supporting,\"pinch\":$pinch"
+    }
     let eye = animation.eye(rig, pose)
     let at = hand_point(eye.p)
     let look = hand_point(eye.point(math.Vec3.NEG_Z))
