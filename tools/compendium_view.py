@@ -384,6 +384,28 @@ def press_report(motion, clip, components=None):
         raise ValueError("USE-10: pad missed by over 2 mm or cap led the finger")
 
 
+def disarm_report(motion, clip):
+    """HAND-8. Require the clasp up to the exchange and both hands free afterwards."""
+    frames = motion["frames"]
+    if clip["loops"] or not math.isclose((len(frames) - 1) / motion["fps"], 1, abs_tol=1e-6):
+        raise ValueError("WORK-5: expected the complete one-second disarm")
+    if clip["events"] != [{"name": "release", "time": .5}]:
+        raise ValueError("HAND-8: incorrect exchange clock")
+    if [(p["prop"], p["hand"], p["from"], p["to"]) for p in clip["held"]] != [("pistol", 1, 0., .5)]:
+        raise ValueError("HAND-8: incorrect firearm or ownership")
+    exchange = round(.5 * motion["fps"])
+    if [(h["hand"], h["from"], h["to"]) for h in motion["holds"]] != [("r", 0, exchange - 1)]:
+        raise ValueError("HAND-8: wrong trigger interval")
+    for i, frame in enumerate(frames):
+        holding = i < exchange
+        if any(present != holding for present in (bool(frame.get("things", {})), "clasp" in frame,
+                                                   "clasp" in frame.get("marks", {}))):
+            raise ValueError(f"HAND-8: incorrect possession at frame {i}")
+    clasp_report({**motion, "frames": frames[:exchange]})
+    box_turns(motion, 1)
+    print(f"HAND-8: exchange at frame {exchange}, {len(frames) - exchange} free frames.")
+
+
 def weapon_report(motion, clip):
     frames = motion["frames"]
     if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
@@ -1207,7 +1229,7 @@ def main():
     shove = clip["name"] == "shove"
     forearm = clip["name"] == "shield_held"
     bound = clip["name"] in {"bound", "bound_tug"}
-    world = bound or forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    world = clip["name"] == "disarmed" or bound or forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.body and not (thrust or shove or bound):
         parser.error("--body requires a thrust, restrained or shove clip")
     if shove and not args.body:
@@ -1256,6 +1278,8 @@ def main():
             components = json.loads(args.components.read_bytes())["components"] if args.components else None
             press_report(motion, clip, components)
             box_turns(motion, 1)
+        elif clip["name"] == "disarmed":
+            disarm_report(motion, clip)
         elif weapon:
             weapon_report(motion, clip)
             box_turns(motion, 1 if clip["name"].startswith("pistol_") or clip["name"] == "down_pistol" else 2)

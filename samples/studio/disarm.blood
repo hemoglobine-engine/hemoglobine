@@ -1,0 +1,193 @@
+namespace studio
+
+// The encounter supplies a one-second action clock, a change of
+// possession at its midpoint and a measured facing distance. The
+// initial pistol clasp is generated from the prop with HAND-6/8.
+@derive(std.Json) struct Disarm {
+    kind: str, action: str, distance: f32, left: str, right: str
+    gun: str, trigger: str, support: str
+}
+
+fn disarm_clock() -> HoldTiming {
+    // UPPER-13 [U33]. A light attack. Use the middle wind-up and
+    // swing. Three frames of 30 at contact straddle the exchange.
+    let rate = (2.0 * LEAST_RATE).to_f32()
+    let touch = std.f32.round(rate * (0.15 + 0.30)).to_u64()
+    let steps = std.f32.round(rate).to_u64()
+    HoldTiming { rate, touch, release: steps - touch, count: steps + 1 }
+}
+
+// The two actor positions are pelvis anchors in the encounter.
+// Keep the measured WALK-11 setback of both pairs of standing feet,
+// even though each participant faces the other's local -Z.
+fn HoldTiming.face(timing: HoldTiming, body: compendium_run.Body, gait: compendium_run.WalkGait, victim: bool) -> armature.Pose fails { data_tables.DataError } {
+    let pose = timing.rest(body, gait, victim)?
+    let mid = pose.global[body.sides[0].thigh.to_u64()].p.lerp(pose.global[body.sides[1].thigh.to_u64()].p, 0.5)
+    pose.root.x -= mid.x
+    pose.root.z -= mid.z
+    body.rig.globals(mut pose)
+    move pose
+}
+
+fn lost_weapon(assets: str, kit: authoring.Kit, source: Disarm, table: str) -> first_person_reload.Weapon needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let timing = disarm_clock()
+    let gun = first_person_reload.WeaponSource { kind: "pistol_ready", gun: source.gun.clone(), support: source.support.clone(), trigger: source.trigger.clone() }
+    let weapon = build_weapon(assets, kit, gun, "pistol_ready")?
+    if !weapon.is_solved { fail data_tables.make_error("HAND-6: unsolved starting clasp") }
+    let stance = timing.face(body, gait, true)?
+    body.downed_hold(stance, mut weapon.clip)
+    let exchange = 0.5f32
+    let outer = exchange + 0.1
+    // UPPER-13. The inner hand stays closed for the remainder
+    // of the paired contact before following the support hand.
+    let inner = timing.release.to_f32()/timing.rate + 2.0 * 0.1
+    let held = weapon.clip.held[0].clone()
+    held.to = exchange
+    let clip = animation.Clip {
+        name: "disarmed", skeleton: rig.name.clone(), loops: false, step: 1.0 / timing.rate
+        count: timing.count, width: rig.dofs.len(), angles: [], roots: [], held: [move held]
+        contacts: [animation.Contact { foot, from: 0.0, to: 1.0 } for foot in [0u32, 1u32]]
+        events: [animation.Event { name: "release", time: exchange }]
+    }
+    // HAND-11. Let go at the actual exchange, with the indicated
+    // 20 ms finger stagger. UPPER-14. Adjacent arm segments follow
+    // one frame later at a time, all the way back to supported rest.
+    let open = stance.clone()
+    let digits = Vec.filled(clip.width, -1.0f32)
+    let start = Vec.filled(clip.width, inner)
+    let span = Vec.filled(clip.width, 1.0f32 - inner)
+    for side in body.sides {
+        let hand = compendium_hand.Hand.of(rig, side.name)?
+        body.open_brace(mut open, hand)
+        let release = if side.name == "l" { outer } else { inner }
+        for d in 0..clip.width {
+            let bone = rig.dofs[d].bone
+            if !rig.under(bone, side.upper_arm) { continue }
+            start[d] = release + 2.0 / 30.0
+            if rig.under(bone, side.lower_arm) { start[d] = release + 1.0 / 30.0 }
+            if rig.under(bone, side.hand) { start[d] = release }
+            span[d] = 1.0 - start[d]
+            for j in 0..hand.digits.len() {
+                if !rig.under(bone, hand.digits[j].bones[0]) { continue }
+                // HAND-6. Open the four fingers. The opposed thumb
+                // relaxes directly as the hand leaves the clasp.
+                if j > 0 { digits[d] = release - 0.1 }
+                start[d] = release + 0.02 * j.to_f32()
+                span[d] = std.f32.min(0.38, 1.0 - start[d])
+            }
+        }
+    }
+    let flat = rig.angles_of(open)
+    let spread = body.palm_radius()?
+    let from = rig.rest_pose()
+    weapon.clip.pose_at(rig, exchange, mut from)
+    let actor = timing.face(body, gait, false)?
+    let pitch = clasp_clearance(body, from, actor, kit.props[kit.prop(source.gun)?], clip.held[0], source.distance)?
+    weapon.report.push("UPPER-3: pitch clasp through ${pitch.pitch*180.0/std.f32.PI} degrees, turn ${pitch.yaw*180.0/std.f32.PI} degrees for shoulder clearance")
+    let error: f64 = 0.0
+    for i in 0..clip.count {
+        let t = i.to_f32() * clip.step
+        weapon.clip.pose_at(rig, std.f32.min(t, exchange), mut from)
+        pitch.apply(body, mut from)?
+        let released = stance.clone()
+        body.breathe_at(mut released, t.to_f64() / compendium_run.SEATED_PERIOD)?
+        let a = rig.angles_of(from)
+        let b = rig.angles_of(released)
+        for d in 0..clip.width {
+            let share = compendium_hand.minimum_jerk((t - start[d]) / span[d])
+            // HAND-9. Unclasp the outside hand before opening
+            // the inner grip. Each has a full 0.1 s with still wrists.
+            if digits[d] >= 0.0 {
+                a[d] = std.f32.lerp(a[d], flat[d], compendium_hand.minimum_jerk((t-digits[d])/0.1))
+            }
+            a[d] = std.f32.lerp(a[d], b[d], share)
+        }
+        if t > outer {
+            // UPPER-8, HAND-5/8. Separate along the measured
+            // wrist line before lowering both hands. A smooth
+            // outward arc clears the clasp by one palm radius.
+            let end = released.clone()
+            rig.apply(a, mut released)
+            for j in 0..2 {
+                let letting_go = if j == 0 { outer } else { inner }
+                if t <= letting_go { continue }
+                let u = std.f32.clamp((t - letting_go) / (1.0 - letting_go), 0.0, 1.0)
+                let share = compendium_hand.minimum_jerk(std.f32.pow(u, 0.8))
+                let clearance = 4.0 * share * (1.0 - share) * spread
+                let side: view compendium_run.Side = body.sides[j]
+                let root = released.global[side.upper_arm.to_u64()].p
+                let start = from.global[side.hand.to_u64()]
+                let other = from.global[body.sides[1-j].hand.to_u64()].p
+                let free = released.global[side.hand.to_u64()]
+                let line = start.p.sub(other).normalize_or_zero()
+                let finish = end.global[side.hand.to_u64()]
+                let way = if j == 0 { start.p.lerp(finish.p, share).add(line.scale(clearance)) }
+                    else { free.p.add(line.add(math.Vec3.Z).scale(clearance)) }
+                let limit = 0.98 * (body.sheet.upper_arm+body.sheet.forearm).to_f32()
+                let target = if way.distance(root) <= limit { way } else { root.add(way.sub(root).normalize_or_zero().scale(limit)) }
+                // UPPER-1. Open the existing hinge, then pivot at
+                // the shoulder. This preserves the two elbow sides
+                // as the released fingers move apart.
+                let elbow = released.global[side.lower_arm.to_u64()]
+                let h = elbow.p.sub(root)
+                let f = free.p.sub(elbow.p)
+                let axis = h.cross(f)
+                let bend = std.f32.atan2(axis.length(), h.dot(f))
+                let goal = target.sub(root)
+                let cosine = (goal.dot(goal)-h.dot(h)-f.dot(f))/(2.0*h.length()*f.length())
+                let angle = std.f32.acos(std.f32.clamp(cosine,-1.0,1.0)) - bend
+                body.impact_joint(mut released, side.lower_arm, axis.normalize_or_zero(), elbow.q, angle)
+                let ray = released.global[side.hand.to_u64()].p.sub(root)
+                let delta = math.Quat.from_rotation_arc(ray.normalize_or_zero(),goal.normalize_or_zero())
+                let turn = armature.to_rotation_vector(delta)
+                let base = released.global[side.upper_arm.to_u64()].q
+                if turn.length() > 0.0 {
+                    body.impact_joint(mut released, side.upper_arm, turn.normalize_or_zero(), base, turn.length())
+                }
+                let fore = released.global[side.lower_arm.to_u64()].q
+                let q = rig.bone_range(side.hand.to_u64()).limited(fore,free.q)
+                body.crawl_wrist(mut released, j, q)
+                let miss = released.global[side.hand.to_u64()].p.distance(target)
+                error = std.f64.max(error, miss.to_f64())
+            }
+            a = rig.angles_of(released)
+        }
+        for value in a { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    weapon.report.push("UPPER-1: wrist withdrawal misses by ${error*1000.0} mm")
+    if error > 0.002 { weapon.is_solved = false }
+    weapon.clip = move clip
+    move weapon
+}
+
+fn compile_disarm(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Disarm = data_tables.load(path)?
+    if source.kind != "paired_disarm" || source.action != name || (name != "disarmed" && name != "disarm") || source.distance <= 0.0 { fail data_tables.make_error("$name: invalid exchange") }
+    let kit = authoring.Kit.load(assets, HUMAN)?
+    let body = compendium_run.Body.of(rig)?
+    let skin = FloorSkin.load(assets, body)?
+    let timing = disarm_clock()
+    let victim = lost_weapon(assets, kit, source, table)?
+    for line in victim.report { std.sys.Stdio.eprintln(line) }
+    std.sys.Stdio.eprintln("UPPER-13: 0.15 s wind-up, 0.30 s swing, 0.10 s hold, 0.45 s return. HAND-11: finger interval 0.02 s marked NO SOURCE")
+    let clip = if name == "disarmed" { move victim.clip } else {
+        let pair = Restraint {
+            kind: source.kind.clone(), action: source.action.clone(), distance: source.distance
+            left: source.left.clone(), right: source.right.clone()
+        }
+        let gait = body.walk_gait(0.0, table)?
+        let prop: view grip.Prop = kit.props[kit.prop(source.gun)?]
+        timing.actor(body, skin, gait, victim.clip, pair, folder, .Some(prop.to_owned()))?
+    }
+    let played = Playing.of(clip, timing.rate.to_f64())
+    let inside = compendium_limits(rig, clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let supported = skin.check_recovery(body, played, folder, name, 0, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    (clip.encode(), victim.is_solved && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}

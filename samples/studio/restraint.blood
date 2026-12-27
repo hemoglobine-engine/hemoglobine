@@ -3,9 +3,9 @@ namespace studio
 // Generate the recipient once from the same measured body,
 // transform both material points into the actor's frame, then solve
 // against that motion. No motion is read out of the stored library.
-@derive(std.Json) priv struct Restraint { kind: str, action: str, distance: f32, left: str, right: str }
+@derive(std.Json) struct Restraint { kind: str, action: str, distance: f32, left: str, right: str }
 
-@derive(Copy) priv struct HoldTiming {
+@derive(Copy) struct HoldTiming {
     rate: f32, touch: u64, release: u64, count: u64
 }
 
@@ -18,7 +18,7 @@ priv fn HoldTiming.of() -> HoldTiming {
     HoldTiming { rate, touch, release: steps - touch, count: steps + 1 }
 }
 
-priv fn HoldTiming.rest(timing: HoldTiming, body: compendium_run.Body, gait: compendium_run.WalkGait, victim: bool) -> armature.Pose fails { data_tables.DataError } {
+fn HoldTiming.rest(timing: HoldTiming, body: compendium_run.Body, gait: compendium_run.WalkGait, victim: bool) -> armature.Pose fails { data_tables.DataError } {
     let stance = compendium_run.Standing {}
     // UPPER-7. A paired contact is a short fidget, without a
     // transfer onto a new leg. Center the load on the two soles.
@@ -66,15 +66,25 @@ priv fn HoldTiming.recipient(timing: HoldTiming, body: compendium_run.Body, gait
     move victim
 }
 
-priv fn HoldTiming.actor(timing: HoldTiming, body: compendium_run.Body, skin: FloorSkin, gait: compendium_run.WalkGait, victim: animation.Clip, source: Restraint, folder: str) -> animation.Clip needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+fn HoldTiming.actor(timing: HoldTiming, body: compendium_run.Body, skin: FloorSkin, gait: compendium_run.WalkGait, victim: animation.Clip, source: Restraint, folder: str, pistol: Option<grip.Prop> = .None) -> animation.Clip needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let rig: view armature.Skeleton = body.rig
-    let actor = timing.rest(body, gait, false)?
+    let actor = if pistol.is_some() { timing.face(body, gait, false)? } else { timing.rest(body, gait, false)? }
     let partner = rig.rest_pose()
     let place = armature.Transform { p: math.Vec3.NEG_Z.scale(source.distance), q: math.Quat.IDENTITY }
+    let facing = pistol.is_some()
+    if facing { place = close_place(source.distance) }
     let bases: Vec<Vec<f32>> = []
-    for i in 0..timing.count { bases.push(rig.angles_of(timing.pose(body, actor, i, false)?)) }
+    for i in 0..timing.count {
+        if facing {
+            let stand = actor.clone()
+            body.breathe_at(mut stand, i.to_f64()/timing.rate.to_f64()/compendium_run.SEATED_PERIOD)?
+            bases.push(rig.angles_of(stand))
+        } else { bases.push(rig.angles_of(timing.pose(body, actor, i, false)?)) }
+    }
     victim.pose_at(rig, timing.touch.to_f32() * victim.step, mut partner)
-    let hands: Vec<Dressing> = [Dressing.of(rig, skin, partner, source.left, 0, true)?, Dressing.of(rig, skin, partner, source.right, 1, true)?]
+    let hands: Vec<Dressing> = if facing {
+        [sleeve(body, partner, source.left, 0)?, sleeve(body, partner, source.right, 1)?]
+    } else { [Dressing.of(rig, skin, partner, source.left, 0, true)?, Dressing.of(rig, skin, partner, source.right, 1, true)?] }
     let result = victim.clone()
     for side in 0..2 {
         victim.pose_at(rig, timing.touch.to_f32() * victim.step, mut partner)
@@ -82,37 +92,64 @@ priv fn HoldTiming.actor(timing: HoldTiming, body: compendium_run.Body, skin: Fl
         let h = hands[side].clone()
         // HAND-1. Mirror only the material point when searching the
         // opposite side. Its wrist and elbow are solved independently.
-        let preferred = h.mark.at(rig, skin, contact)
-        if side == 1 {
+        let preferred = if facing { rig.site_at(contact, h.site).p } else { h.mark.at(rig, skin, contact) }
+        if side == 1 && !facing {
             preferred = hands[0].mark.at(rig, skin, contact)
             let l = contact.global[body.sides[0].upper_arm.to_u64()].p.x
             let r = contact.global[body.sides[1].upper_arm.to_u64()].p.x
             preferred.x = l + r - preferred.x
         }
-        let options = h.patch(skin, rig, contact, preferred)?
+        let options = if facing { h.sleeve_marks(body, skin, contact) }
+            else { h.patch(skin, rig, contact, preferred)? }
         let probe = ContactProbe.of(h, body, contact, place)
+        if pistol is .Some(prop) {
+            let at = place.mul(held_place(rig, contact, victim.held[0]))
+            for part in prop.shapes {
+                let ra = if part.is_box { std.f32.hypot(part.half.x, part.half.y) } else { part.radius }
+                probe.other.push(armature.Capsule { a: at.point(part.a), b: at.point(part.b), ra, rb: ra, ..rig.capsules[0] })
+            }
+        }
         let tested: u64 = 0
         let found = false
         for mark in options {
             h.mark = mark
+            if facing { h.sleeve_normal(body, skin, contact) }
             let at = h.target(rig, skin, contact, place)
+            if facing {
+                let start = actor.global[h.hand.wrist.to_u64()].p
+                if start.sub(at.p).dot(at.turn(math.Vec3.NEG_Z)) < 0.0 { continue }
+            }
             let rolls = probe.rolls(h, at)
             if rolls.is_empty() { continue }
             let targets: Vec<armature.Transform> = []
             for i in 0..timing.count {
-                victim.pose_at(rig, i.to_f32() * victim.step, mut partner)
+                let sample = if facing { std.num.min(i, timing.release) } else { i }
+                victim.pose_at(rig, sample.to_f32() * victim.step, mut partner)
                 targets.push(h.target(rig, skin, partner, place))
             }
             tested += 1
             if tested % 10 == 0 { std.sys.Stdio.eprintln("HAND-2: trying site $tested on side $side, ${rolls.len()} clear rolls") }
             let made = first_person_reload.press(body, h.hand, h.palm, bases, targets, timing.touch, timing.release, timing.rate, source.action, true, rolls) catch { _ => continue }
             if !made.is_solved { continue }
+            // HAND-5. Passing the static contact is insufficient.
+            // At release a thumb can sweep through the other wrist.
+            if facing {
+                let swing = rig.rest_pose()
+                let clear = true
+                for i in 0..timing.count {
+                    let time = i.to_f32()*made.clip.step
+                    victim.pose_at(rig, time, mut partner)
+                    made.clip.pose_at(rig, time, mut swing)
+                    if pair_depth(rig, swing, partner, place, time).depth > 0.002 { clear = false; break }
+                }
+                if !clear { continue }
+            }
             for line in made.report { std.sys.Stdio.eprintln(line) }
             result = move made.clip
             for i in 0..result.count {
                 for d in 0..result.width { bases[i][d] = result.angles[i * result.width + d] }
             }
-            hands[side].mark = mark
+            hands[side] = move h
             found = true
             break
         }
@@ -134,6 +171,14 @@ priv fn HoldTiming.actor(timing: HoldTiming, body: compendium_run.Body, skin: Fl
         victim.pose_at(rig, t, mut partner)
         played.pose(rig, i, mut pose)
         overlaps.push(pair_depth(rig, pose, partner, place, t))
+        if pistol is .Some(prop) {
+            let grip = victim.held[0]
+            if held_at(grip, t, victim.duration()) {
+                let weapon = place.mul(held_place(rig, partner, grip))
+                let hit = weapon_depth(rig, pose, prop, weapon, t)
+                if hit.depth > overlaps[i].depth { overlaps[i] = move hit }
+            }
+        }
         if overlaps[i].depth > overlaps[peak].depth { peak = i }
         for h in hands {
             let target = h.target(rig, skin, partner, place)
