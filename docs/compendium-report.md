@@ -1,34 +1,31 @@
-# Hemoglobine animation checkpoint
+# Dwar animation checkpoint
 
-**137 of 208 animation sources have current builds for every variant.** That covers 88 of 148 human sources and 49 of 60 animal sources. Across three offline verification runs, all 160 current clips and their source records matched a rebuilt copy byte for byte. The remaining 71 sources still use the previous animation system. Two separate examples sit outside these counts.
-
-The supplied animation compendium governs motion. The engine supplies measured rigs, joint limits, scene targets and prop dimensions. A matching build establishes reproducibility. Some skin and motion checks remain open. Gameplay has not been verified.
+**181 of 208 sources have current builds on the Hemoglobine integration branch.** This includes 121 of 148 human sources and all 60 animal sources. Across speed and side variants, 207 of 234 stored outputs have current records. Each source can produce several clips for different speeds or directions. A build counts only when every variant has current source records. The separate examples stay outside Dwar coverage. The playback evidence and unresolved issues are tracked separately.
 
 ## What changed and why
 
-| Feature | Why it matters |
+| Feature | Effect in Dwar |
 |---|---|
-| Walking, running, turns, stops, crouching and crawling | Foot contacts, stride timing and reach follow the body through changes of pace and direction. |
-| Rope and ladder climbing, low and high vaults | Hands anchor to measured surfaces. Wrist drift stayed below 1.3 mm in both vaults. The largest measured intrusion into the edge was 0.011 mm. |
-| Weapon handling, tool use, hands on hips and restrained hands | Each hand follows its prop or contact site. Measured palm spacing removed the overlap between the two restrained hands. |
-| Kneeling, shoving, falling and recovery | The kneeling pose keeps the working palm on target and cleared the hip fold in all 1,350 sampled poses. Shove and reaction share the same contact window. |
-| Animal gaits, feeding, flight, swimming and falls | Each rig uses its own contacts. The bear now falls forward from its walk. The deer keeps its physical poses through impact without the shin crossing the spine. |
+| Animal locomotion and actions | All 60 animal sources have builds. The hare switches from diagonal trot to rotary gallop at the higher speeds. The bear can shift its weight onto its hind paws, rear up and strike on the game’s damage cue. Only the striking arm overrides a moving gait. |
+| Riding and passenger aim | Both hands track the controls. Bicycle feet follow the crank. The motorcyclist can rise over the pegs. A seated passenger can aim to either side without moving the shoes off their targets. |
+| Signals and small gestures | Surrender, stop, pointing, guards, a head scan, speech, shouting, smoking and adjustments use the actor’s own landmarks. The measured cuff contact stays within 0.022 mm. |
+| Paired actions | The shove and fall now share one timeline. The first partner checks found a hand penetrating another body by 109.6 mm during the rear restraint. Fitting the hand to the moving partner reduced that to 1.864 mm. |
+| Injuries and support | Pressing a wound, treatment, a side fall and the passive drag and carry poses use real support contacts. The carried pose has a separate shoulder test because the foot-only checker interprets the passenger as falling. |
+| Existing traversal and tools | Walking, running, braking, turning, crouching, crawling, climbing, vaults and tool handling retain their original measurement checks. The two vaults kept wrist drift below 1.3 mm. |
 
-## Open checks
+## Verification boundaries
 
-- Finger capsules still overlap by up to 5.25 mm near the webbing. The closing hand checks detected no crossing between distinct digits. Hip skin still folds on some vault and movement frames.
-- The hardest brake, downhill pelvis measurements and moving goose graze need further work. The rifle reload still has three warnings for gaze arriving too late. The forward and backward human fall probes still measure some skin below the floor.
-- The game schedules the shove for 1.10 s and the reaction for 2.05 s. Both clips last 2.30 s. The bird hop has 0.22 s scheduled for 0.37 s of motion. The paired checks use measured sites and partial surfaces. Full partner mesh contact and live timing remain unverified.
+Motion comes from the supplied animation compendium. The engine and Dwar provide geometry, interaction points, speed requests and event times. No in-game test has been run. The local integration branches are `codex/compendium-all` for Hemoglobine and `codex/compendium-capture-01a2af90` for Dwar. The main checkouts were left untouched.
 
-The integrated work is on `codex/compendium-all`. This work did not edit the main checkout or change the game’s engine pin. No game was launched.
+The original checker results remain visible even where a separate physical measurement explains a failure. The carried passenger still fails the original free-fall test. The supporting shoulder has 0.00012 mm separation and the pair’s combined balance margin is 42.24 mm in the measured reference stance. Some hand capsule warnings come from continuous finger webbing. Mesh crossings between separate digits are counted independently. Hip folds, high-speed braking, downhill travel, moving goose grazing, fall clearance and rifle gaze timing still need review.
 
-## Backlog
+## Remaining original work
 
-**Remaining original scope** includes 60 human actions covering gestures, partner interactions, travel, tools and weapons. The 11 animal sources are bear rear, stance and swipe, deer rest, goose bathing, honking, preening, resting and swimming, and hare rest and trot variants.
+The 27 outstanding sources cover boarding, mounting, fishing, swimming, carrying and dragging, disarming, projectile and bow actions, ammunition, sorting, recovery, and work with tools. Dwar also labels nine motion requests as stand-ins. Those are tracked separately so that an existing alias cannot inflate the number of distinct builds.
 
-**New ideas, left unimplemented**
+## Backlog of new ideas
 
-- Draw the measured vault wall in the review sheets so a reviewer can see the edge clearance directly.
-- Show both complete partner meshes on one offline timeline so a reviewer can inspect shove and shield contacts from either side.
+- Draw the measured vault wall in review sheets so the edge clearance is visible.
+- Show complete partner meshes side by side on the same playback timeline.
 
-[Measurement notes and reproduction steps](compendium.md)
+[Measurements and reproduction steps](compendium.md)
