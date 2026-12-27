@@ -1,0 +1,138 @@
+namespace studio
+
+// The fire task supplies a world-space branch and its own clock.
+// The near end is the reference. Spin about the line to the tip.
+// Use the measured scaled diameter where the fingers wrap the wood.
+@derive(std.Json) priv struct Cooking {
+    kind: str, reach: f32, height: f32, fire_distance: f32, setback: f32
+    tip_height: f32, roll: f32, angular_speed: f32, diameter: f32
+}
+
+struct CookingBranch {
+    origin: armature.Transform, roll: f32, omega: f32
+    rod: grip.Prop, mark: GripMark
+}
+
+priv fn CookingBranch.of(body: compendium_run.Body, task: Cooking) -> CookingBranch fails { data_tables.DataError } {
+    if task.kind != "cooking_stick" || task.angular_speed <= 0.0 || task.fire_distance - task.setback <= task.reach || task.diameter <= 0.0 {
+        fail data_tables.make_error("USE-2: invalid branch geometry or clock")
+    }
+    let handle = math.Vec3.new(0.0, task.height, -task.reach)
+    let tip = math.Vec3.new(0.0, task.tip_height, task.setback-task.fire_distance)
+    let line = tip.sub(handle)
+    let origin = armature.Transform { p: handle, q: armature.frame_of(line, math.Vec3.Y) }
+    let shape = grip.Shape {
+        a: math.Vec3.ZERO, b: math.Vec3.NEG_Z.scale(line.length())
+        radius: task.diameter/2.0, half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false
+    }
+    let rod = grip.Prop { name: "branch", model: "", mass: 0.0, shapes: [shape], points: [], grips: [] }
+    let mark = GripMark { shape: 0, point: math.Vec3.NEG_Z.scale(body.palm_radius()?) }
+    CookingBranch { origin, roll: task.roll, omega: task.angular_speed, rod: move rod, mark }
+}
+
+fn cooking_branch(assets: str, name: str, clip: animation.Clip, rig: armature.Skeleton) -> Option<CookingBranch> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if clip.name != "cook" { return .None }
+    let path = if name.ends_with(".clip") { name.clone() } else { "$assets/animation/built/$name.clip" }
+    if !has_solved_record(assets, HUMAN, clip.name, path)? { fail data_tables.make_error("$name: $NO_SOLVED_RECORD") }
+    let body = compendium_run.Body.of(rig)?
+    .Some(CookingBranch.of(body, data_tables.load("$assets/animation/compendium/${clip.name}.json")?)?)
+}
+
+fn CookingBranch.place(branch: CookingBranch, time: f32) -> armature.Transform {
+    let spin = math.Quat.from_rotation_z(-branch.roll*std.f32.sin(time*branch.omega))
+    armature.Transform { p: branch.origin.p, q: branch.origin.q.mul(spin).normalize_or_identity() }
+}
+
+fn CookingBranch.frame(branch: CookingBranch, time: f32) -> HandFrame {
+    let frame = HandFrame {}
+    let place = branch.place(time)
+    frame.add_prop("branch", branch.rod, place)
+    frame.mark("branch", branch.mark, place)
+    move frame
+}
+
+// USE-3. Select one roll and pivot by the worst frame of the task.
+priv fn branch_plan(body: compendium_run.Body, mut pose: armature.Pose, item: grip.Prop, places: [armature.Transform], plan: first_person_reload.HandlePlan) -> TaskGrip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let hand = compendium_hand.Hand.of(rig, "r")?
+    let shoulder = pose.global[body.sides[1].upper_arm.to_u64()].p
+    let best = std.f32.INFINITY
+    let picked: Option<(TaskGrip, f32)> = .None
+    let total: u64 = 0
+    for bar in plan.options(hand, rig, item) {
+        if !bar.grasp.valid() { continue }
+        total += 1
+        let h = TaskGrip { side: 1, hand: hand.clone(), held: bar, part: plan.part }
+        let arm = places[0].mul(bar.wrist).p.sub(shoulder)
+        let span = 0.85*(body.sheet.upper_arm+body.sheet.forearm).to_f32()
+        let square = span*span-arm.x*arm.x-arm.y*arm.y
+        if square <= 0.0 { continue }
+        let shift = arm.z + std.f32.sqrt(square)
+        let cost = 0.0f32
+        for place in places {
+            let trial = pose.clone()
+            trial.root.z += shift
+            rig.globals(mut trial)
+            cost = std.f32.max(cost, h.cost(body, mut trial, place))
+            if cost >= best { break }
+        }
+        if cost < best { best = cost; picked = .Some((move h, shift)) }
+    }
+    let .Some((h, shift)) = picked else { fail data_tables.make_error("${item.name}: no UPPER-1 reach from $total clear grips") }
+    pose.root.z += shift
+    rig.globals(mut pose)
+    std.sys.Stdio.eprintln("USE-3/5: ${item.name}, stance $shift m, $total clear grasps, roll ${h.held.roll}, pivot ${h.held.pivot}, load $best")
+    move h
+}
+
+// HAND-3/5. The narrow bar can fold the shared skin between
+// middle and ring fingers. Search only the base joint, stopping at
+// the smallest measured adjustment with both grip and skin clear.
+priv fn TaskGrip.branch_digits(mut h: TaskGrip, body: compendium_run.Body, skin: FloorSkin, item: grip.Prop, seat: armature.Pose, place: armature.Transform) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = seat.clone()
+    let _ = h.cost(body, mut pose, place)
+    let angles = rig.angles_of(pose)
+    let original = h.held.digits
+    let limit = std.f32.max(original.flex[2][0], original.flex[3][0]).to_u64()
+    for step in 0..=limit {
+        for digit in [2u64,3u64] {
+            let digits = original
+            if step.to_f32() > original.flex[digit][0] { continue }
+            digits.flex[digit][0] = original.flex[digit][0] - step.to_f32()
+            h.hand.write(rig, digits, mut angles)
+            rig.apply(angles, mut pose)
+            let grasp = h.hand.grasp(rig, pose, h.held.wrist, item, h.part)
+            if !grasp.valid() || !clear_tool_digits(rig, skin.surface, pose) { continue }
+            h.held.digits = digits
+            h.held.grasp = grasp
+            std.sys.Stdio.eprintln("HAND-3: base contact on digit $digit limits closure by $step degrees")
+            return
+        }
+    }
+    fail data_tables.make_error("HAND-5: no clear branch grip")
+}
+
+fn compile_cooking(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    if name != "cook" { fail data_tables.make_error("$name: expected cooking") }
+    let kit = authoring.Kit.load(assets, HUMAN)?
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let branch = CookingBranch.of(body, data_tables.load(path)?)?
+    let seconds = 2.0 * std.f64.PI / branch.omega.to_f64()
+    let spans = std.f64.ceil(seconds*LEAST_RATE).to_u64()
+    let places = [branch.place((seconds*i.to_f64()/spans.to_f64()).to_f32()) for i in 0..spans]
+    let probes = [branch.place(0.0), branch.place((0.25*seconds).to_f32()), branch.place((0.75*seconds).to_f32())]
+    let seat = task_stance(body, skin, body.sitting(gait)?, true)?
+    let hand = compendium_hand.Hand.of(rig, "r")?
+    let shoulder = seat.global[body.sides[1].upper_arm.to_u64()].p
+    let local = branch.origin.inverse().point(shoulder)
+    let fingers = branch.mark.point.sub(local)
+    let radius = branch.rod.shapes[0].radius
+    let bar = compendium_hand.Bar.of(hand, branch.mark.point, math.Vec3.NEG_Z, fingers, radius)
+    let plan = first_person_reload.HandlePlan { bar, part: 0, width: radius*2.0, trigger: false }
+    let h = branch_plan(body, mut seat, branch.rod, probes, plan)?
+    h.branch_digits(body, skin, branch.rod, seat, probes[0])?
+    tool_clip(assets, kit, body, skin, folder, name, branch.rod, seconds, [move seat], places, [move h], [], false, true)?
+}
