@@ -74,10 +74,13 @@ def measure(path):
                     if key == "frames":
                         highest = max(highest, max(flexion))
                     print(f"  {key} load {i} {side}, COM lead {lead:.5f} m, "
-                          f"knee {flexion[0]:.2f}° at load, peak {max(flexion):.2f}°")
+                          f"knee {flexion[0]:.2f}° at load, peak {max(flexion):.2f}° "
+                          f"over {(stance-i)/fps:.4f} s of braking support")
                     if ankle <= poses[0]["pelvis"]["z"] or not 0.39 <= lead <= 0.44:
                         raise ValueError(f"MOVE-8: braking print at frame {i} outside the prescribed lead")
-        print(f"  maximum drawn stance knee {highest:.2f}°, MOVE-8 gives 106–119° for the hardest stops")
+        print(f"  maximum drawn stance knee {highest:.2f}° in the straight stop")
+        print("  MOVE-8 hardest-stop reference 106–119° comes from the R19 180° turn test "
+              "(notes/02 §§9–10, MOVE-9 last contact 0.51 s)")
 
 
 def main():
