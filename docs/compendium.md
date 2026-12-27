@@ -620,3 +620,13 @@ The two simultaneous upper-arm limits are radii of one swing cone. Use equal nor
 ## Bear attack over a gait
 
 The shared front mask displaced the loaded opposite paw, putting it 108.46 mm under the walk floor in the raw layer. Use only the striking scapula and its descendants. In Dwar allow the 0.20 s wind-up to blend into the override, leaving the hit at 0.40 s. Export the base, then both overrides with animal-motion --slot strike_l or strike_r --slot-clip swipe_l.clip and --mirror-slot for the right. At 300 Hz minimum, tools/compendium_swipe.py compares 3,482 samples from the full-weight interval on the walk and all three gallops. The unmasked joints and soles reproduce the base exactly. The largest floor error is 0.01282 mm. These dumps exclude the animator's inertial entry and exit.
+
+## Standing at the water
+
+WORK-2. Use the rod handle from Dwar’s mesh and measure the rotating knob between the two end sections of the crank. The launch, hook and end of the flight use Dwar’s existing clock. The movement rules and curves come from the supplied book.
+
+The right hand wraps the 31 mm shaft under HAND-4 to HAND-6. The left thumb and index finger meet on the short rotating knob under HAND-10. The unused fingers stay relaxed. Dwar’s crank travels on an 80 mm radius. Check the complete revolution before accepting the grip. USE-3 selects the least strained pair at the first feasible VIEW-10 elevation, with USE-5 placing the working wrist. Keep the solved elbow plane and prime its spring across the wrap. An extra independent swivel produced a sudden change of elbow direction. The full-hand alternative crossed the finger mesh and was rejected.
+
+UPPER-6 and HAND-7 allow four complete turns during a 3.75 s breath. The crank angle in Dwar comes from the played left wrist around the axis in the played right wrist’s rod frame. For the cast use the UPPER-10 order and relative speeds, with both contacts checked on every key. Transfer the butt with the shoulders, preserve both hip sockets and use RIG-6 for the relative chest rotation. The biggest feasible stroke is the one that retains the measured grips and joint limits. Use UPPER-13 for the strike and its pause. The fight pose holds the reachable raised rod against the line. Run `tools/compendium_fishing.py --book ARCHIVE NAME.hands.json` as well as the original body and hand checkers.
+
+The reel played 2,700 samples at 240 Hz through the original 13 body and 14 hand checks. The independent maximum grip separation was 0.00063 mm. The posed skin showed no distinct digit crossings. HAND-5 still reports 5.22 mm between neighbouring capsules. The mesh test classifies 16,200 of those pairs as continuous webbing and leaves zero unresolved.

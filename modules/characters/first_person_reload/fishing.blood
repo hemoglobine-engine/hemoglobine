@@ -1,0 +1,452 @@
+namespace first_person_reload
+
+@derive(std.Json) pub struct FishingSource {
+    pub kind: str, pub action: str, pub item: str, pub grip: str, pub knob: str, pub reel: str, pub axis: str, pub handle: str
+}
+
+pub struct Fishing {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub right: math.Vec3, pub left: math.Vec3
+}
+
+@derive(Copy) struct Reel {
+    center: math.Vec3, arm: math.Vec3, width: f32, count: u64
+}
+
+fn Reel.of(rod: grip.Prop, knob: grip.Prop, source: FishingSource) -> Reel fails { data_tables.DataError } {
+    let center = rod.point(source.axis)?.p
+    let arm = rod.point(source.handle)?.p.sub(center)
+    let width = 2.0*knob.shapes[0].radius
+    let circumference = 2.0*std.f32.PI*arm.cross(math.Vec3.X).length()
+    // HAND-7, UPPER-6. Whole turns per breath, round the period
+    // upward so each hand path has at least reach_time.
+    let count = std.f32.floor(1.0/(BREATHS_A_SECOND*reach_seconds(circumference,width))).to_u64()
+    if count == 0 { fail data_tables.make_error("Reel beyond HAND-7 reach") }
+    Reel { center, arm, width, count }
+}
+
+fn Reel.point(reel: Reel, turns: f32) -> math.Vec3 {
+    reel.center.add(math.Quat.from_rotation_x(-2.0*std.f32.PI*turns).mul_vec3(reel.arm))
+}
+
+@derive(Copy) struct LineFit { place: armature.Transform, handle: HeldBar, crank: HeldBar, cost: f32 }
+
+// USE-3. Search the full knob orbit before accepting one common
+// hand placement. The knob itself turns freely on its bearing.
+priv fn line_cost(rig: armature.Skeleton, body: compendium_run.Body, lift: RibLift, mut arms: Arms, side: u64, place: armature.Transform, wrist: armature.Transform, reel: Reel, threshold: f32, fixed: bool = false) -> f32 {
+    let limb: view armature.Limb = rig.limbs[side]
+    let left = side == arms.left
+    let rest = if left { arms.left_rest } else { arms.right_rest }
+    let radius = REACH_SHARE*arm_length(rig,limb)
+    let cost = 0.0f32
+    let pose = rig.rest_pose()
+    let n = if left && !fixed { TILT_WAYS } else { 1u64 }
+    for i in 0..n {
+        let at = if left && !fixed { reel.point(i.to_f32()/n.to_f32()) } else { math.Vec3.ZERO }
+        let goal = place.mul(armature.Transform { p: wrist.p.add(at), q: wrist.q })
+        for phase in [0.0f32,1.0] {
+            let angles = rig.rest_angles()
+            lift.apply(mut angles,phase)
+            rig.apply(angles,mut pose)
+            let root = pose.global[limb.root.to_u64()].p
+            if root.distance(goal.p)>radius { return std.f32.INFINITY }
+            if arms.reach(rig,side,mut angles,mut pose,goal)>EXACT { return std.f32.INFINITY }
+            if !clear_forearm(rig,pose,arms,side,body.sheet.height.to_f32()) { return std.f32.INFINITY }
+            let frame = rest.at(pose.global[limb.end.to_u64()])
+            let current = frame.wrist_angles(root,pose.global[limb.joint.to_u64()].p).strain()
+            cost = std.f32.max(current,cost)
+            if cost >= threshold { return cost }
+        }
+    }
+    cost
+}
+
+// HAND-5. The two grips approach one another on part of the circle.
+// Check the actual finger capsules at every point of the roll search.
+priv fn separate_grips(rig: armature.Skeleton, a: HeldBar, b: HeldBar, left: compendium_hand.Hand, right: compendium_hand.Hand, reel: Reel) -> bool {
+    let frame = rig.rest_angles()
+    left.write(rig,b.digits,mut frame)
+    right.write(rig,a.digits,mut frame)
+    let pose = rig.rest_pose()
+    rig.apply(frame,mut pose)
+    let r = a.wrist.mul(pose.global[right.wrist.to_u64()].inverse())
+    let l = b.wrist.mul(pose.global[left.wrist.to_u64()].inverse())
+    for i in 0..TILT_WAYS {
+        let offset = reel.point(i.to_f32()/TILT_WAYS.to_f32())
+        for one in left.digits { for c in one.shapes {
+            let own = l.mul(pose.global[c.bone.to_u64()])
+            let x = own.point(c.a).add(offset)
+            let y = own.point(c.b).add(offset)
+            for two in right.digits { for d in two.shapes {
+                let other = r.mul(pose.global[d.bone.to_u64()])
+                let p = other.point(d.a)
+                let q = other.point(d.b)
+                let (s,t) = body_measure.closest_shares(x,y,p,q)
+                let radii = std.f32.lerp(c.ra,c.rb,s)+std.f32.lerp(d.ra,d.rb,t)
+                if x.lerp(y,s).distance(p.lerp(q,t)) < radii-PALM_SKIN { return false }
+            } }
+        } }
+    }
+    true
+}
+
+priv fn clears_tackle(rig: armature.Skeleton, hand: compendium_hand.Hand, hold: HeldBar, solids: grip.Prop, reel: Reel) -> bool {
+    let frame = rig.rest_angles()
+    hand.write(rig,hold.digits,mut frame)
+    let pose = rig.rest_pose()
+    rig.apply(frame,mut pose)
+    let steps = std.f32.round(FRAMES_A_SECOND/BREATHS_A_SECOND).to_u64()
+    // Reject obvious intersections before testing the full sample grid.
+    for count in [TILT_WAYS,steps] { for i in 0..count {
+        let at = hold.wrist
+        at.p = at.p.add(reel.point(i.to_f32()/count.to_f32()))
+        let report = hand.grasp(rig,pose,at,solids,0)
+        if report.depth>PALM_SKIN || report.skin_depth>PALM_SKIN { return false }
+    } }
+    true
+}
+
+// RIG-8 and USE-3. Test the actual posed skin before ranking a pair.
+priv fn line_skin(rig: armature.Skeleton, mut arms: Arms, lh: compendium_hand.Hand, rh: compendium_hand.Hand, fit: LineFit, reel: Reel, clear: (armature.Pose)->bool) -> bool {
+    let frame = rig.rest_angles()
+    lh.write(rig,fit.crank.digits,mut frame)
+    rh.write(rig,fit.handle.digits,mut frame)
+    let pose = rig.rest_pose()
+    rig.apply(frame,mut pose)
+    let knob = fit.crank.wrist
+    knob.p = knob.p.add(reel.point(0.0))
+    if arms.reach(rig,arms.right,mut frame,mut pose,fit.place.mul(fit.handle.wrist))>EXACT { return false }
+    if arms.reach(rig,arms.left,mut frame,mut pose,fit.place.mul(knob))>EXACT { return false }
+    rig.apply(frame,mut pose)
+    clear(pose)
+}
+
+priv fn line_fit(rig: armature.Skeleton, body: compendium_run.Body, lift: RibLift, mut arms: Arms, bars: [HeldBar], turns: [HeldBar], reel: Reel, rod: grip.Prop, lh: compendium_hand.Hand, rh: compendium_hand.Hand, clear: (armature.Pose)->bool) -> LineFit fails { data_tables.DataError } {
+    let length = arm_length(rig,rig.limbs[arms.right])
+    let best: Option<LineFit> = .None
+    let lowest = std.f32.INFINITY
+    let held = 0u64
+    let reached = 0u64
+    let paired = 0u64
+    // USE-5. Locate the shoulder 80–90% of the arm length
+    // from the mean wrist, with the knob in front of the body.
+    let pivot = reel.center.add(math.Vec3.X.scale(reel.arm.x))
+    let root = rig.bones[rig.limbs[arms.left].root.to_u64()].rest
+    let butt = rod.point("butt")?.p
+    let barrier = rig.bones[arms.hips].rest.z-0.07*rig.height-rod.shapes[0].radius
+    // Keep the cast lane level. Where reach or contact excludes
+    // it, test successive VIEW-10 elevations, then minimise strain
+    // over the full turn at the first usable elevation.
+    for k in 0..TILT_WAYS/4 {
+        let aim = math.Quat.from_rotation_x(2.0*std.f32.PI*k.to_f32()/TILT_WAYS.to_f32())
+        for joint in body.spine {
+            let y = rig.bones[joint.to_u64()].rest.y
+            for ratio in [0.8f32,0.85,0.9] {
+            for turn in turns {
+                let wrist = aim.mul_vec3(pivot.add(turn.wrist.p))
+                let dx = wrist.x-root.x
+                let dy = y+wrist.y-root.y
+                let ahead = ratio*ratio*length*length-dx*dx-dy*dy
+                if ahead<=0.0 { continue }
+                let z = root.z-wrist.z-std.f32.sqrt(ahead)
+                let place = armature.Transform { p: math.Vec3.new(0.0,y,z), q: aim }
+                if place.point(butt).z>barrier { continue }
+                let left = line_cost(rig,body,lift,mut arms,arms.left,place,turn.wrist,reel,lowest)
+                if left>1.0 || left>=lowest { continue }
+                reached += 1
+                let right = std.f32.INFINITY
+                let handle = bars[0]
+                for bar in bars {
+                    let trial = line_cost(rig,body,lift,mut arms,arms.right,place,bar.wrist,reel,right)
+                    if trial>=right || trial>=lowest || trial>1.0 { continue }
+                    if !separate_grips(rig,bar,turn,lh,rh,reel) { continue }
+                    paired+=1
+                    let proposed = LineFit { place, handle:bar, crank:turn, cost:trial }
+                    if !line_skin(rig,mut arms,lh,rh,proposed,reel,clear) { continue }
+                    right=trial
+                    handle=bar
+                }
+                if right>1.0 || right>=lowest { continue }
+                held += 1
+                let cost = std.f32.max(left,right)
+                best = .Some(LineFit { place, handle, crank: turn, cost })
+                lowest = cost
+            } }
+        }
+        if best.is_some() { break }
+    }
+    best ?? fail data_tables.make_error("USE-3: ${bars.len()} shaft, ${turns.len()} knob holds, $held shaft placements, $reached finite left, $paired candidate pairs, none clear")
+}
+
+pub fn fishing(kit: authoring.Kit, source: FishingSource, name: str, clear: (armature.Pose)->bool) -> Fishing fails { data_tables.DataError } {
+    if source.kind != "fishing" || source.action != name || (name != "fish_cast" && name != "fish_strike" && name != "fish_wait" && name != "fish_reel" && name != "fish_fight") {
+        fail data_tables.make_error("Unknown fishing action $name")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let rod: view grip.Prop = kit.props[kit.prop(source.item)?]
+    let knob: view grip.Prop = kit.props[kit.prop(source.knob)?]
+    let (left, right) = (compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?)
+    let bars = grips_for(right,rig,rod,source.grip)?
+    // USE-3. A freely rotating knob can meet the hand on either
+    // side and in both thumb directions. Search the whole bearing.
+    let reel = Reel.of(rod,knob,source)?
+    let (l,r) = (kit.hand("l")?,kit.hand("r")?)
+    // HAND-10. Use the opposing pads on the short free-running knob.
+    // The other three fingers stay relaxed throughout its orbit.
+    let pinch = left.round_pinch(rig,reel.width)?
+    let sites = grip_sites(rig,l,left,pinch,knob,source.reel)?
+    let angled = rig.rest_angles()
+    left.write(rig,pinch.pose,mut angled)
+    let fingers = rig.rest_pose()
+    rig.apply(angled,mut fingers)
+    let turns: Vec<HeldBar> = []
+    for site in sites {
+        let wrist = site.hand
+        let grasp = left.grasp(rig,fingers,wrist,knob,0)
+        let trial = HeldBar { frame:left.rest.at(wrist), wrist, digits:pinch.pose, pivot:0.0, roll:0.0, grasp }
+        if grasp.valid() && clears_tackle(rig,left,trial,rod,reel) { turns.push(trial) }
+    }
+    if turns.is_empty() { fail data_tables.make_error("HAND-10: no knob pinch clears the reel") }
+    let arms = Arms.of(rig,l,r)?
+    // USE-3 owns the elbow swing. A second independent swivel
+    // on the same target can switch planes mid-turn (TIME-4).
+    arms.keep_plane = true
+    let body = compendium_run.Body.of(rig)?
+    let lift = RibLift.of(rig,body)?
+    let fit = line_fit(rig,body,lift,mut arms,bars,turns,reel,rod,left,right,clear)?
+    let cast = name == "fish_cast"
+    let action = cast || name == "fish_strike"
+    let arc = PoleArc { origin: fit.place, butt: rod.point("butt")?.p }
+    let fight = name == "fish_fight"
+    if action || fight {
+        let rest = armature.to_rotation_vector(fit.place.q).x
+        arc.high = arc.extent(body,fit,reel,lift,mut arms,std.f32.PI/2.0-rest)
+        if action { arc.low = arc.extent(body,fit,reel,lift,mut arms,-rest) }
+    }
+    // Preserve the release and the 30 Hz freeze on exact keys.
+    let rate = if action { 300.0f32 } else { FRAMES_A_SECOND*reel.count.to_f32() }
+    let seconds = if cast { FLIGHT_END } else if action { 2.0*SET_HOOK+HOOK_PAUSE } else { 1.0/BREATHS_A_SECOND }
+    let n = std.f32.round(rate*seconds).to_u64()
+    let duration = n.to_f32()/rate
+    if action || fight {
+        arc = arc.fitted(body,fit,reel,lift,mut arms,cast,fight,1.0/rate,n,left,right,knob,rod)
+        if arc.high<=0.0 || (action && arc.low>=0.0) { fail data_tables.make_error("USE-3: no reachable pole stroke") }
+    }
+    let held = fit.handle.wrist.inverse()
+    let winding = name == "fish_reel"
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: !action, step: 1.0/rate
+        width: rig.dofs.len(), count: n+1, angles: [], roots: [], events: []
+        held: [held_prop(source.item,r,0.0,duration,held),held_prop(source.knob,l,0.0,duration,fit.crank.wrist.inverse())]
+        contacts: [animation.Contact { foot, from: 0.0, to: duration } for foot in [0u32,1u32]]
+    }
+    if action {
+        clip.events.push(animation.Event { name: if cast { "release" } else { "hook" }, time: if cast { RELEASE_LINE } else { SET_HOOK } })
+    }
+    if winding { clip.events.push(animation.Event { name: "turn", time: duration/reel.count.to_f32() }) }
+    let pose = rig.rest_pose()
+    let base = rig.rest_angles()
+    left.write(rig,fit.crank.digits,mut base)
+    right.write(rig,fit.handle.digits,mut base)
+    let (error,drift) = (0.0f32,0.0f32)
+    let lost = 0u64
+    let part = HandlePlan.of(right,rod,source.grip,false)?.part
+    arms.playing = true
+    // TIME-3. Run the full cycle once before recording. Otherwise
+    // USE-3 starts the elbow spring at rest at every wrap.
+    let prime = if action { 0u64 } else { n }
+    for tick in 0..n+prime+1 {
+        let i = if tick<prime { tick } else { tick-prime }
+        let time = i.to_f32()*clip.step
+        let place = if fight { arc.at(arc.high) } else if action { arc.at(arc.angle(cast,time)) } else { fit.place }
+        let angles = base.clone()
+        if cast { arc.drive(body,time,mut angles) } else { lift.apply(mut angles,breath(time)) }
+        rig.apply(angles,mut pose)
+        if cast { place = cast_place(body,pose,place) }
+        let phase = if winding { reel.count.to_f32()*i.to_f32()/n.to_f32() } else { 0.0f32 }
+        let bearing = armature.Transform { p: reel.point(phase), q: math.Quat.IDENTITY }
+        let rh = arms.reach(rig,arms.right,mut angles,mut pose,place.mul(fit.handle.wrist),clip.step)
+        let lh = arms.reach(rig,arms.left,mut angles,mut pose,place.mul(bearing).mul(fit.crank.wrist),clip.step)
+        if tick<prime { continue }
+        error = std.f32.max(error,std.f32.max(rh,lh))
+        rig.apply(angles,mut pose)
+        let at = pose.global[right.wrist.to_u64()].mul(held)
+        let crank = at.mul(bearing).inverse().mul(pose.global[left.wrist.to_u64()])
+        drift = std.f32.max(drift,crank.p.distance(fit.crank.wrist.p))
+        for g in [right.grasp(rig,pose,fit.handle.wrist,rod,part),left.grasp(rig,pose,crank,knob,0)] {
+            if !g.valid() { lost += 1 }
+        }
+        for v in angles { clip.angles.push(v) }
+        clip.roots.push(animation.Root {})
+    }
+    if !action { for i in 0..clip.width { clip.angles[n*clip.width+i] = clip.angles[i] } }
+    let report: Vec<str> = [
+        "UPPER-10/13: wind ${arc.high/DEGREE} degrees, dip ${arc.low/DEGREE} degrees"
+        "USE-5: rod ${fit.place.p.x} ${fit.place.p.y} ${fit.place.p.z}, pitch ${armature.to_rotation_vector(fit.place.q).x/DEGREE} degrees"
+        "USE-3: ${fit.cost} worst sample strain, ${reel.count} rotations per breath"
+        "UPPER-1: wrist ${error*1000.0} mm, crank drift ${drift*1000.0} mm, $lost failed grasps"
+    ]
+    Fishing {
+        clip:move clip, report:move report, is_solved: lost==0 && error<EXACT && drift<EXACT
+        right:palm_at(rig,r,fit.handle.wrist), left:palm_at(rig,l,fit.crank.wrist)
+    }
+}
+
+// Rotate the whole tackle around the butt, retaining both grip frames.
+// The wrist limits, not hand-drawn pitch keys, set both ends of travel.
+@derive(Copy) struct PoleArc {
+    origin: armature.Transform, butt: math.Vec3
+    high: f32 = 0.0, low: f32 = 0.0
+}
+fn PoleArc.at(arc: PoleArc, angle: f32) -> armature.Transform {
+    let q = math.Quat.from_rotation_x(angle).mul(arc.origin.q)
+    armature.Transform { p:arc.origin.point(arc.butt).sub(q.mul_vec3(arc.butt)), q }
+}
+
+fn PoleArc.extent(arc: PoleArc, body: compendium_run.Body, fit: LineFit, reel: Reel, lift: RibLift, mut arms: Arms, end: f32) -> f32 {
+    let rig: view armature.Skeleton = body.rig
+    let knob = fit.crank.wrist
+    knob.p = knob.p.add(reel.point(0.0))
+    let (near,far) = (0.0f32,end)
+    while std.f32.abs(near-far)>0.00001 {
+        let angle = (near+far)/2.0
+        let place = arc.at(angle)
+        let right = line_cost(rig,body,lift,mut arms,arms.right,place,fit.handle.wrist,reel,1.0,true)
+        let left = line_cost(rig,body,lift,mut arms,arms.left,place,knob,reel,1.0,true)
+        if std.f32.max(right,left)>1.0 { far = angle } else { near = angle }
+    }
+    near
+}
+
+priv fn rod_ease(t: f32) -> f32 {
+    let u = std.f32.clamp(t,0.0,1.0)
+    u*u*(3.0-2.0*u)
+}
+
+const RELEASE_LINE: f32 = 0.400 // UPPER-10 and Dwar CAST_RELEASE_TIME
+const FLIGHT_END: f32 = 0.880 // Dwar CAST_FLIGHT_SECONDS
+const SET_HOOK: f32 = 0.400 // UPPER-13 light wind-up and swing
+const HOOK_PAUSE: f32 = 1.0/30.0 // UPPER-13
+
+fn PoleArc.angle(arc: PoleArc, cast: bool, t: f32) -> f32 {
+    if cast {
+        // UPPER-10. Drive from -145 ms, reach peak speed at
+        // -17 ms and follow through before recovering to wait.
+        let start = RELEASE_LINE-0.145
+        let end = 2.0*(RELEASE_LINE-0.017)-start
+        let swing = rod_ease((t-start)/(end-start))
+        return arc.high*(rod_ease(t/start)-swing)+arc.low*(swing-rod_ease((t-end)/(FLIGHT_END-end)))
+    }
+    let up = rod_ease((t-SET_HOOK/2.0)/(SET_HOOK/2.0))
+    let recover = rod_ease((t-SET_HOOK-HOOK_PAUSE)/SET_HOOK)
+    arc.low*(rod_ease(t/(SET_HOOK/2.0))-up)+arc.high*(up-recover)
+}
+
+// UPPER-10, TIME-11. At the speed permitted by both fixed wrists,
+// retain U19's ratios of peak speeds and the order of the peaks.
+// Drive with the pelvis, distribute the relative bend under RIG-6
+// and take up the pelvis rotation at the hip sockets (FEET-1).
+priv fn cast_pitch(arc: PoleArc, t: f32, back: f32, peak: f32, speed: f32) -> f32 {
+    let start = RELEASE_LINE-back
+    let end = 2.0*(RELEASE_LINE-peak)-start
+    let stroke = 2.0*(0.145-0.017)
+    let gain = speed/1421.0*(end-start)/stroke
+    let wind = rod_ease(t/start)
+    let drive = rod_ease((t-start)/(end-start))
+    let follow = rod_ease((t-end)/(FLIGHT_END-end))
+    gain*(arc.high*(wind-drive)+arc.low*(drive-follow))
+}
+
+fn PoleArc.drive(arc: PoleArc, body: compendium_run.Body, t: f32, mut angles: [f32]) {
+    let rig: view armature.Skeleton = body.rig
+    let hips = cast_pitch(arc,t,0.270,0.112,521.0)
+    let chest = cast_pitch(arc,t,0.241,0.053,854.0)
+    let q = math.Quat.from_rotation_x(hips)
+    let axis = rig.bones[body.sides[0].thigh.to_u64()].rest.lerp(rig.bones[body.sides[1].thigh.to_u64()].rest,0.5)
+    let pivot = axis.add(q.mul_vec3(rig.bones[0].rest.sub(axis)))
+    angles[0] = pivot.x
+    angles[1] = pivot.y
+    angles[2] = pivot.z
+    rig.bones[0].angles(q,mut angles)
+    for side in body.sides { rig.bones[side.thigh.to_u64()].angles(q.conjugate(),mut angles) }
+    for (bone,share) in body.spine_shares() {
+        rig.bones[bone.to_u64()].angles(math.Quat.from_rotation_x((chest-hips)*share),mut angles)
+    }
+    rig.bones[body.neck.to_u64()].angles(math.Quat.from_rotation_x(-chest),mut angles)
+}
+
+// RIG-5, UPPER-1, USE-3. Test the whole moving pose including
+// the elbow spring. A static endpoint alone misses the wrist
+// limits on the way back, especially during the hook set.
+fn PoleArc.fits(arc: PoleArc, body: compendium_run.Body, fit: LineFit, reel: Reel, lift: RibLift, mut arms: Arms, cast: bool, fight: bool, step: f32, spans: u64, left: compendium_hand.Hand, right: compendium_hand.Hand, grip_knob: grip.Prop, pole: grip.Prop) -> bool {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let knob = fit.crank.wrist
+    knob.p = knob.p.add(reel.point(0.0))
+    arms.left_swing = compendium_hand.Swing {}
+    arms.right_swing = compendium_hand.Swing {}
+    arms.playing = true
+    let base = rig.rest_angles()
+    left.write(rig,fit.crank.digits,mut base)
+    right.write(rig,fit.handle.digits,mut base)
+    let held = fit.handle.wrist.inverse()
+    let bearing = armature.Transform { p:reel.point(0.0), q:math.Quat.IDENTITY }
+    for tick in 0..=spans {
+        let time = tick.to_f32()*step
+        let place = arc.at(if fight { arc.high } else { arc.angle(cast,time) })
+        let angles = base.clone()
+        if cast { arc.drive(body,time,mut angles) } else { lift.apply(mut angles,breath(time)) }
+        for bone in rig.bones {
+            if rig.swing_share(angles,bone)>1.0 { return false }
+        }
+        rig.apply(angles,mut pose)
+        if cast { place = cast_place(body,pose,place) }
+        for side in [arms.right,arms.left] {
+            let target = place.mul(if side==arms.left { knob } else { fit.handle.wrist })
+            let limb: view armature.Limb = rig.limbs[side]
+            let shoulder = pose.global[limb.root.to_u64()].p
+            if shoulder.distance(target.p)>REACH_SHARE*arm_length(rig,limb) { return false }
+            if arms.reach(rig,side,mut angles,mut pose,target,step)>EXACT { return false }
+            if !clear_forearm(rig,pose,arms,side,rig.height) { return false }
+            let rest = if side==arms.left { arms.left_rest } else { arms.right_rest }
+            let reached = rest.at(pose.global[limb.end.to_u64()])
+            if reached.wrist_angles(shoulder,pose.global[limb.joint.to_u64()].p).strain()>1.0 { return false }
+        }
+        rig.apply(angles,mut pose)
+        let at = pose.global[right.wrist.to_u64()].mul(held)
+        let crank = at.mul(bearing).inverse().mul(pose.global[left.wrist.to_u64()])
+        if !left.grasp(rig,pose,crank,grip_knob,0).valid() { return false }
+        if !right.grasp(rig,pose,fit.handle.wrist,pole,0).valid() { return false }
+    }
+    true
+}
+
+// UPPER-10 and USE-5. Carry the butt forward with the midpoint
+// between the shoulders as the upper body turns over the hips.
+priv fn cast_place(body: compendium_run.Body, pose: armature.Pose, place: armature.Transform) -> armature.Transform {
+    let delta = math.Vec3.ZERO
+    for side in body.sides {
+        let shoulder = side.upper_arm.to_u64()
+        delta = delta.add(pose.global[shoulder].p.sub(body.rig.bones[shoulder].rest))
+    }
+    armature.Transform { p:place.p.add(delta.scale(0.5)), q:place.q }
+}
+
+fn PoleArc.fitted(arc: PoleArc, body: compendium_run.Body, fit: LineFit, reel: Reel, lift: RibLift, mut arms: Arms, cast: bool, fight: bool, step: f32, spans: u64, left: compendium_hand.Hand, right: compendium_hand.Hand, grip_knob: grip.Prop, pole: grip.Prop) -> PoleArc {
+    let (lo,hi) = (0.0f32,1.0f32)
+    let found = arc
+    while hi-lo>0.00001 {
+        let scale = (lo+hi)/2.0
+        let trial = PoleArc { high:arc.high*scale, low:arc.low*scale, ..arc }
+        if trial.fits(body,fit,reel,lift,mut arms,cast,fight,step,spans,left,right,grip_knob,pole) {
+            lo = scale
+        } else { hi = scale }
+    }
+    found.high *= lo
+    found.low *= lo
+    arms.left_swing = compendium_hand.Swing {}
+    arms.right_swing = compendium_hand.Swing {}
+    arms.longest = 0.0
+    arms.error = 0.0
+    found
+}
