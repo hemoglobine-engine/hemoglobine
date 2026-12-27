@@ -57,6 +57,8 @@ priv fn TurnOffset.apply(mut turn: TurnOffset, source: math.Quat, change: PaceCh
 struct Transfer {
     change: PaceChange = PaceChange {}
     pelvis: PaceOffset = PaceOffset {}
+    height: animation.Spring = animation.Spring {}
+    elbows: [animation.Spring; 2] = [animation.Spring {}; 2]
     hips: TurnOffset = TurnOffset {}
     forward: TurnOffset = TurnOffset {}
     trunk: TurnOffset = TurnOffset {}
@@ -71,8 +73,12 @@ priv fn Moment.hips(moment: Moment) -> math.Quat { turn_onto(math.Vec3.NEG_X, ma
 priv fn Moment.forward_turn(moment: Moment) -> math.Quat { turn_onto(math.Vec3.NEG_Z, math.Vec3.NEG_X, to_engine(moment.hip_forward), to_engine(moment.hip_axis)) }
 priv fn Moment.trunk_turn(moment: Moment) -> math.Quat { turn_onto(math.Vec3.Y, math.Vec3.NEG_X, to_engine(moment.trunk), to_engine(moment.hip_axis)) }
 
-fn Transfer.begin(mut transfer: Transfer, body: Body, source: Moment, duration: f64) {
+fn Transfer.begin(mut transfer: Transfer, body: Body, source: Moment, duration: f64, slowing: f64 = 0.0) {
     transfer.change = PaceChange { fresh: true, duration: duration.to_f32() }
+    // TIME-9 works on the local pelvis. Account for the RUN-1
+    // change in forward speed in that moving frame.
+    transfer.pelvis.velocity.z -= slowing.to_f32()
+    transfer.height = animation.Spring { at: transfer.pelvis.last.y, speed: transfer.pelvis.velocity.y }
     transfer.pelvis.source = to_engine(source.pelvis.sub(source.root))
     transfer.pelvis.initial = transfer.pelvis.last.sub(transfer.pelvis.source)
     transfer.hips.begin(source.hips())
@@ -88,6 +94,12 @@ fn Transfer.begin(mut transfer: Transfer, body: Body, source: Moment, duration: 
     for i in 0..2 { aligned.legs[i].hip = aligned.pelvis.add(aligned.hip_axis.mul(SIDES[i].0 * body.sheet.hip_half)) }
     let pose = body.pose(aligned)
     for i in 1..pose.local.len() { transfer.upper[i].begin(pose.local[i]) }
+    for i in 0..2 {
+        let joint = body.sides[i].lower_arm.to_u64()
+        let bend = body.rig.bones[joint].flex
+        let turn = transfer.upper[joint]
+        transfer.elbows[i] = animation.Spring { at: armature.to_rotation_vector(turn.last).dot(bend), speed: turn.offset.velocity.dot(bend) }
+    }
 }
 
 // Never blend the feet. Carry the pelvis and hip axes first and solve
@@ -98,6 +110,15 @@ fn Transfer.align(mut transfer: Transfer, body: Body, mut frame: Moment, dt: f32
     let centre = to_engine(frame.pelvis.sub(frame.root))
     let speed = centre.sub(transfer.pelvis.source).scale(1.0 / dt)
     let out = centre.add(transfer.pelvis.at(change, speed))
+    // TIME-3, FEET-12e. The runner arrives with downward velocity
+    // while the new walking support may already be lifting the hips.
+    // Follow the incoming TIME-9 height over the change step, before
+    // FEET-7 limits the reach. The body never filters a planted foot.
+    if frame.wanted_rise.is_some() && change.time < change.duration {
+        transfer.height.follow(out.y, 0.10, dt)
+        let u = change.time / change.duration
+        out.y = std.f32.lerp(transfer.height.at, out.y, u * u * (3.0 - 2.0 * u))
+    }
     transfer.pelvis.velocity = out.sub(transfer.pelvis.last).scale(1.0 / dt)
     transfer.pelvis.last = out
     let hips = transfer.hips.apply(frame.hips(), change, dt)
@@ -113,14 +134,15 @@ fn Transfer.align(mut transfer: Transfer, body: Body, mut frame: Moment, dt: f32
     change.time < change.duration
 }
 
-fn Transfer.pose(mut transfer: Transfer, body: Body, frame: Moment, dt: f32, running: bool) -> armature.Pose {
+fn Transfer.pose(mut transfer: Transfer, body: Body, frame: Moment, dt: f32, running: bool, tilt: f32 = 0.0) -> armature.Pose {
     let change = transfer.change
-    let pose = body.pose(frame)
+    let pose = body.pose(frame, tilt)
     // RIG-5 can tilt the pelvis farther forward to keep a trailing thigh
     // inside its cone. TIME-9 must start from that last actual tilt.
     if change.time >= change.duration {
         transfer.trunk.last = turn_onto(math.Vec3.Y, math.Vec3.NEG_X, pose.local[0].mul_vec3(body.chest_line()), to_engine(frame.hip_axis))
     }
+    let before = [transfer.upper[body.sides[0].lower_arm.to_u64()].last, transfer.upper[body.sides[1].lower_arm.to_u64()].last]
     for i in 1..pose.local.len() {
         if body.rig.under(i.to_u32(), body.sides[0].thigh) || body.rig.under(i.to_u32(), body.sides[1].thigh) { continue }
         let clock = change
@@ -128,6 +150,22 @@ fn Transfer.pose(mut transfer: Transfer, body: Body, frame: Moment, dt: f32, run
             clock.time = std.f32.max(0.0, clock.time - delay.to_f32())
         }
         pose.local[i] = transfer.upper[i].apply(pose.local[i], clock, dt)
+    }
+    // POSE-5, TIME-3. The running elbow can still be closing as
+    // the walking arm opens. Follow the hinge through this reversal.
+    // A critically damped spring lags a ramp by 2/y, one 25 Hz frame.
+    if !running && change.time < change.duration {
+        let t = change.time / change.duration
+        for j in 0..2 {
+            let i = body.sides[j].lower_arm.to_u64()
+            let axis = body.rig.bones[i].flex
+            let goal = armature.to_rotation_vector(pose.local[i]).dot(axis)
+            transfer.elbows[j].follow(goal, 0.693147 / 25.0, dt)
+            let angle = std.f32.lerp(transfer.elbows[j].at, goal, t*t*(3.0-2.0*t))
+            pose.local[i] = math.Quat.from_axis_angle(axis, angle)
+            transfer.upper[i].offset.velocity = rotation(pose.local[i], before[j]).scale(1.0/dt)
+            transfer.upper[i].last = pose.local[i]
+        }
     }
     transfer.change.fresh = false
     pose
