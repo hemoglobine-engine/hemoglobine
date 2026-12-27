@@ -1,0 +1,103 @@
+namespace studio
+
+// WORK-2, POSE-1. Both arms arrive at the splash together and
+// separate to push water out and back. In the other half of the
+// breath the legs extend and the palms return to the surface.
+fn compile_water(assets: str, rig: armature.Skeleton, path: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    let plan: compendium_run.Swimmer = data_tables.load(path)?
+    if plan.kind != "water" || plan.action != name || (name != "swim" && name != "tread") || plan.level <= 0.0 || plan.ripple <= 0.0 {
+        fail data_tables.make_error("$name: invalid water request")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let hands = [compendium_hand.Hand.of(rig, s.name)? for s in body.sides]
+    let anchor = plan.head_at(body)
+    let seconds = compendium_run.STROKE_SECONDS
+    let ticks = 2u64 * std.f64.ceil(seconds * LEAST_RATE / 2.0).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / ticks.to_f64()).to_f32(), width: rig.dofs.len(), count: ticks + 1
+        angles: [], roots: [], events: [animation.Event { name: "stroke", time: 0.0 }], held: [], contacts: []
+    }
+    let (error, cost) = (0.0f64, 0.0f32)
+    for k in 0..=ticks {
+        let phase = (k % ticks).to_f64() / ticks.to_f64()
+        let (pose, miss, bound) = plan.at(body, hands, phase, anchor)?
+        for value in rig.angles_of(pose) { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+        error = std.f64.max(error, miss)
+        cost = std.f32.max(cost, bound)
+    }
+    let inside = compendium_limits(rig, clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    std.sys.Stdio.eprintln("  UPPER-1: error $error m, cost $cost")
+    let played = Playing.of(clip, 2.0 * LEAST_RATE)
+    let level = plan.level.to_f32()
+    let mouth = rig.site("mouth")?
+    let skin = character_mesh.Surface.load("$assets/bodies/human.mesh", rig, 0)?
+    let water = Immersion.of(skin)
+    let pose = rig.rest_pose()
+    let (air, clearance, margin) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let (low, high) = (std.f64.INFINITY, 0.0f64)
+    let trace: Vec<Vec<f32>> = []
+    let (drift, reach, spill) = (0.0f32, 0.0f32, 0.0f32)
+    let finger = std.f32.INFINITY
+    let (k1, k2) = (0u64, 0u64)
+    // Playing.time repeats bit-for-bit. The clip has no root
+    // travel. Measure the wet surface once per distinct instant.
+    for k in 0..played.spans {
+        played.pose(rig, k, mut pose)
+        let phase = k.to_f64() / played.spans.to_f64()
+        let lips = rig.site_at(pose, mouth).p
+        air = std.f32.min(air, lips.y - level)
+        let center = posed_center(body, pose)?
+        let (volume, buoy, edge) = water.measure(body, pose, level)?
+        low = std.f64.min(low, volume)
+        high = std.f64.max(high, volume)
+        let row: Vec<f32> = [volume.to_f32(), edge, lips.y]
+        for p in [buoy, center] { for c in [p.x, p.y, p.z] { row.push(c) } }
+        let supports: Vec<math.Vec3> = []
+        for i in 0..2 {
+            let side: view compendium_run.Side = body.sides[i]
+            let wrist = pose.global[side.hand.to_u64()].p
+            let shoulder = pose.global[side.upper_arm.to_u64()].p
+            reach = std.f32.max(reach, shoulder.distance(wrist))
+            let palm = rig.site_at(pose, rig.hands[i].palm).p
+            for c in [palm.x, palm.y, palm.z] { row.push(c) }
+            // HAND-2, UPPER-3. Palms can be clear even when the
+            // two index fingers have crossed at the catch.
+            let sign = if i == 0 { -1.0f32 } else { 1.0f32 }
+            for digit in hands[i].digits { for part in digit.shapes {
+                let at = pose.global[part.bone.to_u64()]
+                let a = sign * at.point(part.a).x - part.ra
+                let b = sign * at.point(part.b).x - part.rb
+                finger = std.f32.min(finger, std.f32.min(a,b))
+            } }
+            let distance = palm.distance(plan.palm(body, i, phase))
+            if distance > drift { drift = distance; k1 = k }
+            if palm.y - level > spill { spill = palm.y - level; k2 = k }
+            for p in rig.feet[i].points { clearance = std.f32.min(clearance, rig.site_at(pose, p).p.y) }
+            for bone in [side.thigh, side.calf, side.foot, side.upper_arm, side.lower_arm, side.hand] {
+                let p = pose.global[bone.to_u64()].p
+                if p.y <= level { supports.push(p) }
+            }
+        }
+        let support = projection_margin(supports, center)
+        margin = std.f32.min(margin, support)
+        row.push(support)
+        for mark in ["belly", "chest"] {
+            let at = rig.site_at(pose, rig.site(mark)?).p
+            let local = pose.global[0].q.conjugate().mul_vec3(at.sub(pose.root))
+            row.push(local.y)
+            row.push(local.z)
+        }
+        trace.push(move row)
+    }
+    if flag("--trace") { std.sys.write_text("$folder/$name.water.json", std.json.encode(trace))? }
+    std.sys.Stdio.eprintln("  UPPER-16: $low..$high m^3, support $margin m, sole $clearance m, mouth $air m")
+    std.sys.Stdio.eprintln("  UPPER-8: reach $reach m, palm error $drift m at $k1, dry $spill m at $k2")
+    std.sys.Stdio.eprintln("  HAND-2: finger clearance from midline $finger m")
+    let valid = finger > 0.0 && inside && error < 0.001 && cost <= 1.0 && drift < 0.002 && spill < 0.002 &&
+        reach.to_f64() <= 0.98 * (body.sheet.upper_arm + body.sheet.forearm) && clearance > 0.0 && air > 0.0 && margin >= 0.0
+    (clip.encode(), valid && (overlaps.is_empty() || hip_only && check_leg_skin(assets, body, played)?))
+}
