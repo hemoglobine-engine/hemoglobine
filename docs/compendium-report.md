@@ -16,7 +16,7 @@ The running demonstration and the first-person rifle reload were built and check
 
 | Feature | What it fixes |
 |---|---|
-| Movement and stopping | Feet follow measured landing points. Run starts preserve the arm swing. Sprint braking rolls over the front of the shoe and keeps the requested stop timing. |
+| Movement and stopping | The hero can reverse direction with planted steps. Run starts preserve the arm swing. Sprint braking rolls over the front of the shoe and keeps the requested stop timing. |
 | Falling, recovering and crawling | Getting off the back and rising from prone use different supports. The character can leave the ground on one knee, move into a crouch or crawl, and return to standing without sliding back to the old position. |
 | Hands, weapons and equipment | A downed rifle and pistol reload now have their own grips. The magazine changes hands on the fitted model. Bow draw meets release at the same pose. Each fishing action follows the rod and reel. |
 | Two-person actions | Shoving, restraining, disarming, dragging and carrying use the moving partner's contact points. A one-sided reach could previously miss the other person by more than 40 cm during a drag. |
@@ -26,17 +26,20 @@ The running demonstration and the first-person rifle reload were built and check
 
 ## What the measurements show
 
+- Eight controller sequences passed all 200 body checks across 15,840 poses at 60 and 300 Hz. The largest foot slide was 3.6 mm. In a 180° reversal the planted shoe turned at most 0.016°. The controller followed its original path.
+- At 6 and 7.35 m/s the sprint corrections removed the measured ankle, knee and wrist hitches. Both speeds passed the original body and hand checks at 120 and 300 Hz.
+- Walking and grazing geese kept their feet within 0.92 mm of the planted position across 15 paired captures.
 - Crouch foot slide fell from 76.8 mm to 3.0 mm. The Compendium allows 5 mm. A toe that moved 171 mm while getting up now moves 3.8 mm.
 - Two elbow hitches during recovery fell from 2.85 to 0.16 m/s and from 0.65 to 0.12 m/s in one-frame speed change. All 23 fitted recovery routes passed their body and hand checks.
-- All 244 outputs have offline playback evidence covering 342,410 human and 508,318 animal samples. The human hand meshes were also checked at 374,717 poses. No separate fingers crossed and no held prop failed its mesh check.
+- All 244 outputs have offline playback evidence covering 850,728 samples across 342,410 human and 508,318 animal poses. The human hand meshes were also checked at 374,717 poses. No separate fingers crossed and no held prop failed its mesh check.
 
 ## What remains visible in the checks
 
 **Six raw support failures** remain in the human library. The foot-based check interprets carrying, rolling after a shove, vehicle entry and exit, swimming and treading water as free fall. The [support measurements](compendium.md#full-body-support-where-neither-shoe-is-on-the-ground) check the shoulder, floor, seat or water in each case.
 
-**The extra finger capsule check flags all 174 human clips.** The surface check found 2,243,659 lines inside continuous finger webbing and 3,747 inconclusive lines. The latter remain unresolved. Same-side folds in the hip mesh are also recorded.
+**The extra finger capsule check flags all 174 human clips.** The full-line check located 2,243,659 lines inside continuous webbing and left 3,747 inconclusive. A separate local check found all 3,747 inside the skin in both the rest and moving poses. Same-side folds in the hip mesh are also recorded.
 
-**The original checkers reported 26 warnings** about knee swing, pelvis movement, limp timing and gaze. Ten point-contact scenes have no solid object for the trunk check. The raw hand and body traces are retained.
+**The original checkers reported 26 warnings** about knee swing, pelvis movement, limp timing and gaze. Ten point-contact scenes have no solid object for the trunk check. The fitted hero also reaches 81.29° of stance knee bend at 4.552 m/s. Review how low the run looks during play.
 
 On ramps and stairs, both bodies pass the foot and joint checks. All eight descent captures retain the flat-walk pelvis-height failure. The body travels downhill during the interval the checker expects it to rise. The full terrain results remain separate from the stored-clip totals.
 
