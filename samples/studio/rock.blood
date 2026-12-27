@@ -1,0 +1,176 @@
+namespace studio
+
+// HAND-1/8, VIEW-11. Dwar rotates this local frame onto the route.
+// Bare rock has a surface normal, without a cylinder to close around.
+priv fn rock_palm(body: compendium_run.Body, skin: FloorSkin, hand: compendium_hand.Hand, indices: [u64], rail: compendium_run.Ladder) -> armature.Transform {
+    let rig: view armature.Skeleton = body.rig
+    let wrist = hand.wrist.to_u64()
+    let pose = rig.rest_pose()
+    body.open_brace(mut pose,hand)
+    let frame = compendium_hand.Frame.of(hand.right,math.Vec3.ZERO,math.Vec3.Y,math.Vec3.NEG_Z)
+    let goal = frame.wrist(hand.rest)
+    pose.local[wrist] = pose.global[rig.bones[wrist].parent.to_u64()].q.conjugate().mul(goal.q)
+    rig.globals(mut pose)
+    let surface = std.f32.INFINITY
+    for i in indices {
+        let p = skin_point(rig,pose,skin.surface,i)
+        surface = std.f32.min(surface,p.z-pose.global[wrist].p.z)
+    }
+    // HAND-2/5. The hand skin and its fitted capsules do not
+    // finish at exactly the same plane. Minimise the larger
+    // of the two errors while checking both again on playback.
+    let shell = std.f32.INFINITY
+    for digit in hand.digits { for c in digit.shapes {
+        let at = pose.global[c.bone.to_u64()]
+        for part in BONE_SAMPLES {
+            let point = at.point(c.a.lerp(c.b,part))
+            shell = std.f32.min(shell,point.z-pose.global[wrist].p.z-std.f32.lerp(c.ra,c.rb,part))
+        }
+    } }
+    surface = std.f32.min(surface,(surface+shell)/2.0)
+    let side = if hand.right { 1.0f32 } else { -1.0f32 }
+    goal.p = math.Vec3.new(side*rail.span.to_f32()/4.0,rail.anchor.to_f32(),-rail.reach.to_f32()-surface)
+    goal
+}
+
+// UPPER-8. Early speed peak. POSE-7 uses the middle of its
+// 5–15 percent range for the distance perpendicular to the climb.
+priv fn rock_reach(start: armature.Transform, rail: compendium_run.Ladder, local: f64, closed: f64) -> armature.Transform {
+    let fraction = std.f64.clamp((local-closed)/(rail.period()-closed),0.0,1.0)
+    let share = compendium_hand.minimum_jerk(std.f64.pow(fraction,0.8).to_f32())
+    let distance = 2.0*rail.spacing.to_f32()
+    let wrist = start
+    wrist.p.y += distance*share-(rail.speed*local).to_f32()
+    wrist.p.z += 0.10*distance*4.0*share*(1.0-share)
+    wrist
+}
+
+// USE-3. The slope fixes the normal. Search its tangent plane
+// for one roll which clears every wrist limit across the cycle.
+// VIEW-10 uses 24 evenly spaced angles around the contact axis.
+priv fn rock_roll(body: compendium_run.Body, gait: compendium_run.WalkGait, rail: compendium_run.Ladder, prints: compendium_run.Ladder, starts: [armature.Transform], n: u64, closed: f64) -> f32 {
+    let worst = std.f32.INFINITY
+    let roll = 0.0f32
+    let step = rail.period()/n.to_f64()
+    for turn in 0..24 {
+        let angle = turn.to_f32()*2.0*std.f32.PI/24.0
+        let cost = 0.0f32
+        for k in 0..n {
+            let time = k.to_f64()*step
+            let wrists = [rock_reach(starts[i],rail,rail.local(time,1-i),closed) for i in 0..2]
+            let pose = body.look_at_rung(prints.step(body,gait,time),rail,time,wrists)
+            for i in 0..2 {
+                let q = math.Quat.from_rotation_z(if i==0 { angle } else { -angle }).mul(wrists[i].q)
+                let (_,strain) = body.brace(mut pose,i,wrists[i].p,q,true)
+                cost = std.f32.max(cost,strain)
+            }
+            if cost>=worst { break }
+        }
+        if cost<worst { worst = cost; roll = angle }
+    }
+    roll
+}
+
+fn rock_steps(assets: str, body: compendium_run.Body, gait: compendium_run.WalkGait, rail: compendium_run.Ladder, move clip: animation.Clip) -> (Vec<u8>,bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let skin = FloorSkin.load(assets,body)?
+    // FEET-1, RIG-8. Register the print at the front of the
+    // measured foot skin. The joint site lies behind this plane.
+    let rest = rig.rest_pose()
+    let prints = rail.clone()
+    let offset = 0.0f32
+    for i in 0..2 {
+        let toe = rig.site_at(rest,rig.feet[i].points[3]).p
+        for index in skin.lower[i] {
+            let p = skin_point(rig,rest,skin.surface,index)
+            offset = std.f32.max(offset,toe.z-p.z)
+        }
+    }
+    prints.reach -= offset.to_f64()
+    let indices = skin.palms(body)
+    let hands = [compendium_hand.Hand.of(rig,"l")?,compendium_hand.Hand.of(rig,"r")?]
+    let starts = [rock_palm(body,skin,hands[i],indices[i],rail) for i in 0..2]
+    let n = clip.count-1
+    let step = rail.period()/n.to_f64()
+    let closed = rail.period()/2.0+step
+    let roll = rock_roll(body,gait,rail,prints,starts,n,closed)
+    std.sys.Stdio.eprintln("USE-3: rock roll $roll radians")
+    for i in 0..2 { starts[i].q = math.Quat.from_rotation_z(if i==0 { roll } else { -roll }).mul(starts[i].q) }
+    let miss = 0.0f64
+    let cost = 0.0f32
+    for k in 0..=n {
+        let time = (k%n).to_f64()*step
+        let moment = prints.step(body,gait,time)
+        for leg in moment.legs { miss = std.f64.max(miss,leg.miss) }
+        let wrists = [rock_reach(starts[i],rail,rail.local(time,1-i),closed) for i in 0..2]
+        let pose = body.look_at_rung(moment,rail,time,wrists)
+        for i in 0..2 {
+            let (d,w) = body.brace(mut pose,i,wrists[i].p,wrists[i].q,true)
+            miss = std.f64.max(miss,d)
+            cost = std.f32.max(cost,w)
+            body.open_brace(mut pose,hands[i])
+        }
+        for value in rig.angles_of(pose) { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    let inside = compendium_limits(rig,clip)
+    let played = Playing.of(clip,4.0*LEAST_RATE)
+    let pose = rig.rest_pose()
+    let (error,deep,reach) = (0.0f32,0.0f32,0.0f32)
+    let toe_miss = 0.0f32
+    let low = std.f32.INFINITY
+    let index = 0u64
+    let key = 0u64
+    for k in 0..played.spans {
+        played.pose(rig,k,mut pose)
+        let time = rail.period()*k.to_f64()/played.spans.to_f64()
+        for vertex in 0..skin.surface.points.len() {
+            let gap = skin_point(rig,pose,skin.surface,vertex).z+rail.reach.to_f32()
+            if gap<low { low = gap; index = vertex; key = k }
+        }
+        let supported = false
+        for i in 0..2 {
+            if rail.local(time,i)<=rail.period()-rail.swing() {
+                let toe = std.f32.INFINITY
+                for point in skin.lower[i] {
+                    toe = std.f32.min(toe,skin_point(rig,pose,skin.surface,point).z+rail.reach.to_f32())
+                }
+                toe_miss = std.f32.max(toe_miss,std.f32.abs(toe))
+            }
+            let local = rail.local(time,1-i)
+            let wrist = pose.global[hands[i].wrist.to_u64()]
+            let shoulder = pose.global[body.sides[i].upper_arm.to_u64()].p
+            reach = std.f32.max(reach,shoulder.distance(wrist.p)/(body.sheet.upper_arm+body.sheet.forearm).to_f32())
+            let gap = std.f32.INFINITY
+            for index in indices[i] {
+                let p = skin_point(rig,pose,skin.surface,index)
+                gap = std.f32.min(gap,p.z+rail.reach.to_f32())
+            }
+            deep = std.f32.max(deep,-gap)
+            if local<=closed {
+                supported = true
+                let target = rock_reach(starts[i],rail,local,closed)
+                error = std.f32.max(error,std.f32.max(std.f32.abs(gap),wrist.p.distance(target.p)))
+            }
+        }
+        if !supported { fail data_tables.make_error("VIEW-11: both hands free at $k") }
+    }
+    std.sys.Stdio.eprintln("VIEW-11: reach $reach, miss $miss, cost $cost, maximum contact error ${1000.0*error} mm, depth ${1000.0*deep} mm")
+    std.sys.Stdio.eprintln("FEET-1: toe site setback ${1000.0*offset} mm, maximum skin miss ${1000.0*toe_miss} mm")
+    let w = skin.surface.weights[index]
+    let largest = 0u64
+    for i in 1..4 { if w.share[i]>w.share[largest] { largest=i } }
+    let joint = rig.bones[w.bone[largest].to_u64()].name.clone()
+    std.sys.Stdio.eprintln("RIG-8: rock clearance ${1000.0*low} mm, $joint, vertex $index at $key")
+    (clip.encode(),inside && low>=-0.002 && toe_miss<=0.005 && reach<=0.98 && miss<=0.001 && cost<=1.0 && error<=0.002 && deep<=0.002)
+}
+
+fn rock_frame(rail: compendium_run.Ladder, height: f32) -> HandFrame {
+    let frame = HandFrame {}
+    let p = math.Vec3.new(0.0,rail.anchor.to_f32(),-rail.reach.to_f32())
+    let half = math.Vec3.new(height,height+(rail.spacing*2.0*DUMPED_STRIDES.to_f64()).to_f32(),0.0)
+    let shape = grip.Shape { a:p, b:p, half, turn:math.Quat.IDENTITY, radius:0.0, is_box:true }
+    let prop = grip.Prop { name:"slope", model:"", mass:0.0, shapes:[shape], points:[], grips:[] }
+    frame.add_prop("slope",prop,armature.Transform.IDENTITY)
+    move frame
+}

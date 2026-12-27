@@ -173,23 +173,87 @@ def check_grab(source, motion, hands):
           f"top wrist speed {max(peaks):.3f} m/s")
 
 
+def check_rock(source, motion, hands):
+    fps = motion["fps"]
+    frames = motion["frames"]
+    pitch, speed = source["spacing"], source["speed"]
+    period = round(fps*2*pitch/speed)
+    key = round(period/(2*math.ceil(60*2*pitch/speed)))
+    if (not motion["loop"] or hands["holds"] or len(frames)!=3*period or
+            len(hands["frames"])!=len(frames) or hands["fps"]!=fps or period%2):
+        raise ValueError("VIEW-11 needs three matched cycles of open palm support")
+    half = period//2
+    fixed = {}
+    depths, toe_depth = {}, {}
+    error = foot_error = reach = arc_error = 0
+    peaks = []
+    for i,(frame,view) in enumerate(zip(frames,hands["frames"])):
+        if frame!=frames[i%period]:
+            raise ValueError(f"TIME-6 non-repeating pose at {i}")
+        if abs(view["things"]["slope_0"]["box"][0][2]+source["reach"])>1e-6:
+            raise ValueError("HAND-8 surface moved")
+        lift = i*speed/fps
+        loaded = pressed = 0
+        for j,side in enumerate("lr"):
+            turns, local = divmod(i+j*half,period)
+            if local/fps <= period/fps-min(.3,half/fps):
+                loaded += 1
+                toe = frame["toe_"+side]
+                height = source["anchor"]%pitch + pitch*(1+2*turns-j)
+                x = fixed.setdefault((side,turns),toe[0])
+                # RIG-8 measures skin against rock in the engine. FEET-1
+                # additionally checks the toe marker against its fixed print.
+                depth = toe_depth.setdefault(side,toe[2])
+                foot_error = max(foot_error,math.dist((toe[0],toe[1]+lift,toe[2]),(x,height,depth)))
+            shoulder, elbow, wrist = (frame[k+"_"+side] for k in ("shoulder","elbow","wrist"))
+            reach = max(reach,math.dist(shoulder,wrist)/(math.dist(shoulder,elbow)+math.dist(elbow,wrist)))
+            world = view[side]["wrist"]
+            if math.dist(world,(wrist[0],wrist[1]+lift,wrist[2]))>1e-6:
+                raise ValueError(f"Different body and hand tracks at {i}")
+            turns, local = divmod(i+(1-j)*half,period)
+            depth = depths.setdefault(side,world[2])
+            y = source["anchor"]+(2*turns-1+j)*pitch
+            u = max(0,(local-half-key)/(half-key))**.8
+            s = u**3*(10-15*u+6*u*u)
+            target = ((2*j-1)*source["span"]/4,y+2*pitch*s,depth+.1*2*pitch*4*s*(1-s))
+            gap = math.dist(world,target)
+            arc_error = max(arc_error,gap)
+            if local<=half+key:
+                pressed += 1
+                error = max(error,gap)
+        if not loaded or not pressed:
+            raise ValueError(f"VIEW-11 support lost at {i}")
+    for k in range(5):
+        start = k*half+key
+        end = (k+1)*half
+        path = [frame["lr"[k%2]]["wrist"] for frame in hands["frames"][start:end+1:key]]
+        speeds = [math.dist(a,b)*fps/key for a,b in zip(path,path[1:])]
+        peaks.append((speeds.index(max(speeds))+.5)/len(speeds))
+    print(f"{len(frames)} poses, VIEW-11 wrist {error*1000:.4f} mm, FEET-1 toe {foot_error*1000:.4f} mm, "
+          f"UPPER-1 reach {100*reach:.4f}%, POSE-7 arc {1000*arc_error:.4f} mm, "
+          f"UPPER-8 peaks {100*min(peaks):.2f} to {100*max(peaks):.2f}%")
+    if (error>.002 or foot_error>.005 or reach>.980001 or arc_error>.002 or
+            min(peaks)<.25 or max(peaks)>.44):
+        raise ValueError("Climb lost a contact or departed from its measured wrist path")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("motion", type=Path)
-    actions = ("climb_idle", "climb_ladder", "climb_down", "rope_grab", "climb_rope")
+    actions = ("climb_idle", "climb_ladder", "climb_down", "climb_slope", "rope_grab", "climb_rope")
     parser.add_argument("--name", choices=actions)
     parser.add_argument("--hands", type=Path)
     args = parser.parse_args()
     name = args.name or (args.motion.stem if args.motion.stem in actions else "climb_idle")
     source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
-    if source["kind"] != ("rope" if "rope" in name else "ladder") or source["action"] != name:
+    if source["kind"] != ("rock" if name == "climb_slope" else "rope" if "rope" in name else "ladder") or source["action"] != name:
         parser.error("missing climbing source")
     motion = json.loads(args.motion.read_bytes())
     if name == "climb_idle":
         check_idle(source, motion)
     else:
         hands = args.hands or args.motion.with_suffix(".hands.json")
-        check = check_grab if name == "rope_grab" else check_steps
+        check = check_grab if name == "rope_grab" else check_rock if name == "climb_slope" else check_steps
         check(source, motion, json.loads(hands.read_bytes()))
 
 
