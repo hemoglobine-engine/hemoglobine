@@ -61,7 +61,7 @@ namespace application
     pub uploaded_bytes: u64 = 0
 }
 
-priv struct ResidentCell { stream: model_renderer.ModelStream, placements: Vec<CellPlacement> }
+priv struct ResidentCell { stream: model_renderer.ModelStream, placements: Vec<CellPlacement>, base_mip: u64 }
 priv struct CellSlot {
     source: LevelCell
     // Keep the issued ticket through acceptance and logical cancellation.
@@ -340,7 +340,8 @@ priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, 
         let placements = contents.placements.len() * std.mem.size_of<CellPlacement>()
         cells.peaks.cell_geometry_bytes = std.num.max(cells.peaks.cell_geometry_bytes, stream.work.geometry_bytes + placements)
         cells.peaks.cell_decode_bytes = std.num.max(cells.peaks.cell_decode_bytes, stream.work.decode_bytes)
-        cells.slots[i].content = .Some(ResidentCell { stream, placements: move contents.placements })
+        let base_mip = if cells.slots[i].source.details.is_empty() { 0u64 } else { stream.match_fallback() }
+        cells.slots[i].content = .Some(ResidentCell { stream, placements: move contents.placements, base_mip })
     } catch { platform.GpuError { message } => cells.reject(i, message) }
 }
 
@@ -408,7 +409,8 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut render
     } else { cells.reading = .Some(index) }
 }
 
-priv fn LevelCell.requested_mip(source: LevelCell, distance: f32) -> u64 {
+priv fn LevelCell.requested_mip(source: LevelCell, distance: f32, base_mip: u64) -> u64 {
+    if !source.details.is_empty() { return source.outdoor_mip(distance, base_mip) }
     let desired: u64 = 0
     let range = source.detail_distance
     while distance > range { desired += 1; range *= 2.0 }
@@ -416,7 +418,7 @@ priv fn LevelCell.requested_mip(source: LevelCell, distance: f32) -> u64 {
 }
 
 priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.Renderer, distance: f32, source: LevelCell, mut bytes: u64) needs { platform.Rt } fails { platform.GpuError } {
-    let desired = source.requested_mip(distance)
+    let desired = source.requested_mip(distance, cell.base_mip)
     if cell.stream.advance(mut renderer.model_draws, renderer.gpu, desired, mut bytes)? {
         source.use_detail(cell.stream, mut renderer.instances, true)
         for place in cell.placements {
@@ -495,6 +497,7 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
     ready: bool = false
     awaiting: bool = false
     pending_mip: Option<model_renderer.MipReplacement> = .None
+    published_mips: Vec<u64> = []
     mip_demand: Option<model_renderer.MipDemand> = .None
     mip_swaps: u64 = 0
     published_bytes: u64 = 0
@@ -513,14 +516,27 @@ priv fn LevelStream.cell_samples(cells: LevelStream) -> Vec<CellSample> {
         if slot.content is .Some(cell) {
             sample.ready = cell.stream.is_ready()
             sample.pending_mip = cell.stream.pending_mip()
+            sample.published_mips = cell.stream.published_mips()
             if slot.selected && sample.ready {
-                sample.mip_demand = .Some(cell.stream.mip_demand(slot.source.requested_mip(slot.distance)))
+                sample.mip_demand = .Some(cell.stream.mip_demand(slot.source.requested_mip(slot.distance, cell.base_mip)))
             }
             sample.mip_swaps = cell.stream.mip_swaps
             sample.published_bytes = cell.stream.published_bytes()
         }
         sample.awaiting = slot.selected && !sample.ready
         samples.push(move sample)
+    }
+    move samples
+}
+
+priv fn LevelStream.binding_samples(cells: LevelStream, renderer: flat_renderer.Renderer) -> Vec<CellBindings> {
+    let samples: Vec<CellBindings> = []
+    for i in 0..cells.slots.len() {
+        let slot: view CellSlot = cells.slots[i]
+        if slot.source.details.is_empty() { continue }
+        if slot.content is .Some(cell) {
+            samples.push(slot.source.bindings(i, cell.stream.handles, renderer))
+        } else { samples.push(slot.source.bindings(i, [], renderer)) }
     }
     move samples
 }
@@ -538,6 +554,8 @@ pub fn LevelStream.publish_usage(cells: LevelStream, mut app: App) {
             app.publish("prop_stream_selection", selection)
         }
         app.publish("prop_stream_cells", samples)
+        let bindings = cells.binding_samples(app.renderer)
+        if !bindings.is_empty() { app.publish("prop_stream_bindings", bindings) }
         if cells.track_retirements { app.publish("prop_stream_retiring", cells.retiring) }
     }
 }
