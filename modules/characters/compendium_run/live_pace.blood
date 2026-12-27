@@ -12,7 +12,8 @@ pub struct LivePace {
     sprint: Vec<SprintDrive> = []
     running: bool = false
     run_loads: u64 = 0
-    braking_tilt: Option<f32> = .None
+    last_tilt: Option<f32> = .None
+    start_tilt: Option<f32> = .None
     cleared: f64 = 0.0
     origin: f64 = 0.0
     pub distance: f64 = 0.0
@@ -35,20 +36,27 @@ pub fn LivePace.standing(pace: LivePace) -> bool {
     !pace.running && pace.walk.standing()
 }
 
-priv fn LivePace.walking_at(mut pace: LivePace, speed: f64, dt: f64) -> Moment fails { data_tables.DataError } {
-    let frame = pace.walk.drive.walker.step(mut pace.walk.gait, speed, dt)?
-    pace.walk.gait.keep_clearance(mut frame)
-    pace.walk.drive.walker.finish_run(pace.walk.gait, pace.runner.gait, mut frame)?
-    pace.walk.drive.walker.finish_straight(pace.walk.gait, mut frame)
-    frame.single_load = pace.walk.drive.walker.single_load()
-    pace.walk.gait.body_at(frame, true)
+priv fn Walker.walking_at(mut walker: Walker, mut gait: WalkGait, next: RunGait, speed: f64, dt: f64) -> Moment fails { data_tables.DataError } {
+    let frame = walker.step(mut gait, speed, dt)?
+    gait.keep_clearance(mut frame)
+    walker.finish_run(gait, next, mut frame)?
+    walker.finish_straight(gait, mut frame)
+    frame.single_load = walker.single_load()
+    gait.body_at(frame, true)
+}
+
+// RIG-5. Project both neighbours into the current half-space
+// before averaging so neither pulls through the joint limit.
+priv fn projected_tilt(before: f32, current: f32, after: f32) -> f32 {
+    (std.f32.min(before, current) + current + std.f32.min(after, current)) / 3.0
 }
 
 pub fn LivePace.step(mut pace: LivePace, wish: f64, dt: f64) -> animation.StrideFrame fails { data_tables.DataError } {
     if !std.f64.is_finite(wish) || wish < 0.0 || wish > FIRST_SPRINT || !std.f64.is_finite(dt) || dt <= 0.0 { fail data_tables.make_error("A straight gait requires 0 to $FIRST_SPRINT m/s and a positive time step") }
     pace.route_sprint(wish, 1.0 / dt)?
     if !pace.sprint.is_empty() {
-        pace.braking_tilt = .None
+        pace.last_tilt = .None
+        pace.start_tilt = .None
         let output = pace.sprint[0].step(pace.run, pace.walk.body, wish, dt)?
         pace.speed = pace.sprint[0].speed
         pace.distance = pace.sprint[0].distance
@@ -78,7 +86,7 @@ pub fn LivePace.step(mut pace: LivePace, wish: f64, dt: f64) -> animation.Stride
         } else {
             pace.runner.step(std.f64.max(request, down + CHANGE_SPEED), dt)?
         }
-    } else { pace.walking_at(std.f64.min(request, up), dt)? }
+    } else { pace.walk.drive.walker.walking_at(mut pace.walk.gait, pace.runner.gait, std.f64.min(request, up), dt)? }
     let phase = if pace.running { pace.runner.phase } else { pace.walk.drive.walker.phase }
     let delta = pace.distance - pace.origin - moment.root.z
     pace.distance = pace.origin + moment.root.z
@@ -89,23 +97,37 @@ pub fn LivePace.step(mut pace: LivePace, wish: f64, dt: f64) -> animation.Stride
         let solved = pace.runner.body_at(.Some((moment.pelvis, moment.hip_axis)))
         moment.legs = move solved.legs
     }
-    // F1. A decelerating run can exhaust the hip cone just before
-    // toe-off. Plan the tilt over the neighbouring solver ticks.
-    // Predict with the current wish only. Never advance the real feet.
+    // F1. A MOVE-2 walking start or a decelerating run can exhaust
+    // the hip cone just before toe-off. Predict neighbouring ticks
+    // with the current wish, without advancing the actual prints.
     let tilt = 0.0f32
-    if pace.running && pace.run_loads >= 2 && request < pace.runner.gait.speed {
+    if !pace.running && wish >= up {
+        let body: view Body = pace.walk.body
+        let current = body.hip_correction(moment)
+        let spring = pace.walk.drive.speed.clone()
+        let walker = pace.walk.drive.walker.clone()
+        let gait = pace.walk.gait.clone()
+        let command = if accelerating { up } else { wish }
+        let a = walker.walking_at(mut gait, pace.runner.gait, std.f64.min(spring.step(command, dt), up), dt)?
+        let b = walker.walking_at(mut gait, pace.runner.gait, std.f64.min(spring.step(command, dt), up), dt)?
+        let ahead = body.hip_correction(a)
+        // Project and average twice, first at the bound and then
+        // across its entry and exit. Both passes respect RIG-5.
+        let here = projected_tilt(pace.last_tilt ?? current, current, ahead)
+        let next = projected_tilt(current, ahead, body.hip_correction(b))
+        tilt = projected_tilt(pace.start_tilt ?? here, here, next)
+        pace.last_tilt = .Some(current)
+        pace.start_tilt = .Some(here)
+    } else if pace.running && pace.run_loads >= 2 && request < pace.runner.gait.speed {
         let current = pace.run.hip_correction(moment)
         let next = pace.runner.clone()
         let spring = pace.walk.drive.speed.clone()
         let ahead = next.step(std.f64.max(spring.step(wish, dt), down + CHANGE_SPEED), dt)?
-        // RIG-5. Project each neighbouring tilt into the current
-        // half-space before averaging so none pulls through the stop.
-        let before = std.f32.min(pace.braking_tilt ?? current, current)
-        let after = std.f32.min(pace.run.hip_correction(ahead), current)
-        tilt = (before + current + after) / 3.0
-        pace.braking_tilt = .Some(current)
-    } else { pace.braking_tilt = .None }
-    let pose = if pace.running { pace.transfer.pose(pace.run, moment, dt.to_f32(), true, tilt) } else { pace.transfer.pose(pace.walk.body, moment, dt.to_f32(), false) }
+        tilt = projected_tilt(pace.last_tilt ?? current, current, pace.run.hip_correction(ahead))
+        pace.last_tilt = .Some(current)
+        pace.start_tilt = .None
+    } else { pace.last_tilt = .None; pace.start_tilt = .None }
+    let pose = if pace.running { pace.transfer.pose(pace.run, moment, dt.to_f32(), true, tilt) } else { pace.transfer.pose(pace.walk.body, moment, dt.to_f32(), false, tilt) }
     let angles = pace.walk.body.rig.angles_of(pose)
     angles[2] += moment.root.z.to_f32()
     let output = animation.StrideFrame {
@@ -138,7 +160,7 @@ pub fn LivePace.step(mut pace: LivePace, wish: f64, dt: f64) -> animation.Stride
             pace.walk.drive.resume(down)
             pace.walk.gait.set_speed(down)?
             pace.walk.drive.walker.after_run(pace.runner, pace.walk.gait, moment, support)?
-            let source = pace.walking_at(down, 0.0)?
+            let source = pace.walk.drive.walker.walking_at(mut pace.walk.gait, pace.runner.gait, down, 0.0)?
             pace.transfer.begin(pace.walk.body, source, pace.walk.gait.period / 2.0, pace.runner.gait.speed - down)
             pace.running = false
         }
