@@ -1,0 +1,202 @@
+namespace first_person_reload
+
+// WORK-2. The two requests have the same U19 clock. The named object
+// differs, and therefore the contact geometry and the way of grasping.
+@derive(Copy) priv struct Missile { wrist: armature.Transform, fingers: compendium_hand.Fingers, width: f32, depth: f32 }
+
+// HAND-10. The grip on the blade is between index and thumb. Fit the
+// narrow side of the actual blade, then minimise distance to the named
+// grip while testing opposition and skin against the complete knife.
+priv fn blade_pinch(rig: armature.Skeleton, hand: compendium_hand.Hand, index: u64, item: grip.Prop, name: str) -> Missile fails { data_tables.DataError } {
+    let plan = HandlePlan.of(hand,item,name,false)?
+    let shape = item.shapes[plan.part]
+    let pinch = hand.thin_pinch(rig,plan.width)?
+    let angles = rig.rest_angles()
+    hand.write(rig,pinch.pose,mut angles)
+    let pose = rig.rest_pose()
+    rig.apply(angles,mut pose)
+    let mark = item.grips[item.grip(name)?].palm.p
+    let axis = shape.b.sub(shape.a).normalize_or_zero()
+    let side = axis.cross(mark.sub(shape.a)).normalize_or_zero()
+    let best = std.f32.INFINITY
+    let depth = std.f32.INFINITY
+    let choice: Option<Missile> = .None
+    for i in 0..TILT_WAYS {
+        let normal = math.Quat.from_axis_angle(axis, 2.0 * std.f32.PI * i.to_f32()/TILT_WAYS.to_f32()).mul_vec3(side)
+        for j in 0..TILT_WAYS {
+            let along = math.Quat.from_axis_angle(normal,2.0*std.f32.PI*j.to_f32()/TILT_WAYS.to_f32()).mul_vec3(axis)
+            let turn = compendium_run.turn_onto(hand.rest.turn(pinch.direction), hand.rest.fingers, normal, along)
+            let at = armature.Transform { p: plan.bar.center.sub(turn.mul_vec3(hand.rest.turn(pinch.center))), q: turn }
+            let grasp = hand.grasp(rig,pose,at,item,plan.part)
+            let off = std.f32.max(grasp.depth, grasp.skin_depth)
+            depth = std.f32.min(depth,off)
+            let error = palm_at(rig,index,at).distance(mark)
+            if !grasp.valid() || error >= best { continue }
+            best = error
+            choice = .Some(Missile { wrist: at, fingers: pinch.pose, width: plan.width, depth: off })
+        }
+    }
+    choice ?? fail data_tables.make_error("HAND-10: no opposed grip on the blade, minimum depth $depth")
+}
+
+priv fn missile_grip(rig: armature.Skeleton, hand: compendium_hand.Hand, index: u64, item: grip.Prop, name: str) -> Missile fails { data_tables.DataError } {
+    if item.name == "throwing_knife" { return blade_pinch(rig,hand,index,item,name)? }
+    let options = grips_for(hand,rig,item,name)?
+    let chosen = options[0]
+    let mark = item.grips[item.grip(name)?].palm.p
+    for grip in options {
+        if palm_at(rig,index,grip.wrist).distance(mark) < palm_at(rig,index,chosen.wrist).distance(mark) { chosen = grip }
+    }
+    Missile { wrist: chosen.wrist, fingers: chosen.digits, width: 2.0*item.shapes[0].radius, depth: std.f32.max(chosen.grasp.depth,chosen.grasp.skin_depth) }
+}
+
+fn throwing(kit: authoring.Kit, source: SignalSource, table: str, clear: (armature.Pose)->bool) -> Palms needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let hand = compendium_hand.Hand.of(kit.rig,"r")?
+    let hold = missile_grip(kit.rig,hand,kit.hand("r")?,kit.props[kit.prop(source.item)?],source.grip)?
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0,table)?
+    let stand = compendium_run.Standing {}
+    let base = stand.targets(body,gait)?
+    let hanging = compendium_hand.Rotations.hanging(rig)?
+    let ready = 0.88f32
+    let cocked = 1.22f32
+    let release = cocked + 0.25
+    let end = cocked + 0.8
+    let frequency = 1000.0f32 // U19 times at the millisecond
+    let count = std.f32.round(end*frequency).to_u64()+1
+    let clip = animation.Clip {
+        name: source.kind.clone(), skeleton: rig.name.clone(), loops: false, step: 1.0/frequency, count, width: rig.dofs.len()
+        angles: [], roots: [], events: [
+            animation.Event { name: "ready", time: ready }
+            animation.Event { name: "cocked", time: cocked }
+            animation.Event { name: "release", time: release }
+        ]
+        held: [held_prop(source.item,kit.hand("r")?,0.0,release,hold.wrist.inverse())]
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32,1u32]]
+    }
+    let neck = [body.neck,rig.bone("neck_02")?,body.head]
+    let range = 0.0f32
+    for b in neck { range += rig.dofs[rig.bones[b.to_u64()].dofs[2].to_u64()].hi }
+    let center = hold.wrist.inverse().point(kit.props[kit.prop(source.item)?].point(source.mark)?.p)
+    let plane = fit_throw(body,base,(end-release).to_f64(),center)?
+    let open = hand.open_pose(hold.fingers,hold.width+0.046)
+    // HAND-9. Release the opposed thumb as the index opens.
+    // Extending the index with the thumb still in its pinch plane
+    // crosses the skin at the side of the proximal phalanx.
+    if source.item == "throwing_knife" {
+        open.thumb = hand.relaxed().thumb
+        open.thumb_contact = hand.relaxed().thumb_contact
+    }
+    let held_angles = rig.rest_angles()
+    hand.write(rig,hold.fingers,mut held_angles)
+    let open_angles = rig.rest_angles()
+    let relaxed_angles = rig.rest_angles()
+    hand.write(rig,open,mut open_angles)
+    hand.write(rig,hand.relaxed(),mut relaxed_angles)
+    let valid = true
+    let (peak, worst, joint) = (0.0f32,0u64,0u64)
+    for i in 0..count {
+        let now = i.to_f32()/frequency
+        let t = now-release
+        let pose = body.throwing_pose(base,t.to_f64(),reach_share(now/ready).to_f64(),(end-release).to_f64(),plane)
+        hanging.put(mut pose)
+        // USE-1. Counter the chest at the neck and head, sharing
+        // the turn across the three measured axial ranges (RIG-6).
+        let yaw = armature.to_rotation_vector(pose.local[body.neck.to_u64()]).y
+        for b in neck {
+            let hi = rig.dofs[rig.bones[b.to_u64()].dofs[2].to_u64()].hi
+            pose.local[b.to_u64()] = math.Quat.from_rotation_y(yaw*hi/range)
+        }
+        let angles = rig.angles_of(pose)
+        let fingers = hold.fingers
+        if t > 0.0 {
+            fingers = hold.fingers.mix(open,minimum_jerk(t/0.1))
+            if t >= 0.1 {
+                fingers = open.mix(hand.relaxed(),minimum_jerk((t-0.1)/0.38))
+                for k in 1..5 {
+                    let s = minimum_jerk((t-0.1-k.to_f32()*DIGIT_DELAY)/0.38)
+                    fingers.flex[k] = open.mix(hand.relaxed(),s).flex[k]
+                }
+            }
+        }
+        hand.write(rig,fingers,mut angles)
+        // HAND-11, TIME-11. During release, interpolate the three
+        // already fitted thumb poses. There is no more contact to
+        // aim for and resolving it again can switch joint branches.
+        if source.item == "throwing_knife" && t > 0.0 {
+            let s = minimum_jerk((t-0.1)/0.38)
+            for bone in hand.digits[0].bones { for axis in rig.bones[bone.to_u64()].dofs {
+                if axis == armature.NONE { continue }
+                let j = axis.to_u64()
+                angles[j] = if t < 0.1 { std.f32.lerp(held_angles[j],open_angles[j],minimum_jerk(t/0.1)) }
+                    else { std.f32.lerp(open_angles[j],relaxed_angles[j],s) }
+            } }
+        }
+        let before = angles.clone()
+        rig.clamp(mut angles)
+        for j in 0..angles.len() {
+            let change = std.f32.abs(angles[j]-before[j])
+            if change > peak { peak = change; worst = i; joint = j }
+        }
+        if i == 0 {
+            rig.apply(angles,mut pose)
+            valid = clear(pose)
+        }
+        for v in angles { clip.angles.push(v) }
+        clip.roots.push(animation.Root {})
+    }
+    let report: Vec<str> = [
+        "HAND-5/6: ${hold.width*1000.0} mm grip, ${hold.depth*1000.0} mm depth, initial separation $valid"
+        "UPPER-10: release $release. RIG-5: worst correction ${peak/DEGREE} degrees at $worst, axis $joint on ${rig.bones[rig.dofs[joint].bone.to_u64()].name}, roll ${plane.roll}, aim ${plane.aim}, lift ${plane.lift}, lag ${plane.lag}"
+    ]
+    Palms { clip: move clip, report: move report, is_solved: valid && hold.depth <= PALM_SKIN && peak < DEGREE/100.0 }
+}
+
+// UPPER-10. The line of flight is the facing of this clip.
+// Measure velocities by the actual hand displacement per key.
+priv fn throw_velocity(body: compendium_run.Body, base: compendium_run.Moment, end: f64, plane: compendium_run.ThrowPlane, start: f64, stop: f64, mark: math.Vec3 = math.Vec3.ZERO) -> math.Vec3 {
+    let wrist = body.sides[1].hand.to_u64()
+    let p = body.throwing_pose(base,start,1.0,end,plane).global[wrist].point(mark)
+    let q = body.throwing_pose(base,stop,1.0,end,plane).global[wrist].point(mark)
+    q.sub(p).scale(1.0/(stop-start).to_f32())
+}
+
+priv fn fit_throw(body: compendium_run.Body, base: compendium_run.Moment, end: f64, center: math.Vec3) -> compendium_run.ThrowPlane fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let joint: view armature.Bone = rig.bones[body.sides[1].upper_arm.to_u64()]
+    let axis = joint.dofs[2].to_u64()
+    let plane = compendium_run.ThrowPlane { roll: std.f64.PI/2.0 }
+    // Use the closest plane to vertical which the humerus permits.
+    // Only search resolution, never a key or a limit from the search.
+    let epsilon = 0.001f64
+    for _ in 0..8 {
+        let correction = 0.0f64
+        for i in 0..=400 {
+            let pose = body.throwing_pose(base,i.to_f64()*epsilon-0.400,1.0,end,plane)
+            let a = rig.angles_of(pose)[axis]
+            let off = std.f32.abs(std.f32.clamp(a,rig.dofs[axis].lo,rig.dofs[axis].hi)-a)
+            correction = std.f64.max(correction,off.to_f64())
+        }
+        if correction > 0.0 { plane.roll -= correction }
+        let delta = 0.01f64
+        let a = throw_velocity(body,base,end,plane,-0.146,-0.144,center).z
+        let trial = plane
+        trial.lag += delta
+        let b = throw_velocity(body,base,end,trial,-0.146,-0.144,center).z
+        if b == a { fail data_tables.make_error("UPPER-10: no arm reversal") }
+        plane.lag -= delta*a.to_f64()/(b-a).to_f64()
+        let v = throw_velocity(body,base,end,plane,-epsilon,0.0)
+        trial = plane
+        trial.aim += delta
+        let x = throw_velocity(body,base,end,trial,-epsilon,0.0).sub(v)
+        trial = plane
+        trial.lift += delta
+        let y = throw_velocity(body,base,end,trial,-epsilon,0.0).sub(v)
+        let determinant = x.x*y.y-y.x*x.y
+        if determinant == 0.0 { fail data_tables.make_error("UPPER-10: singular release") }
+        plane.aim -= delta*((v.x*y.y-v.y*y.x)/determinant).to_f64()
+        plane.lift -= delta*((v.y*x.x-v.x*x.y)/determinant).to_f64()
+    }
+    plane
+}
