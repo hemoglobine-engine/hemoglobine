@@ -699,6 +699,27 @@ The prone and supine movements require different first poses. The prone entry an
 
 Dwar measurements on level ground used the hero in a denim jacket and work boots, with height offsets of −16%, 0 and +16%. Nine exits from the supine pose and four ordinary stance changes passed the twelve body checks per capture. The supine toe drift fell from 171.0 to 3.8 mm. The largest contact drift across the static exits was 4.7 mm. Two additional returns to standing passed. While the character stays low, the recovered actor retains the measured displacement. At normal height that was 429.07 mm. The return to standing takes steps to recover this distance. Forcing the return sooner had made a stationary character start crawling.
 
+### Fitted movement in Dwar
+
+At 60 Hz the engine measures the distance the controller actually travelled. FEET-15 uses this distance for the next print. MOVE-6 keeps the loaded foot through the speed change. TIME-13 draws the intervening poses. FEET-6 keeps their soles on the ground, JUMP-1 restores the arc in flight and RIG-5 bounds the interpolated joint angles. Repeating 1,140 fixed steps at five display samples per step removed 40 excursions outside the joint limits with no change to a fixed pose.
+
+Seven controller sequences covered an ordinary walk, starting directly at speed, accelerating after a walk, slowing again, releasing each input and restarting. The 60 Hz steps and 300 Hz display captures covered 13,860 poses. All 176 body checks passed. The largest slide was 3.6 mm. These are the fitted hero's controller tests. The stance knee still reached 81.29° at 4.552 m/s. Keep the RUN-10 observation when comparing run styles.
+
+The direct 6 and 7.35 m/s sequences also ran at 120 and 300 Hz. Their 5,973 poses passed the original 13 body and nine hand checks at both speeds and rates. The separate HAND-5 capsule finding was 5.291 mm. RUN-5 and FEET-6 roll the braking foot about its loaded point. F1 projects the free leg onto the reach of the fitted knee, with neighbouring samples taken on the source clock. The stored sprint launch passed at 120, 240, 360, 480 and 600 Hz. The 240 Hz change in ankle velocity fell from 4.40 to 2.39 m/s. At 120 and 240 Hz the triangle checks found no opposing-leg intersections. They recorded same-side folds on 116 of 316 and 233 of 631 frames. The 106–119° braking knee comparison in notes/02 §9 describes a 180° cut. A straight stop cannot establish that result.
+
+During crouching, FEET-2 projects the hip against the reachable ankle before solving both legs. Slide on the ordinary crouch fell from 76.8 to 3.0 mm. Seven fitted crouch and recovery captures stayed within 4.4 mm. For crawling, alternate the loaded diagonal pair and measure the boot that actually bears weight. Across 16 captures the largest slide fell from 1.45 m to 1.6 mm. The probes included both height extremes, 0.56 and 1.77 m/s, turns in both directions, stopping and getting up. The 23 recovery sequences passed their body and hand checks. Following the chest during the press reduced the two largest elbow speed changes from 2.85 to 0.157 m/s and from 0.649 to 0.116 m/s.
+
+FEET-12 and MOVE-11 require measuring the terrain under the pelvis through the complete final double support. Both fitted bodies completed the eight uphill and eight downhill captures without foot clearance, sliding, contact schedule or joint-limit failures. Keep all eight downhill GATE-19 failures and the 35 warnings. The ordinary walking test expects the pelvis to rise through a part of the stride in which the ground is descending.
+
+### Goose walking and grazing
+
+Compare the ordinary gait and the grazing layer on the same path. FEET-15 matches both to actual travel. WORK-12 and Q26 constrain the bill and head. At Dwar's 0.375 m/s the original ordinary gait slid by more than 8 mm and the bill missed by over 114 mm during grazing. Across 15 paired captures at 60 and 180 Hz the maximum slide was 0.913 mm rounded up. The 14,680 samples include entry and release. The checker detected all 90 deliberate faults. To repeat one pair, use a fresh output file.
+
+```sh
+"$T" samples/studio/run.sh goose-blends "$DWAR/assets/animals/goose.json" "$D/feed.json" --speed 0.375 --blend 0.25
+python3 -B tools/compendium_feed.py --book "$BOOK" "$D/feed.json"
+```
+
 ### Hands during actions
 
 HAND-11 closes the four fingers against a virtual 10 mm bar seated against the fitted palm, with the thumb last. The digit timing uses the suggestion in HAND-11. The reference marks that timing as unmeasured. The live gait and stored clips use the same fitted grip. In a separate replay including the virtual bar, all five digits touched with opposition on each hand and no penetration of the bar. The run and sprint covered 252 and 216 samples. There were no distinct digit crossings. Retain the raw 4.878 mm capsule overlap in the continuous web between the ring and little fingers.
