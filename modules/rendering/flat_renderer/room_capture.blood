@@ -18,6 +18,44 @@ priv fn room_camera(eye: math.Vec3, face: u64) -> camera.Camera {
     camera.Camera { eye, right, up, back, tan_half_fov: 1.0 }
 }
 
+@derive(std.Json) pub struct RoomFaceTiming {
+    pub room: u64, pub face: u64, pub serial: u64
+    pub encode_ns: u64
+    pub gpu_ns: Option<u64> = .None
+    pub visibility: Option<model_renderer.VisibilityStats> = .None
+    pub direct_views: Vec<DirectView> = []
+    pub direct_views_omitted: u64 = 0
+}
+
+@derive(std.Json) pub struct RoomCaptureReport {
+    pub faces: Vec<RoomFaceTiming> = []
+    pub filter_gpu_ns: Option<u64> = .None
+}
+
+priv fn measured_gpu_ns(done: platform.FrameResult) -> Option<u64> {
+    if done.error.is_some() || !(done.gpu_time > 0.0) { return .None }
+    .Some((done.gpu_time * 1.0e9).round().to_u64())
+}
+
+// The queue completes faces in submit order, including the first face
+// waited on directly. GPU counters are independent and arrive by serial.
+priv fn RoomCaptureReport.complete_face(mut report: RoomCaptureReport, mut next: u64, done: platform.FrameResult) {
+    if next >= report.faces.len() { return }
+    report.faces[next].gpu_ns = measured_gpu_ns(done)
+    next += 1
+}
+
+priv fn RoomCaptureReport.submitted(mut report: RoomCaptureReport, renderer: Renderer, room: u64, face: u64, start: u64) {
+    let row = RoomFaceTiming { room, face, serial: renderer.visibility_serial(), encode_ns: std.perf.now_ns() - start }
+    let latest = renderer.visibility.latest()
+    if latest.serial == row.serial { row.visibility = .Some(move latest) }
+    let count = renderer.direct_view_count()
+    let keep = std.num.min(count, 192)
+    row.direct_views_omitted = count - keep
+    for i in 0..keep { row.direct_views.push(renderer.direct_view(i + 1)) }
+    report.faces.push(move row)
+}
+
 // Capture between game frames, after placing the models. Keep one scene and
 // sky for the whole set, then publish it only after all GPU work succeeds.
 // Use the scene's linear radiance before film, overlays or auto-exposure. No
@@ -25,6 +63,23 @@ priv fn room_camera(eye: math.Vec3, face: u64) -> camera.Camera {
 pub fn Renderer.capture_room_probes(
     mut renderer: Renderer, rooms: [environment_light.RoomBox], sky: skylight.Sky,
     settings: RenderSettings = RenderSettings {}, seconds: f32 = 0.0
+) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let unused = RoomCaptureReport {}
+    renderer.capture_rooms(rooms, sky, settings, seconds, false, mut unused)?
+}
+
+pub fn Renderer.measure_room_probes(
+    mut renderer: Renderer, rooms: [environment_light.RoomBox], sky: skylight.Sky,
+    settings: RenderSettings = RenderSettings {}, seconds: f32 = 0.0
+) -> RoomCaptureReport needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let report = RoomCaptureReport {}
+    renderer.capture_rooms(rooms, sky, settings, seconds, true, mut report)?
+    move report
+}
+
+priv fn Renderer.capture_rooms(
+    mut renderer: Renderer, rooms: [environment_light.RoomBox], sky: skylight.Sky,
+    settings: RenderSettings, seconds: f32, measure: bool, mut report: RoomCaptureReport
 ) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
     if rooms.len() > environment_light.MAX_ROOMS { fail platform.GpuError { message: "too many room probes" } }
     for room in rooms {
@@ -41,16 +96,19 @@ pub fn Renderer.capture_room_probes(
     let queue = platform.FrameQueue.new()
     let problem: Option<str> = .None
     let lamps = renderer.lights.begin_capture()
+    let next: u64 = 0
+    if measure { renderer.visibility.begin_capture_counts(rooms.len() * 6) }
     renderer.renew_all_shadows()
     for room in rooms {
         let cube = renderer.gpu.create_texture_with(platform.TextureDescriptor {
             format: SCENE_COLOR_FORMAT, w: side, h: side, shape: .Cube, levels: platform.full_level_count(side, side)
         })
         for face in 0..6 {
-            if queue.wait_for_space() is .Some(done) && done.error is .Some(reason) {
-                problem = .Some(reason.clone())
-                break
+            if queue.wait_for_space() is .Some(done) {
+                if measure { report.complete_face(mut next, done) }
+                if done.error is .Some(reason) { problem = .Some(reason.clone()); break }
             }
+            let start = if measure { std.perf.now_ns() } else { 0 }
             renderer.view.set(room_camera(room.eye, face), sky.sun_direction, 1.0, side, side, 1.0, seconds)
             let frame = renderer.gpu.begin_frame()
             renderer.lights.prepare_capture_face(lamps)
@@ -62,6 +120,7 @@ pub fn Renderer.capture_room_probes(
             frame.copy_texture(source, destination)
             if face == 5 { frame.generate_mipmaps(cube) }
             let pending = frame.commit_async()
+            if measure { report.submitted(renderer, captures.len(), face, start) }
             source.free()
             destination.free()
             // The first face uses the third upload slot while up to two
@@ -69,6 +128,7 @@ pub fn Renderer.capture_room_probes(
             // game slot. The remaining faces use the normal two-frame queue.
             if captures.is_empty() && face == 0 {
                 let done = pending.wait()
+                if measure { report.complete_face(mut next, done) }
                 if done.error is .Some(reason) { problem = .Some(reason.clone()); break }
             } else { queue.push(move pending) }
         }
@@ -76,7 +136,14 @@ pub fn Renderer.capture_room_probes(
         probes.push(environment_light.RoomProbe { room, cube: cube.as_ref(), mirror_x: true })
         captures.push(move cube)
     }
-    let remaining = queue.finish()
+    let remaining = queue.finish_observed({ done => if measure { report.complete_face(mut next, done) } })
+    if measure {
+        for result in move renderer.visibility.finish_capture_counts() {
+            if report.faces.find_index({ row => row.serial == result.serial }) is .Some(index) {
+                report.faces[index].visibility = .Some(move result)
+            }
+        }
+    }
     renderer.lights.finish_capture(move lamps)
     if problem.is_none() { problem = move remaining }
     renderer.view = move saved
@@ -89,6 +156,7 @@ pub fn Renderer.capture_room_probes(
     let frame = renderer.gpu.begin_frame()
     let result = try { renderer.surroundings.light.filter_rooms(renderer.gpu, frame, probes)? }
     let done = frame.commit_async().wait()
+    if measure { report.filter_gpu_ns = measured_gpu_ns(done) }
     for cube in move captures { cube.free() }
     let filtered = result?
     if done.error is .Some(reason) {
