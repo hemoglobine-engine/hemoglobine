@@ -239,6 +239,44 @@ def get_up(m, motion, rows, keys):
           f"knee {max(knee):.3f}°, ankle {min(ankle):.3f} to {max(ankle):.3f}°")
 
 
+def prone_rise(m, motion, rows, keys):
+    # R35's measured duration and seated joint peaks describe a
+    # supine start. The prone route starts on the forearms. Check
+    # each loaded region before reusing the common standing audit.
+    frames, fps = motion["frames"], motion["fps"]
+    pushed, upright, kneel, last = keys
+    parts, remainder = divmod(len(frames) - 1, last)
+    if motion["loop"] or remainder or not parts or not 0 < pushed < upright < kneel < last:
+        raise ValueError("POSE-1: incorrect prone keys or grid")
+    grid = fps / parts
+    reach, odd = divmod(upright - pushed - round(.76 * grid) - round(.84 * grid), 2)
+    if odd or not .63 <= reach / grid <= 1.10:
+        raise ValueError("UPPER-8: unexpected wrist transfer duration")
+    if pushed != round((.76 + 2 * .84) * grid) or kneel - upright != round((.76 * 2 + .84) * grid):
+        raise ValueError("UPPER-15: incorrect shift or extension clock")
+    pushed, upright, kneel, reach = (i * parts for i in (pushed, upright, kneel, reach))
+    for j, side in enumerate(("l", "r")):
+        if not {f"lowerarm_{side}", f"toe_{side}"} <= set(rows[0]["bones"]):
+            raise ValueError(f"JUMP-9: missing forearm or toe on {side}")
+        for i in (pushed, upright):
+            if not {f"calf_corrective_{side}", f"toe_{side}"} <= set(rows[i]["bones"]):
+                raise ValueError(f"JUMP-9: incomplete kneeling support at {i}")
+        wrist = "wrist_" + side
+        start = pushed + j * reach
+        stop = start + reach
+        release = upright - parts * round(.84 * grid)
+        drift = max(math.dist(frames[a][wrist], frames[i][wrist])
+                    for a, b in ((0, start), (stop, release)) for i in range(a, b + 1))
+        if drift > .005 or f"middle_03_{side}" not in rows[release]["bones"]:
+            raise ValueError(f"JUMP-9: {wrist} brace missing or moving")
+        peak, when = max((fps * math.dist(frames[i][wrist], frames[i+1][wrist]), (i-start+.5) / reach)
+                         for i in range(start, stop))
+        if not .25 <= when <= .44 or not .82 <= peak <= 1.47:
+            raise ValueError(f"UPPER-8: {wrist} {peak:.3f} m/s at {100 * when:.2f}%")
+        print(f"  {wrist} peak {peak:.3f} m/s at {100 * when:.2f}%, brace drift {1000 * drift:.4f} mm")
+    stand_up(m, dict(motion, frames=frames[kneel:]), rows[kneel:], timing=1 / fps)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -267,6 +305,8 @@ def main():
                 tuck(measure, motion, rows)
             if name == "sit_ground_bridge":
                 bridge(measure, motion, rows)
+            if name == "lie_down":
+                prone_rise(measure, motion, rows, json.loads((args.folder / "lie_down.keys.json").read_bytes()))
             if name == "get_up":
                 get_up(measure, motion, rows, json.loads((args.folder / "get_up.keys.json").read_bytes()))
 
