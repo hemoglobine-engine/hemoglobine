@@ -11,6 +11,7 @@ static inline float contact_light(depth2d<float> depth, int2 pixel, float axial,
     int radius = clamp(int(v.pixels_per_meter_at_1m * 0.13 / axial), 2, 23);
     int2 last = int2(v.size.xy) - 1;
     float blocked = 0;
+    #pragma clang loop unroll(full)
     for (int i = 0; i < 6; ++i) {
         int arm = i < 2 ? radius : max(radius / (i < 4 ? 3 : 2), 1);
         int2 offset = i < 4 ? (i % 2 ? int2(0, arm) : int2(arm, 0)) : int2(arm, i == 4 ? arm : -arm);
@@ -24,12 +25,13 @@ static inline float contact_light(depth2d<float> depth, int2 pixel, float axial,
     return 1 - 0.074 * blocked;
 }
 
-fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS,
-                         depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]],
-                         texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS, FOG_ARGS) {
+static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings,
+                                 depth2d<float> depth, texture2d<float> normals, texture2d<float> tints, texture2d<float> skylight,
+                                 constant SunShadowData& sun, SunShadowMaps maps, constant LightList& lamps, depth2d<float> lamp_map,
+                                 constant FogData& fog, const device float* fog_levels, bool points_only) {
     uint2 at = uint2(in.at.xy);
     float z = depth.read(at);
-    float halo = settings.mirror_clip > 0 ? 0 : settings.lamp_halo;
+    float halo = settings.lamp_halo;
     if (z <= 0) {
         float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
         float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
@@ -39,16 +41,31 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
     }
     float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz;
     float dist = length(p - v.eye.xyz);
-    Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, dist);
+    Open sky = { float3(0), 1 };
+    if (!points_only && !(settings.diffuse_lighting > 0 && settings.diffuse_ambient[0] >= 0 && settings.wetness == 0 && settings.snow_cover <= 0))
+        sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, dist);
     SurfacePoint surface = surface_point(p, n, tints.read(at));
-    if (settings.diffuse_lighting <= 0 || surface.glows <= 0) surface = weathered(settings, surface, sky.all);
+    if (!points_only && (settings.diffuse_lighting <= 0 || surface.glows <= 0)) surface = weathered(settings, surface, sky.all);
     float contact = 1;
-    if (settings.diffuse_lighting > 0 && settings.contact_strength > 0 && settings.mirror_clip <= 0)
+    if (settings.diffuse_lighting > 0 && settings.contact_strength > 0)
         contact = mix(1.0, contact_light(depth, int2(at), v.near_distance / z, v), saturate(settings.contact_strength));
-    float3 color = lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky, contact);
+    float3 color = lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, contact, points_only);
     color += lamp_halo(v, lamps, (p - v.eye.xyz) / dist, dist, halo);
     return fogged(float4(color, 1), fog, fog_levels, p);
 }
+
+// Specialize the common lighting calculation for dry diffuse surfaces
+// with unshadowed point lights. Other scenes keep the full material path.
+#define LIGHT_INPUTS Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, \
+    depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]], \
+    texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS, FOG_ARGS
+fragment float4 light_fs(LIGHT_INPUTS) {
+    return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, false);
+}
+fragment float4 point_light_fs(LIGHT_INPUTS) {
+    return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true);
+}
+#undef LIGHT_INPUTS
 
 struct EmissionVertex { float4 at [[position]]; float3 position; float3 emissive [[flat]]; float4 flash [[flat]]; };
 
@@ -69,12 +86,17 @@ fragment float4 emission_fs(EmissionVertex in [[stage_in]], constant View& view 
     return fogged(instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash), fog, fog_levels, in.position);
 }
 
-struct TransparentV { float4 at [[position]]; float3 p, n, color; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
+#define FORWARD_FIELDS float4 at [[position]]; float3 p, n, color; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; float2 mirror_flags [[flat]];
+struct TransparentV { FORWARD_FIELDS float clip [[clip_distance]][1]; };
+struct TransparentVIn { FORWARD_FIELDS };
+#undef FORWARD_FIELDS
 
-vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
+vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, FORWARD_CLIP_ARGS) {
     constant Stand& s = stands[shown[k]];
     TransparentV o;
     o.p = placed(s, bones, verts + i * 9, o.n);
+    o.mirror_flags = plane.xz;
+    o.clip[0] = plane.x * o.p.y + plane.y;
     o.at = to_clip(v, o.p);
     float4 own = unpack_unorm4x8_to_float(tints[i]);
     o.color = own.rgb * unpack_unorm4x8_to_float(s.tint).rgb;
@@ -87,21 +109,25 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
 
 static inline float4 with_instance_light(float4 color, float4 light) { return color * (1 - light.a) + light; }
 
-fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
-    if (settings.mirror_clip > 0 && in.p.y < settings.mirror_height) discard_fragment();
+fragment float4 transparent_fs(TransparentVIn in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
     float3 n = normalize(in.n);
-    if (settings.mirror_clip > 0 && dot(n, in.p - v.eye.xyz) > 0) n = -n;
+    if (in.mirror_flags.x > 0 && dot(n, in.p - v.eye.xyz) > 0) n = -n;
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    float4 lit = float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky), 1);
+    float4 lit = float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky, 1.0, in.mirror_flags.y > 0), 1);
     return fogged(with_instance_light(lit, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
 }
 
-struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal, color; float2 uv; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
+#define FORWARD_TEXTURED_FIELDS float4 at [[position]]; float3 position, normal, color; float2 uv; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; float2 mirror_flags [[flat]];
+struct TexturedTransparentVertex { FORWARD_TEXTURED_FIELDS float clip [[clip_distance]][1]; };
+struct TexturedTransparentVertexIn { FORWARD_TEXTURED_FIELDS };
+#undef FORWARD_TEXTURED_FIELDS
 
-vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS) {
+vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS, FORWARD_CLIP_ARGS) {
     constant Stand& instance = stands[shown[k]];
     TexturedTransparentVertex out;
     out.position = placed(instance, bones, verts + i * 9, out.normal);
+    out.mirror_flags = plane.xz;
+    out.clip[0] = plane.x * out.position.y + plane.y;
     out.at = to_clip(view, out.position);
     float4 tint = unpack_unorm4x8_to_float(tints[i]);
     out.color = tint.rgb * unpack_unorm4x8_to_float(instance.tint).rgb;
@@ -113,13 +139,12 @@ vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], u
     return out;
 }
 
-fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS, MODEL_TEXTURE_ARGS) {
-    if (settings.mirror_clip > 0 && in.position.y < settings.mirror_height) discard_fragment();
+fragment float4 textured_transparent_fs(TexturedTransparentVertexIn in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS, MODEL_TEXTURE_ARGS) {
     float3 normal = normalize(in.normal);
-    if (settings.mirror_clip > 0 && dot(normal, in.position - view.eye.xyz) > 0) normal = -normal;
+    if (in.mirror_flags.x > 0 && dot(normal, in.position - view.eye.xyz) > 0) normal = -normal;
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
     SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, float4(in.color, in.material)));
-    float4 lit = float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1);
+    float4 lit = float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky, 1.0, in.mirror_flags.y > 0), 1);
     return fogged(with_instance_light(lit, instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash)), fog, fog_levels, in.position) * in.opacity;
 }
 
@@ -256,7 +281,8 @@ fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SE
         uv = (float2(pixel) + 0.5) * v.size.zw;
     }
     float3 c = settings.color_levels != 0 || all(out.xy == v.size.xy) ? light.read(pixel).rgb : grown(light, uv);
-    c = mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure * exposure.read(uint2(0)).r;
+    if (settings.halo_strength != 0) c = mix(c, halos.sample(s, uv).rgb, settings.halo_strength);
+    c = c * settings.exposure * exposure.read(uint2(0)).r;
     c = to_srgb(settings.film_curve == 1 ? film_fit(c) : fits(c));
     if (settings.color_levels != 0) return float4(display_levels(c, pixel, settings), 1);
     return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);

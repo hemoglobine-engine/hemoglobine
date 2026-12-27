@@ -46,6 +46,7 @@ static inline float3 misted(constant View& v, constant SkyData& sky_colors, cons
 
 // The exposure of the last frame is divided out, so a flash has the same colour on the screen at each time of the day.
 static inline float4 instance_light(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, texture2d<float> last_exposure, float3 p, float3 emissive, float4 flash) {
+    if (flash.a == 0 && all(emissive == 0)) return 0;
     float exposure = max(settings.exposure * last_exposure.read(uint2(0)).r, 0.05);
     float4 light = float4(mix(emissive, flash.rgb / exposure, flash.a), flash.a);
     return float4(misted(v, sky_colors, settings, p, light), light.a);
@@ -71,15 +72,19 @@ static inline float3 diffuse_fill(constant SkyData& sky, constant RenderSettings
 static inline float3 lamp_halo(constant View& v, constant LightList& lamps, float3 ray, float distance, float strength) {
     if (strength <= 0) return 0;
     float3 glow = 0;
-    for (int i = 0; i < int(lamps.count); ++i) {
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < int(sizeof(lamps.all) / sizeof(LightData)); ++i) {
+        if (i >= int(lamps.count)) continue;
         constant LightData& lamp = lamps.all[i];
         if (lamp.is_omnidirectional < 0.5 || lamp.direction_cone.w != LIGHT_NO_CONE) continue;
         float3 offset = lamp.position_range.xyz - v.eye.xyz;
         float along = dot(offset, ray);
-        if (along < 0 || along > distance + 0.21) continue;
+
         float3 radial = offset - ray * along;
         float r2 = dot(radial, radial);
-        glow += lamp.color.rgb * (0.029 * exp(-1.8 * r2) + 0.128 * exp(-9.0 * r2));
+        // The narrow Gaussian is the fifth power of the wide one.
+        float w = exp(-1.8 * r2), w2 = w * w;
+        glow += (along >= 0 && along <= distance + 0.21) ? lamp.color.rgb * (w * (0.029 + 0.128 * w2 * w2)) : float3(0);
     }
     return glow * (strength * lamps.night);
 }
@@ -98,13 +103,13 @@ static inline float3 diffuse_emission(SurfacePoint s, float3 to_eye, float time,
 }
 
 static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunShadowMaps sun_maps,
-                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0) {
+                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false) {
     float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
     float dist = length(ray), rough = s.rough;
     float3 to_eye = -ray / dist;
     float within = saturate(1 - 2.2 * sky.all), down = 0.5 - 0.5 * n.y;
     float3 day = sky_colors.sun.rgb * max(v.sun.y, 0.0) + mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
-    bool diffuse = settings.diffuse_lighting > 0;
+    bool diffuse = points_only || settings.diffuse_lighting > 0;
     if (diffuse && s.glows > 0)
         return misted(v, sky_colors, settings, p, float4(diffuse_emission(s, to_eye, v.time, settings) * contact, 1));
     float3 light = diffuse ? diffuse_fill(sky_colors, settings, s) :
@@ -123,7 +128,20 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
             shine = sky_colors.sun.rgb * (2 * open * pow(saturate(alignment), 25.0));
         }
     }
-    for (int i = 0; i < int(lamps.count); i++) {
+    if (points_only) {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < int(sizeof(lamps.all) / sizeof(LightData)); ++i) {
+            if (i >= int(lamps.count)) continue;
+            constant LightData& lamp = lamps.all[i];
+            float3 r = p - lamp.position_range.xyz;
+            float squared = dot(r, r), range = lamp.position_range.w;
+            if (range <= 0) continue;
+            float on = saturate(dot(n, -r / sqrt(squared + 0.0001)));
+            float fade = saturate(1 - squared / (range * range));
+            float3 c = lamp.color.rgb * lamps.night * (fade * fade);
+            light += c * (on / (squared + 0.22));
+        }
+    } else for (int i = 0; i < int(lamps.count); i++) {
         constant LightData& lamp = lamps.all[i];
         float3 r = p - lamp.position_range.xyz;
         float far = length(r);

@@ -251,6 +251,30 @@ One copy of opaque HDR light and depth serves every lake in the pass. It include
 
 The reflected ray looks for visible above-water surfaces up to `reflections.distance` metres (32 by default). It fades to the sky at screen edges and on misses. Set the distance to zero to compare sky alone with the same transmission. Hidden geometry, off-screen objects, glass and later particles are absent from the copy. Use this path with opaque banks and beds. Water can cover overlapping transparent objects drawn earlier. Draw foreground particles after it.
 
+### A horizontal mirror
+
+Use `app.renderer.request_planar_reflection(height)` in place of `request_refraction()` before each frame's surface pass. Draw the lake with the same `draw_reflected` call. This includes the opaque scene copy, then builds one additional HDR view of opaque models at the scene resolution. A reflected camera can see objects outside the direct view. It keeps the original time, lens, shadow maps and light list, including lights visible only in the mirror. Geometry below the plane is clipped. The sky fills uncovered pixels.
+
+The last requested level wins. Other levels, or an eye below the mirror, use the ordinary screen trace. A frame without either request uses the basic lake and releases both sets of textures. The mirror omits characters, transparent models, decals, particles and geometry added by custom surface passes. Do not retain the borrowed textures after the scene pass.
+
+Planar waves use world space and the view clock. Wind scrolls the pattern. Zero wind keeps the built-in current. `reflections.ripple_strength` controls distortion, `foam_light` is linear RGB, and `plane_limit` optionally clips the lake at an axial distance in metres. Lake body colours are sRGB, while `absorption / clear_depth` is linear extinction per metre. The screen trace distance does not limit a planar capture.
+
+### Lighting opaque models
+
+`RenderSettings.two_sided_opaque = 1` draws both sides of plain and textured opaque models, including emissive overlays. Normals face the eye independently of authored winding. The default retains one-sided culling. Sun shadows already see both sides.
+
+Use `diffuse_lighting = 1.0` for hemispherical fill with diffuse sun and local lights. A nonnegative `diffuse_ambient[0]` supplies linear RGB at the horizon. The engine adds `diffuse_lift` times the normal's vertical component. A positive `diffuse_rise` fades fill from 71 percent at `diffuse_base` to full strength that many metres above it. Smooth surfaces below roughness 0.5 receive a directional highlight. `contact_strength` scales short-range contact darkening. `lamp_halo` adds depth-limited glows for omnidirectional lights. Use `cone_angle = 0.0` for a point source. Add dynamic lamps before preparing each frame.
+
+In this mode emissive materials supply their own light. `emission_noise` blends in moving grain. A positive `emission_pulse` reserves the brightest packed glow code (255) for a time- and angle-dependent pulse with that peak scale. Other glow codes use `glow_strength`. Leave both controls at zero for steady emission.
+
+For a coloured atmosphere, set `mist_color` to linear RGB and `mist_lift` to its fractional increase straight up. A half-distance of D metres needs `mist_density = ln(2) / D`. A nonnegative `cloud_tint[0]` selects layered clouds in both direct and reflected sky. `film_curve = 1` selects the Narkowicz fit after exposure and before sRGB conversion and ordered display levels. All options default to the established rendering path.
+
+### Static scenes
+
+Dry diffuse scenes with explicit ambient light retain the overhead sky view for weather shelter. If no pass needs shelter, set `renderer.keep_sky_shelter = false`. Zero halo and disabled auto exposure avoid building light mipmaps.
+
+For fixed geometry with no external shadow draws, set `full_detail: true` on the model instances to keep their finest meshes independent of distance. Before each prepare, call `renderer.request_static_sun(revision, previous_submitted)`. Supply a new revision when the caster set or geometry changes. Pass false on the first frame and after any frame whose shadow pass was not submitted. Reuse requires an unchanged sun projection, revision and instance collection. Characters, posed or moving casters, distance-dependent detail and missed requests force a new shadow draw. Leave this option off when using external shadow geometry.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.

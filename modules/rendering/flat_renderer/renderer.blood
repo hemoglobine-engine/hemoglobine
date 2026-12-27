@@ -16,14 +16,22 @@ pub struct Renderer {
     pub decals: Decals
     pub fog: Fog
     pub ambient_sky: skylight.Skylight
+    // Disable only when no falling weather needs the overhead depth map.
+    pub keep_sky_shelter: bool = true
     priv sun_shadows: shadows.SunShadows
     priv dynamic_casters: shadows.DynamicCasters
     priv shadow_view: camera.View
+    priv static_sun_request: Option<(u64, bool)> = .None
+    priv previous_sun_revision: Option<u64> = .None
+    priv previous_instance_revision: u64 = 0
     priv lighting_pipeline: platform.Pipeline
+    priv point_pipeline: platform.Pipeline
     priv halo_pipeline: platform.Pipeline
     priv output_pipeline: platform.Pipeline
     priv transparent_pipeline: platform.Pipeline
     priv textured_transparent_pipeline: platform.Pipeline
+    priv forward_pipeline: platform.Pipeline
+    priv textured_forward_pipeline: platform.Pipeline
     priv glass_pipeline: platform.Pipeline
     priv emission_pipeline: platform.Pipeline
     priv outlines: Outlines
@@ -62,9 +70,17 @@ priv fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
     halo.free()
 }
 
-@derive(Copy) priv struct DrawLists { camera: u64, static_casters: u64, dynamic_casters: Option<u64>, skylight: [u64; 24], first_lamp: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
+@derive(Copy) priv struct DrawLists { camera: u64, static_casters: Option<u64>, dynamic_casters: Option<u64>, first_sky: u64, skylight: [u64; 24], first_lamp: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
 
 @derive(Copy) pub struct PreparedFrame { priv lists: DrawLists, priv sky: skylight.SkyData, priv settings: RenderSettings }
+
+// Dry, explicit diffuse fill needs no sky views except for optional shelter queries.
+priv fn first_sky_view(settings: RenderSettings, keep_sky_shelter: bool = true) -> u64 {
+    if settings.diffuse_lighting > 0.0 && settings.diffuse_ambient[0] >= 0.0 && settings.wetness == 0.0 && settings.snow_cover <= 0.0 {
+        return if keep_sky_shelter { skylight.DIRECTION_COUNT - 1 } else { skylight.DIRECTION_COUNT }
+    }
+    0
+}
 
 pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> shader_library.Shaders needs { std.sys.Fs } fails { std.sys.IoError } {
     headers.push(camera.shader_header())
@@ -81,10 +97,14 @@ pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> sh
 pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> Renderer needs { platform.Rt } fails { platform.GpuError } {
     let library = shaders.library("flat_renderer")?
     let lit = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "light_fs", color_formats: [.Rgba16F] })?
+    let point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "point_light_fs", color_formats: [.Rgba16F] })?
     let spread = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "halo_fs", color_formats: [.Rgba16F] })?
     let shown = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "show_fs", color_formats: [.Bgra8] })?
     let transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let textured_transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_transparent_vs", fragment_function: "textured_transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
+    // Opaque forward shading permits early depth rejection on tile GPUs.
+    let forward_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+    let textured_forward_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_transparent_vs", fragment_function: "textured_transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
     let glass = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "glass_vs", fragment_function: "glass_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let emission = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "emission_vs", fragment_function: "emission_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let outlines = Outlines.new(gpu, library)?
@@ -104,7 +124,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, outlines, scene_depth_state, targets
-        shapes, auto_exposure, model_pictures, planar: Planar { view: camera.View.new() }
+        shapes, auto_exposure, model_pictures, planar: Planar { view: camera.View.new() }, forward_pipeline, textured_forward_pipeline, point_pipeline
     }
 }
 
@@ -145,6 +165,30 @@ pub fn Renderer.set_view(mut renderer: Renderer, camera: camera.Camera, width: u
 
 pub fn Renderer.depth_texture(renderer: Renderer) -> platform.TextureRef { renderer.targets.depth.as_ref() }
 
+// Request before each prepare, only for scenes with no external shadow draws.
+// Change revision whenever caster geometry, transforms, visibility, LOD or poses
+// change. Set previous_submitted only if the immediately preceding prepare's
+// shadow pass was encoded and submitted. A missed request invalidates reuse.
+pub fn Renderer.request_static_sun(mut renderer: Renderer, revision: u64, previous_submitted: bool) {
+    renderer.static_sun_request = .Some((revision, previous_submitted))
+}
+
+priv fn Renderer.reuse_sun_map(mut renderer: Renderer, previous_clip: [simd<f32, 4>; 4]) -> bool {
+    let previous = renderer.previous_sun_revision.take()
+    let .Some((revision, submitted)) = renderer.static_sun_request.take() else { return false }
+    if !renderer.characters.is_empty() { return false }
+    let .Some(current) = renderer.instances.static_revision() else { return false }
+    let unchanged = std.mem.replace(mut renderer.previous_instance_revision, current) == current
+    renderer.previous_sun_revision = .Some(revision)
+    if !submitted || !unchanged || previous != .Some(revision) { return false }
+    for c in 0..4 {
+        let before = std.simd.f32x4.to_array(previous_clip[c])
+        let after = std.simd.f32x4.to_array(renderer.shadow_view.data.clip[c])
+        for r in 0..4 { if before[r].to_bits() != after[r].to_bits() { return false } }
+    }
+    true
+}
+
 pub fn Renderer.draw(mut renderer: Renderer, frame: platform.Frame, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3, to: platform.TextureRef) needs { platform.Rt } {
     let prepared = renderer.prepare(sky, render_settings, focus)
     renderer.draw_opaque(frame, prepared)
@@ -163,38 +207,48 @@ pub fn Renderer.prepare(
     renderer.model_draws.prepare_outlines(renderer.view)
     let heights = renderer.model_draws.static_height_range(focus, shadows.static_reach(renderer.view, focus, SHADOW_FOCUS_RADIUS))
     if ground_heights is .Some(ground) { heights = .Some(if heights is .Some(models) { ground.join(models) } else { ground }) }
+    let previous_clip = renderer.shadow_view.data.clip
     renderer.sun_shadows.update_static_view(mut renderer.shadow_view, renderer.view, sky.sun_direction, focus, SHADOW_FOCUS_RADIUS, heights)
+    let reuse_sun = renderer.reuse_sun_map(previous_clip)
     renderer.dynamic_casters.update_view(mut renderer.sun_shadows, renderer.view, renderer.shadow_view, sky.sun_direction)
-    renderer.lights.update(renderer.view, focus, 1.0)
-    renderer.ambient_sky.update_views(renderer.view, focus)
+    renderer.planar.prepare(renderer.gpu, renderer.view, sky.sun_direction)
+    let mirror: Option<camera.Frustum> = if renderer.planar.textures.is_some() { .Some(renderer.planar.view.frustum()) } else { .None }
+    renderer.lights.update(renderer.view, focus, 1.0, mirror)
+    let first_sky = first_sky_view(render_settings, renderer.keep_sky_shelter)
+    if first_sky < skylight.DIRECTION_COUNT { renderer.ambient_sky.update_views(renderer.view, focus) }
     renderer.decals.prepare(renderer.view)
     renderer.fog.prepare(renderer.view.time)
     let within = renderer.dynamic_casters.max_depth
     let eye = renderer.model_draws.cull(renderer.view.frustum(), .Visible, within, 0.0)
     renderer.character_draws.cull(renderer.view.frustum(), .Visible, within)
-    let still = renderer.model_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within, MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size())
-    renderer.character_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within)
+    let still: Option<u64> = .None
+    if !reuse_sun {
+        still = .Some(renderer.model_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within, MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size()))
+        renderer.character_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within)
+    }
     let moving: Option<u64> = if within > 0.0 { .Some(renderer.model_draws.cull(renderer.dynamic_casters.view.frustum(), .DynamicCaster, within, 0.0)) } else { .None }
     if within > 0.0 { renderer.character_draws.cull(renderer.dynamic_casters.view.frustum(), .DynamicCaster, within) }
     let above: [u64; 24] = [0; 24]
-    for i in 0..skylight.DIRECTION_COUNT {
+    for i in first_sky..skylight.DIRECTION_COUNT {
         above[i] = renderer.model_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within, MIN_CASTER_TEXELS * skylight.Skylight.texel_size())
         renderer.character_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within)
     }
+    let first_lamp: u64 = 0
     for i in 0..renderer.lights.used_cells {
         let cell = renderer.lights.shadow_cells[i]
-        renderer.model_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within, 0.0)
+        let list = renderer.model_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within, 0.0)
+        if i == 0 { first_lamp = list }
         renderer.character_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within)
     }
     let emissive: Option<u64> = if renderer.model_draws.has_emission() { .Some(renderer.model_draws.cull(renderer.view.frustum(), .Emissive, within, 0.0)) } else { .None }
     let outlined: Option<u64> = if renderer.model_draws.outline_count() > 0 { .Some(renderer.model_draws.cull(renderer.view.frustum(), .Outlined, within, 0.0)) } else { .None }
     let probed = renderer.list_probed()
-    renderer.planar.prepare(renderer.gpu, renderer.view, sky.sun_direction, mut renderer.model_draws, within)
+    if mirror is .Some(frustum) { renderer.planar.list = renderer.model_draws.cull(frustum, .Visible, within, 0.0) }
     renderer.model_draws.sort_transparent(renderer.view)
     renderer.model_draws.upload()
     renderer.character_draws.upload()
     renderer.auto_exposure.prepare(renderer.view.time)
-    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, skylight: above, first_lamp: above[skylight.DIRECTION_COUNT - 1] + 1, emissive, outlined, probed }
+    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, first_sky, skylight: above, first_lamp, emissive, outlined, probed }
     PreparedFrame { lists, sky: sky.shader_data(), settings: render_settings }
 }
 
@@ -206,9 +260,12 @@ pub fn Renderer.draw_opaque(renderer: Renderer, frame: platform.Frame, prepared:
 pub fn Renderer.sun_view(renderer: Renderer) -> view camera.View { renderer.shadow_view }
 
 pub fn Renderer.begin_shadow_pass(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) -> platform.RenderPass needs { platform.Rt } {
+    let .Some(list) = prepared.lists.static_casters else {
+        return frame.begin_pass([], .Some(renderer.sun_shadows.static_map.as_ref()), .None, "reuse sun shadows")
+    }
     let pass = frame.begin_pass([], .Some(renderer.sun_shadows.static_map.as_ref()), .Some(0.0), "sun shadows")
-    renderer.model_draws.draw(pass, renderer.shadow_view, prepared.lists.static_casters, true)
-    renderer.character_draws.draw(pass, renderer.shadow_view, prepared.lists.static_casters, true)
+    renderer.model_draws.draw(pass, renderer.shadow_view, list, true)
+    renderer.character_draws.draw(pass, renderer.shadow_view, list, true)
     pass
 }
 
@@ -223,14 +280,16 @@ pub fn Renderer.begin_surface_pass(renderer: Renderer, frame: platform.Frame, pr
         renderer.character_draws.draw(pass, renderer.dynamic_casters.view, list, true)
     }
     pass.end()
-    let pass = frame.begin_pass([], .Some(renderer.ambient_sky.depth_atlas.as_ref()), .Some(0.0), "sky shadows")
-    for i in 0..skylight.DIRECTION_COUNT {
-        let (x, y) = skylight.Skylight.atlas_origin(i)
-        pass.set_viewport(x, y, skylight.DEPTH_MAP_SIZE, skylight.DEPTH_MAP_SIZE)
-        renderer.model_draws.draw(pass, renderer.ambient_sky.views[i], lists.skylight[i], true)
-        renderer.character_draws.draw(pass, renderer.ambient_sky.views[i], lists.skylight[i], true)
+    if lists.first_sky < skylight.DIRECTION_COUNT {
+        let pass = frame.begin_pass([], .Some(renderer.ambient_sky.depth_atlas.as_ref()), .Some(0.0), "sky shadows")
+        for i in lists.first_sky..skylight.DIRECTION_COUNT {
+            let (x, y) = skylight.Skylight.atlas_origin(i)
+            pass.set_viewport(x, y, skylight.DEPTH_MAP_SIZE, skylight.DEPTH_MAP_SIZE)
+            renderer.model_draws.draw(pass, renderer.ambient_sky.views[i], lists.skylight[i], true)
+            renderer.character_draws.draw(pass, renderer.ambient_sky.views[i], lists.skylight[i], true)
+        }
+        pass.end()
     }
-    pass.end()
     if renderer.lights.used_cells > 0 {
         let pass = frame.begin_pass([], .Some(renderer.lights.shadow_map.as_ref()), .Some(0.0), "lamp shadows")
         for i in 0..renderer.lights.used_cells {
@@ -252,8 +311,12 @@ pub fn Renderer.draw_light(renderer: Renderer, frame: platform.Frame, prepared: 
     let targets: view RenderTargets = renderer.targets
     renderer.decals.draw(frame, renderer.view, targets.tint.as_ref(), targets.depth.as_ref(), targets.normal.as_ref())
 
-    renderer.ambient_sky.draw(frame, renderer.view, prepared.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref())
-    let pass = shader_library.begin_fullscreen_pass(frame, renderer.lighting_pipeline, targets.light.as_ref(), [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref()], "lighting")
+    if prepared.lists.first_sky == 0 {
+        renderer.ambient_sky.draw(frame, renderer.view, prepared.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref())
+    }
+    let simple = prepared.lists.first_sky > 0 && renderer.lights.only_unshadowed_points()
+    let pipeline = if simple { renderer.point_pipeline } else { renderer.lighting_pipeline }
+    let pass = shader_library.begin_fullscreen_pass(frame, pipeline, targets.light.as_ref(), [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref()], "lighting")
     renderer.bind_lighting(pass, prepared)
     shader_library.draw_fullscreen(move pass)
 }
@@ -290,13 +353,14 @@ priv fn Renderer.draw_planar(renderer: Renderer, frame: platform.Frame, prepared
     let .Some(pair) = plane.textures else { return }
     let .Some(state) = plane.depth_state else { return }
     let clear = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
-    let pass = frame.begin_pass([platform.ColorTarget { texture: pair.color.as_ref(), clear_color: .Some(clear) }], .Some(pair.depth.as_ref()), .Some(0.0), "planar reflection")
+    let pass = frame.begin_pass([platform.ColorTarget { texture: pair.color.as_ref(), clear_color: .Some(clear) }], .Some(pair.depth.as_ref()), .Some(0.0), "planar reflection", .Discard)
     renderer.bind_lighting(pass, prepared)
-    pass.set_fragment_value(SETTINGS_SLOT, RenderSettings { mirror_clip: 1.0, mirror_height: plane.height, ..prepared.settings })
     pass.set_fragment_data(camera.VIEW_SLOT, plane.view.constants)
     pass.set_fragment_texture(LAST_EXPOSURE_SLOT, renderer.auto_exposure.last_exposure())
     pass.set_depth_state(state)
-    renderer.model_draws.draw_forward(pass, plane.view, plane.list, renderer.transparent_pipeline, renderer.textured_transparent_pipeline)
+    let points = prepared.lists.first_sky > 0 && renderer.lights.only_unshadowed_points()
+    pass.set_vertex_data(CLIP_SLOT, [1.0, -plane.height, if points { 1.0 } else { 0.0 }, 0.0])
+    renderer.model_draws.draw_forward(pass, plane.view, plane.list, renderer.forward_pipeline, renderer.textured_forward_pipeline)
     pass.end()
 }
 
@@ -310,6 +374,7 @@ pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prep
         frame.copy_texture(renderer.targets.depth, pair.depth)
         renderer.open_scene(frame, prepared)
     } else { renderer.draw_emission(frame, prepared) }
+    pass.set_vertex_data(CLIP_SLOT, [0.0, 1.0, 0.0, 0.0])
     renderer.model_draws.draw_transparent(pass, renderer.view, renderer.transparent_pipeline, renderer.textured_transparent_pipeline, renderer.glass_pipeline)
     pass.set_depth_state(renderer.scene_depth_state)
     pass.set_cull_mode(.None)
@@ -319,11 +384,15 @@ pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prep
 pub fn Renderer.draw_output(mut renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame, to: platform.TextureRef) needs { platform.Rt } {
     renderer.model_pictures.draw_requested(renderer.gpu, frame, mut renderer.model_draws)
     let targets: view RenderTargets = renderer.targets
-    frame.generate_mipmaps(targets.light)
+    // Only the halo and measured exposure read lower levels of scene light.
+    let halo = prepared.settings.halo_strength != 0.0
+    if halo || renderer.auto_exposure.is_enabled { frame.generate_mipmaps(targets.light) }
     let exposure = renderer.auto_exposure.draw(frame, targets.light.as_ref())
-    let pass = shader_library.begin_fullscreen_pass(frame, renderer.halo_pipeline, targets.halo.as_ref(), [targets.light.as_ref()], "halo")
-    pass.set_fragment_data(0, renderer.view.constants)
-    shader_library.draw_fullscreen(move pass)
+    if halo {
+        let pass = shader_library.begin_fullscreen_pass(frame, renderer.halo_pipeline, targets.halo.as_ref(), [targets.light.as_ref()], "halo")
+        pass.set_fragment_data(0, renderer.view.constants)
+        shader_library.draw_fullscreen(move pass)
+    }
     let pass = shader_library.begin_fullscreen_pass(frame, renderer.output_pipeline, to, [targets.light.as_ref(), targets.halo.as_ref(), exposure], "output")
     pass.set_fragment_data(0, renderer.view.constants)
     pass.set_fragment_value(SETTINGS_SLOT, prepared.settings)
