@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 import built_clips as clips
-from compendium_inventory import sources, state
+from compendium_inventory import REPLACEMENTS, sources, state
 
 
 def main():
@@ -23,6 +23,8 @@ def main():
     # Freeze the list before starting slow high-resolution skin builds.
     jobs = {rig: sorted(n for group in sources(rig).values() for n in group
                         if state(rig, n) == "candidate") for rig in clips.creatures()}
+    jobs[clips.HUMAN].extend(sorted(name for name in REPLACEMENTS - set(jobs[clips.HUMAN])
+                                    if state(clips.HUMAN, name) == "candidate"))
     if args.since:
         # Only skip if both artifacts still match the prior successful build.
         with (args.since/"comparison.tsv").open(newline="") as previous:
