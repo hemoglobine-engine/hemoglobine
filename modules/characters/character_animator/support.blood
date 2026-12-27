@@ -19,7 +19,10 @@ priv fn support_share(clip: animation.Clip, foot: u64, time: f32) -> f32 {
         if mark.foot.to_u64() != foot { continue }
         away = std.f32.min(away, std.f32.max(mark.from - time, time - mark.to))
     }
-    1.0 - std.f32.smoothstep(0.0, 5.0 / 30.0, away)
+    let window = 5.0 / 30.0
+    let entered = if clip.event_time("kneels") == .Some(0.0) { window } else { time }
+    let edge = std.f32.min(entered, clip.duration() - time)
+    std.f32.smoothstep(0.0, window, edge) * (1.0 - std.f32.smoothstep(0.0, window, away))
 }
 
 // The stored clip stays in the source rig. Fit its loaded copy once.
@@ -31,26 +34,75 @@ pub fn fit_support(source: armature.Skeleton, rig: armature.Skeleton, scale: f32
     let pose = rig.rest_pose()
     let limbs = ik.LimbSolvers.new(rig)
     let angles = rig.rest_angles()
+    // FEET-14. If the first frame already carries weight, the
+    // opening print belongs to the fitted pose in the preceding state.
+    let initial = Vec.filled(rig.feet.len(), math.Vec3.ZERO)
+    let joined = initial.clone()
+    let knee = clip.event_time("kneels") ?? -1.0
+    if knee >= 0.0 {
+        clip.sample(knee, mut angles)
+        source.apply(angles, mut origin)
+        for j in 0..3 { angles[j] *= scale }
+        rig.apply(angles, mut pose)
+        for i in 0..rig.feet.len() {
+            joined[i] = sole_sites(rig, pose, i)[2].sub(sole_sites(source, origin, i)[2].scale(scale))
+        }
+    }
     for k in 0..clip.count {
         let start = k * clip.width
         for j in 0..clip.width { angles[j] = clip.angles[start + j] }
         source.apply(angles, mut origin)
         for j in 0..3 { angles[j] *= scale }
         rig.apply(angles, mut pose)
+        let shift = math.Vec3.ZERO
+        let supports = 0u64
         for i in 0..rig.feet.len() {
             let weight = support_share(clip, i, k.to_f32() * clip.step)
-            if weight <= 0.0 { continue }
+            if weight <= 0.0 && k > 0 { continue }
             let ankle = rig.feet[i].bone
             let leg = rig.limbs.find_index({ limb => limb.end == ankle }) ?? continue
             let from = sole_sites(source, origin, i)
             let to = sole_sites(rig, pose, i)
             let lowest = 0u64
             for j in 1..3 { if from[j].y < from[lowest].y { lowest = j } }
+            let time = k.to_f32() * clip.step
+            let target = to[lowest]
+            for mark in clip.contacts {
+                if mark.foot.to_u64() != i || time < mark.from || time > mark.to { continue }
+                if k == 0 || (k - 1).to_f32() * clip.step < mark.from {
+                    initial[i] = if knee >= mark.from && knee <= mark.to {
+                        joined[i]
+                    } else { to[2].sub(from[2].scale(scale)) }
+                }
+                if lowest == 2 { target = from[2].scale(scale).add(initial[i]) }
+            }
+            if weight <= 0.0 { continue }
+            target.y = floor + (from[lowest].y - rest) * scale
+            target = to[lowest].lerp(target, weight)
             let goal = pose.global[ankle.to_u64()]
-            let delta = from[lowest].scale(scale).sub(to[lowest])
-            delta.y += floor - rest * scale
-            goal.p = goal.p.add(delta.scale(weight))
-            limbs.reach(rig, leg, mut angles, mut pose, goal, 1.0, math.Vec3.ZERO, std.f32.INFINITY, true)
+            let delta = target.sub(to[lowest])
+            // FEET-6/8. At the ankle limit the ball and toe have
+            // moved around the hinge. Resolve at the drawn pivot.
+            for _ in 0..8 {
+                if delta.length() < 0.0001 { break }
+                goal.p = goal.p.add(delta)
+                limbs.reach(rig, leg, mut angles, mut pose, goal, 1.0, math.Vec3.ZERO, std.f32.INFINITY, true)
+                rig.apply(angles, mut pose)
+                let error = target.sub(sole_sites(rig, pose, i)[lowest])
+                if error.length() >= delta.length() { break }
+                delta = error
+            }
+            // F1. At full flexion an ankle correction may run into the
+            // knee limit. Resolve common pressure on the two toe tips
+            // by projecting the root, leaving both joint chains intact.
+            if lowest == 2 && clip.planted(i, time) {
+                shift = shift.add(target.sub(sole_sites(rig, pose, i)[2]))
+                supports += 1
+            }
+        }
+        if supports == 2 {
+            clip.angles[start] += shift.x / (2.0 * scale)
+            clip.angles[start + 2] += shift.z / (2.0 * scale)
         }
         for j in 3..clip.width { clip.angles[start + j] = angles[j] }
     }
