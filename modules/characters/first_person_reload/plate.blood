@@ -1,0 +1,344 @@
+namespace first_person_reload
+
+// VIEW-10 and HAND-10. The pistol contains the magazine shaft.
+// The footplate alone is exposed. magHold is below the actual
+// model, so only the measured plate can provide the opposed hold.
+@derive(Copy) struct Plate {
+    hand: armature.Transform, width: f32, pinch: compendium_hand.Pinch
+    point: math.Vec3
+}
+
+priv fn plate_grips(rig: armature.Skeleton, left: compendium_hand.Hand, right: compendium_hand.Hand,
+    fire: Hold, prop: grip.Prop, magazine: grip.Prop, well: armature.Transform, base: math.Vec3) -> Vec<Plate> fails { data_tables.DataError } {
+    let plate = magazine.shapes[0]
+    let pose = rig.rest_pose()
+    let angles = fire.closed.clone()
+    rig.apply(angles, mut pose)
+    let right_skin = hand_skin(rig, pose, right.wrist, fire.hand)
+    let trigger = right.grasp(rig, pose, well.inverse().mul(fire.hand), magazine, 0)
+    let depth = std.f32.max(trigger.skin_depth, trigger.depth)
+    if depth > PALM_SKIN { fail data_tables.make_error("HAND-5: trigger hand cuts magazine by ${depth*1000.0} mm") }
+    let result: Vec<Plate> = []
+    let errors = [std.f32.INFINITY; 3]
+    let count = [0u64; 3]
+    let center = plate.a.lerp(plate.b, 0.5)
+    // Test the two pairs of parallel edges. Sweep the contact
+    // line along the material and rotate the wrist around it.
+    for along in [false, true] {
+        let axis = if along { math.Vec3.Z } else { math.Vec3.X }
+        let side = if along { math.Vec3.X } else { math.Vec3.Z }
+        let width = 2.0 * (if along { plate.half.z } else { plate.half.x })
+        let reach = if along { plate.half.x } else { plate.half.z }
+        // HAND-10 resolves the separation of the two rounded pads
+        // within 2 mm. Test both edges of this band on the thin plate.
+        for slack in [0.0f32, -0.5, 0.5, -0.9, 0.9] {
+            let pinch = left.pinch(rig, width + slack * PALM_SKIN) catch { _ => continue }
+            if std.f32.abs(pinch.gap - width) > PALM_SKIN { continue }
+            let local = left.rest.turn(pinch.center)
+            let line = left.rest.turn(pinch.direction)
+            left.write(rig, pinch.pose, mut angles)
+            rig.apply(angles, mut pose)
+            for sign in [-1.0f32, 1.0] {
+                for i in 0..72 {
+                    let roll = i.to_f32() * std.f32.TAU / 72.0
+                    let direction = math.Quat.from_axis_angle(axis, roll).mul_vec3(math.Vec3.Y)
+                    let turn = compendium_run.turn_onto(line, left.rest.fingers, axis.scale(sign), direction)
+                    let span = std.f32.ceil(reach / PALM_SKIN).to_u64()
+                    for j in 0..=2*span {
+                        let point = center.add(side.scale(reach * (j.to_f32() / span.to_f32() - 1.0)))
+                        point.y = base.y
+                        for k in 0..=2 {
+                            // Test the lower edge, centreline and upper edge.
+                            let at = point.add(math.Vec3.Y.scale(k.to_f32() * plate.half.y))
+                            let wrist = armature.Transform { p: at.sub(turn.mul_vec3(local)), q: turn }
+                            let grip = left.grasp(rig, pose, wrist, magazine, 0)
+                            let d = std.f32.max(grip.depth, grip.skin_depth)
+                            if !grip.opposed || grip.parts < 2 { continue }
+                            errors[0] = std.f32.min(errors[0], d)
+                            if !grip.valid() { continue }
+                            count[0] += 1
+                            let placed = well.mul(wrist)
+                            let gun = left.grasp(rig, pose, placed, prop, 0)
+                            let hit = std.f32.max(gun.depth, gun.skin_depth)
+                            errors[1] = std.f32.min(errors[1], hit)
+                            if hit > PALM_SKIN { continue }
+                            count[1] += 1
+                            let peer = contact_pair(left, hand_skin(rig, pose, left.wrist, placed), right_skin)
+                            errors[2] = std.f32.min(errors[2], peer.depth)
+                            if peer.depth > PALM_SKIN { continue }
+                            count[2] += 1
+                            result.push(Plate { hand: wrist, width, pinch, point: at })
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if result.is_empty() {
+        fail data_tables.make_error("HAND-5: plate/gun/hands ${count[0]}/${count[1]}/${count[2]} best depths ${errors[0]*1000.0}/${errors[1]*1000.0}/${errors[2]*1000.0} mm")
+    }
+    result
+}
+
+pub fn compile_pistol(kit: authoring.Kit, source: ReloadSource, name: str, check: (armature.Pose) -> (u64, u64)) -> Reload fails { data_tables.DataError } {
+    if source.gun != "pistol" || source.part != "pistol_magazine" || name != "reload_pistol" {
+        fail data_tables.make_error("VIEW-10: expected the measured detachable pistol magazine")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let prop: view grip.Prop = kit.props[kit.prop(source.gun)?]
+    let magazine: view grip.Prop = kit.props[kit.prop(source.part)?]
+    let triggers = holds_for(rig, prop, source.trigger, "r", true)?
+    let base = magazine.point(source.hold)?.p
+    let well = armature.Transform { p: magazine.point("well")?.p, q: math.Quat.IDENTITY }
+    let body = compendium_run.Body.of(rig)?
+    let arms = Arms.of(rig, kit.hand("l")?, kit.hand("r")?)?
+    let slot = magazine.point("shaft_bottom")?.p
+    let errors = ""
+    for f in triggers {
+        let fire = f.clone()
+        let grips = plate_grips(rig, left, right, fire, prop, magazine, well, base) catch {
+            data_tables.DataError { message } => { errors = "$errors $message"; continue }
+        }
+        // USE-3. Screen a neutral reach to the named pocket first.
+        // Enclose the plate in the horizontal plane at every roll.
+        // Recheck the actual support after the chest turn below.
+        let shape = magazine.shapes[0]
+        let radius = std.f32.hypot(shape.half.x, shape.half.z)
+        let near = std.f32.INFINITY
+        let keep: Vec<Plate> = []
+        let sample = rig.rest_pose()
+        let lower = rig.site_at(sample, rig.site(source.pouch)?)
+        for grip in grips {
+            let ok = false
+            for i in 0..TILT_WAYS {
+                let outward = lower.turn(math.Vec3.NEG_Z)
+                let q = math.Quat.from_rotation_y(i.to_f32()*std.f32.TAU/TILT_WAYS.to_f32()).mul(compendium_run.turn_onto(slot, math.Vec3.X, math.Vec3.Y, outward))
+                let m = armature.Transform { p: lower.p.add(outward.scale(radius)).sub(q.mul_vec3(base)), q }
+                let cost = fits_hand(body, mut arms, sample, arms.left, m.mul(grip.hand))
+                near = std.f32.min(near, cost)
+                if cost <= 1.0 { ok = true;break }
+            }
+            if ok { keep.push(grip) }
+        }
+        if keep.is_empty() { errors = "$errors pocket strain $near"; continue }
+        let own = plate_fit(body, mut arms, fire, keep, prop.point("trigger")?.p, well, base, slot.normalize_or_zero(), base.length()) catch {
+            data_tables.DataError { message } => { errors = "$errors ${grips.len()} $message"; continue }
+        }
+        fit_trigger(body, mut arms, left, right, mut fire, own, prop, magazine, well, check) catch {
+            data_tables.DataError { message } => { errors = "$errors $message"; continue }
+        }
+        let contacts = clasps(rig,left,kit.hand("r")?,fire,prop,source.support,0.0)?
+        let pose = rig.rest_pose()
+        rig.apply(turned(body, own.turn)?, mut pose)
+        let place = rig.site_at(pose, rig.site(source.pouch)?)
+        let pouch = plate_pocket(body, mut arms, pose, left, place, magazine, own.grasp, slot.normalize_or_zero(), well, own.gun, base.length()) catch {
+            data_tables.DataError { message } => { errors = "$errors $message"; continue }
+        }
+        let mark = prop.point(source.trigger)?.p
+        let clasp = find_clasp(body, mut arms, pose, fire, left, contacts, magazine, well, mark, own.gun) catch {
+            data_tables.DataError { message } => { errors = "$errors $message"; continue }
+        }
+        return pistol_cycle(kit, body, mut arms, prop, magazine, fire, own, left, right, well, slot.normalize_or_zero(), base.length(), pouch, clasp, name, check)?
+    }
+    fail data_tables.make_error("$name: $errors")
+}
+
+// Work in the gun's local frame until choosing the shoulders.
+// The plate and wrist travel together for the whole slot depth.
+@derive(Copy) struct PlateFit {
+    gun: armature.Transform, grasp: Plate, turn: f32, tilt: f32
+}
+
+priv fn fits_hand(body: compendium_run.Body, mut arms: Arms, pose: armature.Pose, limb: u64, goal: armature.Transform) -> f32 {
+    let rig: view armature.Skeleton = body.rig
+    let parent: view armature.Limb = rig.limbs[limb]
+    let shoulder = pose.global[parent.root.to_u64()].p
+    if shoulder.distance(goal.p) > REACH_SHARE * arm_length(rig, parent) - EXACT { return std.f32.INFINITY }
+    let base = if limb == arms.left { arms.left_arm } else { arms.right_arm }
+    let rest = if limb == arms.left { arms.left_rest } else { arms.right_rest }
+    let target = compendium_hand.Arm { shoulder, bend: pose.global[arms.chest].turn(base.bend), ..base }
+    let swing = compendium_hand.Swing {}
+    let cost = swing.arm(target, compendium_hand.Bar.fixed(rest.at(goal), base.right), 0.0, STEP).wrist.strain()
+    if cost > 1.0 { return cost }
+    let own = pose.clone()
+    let angles = rig.angles_of(pose)
+    let (miss, strain, clear) = stationary_arm(body, mut arms, limb, mut angles, mut own, goal)
+    if miss > EXACT || !clear || !arms.bends_forward(rig, limb, own) { return std.f32.INFINITY }
+    strain
+}
+
+priv fn plate_fit(body: compendium_run.Body, mut arms: Arms, fire: Hold, grips: [Plate], trigger: math.Vec3,
+    well: armature.Transform, foot: math.Vec3, axis: math.Vec3, length: f32) -> PlateFit fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let chest = rig.site("chest")?
+    let maximum = REACH_SHARE * (arms.right_arm.upper + arms.right_arm.fore)
+    let head = [0u64; 3]
+    let mildest = [std.f32.INFINITY; 2]
+    let best: Option<PlateFit> = .None
+    // UPPER-1, VIEW-10. Search chest turns in increasing magnitude
+    // up to RIG-5, with tilt from 10 to 30 degrees. The trigger may
+    // rise above the eye to present the bottom of the grip. Reject
+    // a slot turned away from the eye before testing both wrists.
+    for angle in 0..=12 {
+        let turn = ((angle+1)/2).to_f32() * 5.0 * (if angle%2==0 { -1.0f32 } else { 1.0f32 })
+        let angles = turned(body, turn)?
+        rig.apply(angles, mut pose)
+        let eye = animation.eye(rig, pose).p
+        let line = rig.site_at(pose, chest).p
+        let cost = std.f32.INFINITY
+        for degree in 2..=6 {
+            let tilt = degree.to_f32() * 5.0
+            for i in 0..TILT_WAYS {
+                let v = math.Quat.from_rotation_y(i.to_f32() * std.f32.TAU / TILT_WAYS.to_f32()).mul_vec3(math.Vec3.NEG_X)
+                let q = math.Quat.from_axis_angle(v, tilt * DEGREE)
+                for j in 1..=TILT_WAYS {
+                    let depth = maximum * j.to_f32() / TILT_WAYS.to_f32()
+                    for k in 3..=5 { for m in 0..=8 {
+                        let center = line.lerp(eye, k.to_f32() / 4.0).add(math.Vec3.NEG_Z.scale(depth))
+                        let ls = pose.global[rig.limbs[arms.left].root.to_u64()].p
+                        let rs = pose.global[rig.limbs[arms.right].root.to_u64()].p
+                        center.x = ls.lerp(rs, m.to_f32()/8.0).x
+                        let gun = armature.Transform { p: center.sub(q.mul_vec3(trigger)), q }
+                        let slot = gun.mul(well)
+                        let outward = gun.turn(axis)
+                        if eye.sub(slot.point(foot)).dot(outward) <= 0.0 { continue }
+                        head[0] += 1
+                        let primary = fits_hand(body, mut arms, pose, arms.right, gun.mul(fire.hand))
+                        if primary >= cost || primary > 1.0 { continue }
+                        head[1] += 1
+                        for grasp in grips {
+                            let at = slot.mul(grasp.hand)
+                            let l = fits_hand(body, mut arms, pose, arms.left, at)
+                            mildest[0] = std.f32.min(mildest[0], l)
+                            if l >= cost || l > 1.0 { continue }
+                            let end = armature.Transform { p: at.p.add(outward.scale(length)), ..at }
+                            let down = fits_hand(body, mut arms, pose, arms.left, end)
+                            mildest[1] = std.f32.min(mildest[1], down)
+                            if down >= cost || down > 1.0 { continue }
+                            head[2] += 1
+                            let worst = std.f32.max(std.f32.max(l, down), primary)
+                            if worst >= cost { continue }
+                            cost = worst
+                            best = .Some(PlateFit { gun, grasp, turn, tilt })
+                        }
+                    } }
+                }
+            }
+        }
+        if best is .Some(fit) { return fit }
+    }
+    fail data_tables.make_error("UPPER-1 ${head[0]}/${head[1]}/${head[2]} strains ${mildest[0]} ${mildest[1]}")
+}
+
+// VIEW-10. In the pocket the plate remains exposed. The top edge
+// of the pocket meets the first finger or the base of the box.
+priv fn plate_pocket(body: compendium_run.Body, mut arms: Arms, pose: armature.Pose, left: compendium_hand.Hand,
+    pocket: armature.Transform, magazine: grip.Prop, grasp: Plate, axis: math.Vec3, well: armature.Transform,
+    gun: armature.Transform, length: f32) -> Pouch fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let digits = rig.rest_angles()
+    left.write(rig, grasp.pinch.pose, mut digits)
+    let hands = rig.rest_pose()
+    rig.apply(digits, mut hands)
+    let outside = pocket.turn(math.Vec3.NEG_Z)
+    let out = math.Vec3.new(outside.x, 0.0, outside.z).normalize_or_zero()
+    let direction = math.Vec3.Y.cross(out)
+    let plate = magazine.shapes[0]
+    let side = std.f32.hypot(plate.half.x, plate.half.z)
+    let (best, mildest) = (std.f32.INFINITY, std.f32.INFINITY)
+    let option: Option<Pouch> = .None
+    let count = [0u64; 2]
+    for i in 0..TILT_WAYS {
+        let slope = math.Quat.from_rotation_y(i.to_f32() * std.f32.TAU / TILT_WAYS.to_f32())
+        let q = slope.mul(compendium_run.turn_onto(axis, math.Vec3.X, math.Vec3.Y, out))
+        let at = armature.Transform { p: math.Vec3.ZERO, q }
+        let depth = at.point(plate.a.lerp(plate.b, 0.5)).y - plate.half.y
+        let wide = side
+        for c in hand_skin(rig, hands, left.wrist, at.mul(grasp.hand)) {
+            depth = std.f32.min(depth, std.f32.min(c.a.y - c.ra, c.b.y - c.rb))
+            wide = std.f32.max(wide, std.f32.max(std.f32.abs(c.a.dot(direction)) + c.ra, std.f32.abs(c.b.dot(direction)) + c.rb))
+        }
+        if depth <= 0.0 { continue }
+        count[0] += 1
+        let center = pocket.p.add(out.scale(side)).sub(math.Vec3.Y.scale(depth))
+        let shift = direction.scale(0.5 * (side + wide))
+        let old = armature.Transform { p: center.sub(shift), q }
+        let next = armature.Transform { p: center.add(shift), q }
+        let worst = 0.0f32
+        let solved = true
+        for place in [old, next] {
+            let own = place.mul(grasp.hand)
+            let strain = fits_hand(body, mut arms, pose, arms.left, own)
+            mildest = std.f32.min(mildest, strain)
+            if strain > 1.0 { solved = false; break }
+            count[1] += 1
+            let way = MagazineWay { well: well.mul(grasp.hand), axis, clear: length, pouch: own, depth }
+            for n in 1..=24 {
+                let target = way.at(gun, n.to_f32()/24.0)
+                let off = fits_hand(body, mut arms, pose, arms.left, target)
+                if off > 1.0 { solved = false; break }
+                worst = std.f32.max(worst, off)
+            }
+            if !solved { break }
+        }
+        if !solved { continue }
+        if worst >= best { continue }
+        best = worst
+        option = .Some(Pouch { old, next, depth, lug_down: true })
+    }
+    option ?? fail data_tables.make_error("UPPER-1: pocket ${count[0]}/${count[1]} cost $mildest")
+}
+
+// HAND-8. Use the same opposed clasp before and after the exchange.
+// Intersect its trigger line with the line of the raised weapon.
+priv fn find_clasp(body: compendium_run.Body, mut arms: Arms, pose: armature.Pose, fire: Hold, hand: compendium_hand.Hand,
+    supports: [Clasp], magazine: grip.Prop, well: armature.Transform, trigger: math.Vec3, gun: armature.Transform) -> (armature.Transform, Clasp) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let chest = rig.site_at(pose,rig.site("chest")?).p
+    let root = gun.point(trigger)
+    let maximum = REACH_SHARE * (arms.right_arm.upper + arms.right_arm.fore)
+    let valid: Vec<Clasp> = []
+    let grip = pose.clone()
+    for support in supports {
+        rig.apply(support.angles, mut grip)
+        let overlap = hand.grasp(rig, grip, well.inverse().mul(support.at), magazine, 0)
+        if overlap.depth > PALM_SKIN || overlap.skin_depth > PALM_SKIN { continue }
+        valid.push(support.clone())
+    }
+    let (best, r, l) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let found: Option<(armature.Transform, Clasp)> = .None
+    for i in 0..=TILT_WAYS {
+        let share = i.to_f32()/TILT_WAYS.to_f32()
+        for j in 0..=TILT_WAYS {
+            let at = chest.add(math.Vec3.NEG_Z.scale(maximum * j.to_f32() / TILT_WAYS.to_f32()))
+            let start = armature.Transform { p: at.lerp(root, share).sub(trigger), q: math.Quat.IDENTITY }
+            let cost = fits_hand(body, mut arms, pose, arms.right, start.mul(fire.hand))
+            r = std.f32.min(r, cost)
+            if cost >= best || cost > 1.0 { continue }
+            let shoulder = pose.global[rig.limbs[arms.right].root.to_u64()].p
+            let last = gun.mul(fire.hand)
+            let clear = true
+            let own = cost
+            for step in 1..24 {
+                let sample = reach_arc(start.mul(fire.hand), last, shoulder, step.to_f32()/24.0)
+                let off = fits_hand(body, mut arms, pose, arms.right, sample)
+                own = std.f32.max(own, off)
+                if own >= best || own > 1.0 { clear = false; break }
+            }
+            if !clear { continue }
+            for support in valid {
+                let off = fits_hand(body, mut arms, pose, arms.left, start.mul(support.at))
+                l = std.f32.min(l, off)
+                let worst = std.f32.max(own, off)
+                if worst > 1.0 || worst >= best { continue }
+                best = worst
+                found = .Some((start, support.clone()))
+            }
+        }
+    }
+    found ?? fail data_tables.make_error("UPPER-1: ${valid.len()} clasps clear of magazine, best strain r $r l $l")
+}
