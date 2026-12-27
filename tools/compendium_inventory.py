@@ -3,7 +3,6 @@ import argparse
 from collections import Counter
 import csv
 import json
-import json
 from pathlib import Path
 import sys
 
@@ -15,6 +14,33 @@ EXAMPLES = {"run_compendium", "rifle_reload_first_person"}
 # The original game table explicitly marked these aliases as stand-ins.
 REPLACEMENTS = {"climb_slope", "talk_kneeling", "snared", "fish_fight", "heal",
                 "unroll_bedroll", "downed_rifle", "reload_pistol", "lie_down"}
+
+
+def reverse_rise(root, rows):
+    """Dwar sends the same phase to either actor request and decreases it when lying down."""
+    lookup = {row["motion"]: row for row in rows}
+    a, b = lookup["get_up"], lookup["lie_down"]
+    if (a.get("clip") != "get_up" or a.get("clock") != "share" or not a.get("mirrored")
+            or {k:v for k,v in a.items() if k!="motion"} != {k:v for k,v in b.items() if k!="motion"}):
+        return False
+    names = ["lies", "elbows", "kneels", "stands"]
+    if a.get("points") != [{"at":i,"event":name} for i,name in enumerate(names)]:
+        return False
+    clock = (root/"character/body_clocks.blood").read_text()
+    requests = (root/"character/motion_requests.blood").read_text()
+    if ("lies_down: target < point" not in clock or "target - shift.get_up_point" not in clock
+            or "if shift.lies_down { .LieDown } else { .GetUp }, shift.get_up_point" not in requests):
+        return False
+    path = clips.folder_of(clips.HUMAN)/"built/get_up.clip"
+    if not path.is_file():
+        return False
+    data = clip_info(path)
+    events = {event["name"]:event["time"] for event in data["events"]}
+    if not all(name in events for name in names):
+        return False
+    times = [events[name] for name in names]
+    return (times[0] == 0 and abs(times[-1] - (data["count"]-1)*data["step"]) < 1e-5
+            and all(x < y for x,y in zip(times,times[1:])))
 
 
 def check_game(root, target):
@@ -30,7 +56,8 @@ def check_game(root, target):
             name, motion = row["clip"], row["motion"]
             build = state(clips.HUMAN, name)
             problems = []
-            if row.get("stand_in") or (motion in REPLACEMENTS and name != motion):
+            reverse = motion == "lie_down" and name == "get_up" and reverse_rise(root, rows)
+            if row.get("stand_in") or (motion in REPLACEMENTS and name != motion and not reverse):
                 problems.append("stand-in")
             path = clips.folder_of(clips.HUMAN) / "built" / (name + ".clip")
             if path.exists():
