@@ -204,7 +204,8 @@ def slot_report(motion, clip):
     spans = [times["magazine_" + name] for name in order]
     if any(a >= b for a, b in zip(spans, spans[1:])):
         raise ValueError("VIEW-10: unordered magazine events")
-    gun, = [h for h in clip["held"] if h["prop"] == "rifle"]
+    weapon = "pistol" if clip["name"] == "reload_pistol" else "rifle"
+    gun, = [h for h in clip["held"] if h["prop"] == weapon]
     parents = [h for h in clip["held"] if h["prop"] == "magazine"]
     switches = [(gun["from"], spans[0]), (spans[0], spans[2]), (spans[3], click), (click, gun["to"])]
     if [(h["from"], h["to"]) for h in parents] != switches:
@@ -277,6 +278,113 @@ def box_turns(motion, expected=5):
           f"on {worst[2]} at frame {worst[1]}.")
     if worst[0] > 2:
         raise ValueError("HAND-8: box turned more than two degrees in the hand")
+
+
+def pistol_transfer(motion, clip):
+    """Plate, clasp, seated and withdrawn geometry in the actual played frames."""
+    frames, fps = motion["frames"], motion["fps"]
+    count = len(frames)
+    rate, left = divmod(count - 1, clip["count"] - 1)
+    if left or not rate or clip["loops"] or fps < 60 - 1.e-4:
+        raise ValueError("WORK-5: expected every source key and all intervening samples")
+    timeline = {event["name"]: round(event["time"] * fps) for event in clip["events"]}
+    exits, stows, takes, seats = [timeline["magazine_" + event] for event in ("out", "stored", "taken", "in")]
+    if not frames[0]["supporting"] or not frames[-1]["supporting"]:
+        raise ValueError("HAND-8: expected the same clasp before and after reload")
+    first = next(i for i, f in enumerate(frames) if not f["supporting"])
+    last = max(i for i, f in enumerate(frames) if not f["supporting"])
+    if not first < exits < seats < last or any(f["supporting"] for f in frames[first:last+1]):
+        raise ValueError("HAND-8: unexpected support phases")
+    for samples in (frames[:first], frames[last+1:]):
+        clasp_report({"frames": samples, "support": {"hand": "l", "on": "r", "from": 0, "to": len(samples) - 1}})
+    if any(not 0 <= f["clasp"]["depth"] <= .002 for f in frames):
+        raise ValueError("HAND-5: inter-hand depth over 2 mm")
+    holds = motion["holds"]
+    if (len(holds) != 3 or holds[0]["from"] or holds[0]["to"] != count - 1 or holds[0]["hand"] != "r"
+            or not holds[0]["thing"].startswith("weapon_")):
+        raise ValueError("HAND-8: expected one continuous trigger grip and two magazine grips")
+    for phase, hold, start, end in (("old", holds[1], exits, stows), ("new", holds[2], takes, seats)):
+        if (hold["hand"] != "l" or hold["thing"] != f"magazine_{phase}_0" or hold["from"] != start
+                or not end <= hold["to"] <= end + rate):
+            raise ValueError(f"HAND-9: incomplete {phase} contact at handoff")
+        error = drift = 0
+        for f in frames[start:hold["to"] + 1]:
+            pinch = f["pinch"]
+            width = 2 * f["things"][hold["thing"]]["box"][-1][2]
+            if not (0 <= pinch["index"] <= 45 and 0 <= pinch["thumb"] <= 45 and 0 <= pinch["facing"] <= 50
+                    and abs(pinch["gap"] - width) <= .002):
+                raise ValueError(f"HAND-10: {phase} pinch is not opposed on the plate")
+            error = max(error, abs(pinch["gap"] - width))
+            drift = max(drift, math.dist(pinch["center"], f["marks"][hold["thing"]]))
+        print(f"HAND-10: {phase} worst width error {1000*error:.3f} mm, pad centre miss {1000*drift:.3f} mm.")
+        if drift > .002:
+            raise ValueError(f"HAND-10: {phase} pinch centre left the plate")
+    worst = 0
+    for i, f in enumerate(frames):
+        m = f["marks"]
+        if i <= exits or i >= seats:
+            actual = m["base_old" if i <= exits else "base_new"]
+            worst = max(worst, math.dist(actual, m["seat"]))
+        if timeline["magazine_push"] <= i <= seats:
+            delta = sub(m["base_new"], m["seat"])
+            axis = m["slot_axis"]
+            parallel = dot(axis, delta)
+            miss = math.dist(delta, [v * parallel for v in axis])
+            worst = max(worst, miss)
+    print(f"VIEW-10: maximum seated or lateral error {1000 * worst:.4f} mm.")
+    if worst > .002:
+        raise ValueError("VIEW-10: plate not in the well or off axis during the final push")
+
+
+    pistol_speeds(frames, fps, rate, first - 1, exits, stows, takes, seats, holds[2]["to"], last + 1)
+
+
+def pistol_speeds(frames, fps, rate, start, exits, stows, takes, seats, release, end):
+    """UPPER-8, HAND-7/9. Measure the wrist between each actual handoff."""
+    # HAND-9 opens in place for the book's 0.25 s before moving.
+    # USE-4 pauses for 0.1 s on taking before each carry.
+    opening, pause = [rate * round(t * fps / rate) for t in (.25, .1)]
+    trips = [(start + opening, exits), (exits + pause, stows), (stows + opening, takes),
+             (takes + pause, seats), (release + opening, end)]
+    for side in ("l", "r"):
+        for i, (a, b) in enumerate(trips):
+            if side == "r" and i not in (0, 4):
+                continue
+            if a % rate or b % rate or a >= b:
+                raise ValueError("HAND-9: expected handoffs on source frames")
+            points = [f[side]["wrist"] for f in frames[a:b + 1]]
+            speeds = [math.dist(x, y) * fps for x, y in zip(points, points[1:])]
+            keys = points[::rate]
+            raw = [math.dist(x, y) * fps / rate for x, y in zip(keys, keys[1:])]
+            # HAND-7 finishes the straight-in stroke at .30+.62. The
+            # rest of the reach closes the digits at a stationary wrist.
+            # The pistol reaches its high mark one POSE-5 lead earlier.
+            # On return it travels to the last sample, driving both hands.
+            stop = (b - a) / fps
+            if i in (0, 2):
+                straight = stop * (1 - (1 - .30 - .62) / (2 - .62))
+                if side == "r":
+                    stop -= .06
+                elif i == 0:
+                    stop = max(straight, stop - .06)
+                else:
+                    stop = straight
+            last = math.ceil(stop * fps / rate)
+            tops = [j + 1 for j, (x, y, z) in enumerate(zip(raw, raw[1:], raw[2:])) if x < y >= z]
+            moving = [j for j in tops if j < last]
+            residual = max((1000 * math.dist(x, keys[-1]) for x in keys[last:]), default=0)
+            peak, distance, span = max(speeds), sum(speeds) / fps, (b - a) / fps
+            share = (speeds.index(peak) + .5) / len(speeds)
+            print(f"UPPER-8: {side} trip {i+1}: {distance:.3f} m in {span:.3f} s, "
+                  f"{peak:.3f} m/s at {share:.1%}, peaks {len(moving)} in travel, "
+                  f"{len(tops)} total, closing drift {residual:.4f} mm.")
+            if residual > 2 or not 1 <= len(moving) <= 2:
+                raise ValueError("HAND-7: extra wrist peaks or wrist moving during closure")
+            if i in (1, 3):
+                if not (.21 <= share <= .46 and .60 <= distance <= 1.07 and 1.32 <= span <= 1.68 and .90 <= peak <= 1.47):
+                    raise ValueError("HAND-9: magazine carry outside duration or speed bounds")
+            elif not .25 <= share <= .44 or .38 <= distance <= .85 and not (.63 <= span <= 1.10 and .82 <= peak <= 1.47):
+                raise ValueError("UPPER-8: reach outside duration or speed bounds")
 
 
 def clasp_report(motion):
@@ -1229,7 +1337,7 @@ def main():
     shove = clip["name"] == "shove"
     forearm = clip["name"] == "shield_held"
     bound = clip["name"] in {"bound", "bound_tug"}
-    world = clip["name"] == "disarmed" or bound or forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    world = clip["name"] == "disarmed" or bound or forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] in ("rifle_reload", "reload_pistol")
     if args.body and not (thrust or shove or bound):
         parser.error("--body requires a thrust, restrained or shove clip")
     if shove and not args.body:
@@ -1292,7 +1400,12 @@ def main():
             box_turns(motion, 1 if clip["name"].startswith("pistol_") or clip["name"] == "down_pistol" else 2)
         else:
             slot_report(motion, clip)
-            box_turns(motion)
+            if clip["name"] == "reload_pistol":
+                pistol_transfer(motion, clip)
+                box_turns(motion, 3)
+                check_digit_mesh(motion)
+            else:
+                box_turns(motion)
         if world:
             head_report(motion)
         else:
