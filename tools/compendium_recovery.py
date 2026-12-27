@@ -277,6 +277,41 @@ def prone_rise(m, motion, rows, keys):
     stand_up(m, dict(motion, frames=frames[kneel:]), rows[kneel:], timing=1 / fps)
 
 
+def knee_crouch(motion, rows):
+    frames, fps = motion["frames"], motion["fps"]
+    duration = (len(frames) - 1) / fps
+    # First shift and extend from the knee. Transfer again before
+    # the spacing and toe angle change to the F22 quiet crouch.
+    shift, land, lift = .76, .76 + .84, .76 * 2 + .84
+    down = duration - .3
+    if motion["loop"] or not math.isclose(down - lift, (1 - .62) * 2 / 1.45, abs_tol=1e-6):
+        raise ValueError("FEET-10: incorrect final print duration")
+    if not {"heel_l", "toe_r", "calf_corrective_r"} <= set(rows[0]["bones"]):
+        raise ValueError("JUMP-9: incomplete one-knee support")
+    if not {"heel_l", "toe_l", "heel_r", "toe_r"} <= set(rows[-1]["bones"]):
+        raise ValueError("JUMP-9: missing crouch support")
+    worst = 0.
+    for i, row in enumerate(rows):
+        t = i / fps
+        if t <= lift and not {"heel_l", "toe_l"} <= set(row["bones"]):
+            raise ValueError(f"FEET-1: lost front support at {i}")
+        if t >= land and not {"heel_r", "toe_r"} <= set(row["bones"]):
+            raise ValueError(f"FEET-1: lost rear support at {i}")
+        for side, contact, free in (("r", shift, land), ("l", lift, down)):
+            if contact < t < free:
+                continue
+            source = frames[0] if t <= contact else frames[-1]
+            marks = ["toe"] if t <= shift and side == "r" else ["toe", "heel", "ball"]
+            for mark in marks:
+                label = f"{mark}_{side}"
+                worst = max(worst, math.dist(frames[i][label], source[label]))
+    height = frames[round((lift + down) * fps / 2)]["toe_l"][1]
+    if worst > .005 or not .013 <= height <= .020:
+        raise ValueError(f"FEET-1/10: drift {1000 * worst:.3f} mm, toe lift {1000 * height:.3f} mm")
+    print(f"  JUMP-9 knee to crouch {duration:.6f} s, maximum drift {1000 * worst:.3f} mm, "
+          f"final toe lift {1000 * height:.3f} mm")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -289,7 +324,8 @@ def main():
         for name in args.names:
             key = "sit_ground" if name in ("sit_ground_rise", "sit_ground_stand", "sit_ground_tuck", "sit_ground_bridge") else name
             source = json.loads((ANIMATION / "compendium" / f"{key}.json").read_bytes())
-            if source != {"kind": "recovery", "action": key}:
+            kind = "knee_crouch" if name == "lie_down_crouch" else "recovery"
+            if source != {"kind": kind, "action": key}:
                 parser.error(f"{name}: expected a recovery source")
             motion = json.loads((args.folder / f"{name}.json").read_bytes())
             rows = json.loads((args.folder / f"{name}.support.json").read_bytes())
@@ -305,6 +341,8 @@ def main():
                 tuck(measure, motion, rows)
             if name == "sit_ground_bridge":
                 bridge(measure, motion, rows)
+            if name == "lie_down_crouch":
+                knee_crouch(motion, rows)
             if name == "lie_down":
                 prone_rise(measure, motion, rows, json.loads((args.folder / "lie_down.keys.json").read_bytes()))
             if name == "get_up":
