@@ -22,9 +22,26 @@ Landscape ground pages heights, cliffs, floors and backdrop tiles through the sp
 | Forest with `--materials` | 125 | 2,179,072 | 442,260 | 1,849 before placement exclusions | 59,168 |
 | Mountains with `--trees` | 232 | 3,932,160 | 1,577,940 | 122,880 before water exclusions | 3,932,160 |
 
-Each of the four heaps reserves two extra 16 KiB tiles. Mip tails are included in the heap allowance. An update can copy each live tile once plus changed tail data, and each newly requested tree row once. Terrain keeps at most 64 staging tiles between updates. Larger transfers use temporary storage. The window frame queue allows two submitted frames, including the current frame after submission. Terrain upload buffers stay charged to their frame until completion. Tree rows are written directly to the pool. These ceilings apply to streamed payloads. The original height grid, persistent paint textures, visibility lists, collision data, allocator overhead and driver memory are separate.
+Each of the four heaps reserves two extra 16 KiB tiles. Mip tails are included in the heap allowance. An update can copy each live tile once plus changed tail data, and each newly requested tree row once. Terrain keeps at most 64 staging tiles between updates. Larger transfers use temporary storage. The window frame queue allows two submitted frames, including the current frame after submission. Terrain upload buffers stay charged to their frame until completion. In both terrain counters, `retiring_bytes` samples pending uploads at the end of recording. The separate `retiring_bound_bytes` adds uploads still pending just before the ground update to all new uploads. This bounds overlap when a previous frame finishes during the update. Tree rows are written directly to the pool. These ceilings apply to streamed payloads. The original height grid, persistent paint textures, visibility lists, collision data, allocator overhead and driver memory are separate.
 
 The harness exposes `terrain_stream`, `canopy_stream`, `prop_stream` and a corresponding `_peaks` value for each. Terrain and canopy report occupied slots, capacity, dropped tiles, total pool allocation, transferred bytes, CPU staging, retained mip or tree data and upload storage pending GPU completion. These pools and the persistent model palette are separate from the detail slots. They use their own residency policies and do not spend the 512 KiB model copy budget.
+
+### Read a route sample
+
+In Forest and Mountains, read `route_stream` and `route_stream_peaks` with the harness `values` command. In Hills, enable the cell displays to read the same `prop_stream`, `prop_stream_peaks` and `prop_stream_budget` fields as the showcases. A cancelled request keeps its reservation while `draining` is true.
+
+| Field in a route sample | What it measures |
+| --- | --- |
+| `live_bytes` | The persistent palette, detail group reservations including any pending image, sparse heaps and tree pool. The base palette is already included. |
+| `retiring_bytes` | Previously published models and images awaiting GPU completion, plus terrain uploads in flight. |
+| `padding_bytes` | Reported Metal allocation excess over those payloads, including the excess still retiring. A missing allocation size contributes zero. Count each owning allocation once, even when many instances use it. |
+| `combined_bytes` | The sum of the three fields above at this sample. The peak is the largest such sum observed on a frame. Adding independent field maxima can overstate it. |
+| `retained_cpu_bytes` | Model mip chains, glass and line arrays, height and backdrop mips, and source tree rows. |
+| `staging_bytes` | Pending model drawing arrays and placements plus the terrain update’s staging high-water mark. |
+| `uploaded_bytes` | Total copies during the update, including writes to the fixed tree pool. |
+| `device_bytes` | The whole device reading at the sample, including resources outside the route. |
+
+Use the terrain fields `retiring_bound_bytes` and `retiring_padding_bound_bytes` for conservative overlap during recording. A separate inspection camera can add an in-flight submission beyond the two display frames. The route totals describe samples at the end of recording. Check the component peaks for a mip swap or staging allocation that began and ended inside one update. The prop totals include reservations for partial uploads, so they can exceed the amount already allocated.
 
 ## Describe the cells
 
@@ -72,7 +89,7 @@ Hills allows a separate 32 MiB for previously displayed groups and mip tails sti
 
 The stream charges each outgoing resource once against the last recorded frame that could have used it. It returns those bytes only after that frame and all earlier consumers finish. An unpublished partial upload has no frame charge. If the remaining retirement budget cannot cover the current published payload, the stream keeps the current display and sets `cells.stats.waiting_for_gpu`. The next update checks completion again.
 
-`retiring_bytes` in the counters and peaks is separate from the current GPU payload. For finite retirement budgets, `device_bytes` reports total allocations on the device, including other rendering work. It cannot isolate driver overhead attributable to this stream. Do not add it to the payload counters.
+`retiring_bytes` in the counters and peaks is separate from the current GPU payload. The prop counters track Metal allocation excess in `padding_bytes` for live groups and `retiring_padding_bytes` for outgoing ones. Their sum plus current and retiring payload gives `combined_bytes`. Padding follows the same lifetime as its owning buffer or image. The reported excess does not cover internal driver bookkeeping. For finite retirement budgets, `device_bytes` reports total allocations on the device, including other rendering work. Do not add it to the payload counters.
 
 ## Order of calls
 

@@ -3,7 +3,7 @@ namespace application
 // Partition the GPU allowance into equal slots. The byte counts cover
 // streamed geometry, image payloads and unfinished replacements. Driver
 // padding is separate from the retirement and CPU payload allowances.
-@derive(Copy) pub struct StreamBudget {
+@derive(Copy, std.Json) pub struct StreamBudget {
     pub gpu_bytes: u64
     pub cell_bytes: u64
     pub bytes_per_frame: u64
@@ -31,20 +31,29 @@ namespace application
     pub failed: u64 = 0
     pub loading: u64 = 0
     pub waiting_for_gpu: bool = false
+    pub draining: bool = false
+    pub padding_bytes: u64 = 0
+    pub retiring_padding_bytes: u64 = 0
+    pub combined_bytes: u64 = 0
     pub staging_bytes: u64 = 0
     pub reserved_bytes: u64 = 0
     pub retiring_bytes: u64 = 0
     pub device_bytes: u64 = 0
     pub uploaded_bytes: u64 = 0
     pub retained_mip_bytes: u64 = 0
+    pub retained_geometry_bytes: u64 = 0
 }
 
 @derive(Copy, std.Json) pub struct StreamPeaks {
     pub reservations: StreamReservations = StreamReservations {}
+    pub padding_bytes: u64 = 0
+    pub retiring_padding_bytes: u64 = 0
+    pub combined_bytes: u64 = 0
     pub cell_decode_bytes: u64 = 0
     pub cell_geometry_bytes: u64 = 0
     pub staging_bytes: u64 = 0
     pub retained_mip_bytes: u64 = 0
+    pub retained_geometry_bytes: u64 = 0
     pub reserved_bytes: u64 = 0
     pub retiring_bytes: u64 = 0
     pub device_bytes: u64 = 0
@@ -145,7 +154,7 @@ priv fn LevelStream.reclaim(mut cells: LevelStream, mut renderer: flat_renderer.
     let .Some(index) = candidate else { return false }
     let .Some(old) = move cells.slots[index].content.take() else { return false }
     cells.slots[index].source.use_detail(old.stream, mut renderer.instances, false)
-    cells.retirement.retire(old.stream.published_bytes())
+    cells.retirement.retire_with_padding(old.stream.published_bytes(), old.stream.published_padding_bytes())
     model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances)
     true
 }
@@ -320,7 +329,10 @@ priv fn LevelStream.measure_reservations(mut cells: LevelStream) {
 }
 
 priv fn LevelStream.measure(mut cells: LevelStream) {
-    cells.stats = StreamStats { retiring_bytes: cells.retirement.pending_bytes() }
+    cells.stats = StreamStats {
+        draining: cells.draining
+        retiring_bytes: cells.retirement.pending_bytes(), retiring_padding_bytes: cells.retirement.pending_padding_bytes()
+    }
     cells.measure_reservations()
     cells.peaks.retiring_bytes = std.num.max(cells.peaks.retiring_bytes, cells.stats.retiring_bytes)
     if cells.reading.is_some() || cells.draining { cells.stats.loading += 1 }
@@ -328,7 +340,9 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
         if slot.problem != "" { cells.stats.failed += 1 }
         let .Some(cell) = slot.content else { continue }
         cells.stats.reserved_bytes += cell.stream.reserved_bytes()
+        cells.stats.padding_bytes += cell.stream.padding_bytes()
         cells.stats.retained_mip_bytes += cell.stream.retained_mip_bytes()
+        cells.stats.retained_geometry_bytes += cell.stream.work.retained_geometry_bytes
         if cell.stream.is_ready() { cells.stats.ready += 1 }
         else {
             cells.stats.loading += 1
@@ -337,7 +351,19 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
     }
     cells.peaks.staging_bytes = std.num.max(cells.peaks.staging_bytes, cells.stats.staging_bytes)
     cells.peaks.retained_mip_bytes = std.num.max(cells.peaks.retained_mip_bytes, cells.stats.retained_mip_bytes)
+    cells.peaks.retained_geometry_bytes = std.num.max(cells.peaks.retained_geometry_bytes, cells.stats.retained_geometry_bytes)
     cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes)
+    cells.stats.combined_bytes = cells.stats.reserved_bytes + cells.stats.padding_bytes + cells.stats.retiring_bytes + cells.stats.retiring_padding_bytes
+    cells.peaks.combined_bytes = std.num.max(cells.peaks.combined_bytes, cells.stats.combined_bytes)
+    cells.peaks.padding_bytes = std.num.max(cells.peaks.padding_bytes, cells.stats.padding_bytes)
+    cells.peaks.retiring_padding_bytes = std.num.max(cells.peaks.retiring_padding_bytes, cells.stats.retiring_padding_bytes)
+}
+
+// Use the same fields for authored cells and the two procedural routes.
+pub fn LevelStream.publish_usage(cells: LevelStream, mut app: App) {
+    app.publish("prop_stream_budget", cells.budget)
+    app.publish("prop_stream", cells.stats)
+    app.publish("prop_stream_peaks", cells.peaks)
 }
 
 // Record on the issuing thread before presenting a frame that can use the cells.
@@ -345,6 +371,12 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
 pub fn LevelStream.record_frame(mut cells: LevelStream, frame: platform.Frame) needs { platform.Rt } {
     cells.awaiting_frame = false
     if cells.stats.ready > 0 { cells.retirement.record(frame) }
+    else { cells.retirement.collect() }
+    // A drawable wait can finish older consumers between update and draw.
+    // Keep the earlier peak but publish the same sample time as terrain.
+    cells.stats.retiring_bytes = cells.retirement.pending_bytes()
+    cells.stats.retiring_padding_bytes = cells.retirement.pending_padding_bytes()
+    cells.stats.combined_bytes = cells.stats.reserved_bytes + cells.stats.padding_bytes + cells.stats.retiring_bytes + cells.stats.retiring_padding_bytes
 }
 
 // At most the previously published groups can retire in one update. A new
@@ -398,18 +430,27 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
         let .Some(loaded) = move cells.slots[i].content.take() else { continue }
         let cell = move loaded
         cells.stats.reserved_bytes -= cell.stream.reserved_bytes()
+        cells.stats.padding_bytes -= cell.stream.padding_bytes()
         let result = try { cell.upload(mut renderer, cells.slots[i].distance, cells.slots[i].source, mut left)? }
         if move result is .Err(reason) {
             cells.slots[i].source.use_detail(cell.stream, mut renderer.instances, false)
-            cells.retirement.retire(cell.stream.published_bytes())
+            cells.retirement.retire_with_padding(cell.stream.published_bytes(), cell.stream.published_padding_bytes())
             model_renderer.ModelStream.release(move cell.stream, mut renderer.model_draws, mut renderer.instances)
             cells.reject(i, reason.message)
             continue
         }
-        cells.retirement.retire(cell.stream.retired_bytes)
+        // Before the swap, account for the old image and its replacement
+        // once each. The old image joins retirement only after this sample.
+        let padding = cells.stats.padding_bytes + cell.stream.padding_bytes() + cell.stream.retired_padding_bytes
+        let overlap = cells.stats.reserved_bytes + cell.stream.reserved_bytes() + cell.stream.retired_bytes + padding
+        let pending = cells.retirement.pending_bytes() + cells.retirement.pending_padding_bytes()
+        cells.peaks.combined_bytes = std.num.max(cells.peaks.combined_bytes, overlap + pending)
+        cells.peaks.padding_bytes = std.num.max(cells.peaks.padding_bytes, padding)
+        cells.retirement.retire_with_padding(cell.stream.retired_bytes, cell.stream.retired_padding_bytes)
         // Other cells keep their current payload while this one advances.
         cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes + cell.stream.transfer_peak)
         cells.stats.reserved_bytes += cell.stream.reserved_bytes()
+        cells.stats.padding_bytes += cell.stream.padding_bytes()
         cells.slots[i].content = .Some(move cell)
     }
     cells.trim(mut renderer)

@@ -31,6 +31,8 @@ pub struct OutdoorCells {
     priv side: f32
     priv cells: Vec<LevelCell> = []
     priv base_bytes: u64 = 0
+    priv base_padding: u64 = 0
+    priv base_geometry: u64 = 0
 }
 
 pub fn OutdoorCells.new(group: str, side: f32) -> OutdoorCells { OutdoorCells { group: group.clone(), side } }
@@ -48,6 +50,8 @@ pub fn OutdoorCells.load_base(mut grid: OutdoorCells, mut renderer: flat_rendere
     let handles: Vec<model_renderer.ModelHandle> = []
     if stream.is_ready() {
         grid.base_bytes = stream.published_bytes()
+        grid.base_padding = stream.published_padding_bytes()
+        grid.base_geometry = stream.work.retained_geometry_bytes
         handles = std.mem.take(mut stream.handles)
     }
     model_renderer.ModelStream.release(move stream, mut renderer.model_draws, mut renderer.instances)
@@ -72,10 +76,41 @@ pub fn OutdoorCells.add(mut grid: OutdoorCells, name: str, at: math.Vec3, instan
     grid.cells[index].details.push(CellDetail { instance, base, index: model })
 }
 
+// A single sample, with each owning pool counted once. Per-pool peaks
+// can occur on different frames and must not be added to get route peaks.
+@derive(std.Json) priv struct RouteMemory {
+    base_bytes: u64 = 0
+    base_padding_bytes: u64 = 0
+    retained_cpu_bytes: u64 = 0
+    staging_bytes: u64 = 0
+    live_bytes: u64 = 0
+    retiring_bytes: u64 = 0
+    padding_bytes: u64 = 0
+    combined_bytes: u64 = 0
+    uploaded_bytes: u64 = 0
+    device_bytes: u64 = 0
+}
+
+priv fn RouteMemory.observe(mut peak: RouteMemory, sample: RouteMemory) {
+    peak.base_bytes = sample.base_bytes
+    peak.base_padding_bytes = sample.base_padding_bytes
+    peak.retained_cpu_bytes = std.num.max(peak.retained_cpu_bytes, sample.retained_cpu_bytes)
+    peak.staging_bytes = std.num.max(peak.staging_bytes, sample.staging_bytes)
+    peak.live_bytes = std.num.max(peak.live_bytes, sample.live_bytes)
+    peak.retiring_bytes = std.num.max(peak.retiring_bytes, sample.retiring_bytes)
+    peak.padding_bytes = std.num.max(peak.padding_bytes, sample.padding_bytes)
+    peak.combined_bytes = std.num.max(peak.combined_bytes, sample.combined_bytes)
+    peak.uploaded_bytes = std.num.max(peak.uploaded_bytes, sample.uploaded_bytes)
+    peak.device_bytes = std.num.max(peak.device_bytes, sample.device_bytes)
+}
+
 pub struct OutdoorRun {
     priv stream: LevelStream
     priv group: str
     priv base_bytes: u64
+    priv base_padding: u64
+    priv base_geometry: u64
+    priv route_peak: RouteMemory = RouteMemory {}
     priv active: bool
     priv show: bool
     priv focus: math.Vec2
@@ -87,7 +122,16 @@ pub struct OutdoorRun {
 pub fn OutdoorCells.begin(move grid: OutdoorCells, focus: math.Vec2) -> OutdoorRun needs { std.sys.Env } fails { platform.GpuError } {
     let active = !grid.cells.is_empty()
     let stream = LevelStream.new(move grid.cells, OUTDOOR_BUDGET)?
-    OutdoorRun { stream, group: move grid.group, base_bytes: grid.base_bytes, active, focus, show: std.sys.Env.var("HEMOGLOBINE_STREAM_CELLS") == .Some("1") }
+    OutdoorRun {
+        stream, group: move grid.group, base_bytes: grid.base_bytes, base_padding: grid.base_padding, base_geometry: grid.base_geometry
+        active, focus, show: std.sys.Env.var("HEMOGLOBINE_STREAM_CELLS") == .Some("1")
+    }
+}
+
+// Sample immediately before ground.update, after any wait for a drawable.
+// Keep this charge until record_usage accounts for the new uploads.
+pub fn OutdoorRun.begin_terrain_uploads(mut route: OutdoorRun) needs { platform.Rt } {
+    route.terrain_pending.collect()
 }
 
 // Terrain copies use separate upload buffers retained until this frame
@@ -95,12 +139,16 @@ pub fn OutdoorCells.begin(move grid: OutdoorCells, focus: math.Vec2) -> OutdoorR
 pub fn OutdoorRun.record_usage(mut route: OutdoorRun, mut app: App, frame: platform.Frame, focus: math.Vec2,
         ground: tile_streaming.Residency, trees: tile_streaming.Residency) needs { platform.Rt } {
     let terrain = ground
-    route.terrain_pending.collect()
+    // A previous frame can finish while we encode this one. Bound the overlap
+    // before record() or collect() releases completed charges.
+    terrain.retiring_bound_bytes = route.terrain_pending.pending_bytes() + terrain.uploaded_bytes
+    terrain.retiring_padding_bound_bytes = route.terrain_pending.pending_padding_bytes() + terrain.upload_padding_bytes
     if terrain.uploaded_bytes > 0 {
         route.terrain_pending.record(frame)
-        route.terrain_pending.retire(terrain.uploaded_bytes)
-    }
+        route.terrain_pending.retire_with_padding(terrain.uploaded_bytes, terrain.upload_padding_bytes)
+    } else { route.terrain_pending.collect() }
     terrain.retiring_bytes = route.terrain_pending.pending_bytes()
+    terrain.retiring_padding_bytes = route.terrain_pending.pending_padding_bytes()
     route.terrain_peak.observe(terrain)
     route.tree_peak.observe(trees)
     route.record(mut app, frame, focus, (terrain.used, terrain.capacity), (trees.used, trees.capacity))
@@ -108,8 +156,25 @@ pub fn OutdoorRun.record_usage(mut route: OutdoorRun, mut app: App, frame: platf
     app.publish("terrain_stream_peaks", route.terrain_peak)
     app.publish("canopy_stream", trees)
     app.publish("canopy_stream_peaks", route.tree_peak)
-    app.publish("prop_stream", route.stream.stats)
-    app.publish("prop_stream_peaks", route.stream.peaks)
+    route.stream.publish_usage(mut app)
+    if app.has_harness() {
+        let props = route.stream.stats
+        let live = route.base_bytes + props.reserved_bytes + terrain.allocated_bytes + trees.allocated_bytes
+        let retiring = props.retiring_bytes + terrain.retiring_bytes + trees.retiring_bytes
+        let padding = route.base_padding + props.padding_bytes + props.retiring_padding_bytes +
+            terrain.padding_bytes + terrain.retiring_padding_bytes + trees.padding_bytes + trees.retiring_padding_bytes
+        let sample = RouteMemory {
+            base_bytes: route.base_bytes, base_padding_bytes: route.base_padding
+            retained_cpu_bytes: route.base_geometry + props.retained_geometry_bytes + props.retained_mip_bytes + terrain.retained_bytes + trees.retained_bytes
+            staging_bytes: props.staging_bytes + terrain.staging_bytes + trees.staging_bytes
+            live_bytes: live, retiring_bytes: retiring, padding_bytes: padding, combined_bytes: live + retiring + padding
+            uploaded_bytes: props.uploaded_bytes + terrain.uploaded_bytes + trees.uploaded_bytes
+            device_bytes: app.renderer.gpu.allocated_bytes()
+        }
+        route.route_peak.observe(sample)
+        app.publish("route_stream", sample)
+        app.publish("route_stream_peaks", route.route_peak)
+    }
     if route.show && terrain.capacity > 0 {
         let _ = app.canvas.draw_text(24.0, 94.0, "KiB    Tile copies  ${terrain.uploaded_bytes / 1024}    Pending  ${terrain.retiring_bytes / 1024}    Tree copies  ${trees.uploaded_bytes / 1024}    Dropped tiles  ${terrain.dropped}", game_ui.semibold(15.0), app.canvas.draw_list.theme.text, .Left)
     }
