@@ -1,0 +1,201 @@
+namespace studio
+
+priv fn board_reach(start: armature.Pose, hand: compendium_hand.Hand, hold: first_person_reload.HeldBar, ride: compendium_run.Rider) -> RopeReach fails { data_tables.DataError } {
+    let initial = hand.rest.at(start.global[hand.wrist.to_u64()])
+    let width = ride.diameter.to_f32()
+    let way = hand.way_in(hold.digits, width, hand.seat(width), .None)?
+    let duration = compendium_hand.reach_time(initial.pos.distance(hold.wrist.p), width)
+    let hanging = hand.relaxed()
+    // UPPER-9 [U18] hanging fingers, as in Rotations.hanging.
+    let open = [14.0f32, 24.0, 28.0]
+    for d in 1..5 { for k in 0..3 { hanging.flex[d][k] -= open[k] } }
+    RopeReach { hand: hand.clone(), start: initial, held: hold, way, hanging, duration: duration.to_f64() }
+}
+
+priv fn board_arms(body: compendium_run.Body, start: armature.Pose, seat: armature.Pose, mut pose: armature.Pose, plans: [RopeReach], u: f32, ride: compendium_run.Rider) -> (f64, f32) {
+    let rig: view armature.Skeleton = body.rig
+    let digits: Vec<compendium_hand.Fingers> = []
+    let miss = 0.0f64
+    let worst = 0.0f32
+    for i in 0..2 {
+        let plan: view RopeReach = plans[i]
+        let side: view compendium_run.Side = body.sides[i]
+        let own = side.upper_arm.to_u64()
+        let shoulder = pose.global[own].p
+        let delta = shoulder.sub(start.global[own].p)
+        let source = plan.start
+        source.pos = source.pos.add(delta)
+        let destination = plan.held.frame
+        let terminal = seat.global[own].p
+        let distance = plan.held.wrist.p.sub(terminal).distance(plan.start.pos.sub(start.global[own].p))
+        let duration = std.f32.min(compendium_hand.reach_time(distance, ride.diameter.to_f32()), ride.seconds.to_f32() - 0.08)
+        let t = std.f32.clamp(1.0 - ((1.0 - u) * ride.seconds.to_f32() - 0.08) / duration, 0.0, 1.0)
+        let fixed = if ride.action == "mount_bike" { skeleton.smoothstep(ASTRIDE - MOUNT_STEP / 2.0, ASTRIDE, u) } else { skeleton.smoothstep(ON_SEAT + MOUNT_STEP, 0.92, u) }
+        destination.pos = destination.pos.add(shoulder.sub(terminal).scale(1.0 - fixed))
+        let (current, fingers) = plan.way.reach(source, destination, plan.hanging, plan.held.digits, t)
+        let wrist = current.wrist(plan.hand.rest)
+        if ride.action != "mount_bike" {
+            let distance = plan.start.pos.distance(plan.held.wrist.p)
+            let lift = skeleton.smoothstep(0.0, ON_SEAT, u) * (1.0 - compendium_hand.minimum_jerk((t - 0.30) / 0.32))
+            wrist.p.y += lift * distance * 0.15
+            if i == 1 {
+                let back = skeleton.smoothstep(ON_SEAT, ON_SEAT + MOUNT_STEP, u) * (1.0 - skeleton.smoothstep(ON_SEAT + MOUNT_STEP, ASTRIDE, u))
+                wrist.p.z += distance * 0.15 * back
+            }
+            wrist.p.x += lift * distance * (if i == 0 { -0.15 } else { 0.15 })
+        }
+        digits.push(fingers)
+        let hint: Option<compendium_run.Point> = if i == 0 && ride.action != "mount_bike" {
+            .Some(compendium_run.Point { x: 1.0 })
+        } else { .None }
+        let (error, cost) = body.brace(mut pose, i, wrist.p, wrist.q, true, true, hint)
+        // Match the seated elbow plane after the two fingers have
+        // opened (HAND-7). Keep the wrist exactly on the reach path.
+        if t > 0.76 {
+            let current_elbow = pose.global[side.lower_arm.to_u64()].p.sub(shoulder)
+            let goal = seat.global[side.lower_arm.to_u64()].p.sub(terminal)
+            let pole = current_elbow.lerp(goal, skeleton.smoothstep(0.76, 1.0, t))
+            let book = compendium_run.Point { x: -pole.x.to_f64(), y: pole.y.to_f64(), z: -pole.z.to_f64() }
+            let (delta_end, strain) = body.brace(mut pose, i, wrist.p, wrist.q, true, true, .Some(book))
+            worst = std.f32.max(worst, strain)
+            miss = std.f64.max(miss, delta_end)
+        }
+        miss = std.f64.max(miss, error)
+        worst = std.f32.max(worst, cost)
+    }
+    let angles = rig.angles_of(pose)
+    for i in 0..2 { plans[i].hand.write(rig, digits[i], mut angles) }
+    rig.apply(angles, mut pose)
+    (miss, worst)
+}
+
+fn compile_boarding(assets: str, body: compendium_run.Body, gait: compendium_run.WalkGait, ride: compendium_run.Rider, seat: armature.Pose, hands: [compendium_hand.Hand], holds: [first_person_reload.HeldBar], folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let name = ride.action.clone()
+    let standing = compendium_run.Standing { support: 0.0625 }
+    let start = standing.pose(body, gait)?
+    start.root = start.root.add(door_point(ride))
+    rig.globals(mut start)
+    let lean = body.rider_pose(gait, ride, 38.0)
+    // RIG-6. Flex at the spine as the seat takes the load, rather
+    // than asking an already flexed hip to take the full trunk bend.
+    let total = 0.0f32
+    for index in body.spine { total += rig.dofs[rig.bones[index.to_u64()].dofs[0].to_u64()].hi }
+    let angle = armature.to_rotation_vector(lean.local[0]).x
+    lean.local[0] = if ride.action == "mount_bike" { lean.local[0] } else { math.Quat.IDENTITY }
+    for index in body.spine {
+        let limit = rig.dofs[rig.bones[index.to_u64()].dofs[0].to_u64()].hi
+        if ride.action != "mount_bike" { lean.local[index.to_u64()] = math.Quat.from_rotation_x(angle * limit / total) }
+    }
+    rig.globals(mut lean)
+    let steps = gait.clone()
+    steps.set_speed(ride.door_left / (ride.seconds * ON_SEAT.to_f64()))?
+    steps.slow = 0.0 // MOVE-2 flat departure and flat arrival
+    let plans: Vec<RopeReach> = []
+    for i in 0..2 { plans.push(board_reach(start, hands[i], holds[i], ride)?) }
+    // UPPER-15 makes ON_SEAT 21/40 of the controller clock.
+    // Keep each planned support change on an actual sampled key.
+    let spans = 40u64 * std.f64.ceil(ride.seconds * 2.0 * LEAST_RATE / 40.0).to_u64()
+    let seconds = ride.seconds.to_f32()
+    let clip = animation.Clip { name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step: seconds / spans.to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: [], contacts: []
+        warp_windows: [animation.WarpWindow { name: if name == "get_out" { "stand" } else { "sit" }, from: 0.0, to: seconds }]
+    }
+    if name == "get_out" { clip.events.push(animation.Event { name: "foot_out", time: 0.0 }) }
+    else {
+        if name == "mount_bike" { clip.events.push(animation.Event { name: "hands_on", time: seconds - 0.08 }) }
+        clip.events.push(animation.Event { name: "seated", time: seconds })
+    }
+    let low = board_body(ride, body, start, lean, seat, board_prints(ride, body, steps, start, seat, RISE_TO_PEG), RISE_TO_PEG)?
+    let contact = if name == "mount_bike" { ASTRIDE } else { PEDAL_CONTACT }
+    let high = board_body(ride, body, start, lean, seat, board_prints(ride, body, steps, start, seat, contact), contact)?
+    let planted = [false; 2]
+    let since = [0.0f32; 2]
+    let (miss, cost) = (0.0f64, 0.0f32)
+    for k in 0..=spans {
+        let u = through(ride, k.to_f32() / spans.to_f32())
+        let prints = board_prints(ride, body, steps, start, seat, u)
+        let pose = board_body(ride, body, start, lean, seat, prints, u)?
+        if name == "mount_bike" && u > RISE_TO_PEG && u < ASTRIDE { swing_across(ride, body, low, high, mut pose, u) }
+        if name != "mount_bike" && u > RISE_TO_PEG && u < PEDAL_CONTACT { step_over(ride, body, high, mut pose, 1, u) }
+        if name != "mount_bike" && u > ON_SEAT && u < 1.0 { step_over(ride, body, seat, mut pose, 0, u) }
+        let (error, strain) = board_arms(body, start, seat, mut pose, plans, u, ride)
+        miss = std.f64.max(miss, error)
+        cost = std.f32.max(cost, strain)
+        if u == 1.0 { pose = seat.clone() }
+        pose.root = board_local(ride, pose.root, u)
+        for a in rig.angles_of(pose) { clip.angles.push(a) }
+        clip.roots.push(animation.Root {})
+        for i in 0..2 {
+            if prints[i].down && !planted[i] { since[i] = k.to_f32() * clip.step; planted[i] = true }
+            if planted[i] && (!prints[i].down || k == spans) {
+                let at = if prints[i].down { k } else { k - 1 }
+                clip.contacts.push(animation.Contact { foot: i.to_u32(), from: since[i], to: at.to_f32() * clip.step })
+                planted[i] = false
+            }
+        }
+    }
+    let inside = compendium_limits(rig, clip)
+    let played = Playing.of(clip, 4.0 * LEAST_RATE)
+    let sampled = rig.rest_pose()
+    let trace: Vec<Vec<f32>> = []
+    let (foot, palm) = (0.0f32, 0.0f32)
+    let worst = 0u64
+    let obstacle = BoardClearance {}
+    let balance = std.f32.INFINITY
+    let planted_until = if name == "mount_bike" { ASTRIDE } else { ON_SEAT }
+    let seam = 0.0f32
+    let nominal = rig.angles_of(seat)
+    for i in 0..played.frames {
+        played.pose(rig, i, mut sampled)
+        let share = i.to_f32() / played.spans.to_f32()
+        let u = through(ride, share)
+        let prints = board_prints(ride, body, steps, start, seat, u)
+        sampled.root = board_world(ride, sampled.root, share)
+        rig.globals(mut sampled)
+        let row: Vec<f32> = [sampled.root.x, sampled.root.y, sampled.root.z]
+        for j in 0..2 {
+            let sole = rig.site_at(sampled, rig.feet[j].points[1]).p
+            let hand = rig.site_at(sampled, rig.hands[j].palm).p
+            if prints[j].down && sole.distance(prints[j].at) > foot { foot = sole.distance(prints[j].at); worst = i }
+            if (1.0 - u) * seconds <= 0.08 { palm = std.f32.max(palm, hand.distance(ride.hand(j))) }
+            for coord in [sole.x, sole.y, sole.z, hand.x, hand.y, hand.z] { row.push(coord) }
+        }
+        obstacle.observe(ride, rig, sampled)
+        if u >= 1.0 {
+            let actual = rig.angles_of(sampled)
+            for k in 3..nominal.len() { seam = std.f32.max(seam, std.f32.abs(actual[k] - nominal[k])) }
+        }
+        if u < planted_until { balance = std.f32.min(balance, idle_balance(body, sampled, true)?) }
+        let center = posed_center(body, sampled)?
+        for coord in [center.x, center.y, center.z, idle_balance(body, sampled, true)?] { row.push(coord) }
+        for j in 0..2 {
+            for index in rig.feet[j].points {
+                let at = rig.site_at(sampled, index).p
+                for coord in [at.x, at.y, at.z] { row.push(coord) }
+            }
+        }
+        for j in 0..2 {
+            let limb: view compendium_run.Side = body.sides[j]
+            let depth = std.f32.INFINITY
+            for arm in rig.capsules { if arm.bone == limb.lower_arm {
+                for leg in rig.capsules { if leg.bone == limb.thigh {
+                    let gap = compendium_run.capsule_gap(arm, sampled.global[arm.bone.to_u64()], leg, sampled.global[leg.bone.to_u64()])
+                    depth = std.f32.min(depth, gap)
+                } }
+            } }
+            row.push(depth)
+        }
+        trace.push(move row)
+    }
+    if flag("--trace") { std.sys.write_text("$folder/$name.seat.json", std.json.encode(trace))? }
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    std.sys.Stdio.eprintln("  FEET-3: ${played.frames} samples, planted ball ${foot * 1000.0} mm at $worst, palm ${palm * 1000.0} mm, reach error $miss, cost $cost")
+    std.sys.Stdio.eprintln("  FEET-13: obstacle ${obstacle.margin * 1000.0} mm, UPPER-16 support ${balance * 1000.0} mm, seat seam $seam rad")
+    let correct = inside && foot < 0.005 && palm < 0.002 && miss < 0.001 && cost <= 1.0 && obstacle.clear(ride) && balance >= 0.0 && seam < 1.0e-4
+    // Capsule ends above both hip centres share the pelvis. Keep
+    // the capsule report and require the skinned triangles to clear.
+    (clip.encode(), correct && (overlaps.is_empty() || hip_only && check_leg_skin(assets, body, played)?))
+}
