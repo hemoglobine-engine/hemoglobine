@@ -1,0 +1,710 @@
+namespace first_person_reload
+
+// WORK-2. Two independent pieces. The table supplies two centre
+// landmarks at different heights, no mesh and no common plane.
+pub struct Deposit { pub name: str, pub x: f32, pub y: f32, pub z: f32 }
+pub fn Deposit.point(d: Deposit) -> math.Vec3 { math.Vec3.new(d.x, d.y, d.z) }
+
+pub fn CarrySource.drops(source: CarrySource) -> Vec<Deposit> {
+    if source.kind != "sort_hands" { return [] }
+    [
+        Deposit { name: source.right.clone(), x: source.rx, y: source.ry, z: source.rz }
+        Deposit { name: source.left.clone(), x: source.lx, y: source.ly, z: source.lz }
+    ]
+}
+
+@derive(Copy) priv struct Sorting {
+    base: animation.Root, wrist: armature.Transform, from: armature.Transform
+    right: [armature.Transform; 2], piece: armature.Transform, grasp: compendium_hand.Fingers
+    left: compendium_hand.Fingers, pinch: compendium_hand.Pinch, approach: compendium_hand.Approach
+    exits: [compendium_hand.Approach; 2]
+}
+
+priv fn fits_joint(body: compendium_run.Body, mut arms: Arms, arm: u64, target: armature.Transform, pose: armature.Pose) -> bool {
+    let rig: view armature.Skeleton = body.rig
+    let limb: view armature.Limb = rig.limbs[arm]
+    let length = arm_length(rig, limb)
+    let share = target.p.distance(pose.global[limb.root.to_u64()].p) / length
+    if share > REACH_SHARE - EXACT / length { return false }
+    let state = compendium_hand.Swing {}
+    let target_arm = compendium_hand.Arm { shoulder: pose.global[limb.root.to_u64()].p, ..arms.right_arm }
+    let fixed = compendium_hand.Bar.fixed(arms.right_rest.at(target), true)
+    if state.arm(target_arm, fixed, 0.0, STEP).wrist.strain() > 1.0 { return false }
+    let own = pose.clone()
+    let angles = rig.angles_of(own)
+    let (miss, load, ok) = stationary_arm(body, mut arms, arm, mut angles, mut own, target)
+    miss <= EXACT && load <= 1.0 && ok && arms.bends_forward(rig, arm, own)
+}
+
+// UPPER-2. Hang the upper arm and offer a horizontal palm along
+// the forearm. Search azimuth and roll first without the piece.
+// USE-3. Preserve the least wrist roll needed for an open offer.
+priv fn offered(body: compendium_run.Body, mut arms: Arms, left: compendium_hand.Hand) -> Vec<armature.Transform> fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let elbow = arms.left_arm.shoulder.sub(math.Vec3.Y.scale(arms.left_arm.upper))
+    let limb = arms.left
+    let positions: Vec<armature.Transform> = []
+    let (least, mildest) = (std.f32.INFINITY, std.f32.INFINITY)
+    for rise in 0..=6 {
+        let level = ((rise + 1) / 2).to_f32() * (if rise % 2 == 0 { 1.0f32 } else { -1.0f32 })
+        let elevation = level * 15.0 * DEGREE
+        for roll in 0..=12 {
+            let tilt = ((roll + 1) / 2).to_f32() * (if roll % 2 == 0 { -5.0f32 } else { 5.0f32 }) * DEGREE
+            for i in 0..72 {
+                let angle = ((i + 1) / 2).to_f32() * (if i % 2 == 0 { -5.0f32 } else { 5.0f32 }) * DEGREE
+                let direction = math.Quat.from_rotation_y(angle).mul_vec3(math.Vec3.NEG_Z)
+                let line = direction.scale(std.f32.cos(elevation)).add(math.Vec3.Y.scale(std.f32.sin(elevation)))
+                let point = elbow.add(line.scale(arms.left_arm.fore))
+
+                let up = math.Quat.from_axis_angle(direction, tilt).mul_vec3(math.Vec3.Y)
+                let wrist = compendium_hand.Frame.of(false, point, direction, up).wrist(left.rest)
+                let angles = rig.rest_angles()
+                rig.apply(angles, mut pose)
+                let (miss, load, ok) = stationary_arm(body, mut arms, limb, mut angles, mut pose, wrist)
+                least = std.f32.min(least, miss)
+                if miss > EXACT { continue }
+                mildest = std.f32.min(mildest, load)
+                if load <= 1.0 && ok && arms.bends_forward(rig, limb, pose) { positions.push(wrist) }
+            }
+        }
+    }
+    if positions.is_empty() { fail data_tables.make_error("USE-3: no left offer. Least error $least, strain $mildest") }
+    positions
+}
+
+priv struct SortOffer { wrist: armature.Transform, palm: PalmSurface }
+
+priv struct OfferProbe {
+    paired: u64 = 0, trial: u64 = 0, depth: f32 = std.f32.INFINITY, hands: f32 = std.f32.INFINITY
+    span: f32 = std.f32.INFINITY
+    fitted: u64 = 0, entry: f32 = std.f32.INFINITY
+    open: u64 = 0, carrying: u64 = 0, timed: u64 = 0
+    elbow: [u64; 2] = [0u64; 2], reach: [u64; 2] = [0u64; 2], collision: [u64; 2] = [0u64; 2]
+}
+
+// HAND-2/5. A named palm site defines the line of support. Cast
+// the round piece down that line to first contact with the actual
+// tapered palm capsules. The landmark need not be on the skin.
+priv struct PalmSurface { skin: Vec<armature.Capsule>, point: math.Vec3, top: f32, low: f32 }
+
+priv fn PalmSurface.of(rig: armature.Skeleton, bone: u32, wrist: armature.Transform, mark: math.Vec3) -> PalmSurface {
+    let top = std.f32.NEG_INFINITY
+    let low = std.f32.INFINITY
+    let skin: Vec<armature.Capsule> = []
+    for c in rig.capsules {
+        if c.bone != bone { continue }
+        let part = armature.Capsule { a: wrist.point(c.a), b: wrist.point(c.b), ..c }
+        skin.push(part)
+        top = std.f32.max(top, std.f32.max(part.a.y + c.ra, part.b.y + c.rb))
+        low = std.f32.min(low, std.f32.min(part.a.y - c.ra, part.b.y - c.rb))
+    }
+    PalmSurface { skin: move skin, point: wrist.point(mark), top, low }
+}
+
+priv fn PalmSurface.center(surface: PalmSurface, piece: grip.Shape, turn: math.Quat) -> Option<math.Vec3> {
+    let a = turn.mul_vec3(piece.a)
+    let b = turn.mul_vec3(piece.b)
+    let point = surface.point
+    point.y = surface.top + piece.radius - std.f32.min(a.y, b.y)
+    for _ in 0..32 {
+        let gap = std.f32.INFINITY
+        for c in surface.skin {
+            let (s, t) = body_measure.closest_shares(c.a, c.b, a.add(point), b.add(point))
+            let distance = c.a.lerp(c.b, s).distance(point.add(a.lerp(b, t)))
+            gap = std.f32.min(gap, distance - std.f32.lerp(c.ra, c.rb, s) - piece.radius)
+        }
+        if std.f32.abs(gap) < 0.000001 { return .Some(point) }
+        point.y -= gap
+        if point.y + std.f32.max(a.y, b.y) + piece.radius < surface.low { break }
+    }
+    .None
+}
+
+pub fn piece_on_palm(rig: armature.Skeleton, bone: u32, wrist: armature.Transform, mark: math.Vec3, piece: grip.Shape, turn: math.Quat) -> Option<math.Vec3> {
+    PalmSurface.of(rig, bone, wrist, mark).center(piece, turn)
+}
+
+// UPPER-6. Two transfers are two light work breaths. A single
+// resting breath leaves too little time for both table carries.
+priv fn sort_period() -> u64 { std.f32.round(FRAMES_A_SECOND * 60.0 / 25.0).to_u64() }
+
+// Chord lengths bound every arc from below. Reject a placement
+// when even these would exceed the UPPER-6 breathing periods
+// after the USE-4 pause, release and HAND-7 return.
+priv fn Sorting.has_time(choice: Sorting, from: math.Vec3, width: f32) -> bool {
+    let steps = (2 * sort_period()).to_f32()
+    let need = 2.0 * std.f32.round(0.1 * FRAMES_A_SECOND)
+    for goal in choice.right {
+        let d = from.distance(goal.p)
+        if d <= 0.0 || reach_seconds(d, width) <= 0.0 { return false }
+        // Use the fast end of HAND-7 here. The full fit below
+        // uses actual travel distance and UPPER-8.
+        need += std.f32.round((OPENING + reach_seconds(d, width) * 1.5 / 1.75) * FRAMES_A_SECOND)
+        if d >= 0.60 { need += std.f32.ceil(1.32 * FRAMES_A_SECOND) }
+        else if d >= 0.38 { need += std.f32.ceil(0.63 * FRAMES_A_SECOND) }
+        else { need += 1.0 }
+    }
+    need <= steps
+}
+
+// HAND-5. Rest the bottom of the piece on the skin at palm_l.
+// Precompute the closed two-hand contact relative to the shoulders.
+priv fn palm_offer(body: compendium_run.Body, mut arms: Arms, pose: armature.Pose,
+    left: compendium_hand.Hand, right: compendium_hand.Hand, item: grip.Prop, option: Sorting, wrists: [SortOffer], mut probe: OfferProbe, refine: bool = true) -> Option<Sorting> {
+    let rig: view armature.Skeleton = body.rig
+    let r = arms.right
+    let base = rig.angles_of(pose)
+    left.write(rig, option.left, mut base)
+    right.write(rig, option.grasp, mut base)
+    let hands = pose.clone()
+    rig.apply(base, mut hands)
+    let to_item = option.from
+    let item_turn = to_item.q.mul(option.piece.q)
+    for candidate in wrists {
+        let wrist = candidate.wrist
+        let .Some(center) = candidate.palm.center(item.shapes[0], item_turn) else { continue }
+        let from = armature.Transform { p: center.add(to_item.p), q: to_item.q }
+        if !option.has_time(from.p, 2.0 * item.shapes[0].radius) { continue }
+        probe.trial += 1
+        probe.span = std.f32.min(probe.span, from.p.distance(pose.global[rig.limbs[r].root.to_u64()].p))
+        if !fits_joint(body, mut arms, r, from, pose) { continue }
+        let fit = left.grasp(rig, hands, option.piece.inverse().mul(from.inverse().mul(wrist)), item, 0)
+        probe.paired += 1
+        probe.depth = std.f32.min(probe.depth, std.f32.max(fit.depth, fit.skin_depth))
+        if fit.depth > PALM_SKIN || fit.skin_depth > PALM_SKIN { continue }
+        let skin = hand_skin(rig, hands, left.wrist, wrist)
+        let contact = contact_pair(left, skin, hand_skin(rig, hands, right.wrist, from))
+        probe.hands = std.f32.min(probe.hands, contact.depth)
+        if contact.depth > PALM_SKIN {
+            // Refine a near miss within a single cell of the
+            // angular search. Keep both physical tolerances.
+            if refine && contact.depth <= PALM_SKIN * 2.0 {
+                for i in 1..=4 {
+                    let step = std.f32.TAU * i.to_f32() / (4.0 * TILT_WAYS.to_f32())
+                    for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+                        for angle in [step, -step] {
+                            let roll = armature.Transform { p: math.Vec3.ZERO, q: math.Quat.from_axis_angle(axis, angle) }
+                            let local = Sorting { from: roll.mul(to_item), ..option }
+                            if palm_offer(body, mut arms, pose, left, right, item, local, [candidate.clone()], mut probe, false) is .Some(result) { return .Some(result) }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        probe.fitted += 1
+        let choice = Sorting { wrist, from, ..option }
+        let way = choice.entry(rig, hands, left, right, item.shapes[0], option.pinch) catch { _ => continue }
+        let normal = right.rest.at(from).turn(way.direction)
+        let check = hands.clone()
+        let angles = base.clone()
+        let worst = 0.0f32
+        let placed = from.mul(option.piece)
+        for i in 0..=12 {
+            let u = i.to_f32() / 12.0
+            let ctrl = 1.0 - u * (1.0 - (IN_END - TRAVEL))
+            let at = armature.Transform { p: from.p.sub(normal.scale(way.distance * minimum_jerk((IN_END - ctrl) / TRAVEL))), ..from }
+            let fingers = way.wide.mix(option.grasp, minimum_jerk((ctrl - CLOSE_AT) / (1.0 - CLOSE_AT)))
+            right.write(rig, fingers, mut angles)
+            rig.apply(angles, mut check)
+            let near = contact_pair(left, skin, hand_skin(rig, check, right.wrist, at))
+            let prop = right.grasp(rig, check, placed.inverse().mul(at), item, 0)
+            worst = std.f32.max(worst, std.f32.max(near.depth, std.f32.max(prop.depth, prop.skin_depth)))
+        }
+        probe.entry = std.f32.min(probe.entry, worst)
+        if worst > PALM_SKIN { continue }
+        choice.approach = way
+        probe.open += 1
+        if !choice.clears(body, arms, left, right, item, hands, mut probe) { continue }
+        return .Some(choice)
+    }
+    .None
+}
+
+// HAND-10. Align the actual pad line across the capsule, then
+// keep the capsule parallel to the two local support surfaces.
+// USE-3 and USE-5. Look for the closest stance about the midpoint
+// with the right shoulder facing the work. Same grid as use.py.
+priv fn sort_fit(body: compendium_run.Body, mut arms: Arms, source: CarrySource, item: grip.Prop, left: compendium_hand.Hand, right: compendium_hand.Hand, pinch: compendium_hand.Pinch, sites: [PinchSite]) -> Sorting fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let (a, b) = (source.drops()[0].point(), source.drops()[1].point())
+    let middle = a.lerp(b, 0.5)
+    let base = rig.rest_angles()
+    let pose = rig.rest_pose()
+    let arm = arms.right
+    let palm = rig.site(source.target)?
+    let width = 2.0 * item.shapes[0].radius
+    let open = left.open_pose(left.relaxed(), width + 0.046)
+    // HAND-1. The supporting palm is an active open offer.
+    open.thumb = compendium_hand.Plane { u: math.Vec3.Z, v: math.Vec3.Y }
+    for digit in 0..5 { open.flex[digit] = [0.0; 3] }
+    let wrists = offered(body, mut arms, left)?
+    let probe = OfferProbe {}
+    let way = right.way_in(pinch.pose, width, pinch.center, .None)?
+    let shaft = item.shapes[0].b.sub(item.shapes[0].a).normalize_or_zero()
+    let digits = rig.rest_angles()
+    right.write(rig, pinch.pose, mut digits)
+    let form = rig.rest_pose()
+    rig.apply(digits, mut form)
+    let (clear, solved, trial) = (0u64, 0u64, 0u64)
+    let singles = [0u64, 0u64]
+    let shallow = std.f32.INFINITY
+    let (closest, least, mildest, open_count) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY, 0u64)
+    // The azimuth around a round shaft cancels when we align the
+    // actual pad line again. Test equivalent placements only once.
+    let seen: Vec<armature.Transform> = []
+    for site in sites {
+        // The cylinder and the line between pads are tangent to
+        // the support. Test both ways up about the cylinder.
+        let line = site.hand.turn(right.rest.turn(pinch.direction))
+        let direction = compendium_run.turn_onto(shaft, line, math.Vec3.NEG_Z, math.Vec3.X)
+        let local = armature.Transform { p: math.Vec3.ZERO, q: direction }.mul(site.hand)
+        if seen.any({ x => x.p.distance(local.p) < 0.000001 && armature.to_rotation_vector(x.q.conjugate().mul(local.q)).length() < 0.00001 }) { continue }
+        seen.push(local)
+        for inc in 0..=TILT_WAYS/2 {
+            let pitch = ((inc+1)/2).to_f32() * (if inc%2 == 0 { -15.0f32 } else { 15.0f32 })
+            for tilt in 0..TILT_WAYS {
+                let across = math.Quat.from_rotation_z(tilt.to_f32() * std.f32.TAU / TILT_WAYS.to_f32()).mul_vec3(math.Vec3.X)
+                let even = math.Quat.from_rotation_x(pitch * DEGREE).mul(compendium_run.turn_onto(shaft, line, math.Vec3.NEG_Z, across))
+                let upright = armature.Transform { p: math.Vec3.ZERO, q: even }.mul(site.hand)
+                let below = 0.0f32
+                for c in hand_skin(rig, form, right.wrist, upright) {
+                    below = std.f32.max(below, std.f32.max(c.ra - c.a.y, c.rb - c.b.y))
+                }
+                shallow = std.f32.min(shallow, below)
+                if below > width * 0.5 + std.f32.abs(even.mul_vec3(item.shapes[0].a).y) + PALM_SKIN { continue }
+                clear += 1
+                // USE-5. Shift the shoulder across the work surface to
+                // keep the whole HAND-9 departure inside reach.
+                let offset_count = std.f32.ceil(std.f32.abs(a.x-b.x) / 0.03).to_u64()
+                // HAND-9. Yaw and translation do not change a
+                // horizontal plane seen in the frame of the hand.
+                let sample = Sorting {
+                    base: animation.Root {}, from: upright, right: [upright;2], wrist: armature.Transform.IDENTITY, piece: site.hand.inverse()
+                    grasp: pinch.pose, pinch, left: open, approach: way, exits: [way;2]
+                }
+                let leave = sample.exit(right, item.shapes[0], pinch, 0, arms.right_arm.upper+arms.right_arm.fore) catch { _ => continue }
+                let selected = false
+                let nearest = std.f32.INFINITY
+                let chosen = sample
+                for shift in 0..=offset_count {
+                    let lateral = ((shift+1)/2).to_f32() * 0.03 * (if shift % 2 == 0 { -1.0f32 } else { 1.0f32 })
+                    for j in 5..=30 {
+                        let place = animation.Root { x: middle.x - arms.right_arm.shoulder.x + lateral, z: middle.z + j.to_f32() * 0.03, yaw: 0.0 }
+                        let angles = base.clone()
+                        place.place(rig, mut angles)
+                        rig.apply(angles, mut pose)
+                        let goals = [armature.Transform.IDENTITY; 2]
+                        let both = true
+                        for k in 0..2 {
+                            let mark = if k == 0 { a } else { b }
+                            let ok = false
+                            let cost = std.f32.INFINITY
+                            for i in 0..TILT_WAYS {
+                                let yaw = 2.0 * std.f32.PI * i.to_f32() / TILT_WAYS.to_f32()
+                                let target = armature.Transform { p: mark, q: math.Quat.from_rotation_y(yaw) }.mul(upright)
+                                trial += 1
+                                let limb: view armature.Limb = rig.limbs[arm]
+                                let share = target.p.distance(pose.global[limb.root.to_u64()].p) / arm_length(rig, limb)
+                                closest = std.f32.min(closest, share)
+                                if share > REACH_SHARE { continue }
+                                let state = compendium_hand.Swing {}
+                                let target_arm = compendium_hand.Arm { shoulder: pose.global[limb.root.to_u64()].p, ..arms.right_arm }
+                                let fixed = compendium_hand.Bar.fixed(arms.right_rest.at(target), true)
+                                if state.arm(target_arm, fixed, 0.0, STEP).wrist.strain() > 1.0 { continue }
+                                let own = pose.clone()
+                                let qs = angles.clone()
+                                let (miss, strain, clear_arm) = stationary_arm(body, mut arms, arm, mut qs, mut own, target)
+                                least = std.f32.min(least, miss)
+                                if miss > EXACT { continue }
+                                mildest = std.f32.min(mildest, strain)
+                                if strain > 1.0 || !clear_arm { continue }
+                                open_count += 1
+                                if !arms.bends_forward(rig, arm, own) { continue }
+                                let gap = right.rest.at(target).turn(leave.direction).scale(leave.distance)
+                                let fits = true
+                                let worst = strain
+                                for step in 1..=12 {
+                                    let at = armature.Transform { p: target.p.sub(gap.scale(step.to_f32()/12.0)), ..target }
+                                    if !fits_joint(body, mut arms, arm, at, pose) { fits = false; break }
+                                    let swing = compendium_hand.Swing {}
+                                    let fixed = compendium_hand.Bar.fixed(arms.right_rest.at(at), true)
+                                    worst = std.f32.max(worst, swing.arm(target_arm, fixed, 0.0, STEP).wrist.strain())
+                                }
+                                if !fits || worst >= cost { continue }
+                                cost = worst
+                                goals[k] = target
+                                singles[k] += 1
+                                ok = true
+                            }
+                            if !ok { both = false; break }
+                        }
+                        if !both { continue }
+                        solved += 1
+                        let middle_hand = goals[0].p.lerp(goals[1].p, 0.5)
+                        let shoulder_line = pose.global[rig.limbs[arms.left].root.to_u64()].p.lerp(pose.global[rig.limbs[arms.right].root.to_u64()].p, 0.5)
+                        let off = std.f32.abs(middle_hand.x - shoulder_line.x)
+                        if off < nearest {
+                            nearest = off
+                            selected = true
+                            chosen = Sorting { base: place, right: goals, ..sample }
+                        }
+                    }
+                }
+                if !selected { continue }
+                let place = chosen.base
+                // Cache the exact local supports once for all pickup
+                // poses. The table and both departure grips are fixed.
+                for k in 0..2 {
+                    chosen.exits[k] = chosen.exit(right, item.shapes[0], pinch, k, arms.right_arm.upper+arms.right_arm.fore)?
+                }
+                let angles = base.clone()
+                place.place(rig, mut angles)
+                rig.apply(angles, mut pose)
+                let delta = pose.global[rig.limbs[arms.left].root.to_u64()].p.sub(arms.left_arm.shoulder)
+                let support = rig.sites[palm.to_u64()].local.p
+                let offers: Vec<SortOffer> = []
+                for candidate in wrists {
+                    let wrist = armature.Transform { p: candidate.p.add(delta), q: candidate.q }
+                    offers.push(SortOffer { wrist, palm: PalmSurface.of(rig, left.wrist, wrist, support) })
+                }
+                // The left offer need not have the attitude of the
+                // table. Search a separate pitch for that surface.
+                for angle in 0..=TILT_WAYS/2 {
+                    let step = ((angle+1)/2).to_f32() * (if angle%2 == 0 { -1.0f32 } else { 1.0f32 })
+                    let raise = math.Quat.from_rotation_x(step * std.f32.TAU / TILT_WAYS.to_f32())
+                    for i in 0..TILT_WAYS {
+                        let yaw = 2.0 * std.f32.PI * i.to_f32() / TILT_WAYS.to_f32()
+                        let wrist = armature.Transform { p: math.Vec3.ZERO, q: math.Quat.from_rotation_y(yaw).mul(raise) }.mul(upright)
+                        let option = Sorting { from: wrist, ..chosen }
+                        if palm_offer(body, mut arms, pose, left, right, item, option, offers, mut probe) is .Some(result) { return result }
+                    }
+                }
+            }
+        }
+    }
+    fail data_tables.make_error("HAND-10: ${sites.len()} opposed pinches, ${seen.len()} distinct. $clear above table, minimum depth ${shallow*1000.0} mm. USE-3: ${wrists.len()} offers, ${singles[0]}, ${singles[1]} singles, $solved paired arm fits of $trial, reach $closest, miss $least strain $mildest, $open_count clear. ${probe.paired}/${probe.trial} offers, span ${probe.span}, piece ${probe.depth}, hands ${probe.hands}, ${probe.fitted} fitted, best entry ${probe.entry}, ${probe.open} open, ${probe.timed} timed, ${probe.carrying} carrying, elbow ${probe.elbow[0]}/${probe.elbow[1]}, strain ${probe.reach[0]}/${probe.reach[1]}, skin ${probe.collision[0]}/${probe.collision[1]}")
+}
+
+// HAND-7/9. Give way_in the actual tapered palm supporting
+// the piece. At the table the scene names only the centre of the
+// piece. The tangent at its lowest point is the local support.
+// A box one reach deep, one reach on each side spans the entire
+// hand path in that plane. It does not describe a table mesh.
+priv fn Sorting.entry(choice: Sorting, rig: armature.Skeleton, pose: armature.Pose, left: compendium_hand.Hand,
+    hand: compendium_hand.Hand, piece: grip.Shape, pinch: compendium_hand.Pinch) -> compendium_hand.Approach fails { data_tables.DataError } {
+    let placed = choice.from.mul(choice.piece)
+    let a = placed.point(piece.a)
+    let b = placed.point(piece.b)
+    let near = std.f32.INFINITY
+    let support: Option<compendium_hand.Solid> = .None
+    for c in hand_skin(rig, pose, left.wrist, choice.wrist) {
+        if c.bone != left.wrist { continue }
+        let (s, t) = body_measure.closest_shares(c.a, c.b, a, b)
+        let gap = c.a.lerp(c.b, s).distance(a.lerp(b, t)) - std.f32.lerp(c.ra, c.rb, s) - piece.radius
+        if gap < near {
+            near = gap
+            support = .Some(compendium_hand.Solid { frame: hand.rest.at(choice.from), shape: .Skin(c) })
+        }
+    }
+    if near > PALM_SKIN { fail data_tables.make_error("HAND-5: no support under the offered piece") }
+    hand.way_in(pinch.pose, piece.radius*2.0, pinch.center, support)?
+}
+
+priv fn Sorting.exit(choice: Sorting, hand: compendium_hand.Hand, piece: grip.Shape, pinch: compendium_hand.Pinch,
+    k: u64, reach: f32) -> compendium_hand.Approach fails { data_tables.DataError } {
+    let wrist = choice.right[k]
+    let placed = wrist.mul(choice.piece)
+    let low = std.f32.min(placed.point(piece.a).y, placed.point(piece.b).y) - piece.radius
+    let point = math.Vec3.new(placed.p.x, low - reach, placed.p.z)
+    let slab = grip.Shape { a: point, b: point, is_box: true, half: math.Vec3.new(reach, reach, reach), turn: math.Quat.IDENTITY, radius: 0.0 }
+    let support = compendium_hand.Solid { frame: hand.rest.at(wrist), shape: .Shape(slab) }
+    hand.way_in(pinch.pose, piece.radius*2.0, pinch.center, .Some(support))?
+}
+
+priv struct SortCycle {
+    paths: Vec<MagazineWay>, returns: Vec<Exchange>, work: [u64; 2], lengths: [u64; 2]
+    steps: u64, pause: u64
+}
+
+priv fn Sorting.cycle(choice: Sorting, rig: armature.Skeleton, pose: armature.Pose, item: grip.Prop, right: compendium_hand.Hand) -> SortCycle fails { data_tables.DataError } {
+    let width = 2.0 * item.shapes[0].radius
+    let grasp = HeldBar {
+        digits: choice.grasp, frame: right.rest.at(choice.piece.inverse()), wrist: choice.piece.inverse()
+        grasp: right.grasp(rig, pose, choice.piece.inverse(), item, 0), roll: 0.0, pivot: 0.0
+    }
+    let grip = Hold { hand: grasp.wrist, width, closed: rig.angles_of(pose), gap: right.opening(choice.approach.wide), grasp, way: choice.approach, rest: right.rest }
+    let returns: Vec<Exchange> = []
+    let paths: Vec<MagazineWay> = []
+    let work = [0u64, 0u64]
+    let pause = std.f32.round(0.1 * FRAMES_A_SECOND).to_u64() // USE-4
+    let steps = 2 * sort_period()
+    for k in 0..2 {
+        let release = grip.clone()
+        release.way = choice.exits[k]
+        let way = HandWay.between(choice.right[k], release, choice.from, grip)
+        way.align_tangents = true
+        // HAND-7. A is the actual way of the hand. Measure it
+        // through both gaps, then take the calm end of UPPER-8
+        // capped at the everyday reaching time.
+        let path = Exchange.of(way)
+        let length = path.lengths[path.lengths.len()-1]
+        let seconds = reach_seconds(length, width)
+        if length >= 0.38 && length <= 0.85 {
+            // UPPER-8. For u=t^0.8 the speed derivative is
+            // 24*u^1.75*(1-u)^2, maximal at u=7/15. Stay on
+            // the calm side while reaching at least 0.82 m/s.
+            let peak = 24.0 * std.f32.pow(7.0/15.0, 1.75) * (8.0/15.0) * (8.0/15.0)
+            let slowest = std.f32.floor(length * peak * FRAMES_A_SECOND / 0.82) * STEP
+            seconds = std.f32.min(slowest, std.f32.min(1.10, seconds * 2.0 / 1.75))
+        }
+        path.way.seconds = OPENING + seconds
+        // TIME-11. The same arc-length Hermite carry as the magazine.
+        // Leave the palm upwards and arrive along the normal of
+        // the table. Neither support requires insertion or sliding.
+        paths.push(MagazineWay { well: choice.from, axis: math.Vec3.Y, clear: 0.0, pouch: choice.right[k], depth: 0.0 })
+        work[k] = std.f32.round(path.way.seconds * FRAMES_A_SECOND).to_u64()
+        returns.push(move path)
+    }
+    if work[0] + work[1] + 2 * pause >= steps { fail data_tables.make_error("UPPER-6: no carry interval left") }
+    let carries = steps - work[0] - work[1] - 2 * pause
+    // UPPER-8. Equal mean speed on both arcs, measured from the
+    // path itself rather than the straight shoulder chord.
+    let a = paths[0].length(armature.Transform.IDENTITY)
+    let b = paths[1].length(armature.Transform.IDENTITY)
+    let first = std.f32.round(carries.to_f32() * a/(a+b)).to_u64()
+    // For longer carries, HAND-9 gives an independent time
+    // and speed band. Use the nearest joint fit in whole frames.
+    let best = std.f32.INFINITY
+    let lengths = [first, carries - first]
+    for j in 1..carries {
+        let fit = true
+        for (duration, distance) in [(j, a), (carries-j, b)] {
+            if distance < 0.38 { continue }
+            let time = duration.to_f32()*STEP
+            if (distance >= 0.6 && (time < 1.32 || time > 1.68)) || (distance < 0.6 && (time < 0.63 || time > 1.10)) { fit = false; break }
+            let speed = 0.0f32
+            for h in 0..duration {
+                let before = reach_share(h.to_f32()/duration.to_f32())
+                let after = reach_share((h+1).to_f32()/duration.to_f32())
+                speed = std.f32.max(speed, (after-before) * distance * FRAMES_A_SECOND)
+            }
+            let minimum = if distance >= 0.6 { 0.90f32 } else { 0.82f32 }
+            if speed < minimum || speed > 1.47 { fit = false }
+        }
+        let error = std.f32.abs(j.to_f32()-first.to_f32())
+        if fit && error < best { best = error; lengths = [j, carries-j] }
+    }
+    if !best.is_finite() { fail data_tables.make_error("HAND-9: no joint carry time") }
+    SortCycle { paths: move paths, returns: move returns, work, lengths, steps, pause }
+}
+
+// USE-3. With two occupied supports a reachable grip can be
+// blocked on approach or departure. Measure the full transfer
+// before accepting the paired wrists.
+priv fn Sorting.clears(choice: Sorting, body: compendium_run.Body, arms: Arms, left: compendium_hand.Hand,
+    right: compendium_hand.Hand, item: grip.Prop, hands: armature.Pose, mut probe: OfferProbe) -> bool {
+    let rig: view armature.Skeleton = body.rig
+    let path = choice.cycle(rig, hands, item, right) catch { _ => return false }
+    probe.timed += 1
+    let skin = hand_skin(rig, hands, left.wrist, choice.wrist)
+    let pose = hands.clone()
+    let angles = rig.angles_of(hands)
+    let shoulder = hands.global[rig.limbs[arms.right].root.to_u64()].p
+    let target = compendium_hand.Arm { shoulder, ..arms.right_arm }
+    let leftward = math.Vec3.X.neg()
+    let forward = leftward.cross(hands.global[arms.chest].p.sub(hands.global[arms.hips].p)).normalize_or_zero()
+    let up = forward.cross(leftward)
+    for carrying in [true, false] {
+        let index: u64 = if carrying { 0 } else { 1 }
+        let worst = 0.0f32
+        for k in 0..2 {
+            let swing = compendium_hand.Swing {}
+            let steps = if carrying { path.lengths[k] } else { path.work[k] }
+            let distance = path.paths[k].length(armature.Transform.IDENTITY)
+            let last = math.Vec3.ZERO
+            let speed = 0.0f32
+            for h in 0..=steps {
+                let u = h.to_f32() / steps.to_f32()
+                let (at, digits) = if carrying { (path.paths[k].at(armature.Transform.IDENTITY, reach_share(u)), choice.grasp) }
+                    else { path.returns[k].at(u) }
+                if h > 0 { speed = std.f32.max(speed, last.distance(at.p) / STEP) }
+                last = at.p
+                let reach = shoulder.distance(at.p)/((target.upper+target.fore)*REACH_SHARE)
+                let fit = swing.arm(target, compendium_hand.Bar.fixed(right.rest.at(at), true), 0.0, STEP)
+                // GATE-08 uses the pelvis to chest frame.
+                let upper = fit.elbow.sub(shoulder).normalize_or_zero()
+                let fore = at.p.sub(fit.elbow)
+                if upper.dot(up) < -0.5 && fore.sub(upper.scale(upper.dot(fore))).dot(forward) < 0.0 { probe.elbow[index] += 1; return false }
+                worst = std.f32.max(worst, std.f32.max(reach, fit.wrist.strain()))
+                if worst > 1.0 { probe.reach[index] += 1; return false }
+                if !carrying { right.write(rig, digits, mut angles); rig.apply(angles, mut pose) }
+                let contact = contact_pair(left, skin, hand_skin(rig, pose, right.wrist, at))
+                worst = std.f32.max(worst, contact.depth/PALM_SKIN)
+                if carrying {
+                    let fit = left.grasp(rig, pose, at.mul(choice.piece).inverse().mul(choice.wrist), item, 0)
+                    worst = std.f32.max(worst, std.f32.max(fit.depth, fit.skin_depth)/PALM_SKIN)
+                } else {
+                    for before in [choice.from, choice.right[k]] {
+                        let fit = right.grasp(rig, pose, before.mul(choice.piece).inverse().mul(at), item, 0)
+                        worst = std.f32.max(worst, std.f32.max(fit.depth, fit.skin_depth)/PALM_SKIN)
+                    }
+                }
+                if worst > 1.0 { probe.collision[index] += 1; return false }
+            }
+            if carrying && distance >= 0.38 && (speed < 0.82 || speed > 1.47) { return false }
+        }
+        if carrying { probe.carrying += 1 }
+    }
+    true
+}
+
+// HAND-5/7. The two thumbs pass at the end of each approach.
+// Stop the offering thumb at the least opening with clear skin
+// over both closing paths, in the degree steps of close_digit.
+// hand.py opened permits 60 degrees of thumb base extension.
+priv fn Sorting.clear_thumb(mut choice: Sorting, rig: armature.Skeleton, arms: Arms, left: compendium_hand.Hand,
+    right: compendium_hand.Hand, cycle: SortCycle, base: [f32], clear: (armature.Pose) -> bool) fails { data_tables.DataError } {
+    let sample = arms.clone()
+    let pose = rig.rest_pose()
+    for step in 0..=60 {
+        choice.left.flex[0][0] = -step.to_f32()
+        let fits = true
+        for k in 0..2 {
+            let count = 3 * cycle.work[k]
+            let ticks = std.f32.ceil(count.to_f32() * (1.0 - CLOSE_AT) / (1.0 + LEAVE)).to_u64()
+            for h in 0..=ticks {
+                let u = (count - h).to_f32() / count.to_f32()
+                let (at, digits) = cycle.returns[k].at(u)
+                let angles = base.to_vec()
+                left.write(rig, choice.left, mut angles)
+                right.write(rig, digits, mut angles)
+                rig.apply(angles, mut pose)
+                sample.reach(rig, arms.left, mut angles, mut pose, choice.wrist)
+                sample.reach(rig, arms.right, mut angles, mut pose, at)
+                rig.apply(angles, mut pose)
+                if !clear(pose) { fits = false; break }
+            }
+            if !fits { break }
+        }
+        if fits { return }
+    }
+    fail data_tables.make_error("RIG-8: no clear supporting thumb during either approach")
+}
+
+// HAND-9. There is one pinch and one rigid parent. At each
+// destination the piece stops. Open at rest, leave backwards,
+// reach into the offered palm and close on the next piece.
+pub fn sort_hands(kit: authoring.Kit, source: CarrySource, clear: (armature.Pose) -> bool) -> Carry fails { data_tables.DataError } {
+    if source.item != "small_piece" || source.grip != "pinch" || source.mark != "center" || source.target != "palm_l" || source.right != "table.right" || source.left != "table.left" {
+        fail data_tables.make_error("WORK-2: missing table or pinch landmark")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let l = kit.hand("l")?
+    let r = kit.hand("r")?
+    let arms = Arms.of(rig, l, r)?
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let item: view grip.Prop = kit.props[kit.prop(source.item)?]
+    if item.shapes.len() != 1 || item.shapes[0].is_box || item.point(source.mark)?.p.length_sq() != 0.0 {
+        fail data_tables.make_error("HAND-10: missing round piece at local origin")
+    }
+    let width = item.shapes[0].radius * 2.0
+    let pinch = right.round_pinch(rig, width)?
+    let sites = grip_sites(rig, r, right, pinch, item, source.grip)?
+    let choice = sort_fit(body, mut arms, source, item, left, right, pinch, sites)?
+    let base = rig.rest_angles()
+    choice.base.place(rig, mut base)
+    left.write(rig, choice.left, mut base)
+    right.write(rig, choice.grasp, mut base)
+    let pose = rig.rest_pose()
+    rig.apply(base, mut pose)
+    let cycle = choice.cycle(rig, pose, item, right)?
+    choice.clear_thumb(rig, arms, left, right, cycle, base, clear)?
+    left.write(rig, choice.left, mut base)
+    let (steps, pause) = (cycle.steps, cycle.pause)
+    let end = steps.to_f32() * STEP
+    let clip = animation.Clip {
+        name: source.kind.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, count: steps + 1, width: rig.dofs.len()
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    let lift = RibLift.of(rig, body)?
+    let neck = [body.neck, rig.bone("neck_02")?, body.head]
+    let pickup = choice.from.mul(choice.piece)
+    let (miss, load, depth, together, drift) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (lost, crossing, j) = (0u64, 0u64, 0u64)
+    let (peak, hand_peak) = (0u64, 0u64)
+    let (worst_carry, carry_strain) = (0.0f32, 0.0f32)
+    arms.playing = true
+    for k in 0..2 {
+        let touch = j.to_f32() * STEP
+        let lay = (j + pause + cycle.lengths[k]).to_f32() * STEP
+        let event = if k == 0 { "lay_right" } else { "lay_left" }
+        clip.events.push(animation.Event { name: "take_${k + 1}", time: touch })
+        clip.events.push(animation.Event { name: event.clone(), time: lay })
+        clip.held.push(held_prop(source.item, r, touch, lay, choice.piece))
+        let goal = choice.right[k]
+        let table = goal.mul(choice.piece)
+        let span = cycle.lengths[k] + pause
+        for h in 0..span + cycle.work[k] {
+            let time = j.to_f32() * STEP
+            let (at, digits) = if h <= span {
+                let u = std.num.max(h, pause) - pause
+                let s = reach_share(u.to_f32() / cycle.lengths[k].to_f32())
+                (cycle.paths[k].at(armature.Transform.IDENTITY, s), choice.grasp)
+            } else { cycle.returns[k].at((h - span).to_f32() / cycle.work[k].to_f32()) }
+            let angles = base.clone()
+            let phase = (j % sort_period()).to_f32() / sort_period().to_f32()
+            let volume = if phase < 0.49 { minimum_jerk(phase / 0.49) } else { 1.0 - minimum_jerk((phase - 0.49)/0.51) }
+            lift.apply(mut angles, 2.0 * volume)
+            right.write(rig, digits, mut angles)
+            rig.apply(angles, mut pose)
+            steady_gaze(rig, mut angles, mut pose, pickup.p, neck)
+            for (arm, target) in [(arms.left, choice.wrist), (arms.right, at)] {
+                let (error, strain, clear) = stationary_arm(body, mut arms, arm, mut angles, mut pose, target)
+                miss = std.f32.max(miss, error)
+                load = std.f32.max(load, strain)
+                if !clear || !arms.bends_forward(rig, arm, pose) { crossing += 1 }
+            }
+            rig.apply(angles, mut pose)
+            let wrist = pose.global[right.wrist.to_u64()]
+            let carried = wrist.mul(choice.piece)
+            if h == span { table = carried; drift = std.f32.max(drift, carried.p.distance(source.drops()[k].point())) }
+            if h <= pause { drift = std.f32.max(drift, carried.p.distance(pickup.p)) }
+            let old = depth
+            let props: Vec<armature.Transform> = if h <= span { [carried] } else { [table, pickup] }
+            for spot in props {
+                let check = right.grasp(rig, pose, spot.inverse().mul(wrist), item, 0)
+                if h <= span && !check.valid() { lost += 1 }
+                let offer = left.grasp(rig, pose, spot.inverse().mul(pose.global[left.wrist.to_u64()]), item, 0)
+                for report in [check, offer] { depth = std.f32.max(depth, std.f32.max(report.depth, report.skin_depth)) }
+            }
+            if depth > old { peak = j }
+            let inter = support_contacts(rig, pose, left, right.wrist).depth
+            if inter > together { together = inter; hand_peak = j }
+            if h <= span {
+                worst_carry = std.f32.max(worst_carry, inter)
+                carry_strain = std.f32.max(carry_strain, load)
+            }
+            for value in angles { clip.angles.push(value) }
+            clip.roots.push(animation.Root {})
+            j += 1
+        }
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "HAND-10: ${sites.len()} opposed pinches at ${1000.0 * width} mm. Gap ${pinch.gap * 1000.0} mm, facing ${pinch.facing} degrees"
+        "HAND-5/7: left thumb base ${choice.left.flex[0][0]} degrees to clear both approaches"
+        "USE-5: stance ${choice.base.x} ${choice.base.z} m. Pickup ${pickup.p.x} ${pickup.p.y} ${pickup.p.z} m, static gaze at the familiar source palm"
+        "UPPER-1/3: ${arms.longest * 100.0}% reach, wrist miss ${1000.0 * miss} mm, $crossing invalid forearms, USE-3 strain $load"
+        "HAND-5/6: $lost lost grips. Depth ${1000.0 * depth} mm at $peak, hands ${1000.0 * together} mm at $hand_peak, carrying ${worst_carry*1000.0} mm, $carry_strain. HAND-9: centre error ${1000.0 * drift} mm"
+        "WORK-10: two light work breaths. UPPER-6: 25/min, 49% inhale, twice rest volume. USE-4 pause on taking, HAND-7 times and HAND-9 0.25 s opening (NO SOURCE). No full table mesh."
+        POLE_SOURCE
+    ]
+    let is_solved = arms.longest <= REACH_SHARE && arms.error < EXACT && miss <= EXACT && load <= 1.0 && crossing == 0 && lost == 0 && depth <= PALM_SKIN && together <= PALM_SKIN && drift <= PALM_SKIN
+    Carry { clip: move clip, report: move report, is_solved, palm: palm_at(rig, r, choice.piece.inverse()), width }
+}
