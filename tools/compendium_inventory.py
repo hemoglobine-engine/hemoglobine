@@ -3,10 +3,57 @@ import argparse
 from collections import Counter
 import csv
 import json
+import json
 from pathlib import Path
 import sys
 
 import built_clips as clips
+from compendium import clip_info
+
+
+EXAMPLES = {"run_compendium", "rifle_reload_first_person"}
+# The original game table explicitly marked these aliases as stand-ins.
+REPLACEMENTS = {"climb_slope", "talk_kneeling", "snared", "fish_fight", "heal",
+                "unroll_bedroll", "downed_rifle", "reload_pistol", "lie_down"}
+
+
+def check_game(root, target):
+    rows = json.loads((root / "assets/person_motions.json").read_bytes())["motions"]
+    motions = {row["motion"] for row in rows}
+    if len(motions) != len(rows) or not REPLACEMENTS <= motions:
+        raise ValueError("Duplicate requests or missing motions in the Dwar table")
+    current = 0
+    with target.open("w", newline="") as output:
+        writer = csv.writer(output, delimiter="\t")
+        writer.writerow(["request", "clip", "build", "mapping"])
+        for row in rows:
+            name, motion = row["clip"], row["motion"]
+            build = state(clips.HUMAN, name)
+            problems = []
+            if row.get("stand_in") or (motion in REPLACEMENTS and name != motion):
+                problems.append("stand-in")
+            path = clips.folder_of(clips.HUMAN) / "built" / (name + ".clip")
+            if path.exists():
+                clip = clip_info(path)
+                if clip["name"] != name or clip["skeleton"] != clips.HUMAN:
+                    problems.append("wrong clip or skeleton")
+                if row.get("loops", False) != clip["loops"]:
+                    problems.append("loop mismatch")
+                events = {x["name"] for x in clip["events"]}
+                needed = {x.get("event") for x in row.get("points", [])}
+                needed.update(x.get(k) for x in row.get("contacts", []) for k in ("from", "to"))
+                windows = {x["name"] for x in clip.get("warp_windows", [])}
+                warps = {x["window"] for x in row.get("warps", [])}
+                problems.extend("event " + x for x in sorted(needed - events - {None, ""}))
+                problems.extend("window " + x for x in sorted(warps - windows))
+            else:
+                problems.append("missing")
+            if problems and problems != ["stand-in"]:
+                print(motion, *problems)
+            current += int(build == "candidate" and not problems)
+            writer.writerow([motion, name, build, ", ".join(problems) or "resolved"])
+    print(f"{current}/{len(rows)} Dwar human requests have current clips and resolved mappings")
+    return current == len(rows)
 
 
 def sources(creature):
@@ -48,6 +95,7 @@ def state(creature, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=clips.ROOT / "out/compendium-inventory.tsv")
+    parser.add_argument("--dwar", type=Path, help="Cross-check the human motion table of this game checkout")
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     total = registered = stored = 0
@@ -70,10 +118,12 @@ def main():
             print(creature, len(names), "sources", dict(sorted(counts.items())))
         extras = clips.compendium_names() - {name for group in sources(clips.HUMAN).values() for name in group}
         for name in sorted(extras):
-            writer.writerow([clips.HUMAN, "(example)", name, state(clips.HUMAN, name)])
-    print(f"{registered}/{total} sources have current candidate records for all variants, {stored} clips, {len(extras)} separate examples")
+            group = "(example)" if name in EXAMPLES else "(Dwar)" if name in REPLACEMENTS else "(extra)"
+            writer.writerow([clips.HUMAN, group, name, state(clips.HUMAN, name)])
+    print(f"{registered}/{total} sources have current candidate records for all variants, {stored} clips, {len(extras & EXAMPLES)} separate examples")
     print("This inventory does not establish playback, contact, visual or game acceptance.")
-    return 0 if registered == total else 1
+    game = args.dwar is None or check_game(args.dwar, args.out.with_suffix(".dwar.tsv"))
+    return 0 if registered == total and game else 1
 
 
 if __name__ == "__main__":
