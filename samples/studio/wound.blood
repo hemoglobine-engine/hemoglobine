@@ -1,5 +1,6 @@
 namespace studio
 
+@derive(std.Json) priv struct ReachSite { kind: str, forward: f32, height: f32, seconds: f32 }
 @derive(std.Json) priv struct Wound { kind: str, wound: str }
 
 @derive(std.Json) struct PressureSample {
@@ -25,39 +26,94 @@ fn SkinMark.frame(site: SkinMark, rig: armature.Skeleton, skin: FloorSkin, pose:
 // UPPER-8. Supply the same material point and its moving normal on
 // every frame. No rigid weld or after-the-fact translation of the hand.
 fn compile_wound(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
-    let source: Wound = data_tables.load(path)?
-    if name != "press_wound" || source.kind != name { fail data_tables.make_error("$name: invalid wound action") }
+    let taking = name == "take"
+    if !taking && name != "press_wound" { fail data_tables.make_error("$name: invalid palm contact") }
     let body = compendium_run.Body.of(rig)?
     let gait = body.walk_gait(0.0, table)?
     let skin = FloorSkin.load(assets, body)?
-    let site = rig.site(source.wound)?
     let stand = compendium_run.Standing {}
     let first = stand.pose(body, gait)?
-    let spot = rig.site_at(first, site)
-    let wound = skin.cast_to_body(rig, first, spot.p, spot.turn(math.Vec3.NEG_Z), true)?
-    let hand = compendium_hand.Hand.of(rig, "l")?
+    let site = armature.NONE
+    let mark: Option<SkinMark> = .None
+    let side = if taking { "r" } else { "l" }
+    let hand = compendium_hand.Hand.of(rig, side)?
     // HAND-2. Project the landmark onto the palm's measured skin plane.
-    let center = rig.sites[rig.site("palm_l")?.to_u64()].local.p
+    let center = rig.sites[rig.site("palm_$side")?.to_u64()].local.p
     let depth = hand.digits[2].base.y + hand.palm_skin - center.dot(hand.rest.palm)
     let palm = center.add(hand.rest.palm.scale(depth))
-    std.sys.Stdio.eprintln("HAND-2: skin plane lies ${depth * 1000.0} mm outward from palm_l")
-    let travel = first.global[hand.wrist.to_u64()].point(palm).distance(wound.at(rig, skin, first))
-    let width = 2.0 * body.palm_radius()?
-    // UPPER-8 [U14–15], a calm reach, then the USE-4 contact pause.
-    let reach = std.f32.clamp(compendium_hand.reach_time(travel, width), 0.63, 1.10)
+    std.sys.Stdio.eprintln("HAND-2: skin plane lies ${depth * 1000.0} mm outward from palm_$side")
     let hz = 4.0 * LEAST_RATE.to_f32()
-    let touch = std.f32.ceil(reach * hz).to_u64()
-    let release = touch + std.f32.round(0.1 * hz).to_u64()
+    let pause = std.f32.round(0.1 * hz).to_u64()
+    let point = armature.Transform.IDENTITY
+    let touch: u64 = 0
+    if taking {
+        // The supplied task mark and pick-up clock refer to the same
+        // contact. Only a point is supplied, never a rigid held prop.
+        let source: ReachSite = data_tables.load(path)?
+        if source.kind != "task_reach" || source.seconds <= 0.1 || source.forward <= 0.0 { fail data_tables.make_error("$name: invalid task mark") }
+        point.p = math.Vec3.new(0.0, source.height, -source.forward)
+        touch = (std.f32.round(source.seconds * hz).to_u64() - pause) / 2
+    } else {
+        let source: Wound = data_tables.load(path)?
+        if source.kind != name { fail data_tables.make_error("$name: invalid wound action") }
+        site = rig.site(source.wound)?
+        let spot = rig.site_at(first, site)
+        let wound = skin.cast_to_body(rig, first, spot.p, spot.turn(math.Vec3.NEG_Z), true)?
+        let travel = first.global[hand.wrist.to_u64()].point(palm).distance(wound.at(rig, skin, first))
+        let width = 2.0 * body.palm_radius()?
+        // UPPER-8 [U14–15], a calm reach, then the USE-4 contact pause.
+        let reach = std.f32.clamp(compendium_hand.reach_time(travel, width), 0.63, 1.10)
+        touch = std.f32.ceil(reach * hz).to_u64()
+        mark = .Some(wound)
+    }
+    let release = touch + pause
+    let lean = 0.0f32
+    if taking {
+        let goal = 0.85 * (body.sheet.upper_arm + body.sheet.forearm).to_f32() + palm.dot(hand.rest.fingers)
+        let maximum = 0.0f32
+        for i in body.spine { maximum += rig.dofs[rig.bones[i.to_u64()].dofs[0].to_u64()].hi }
+        for _ in 0..24 {
+            let trial = first.clone()
+            let mid = (lean + maximum) / 2.0
+            if approach_mark(body, mut trial, point.p, mid) > goal { lean = mid } else { maximum = mid }
+        }
+        std.sys.Stdio.eprintln("USE-5: ${lean * 180.0 / std.f32.PI} degree bend for the supplied task mark")
+    }
     let bases: Vec<Vec<f32>> = []
     let targets: Vec<armature.Transform> = []
     for i in 0..=release + touch {
         let pose = stand.pose(body, gait)?
-        targets.push(wound.frame(rig, skin, pose, rig.site_at(pose, site).turn(math.Vec3.NEG_Z)))
+        if taking {
+            let u = if i <= release { i.to_f32()/touch.to_f32() } else { 1.0-(i-release).to_f32()/touch.to_f32() }
+            let _ = approach_mark(body, mut pose, point.p, lean*compendium_hand.minimum_jerk(u))
+        }
+        targets.push(if mark is .Some(wound) { wound.frame(rig, skin, pose, rig.site_at(pose, site).turn(math.Vec3.NEG_Z)) } else { point })
         bases.push(rig.angles_of(pose))
         stand.advance(1.0 / hz.to_f64())
     }
-    let made = first_person_reload.press(body, hand, palm, bases, targets, touch, release, hz, name)?
+    let made = if taking {
+        // A point supplies no palm normal. Aim the fingers along
+        // the working line, then find the least roll with a clear
+        // approach and withdrawal for the whole arm, USE-3.
+        let contact = rig.rest_pose()
+        rig.apply(bases[touch], mut contact)
+        let shoulder = contact.global[body.sides[1].upper_arm.to_u64()].p
+        let line = point.p.sub(shoulder).normalize_or_zero()
+        let down = line.cross(math.Vec3.X).normalize_or_zero()
+        let picked: Option<first_person_reload.Palms> = .None
+        for step in 0..72 {
+            let angle = ((step + 1)/2).to_f32() * std.f32.PI / 36.0
+            let normal = math.Quat.from_axis_angle(line, if step % 2 == 0 { angle } else { -angle }).mul_vec3(down)
+            point.q = compendium_run.turn_onto(math.Vec3.Z, math.Vec3.NEG_Y, normal, line)
+            for i in 0..targets.len() { targets[i] = point }
+            let trial = first_person_reload.press(body, hand, palm, bases, targets, touch, release, hz, name, false, [r for r in 0..72 if r <= 8 || r >= 64]) catch { _ => continue }
+            picked = .Some(move trial)
+            break
+        }
+        picked ?? fail data_tables.make_error("USE-3: no clear approach to the supplied task point")
+    } else { first_person_reload.press(body, hand, palm, bases, targets, touch, release, hz, name)? }
     for line in made.report { std.sys.Stdio.eprintln(line) }
+    if taking { made.clip.events[0].name = "take" }
     let clip: view animation.Clip = made.clip
     let played = Playing.of(clip, hz.to_f64())
     let pose = rig.rest_pose()
@@ -69,9 +125,9 @@ fn compile_wound(assets: str, rig: armature.Skeleton, path: str, table: str, nam
         let t = played.time(i)
         let touching = i >= touch * parts && i <= release * parts
         played.pose(rig, i, mut pose)
-        let target = wound.frame(rig, skin, pose, rig.site_at(pose, site).turn(math.Vec3.NEG_Z))
+        let target = if mark is .Some(wound) { wound.frame(rig, skin, pose, rig.site_at(pose, site).turn(math.Vec3.NEG_Z)) } else { point }
         let point = pose.global[hand.wrist.to_u64()].point(palm)
-        let sample = PressureSample.at(t, "l", touching, point, target)
+        let sample = PressureSample.at(t, side, touching, point, target)
         if touching {
             worst = std.f32.max(worst, sample.gap)
             count += 1
@@ -88,4 +144,15 @@ fn compile_wound(assets: str, rig: armature.Skeleton, path: str, table: str, nam
     let clear = check_leg_skin(assets, body, played, true)?
     let touched = count == (release - touch) * parts + 1 && worst <= 0.002
     (clip.encode(), made.is_solved && touched && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}
+
+// USE-5. The supplied task target is a point. Move the chest over
+// the planted feet until the point falls in the working arm range.
+// Distribute the required forward bend over the measured spine.
+priv fn approach_mark(body: compendium_run.Body, mut pose: armature.Pose, task: math.Vec3, share: f32) -> f32 {
+    let upper = body.sides[1].upper_arm.to_u64()
+    for (i, fraction) in body.spine_shares() {
+        body.impact_joint(mut pose, i, math.Vec3.NEG_X, pose.global[i.to_u64()].q, share*fraction)
+    }
+    pose.global[upper].p.distance(task)
 }
