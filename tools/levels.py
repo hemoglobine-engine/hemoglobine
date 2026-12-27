@@ -46,14 +46,18 @@ lib.meshopt_simplifyWithAttributes.argtypes = [UINTS, UINTS, SIZE, FLOAT32S, SIZ
 lib.meshopt_simplifyWithAttributes.restype = SIZE
 
 
+def on_screen(colour):
+    """Linear light as sRGB numbers up to 255."""
+    return np.round(255 * np.where(colour < 0.0031308, colour * 12.92, 1.055 * np.maximum(colour, 1e-9) ** (1 / 2.4) - 0.055).clip(0, 1)).astype("<u4")
+
+
 def tint(m):
     """Red, green and blue as on a screen, and one byte more: up to 127 the shine, from 128 on the glow."""
     pbr = m.get("pbrMetallicRoughness", {})
     lit = np.array([0, 0, 0] if "emissiveTexture" in m else m.get("emissiveFactor", [0, 0, 0]), float)
     c = lit / lit.max() if lit.max() > 0 else np.array(pbr.get("baseColorFactor", [1, 1, 1, 1] if m else [0.8, 0.8, 0.8, 1])[:3])
-    c = np.where(c < 0.0031308, c * 12.92, 1.055 * np.maximum(c, 1e-9) ** (1 / 2.4) - 0.055)
     more = 128 + round(127 * min(lit.max(), 1)) if lit.max() > 0 else round(127 * (1 - pbr.get("roughnessFactor", 1 if m else 0.5)))
-    r, g, b = (int(round(255 * x)) for x in c.clip(0, 1))
+    r, g, b = (int(x) for x in on_screen(c))
     return r | g << 8 | b << 16 | more << 24
 
 
@@ -248,6 +252,13 @@ def material_bytes(m):
     return b + b"".join(map_bytes(x) for x in m.maps[:6])
 
 
+def leaf_section(materials):
+    """What a material says about the colours of its vertices and about light through a thin leaf. It has the order of MATS, and stands only in a model that needs it."""
+    if not any(m.has_colours or m.diffuse_transmission for m in materials):
+        return b""
+    return b"LEAF" + struct.pack("<i", len(materials)) + b"".join(struct.pack("<if", m.has_colours, m.diffuse_transmission) for m in materials)
+
+
 def optical_sections(materials):
     """Append to BOD3 in the same sorted order as MATS. Older readers stop after SETS."""
     b = b""
@@ -274,6 +285,11 @@ def with_materials(m):
     tangent[:, 1] = tangent[:, 1] & ~1 | (m.tangents[:, 3] > 0)
     uv = (m.coordinates[:, : set_count * 2] + 0.0).astype("<f4")
     colours = np.array([tint(m.json_materials[k]) for k in ranks], "<u4")[material]
+    # A vertex colour multiplies the factor of its material, and the light of its own stays as it is.
+    painted = np.array([x.has_colours for x in materials])[material] & (colours >> 24 < 128)
+    if painted.any():
+        factors = np.array([x.base_color[:3] for x in materials], float)[material[painted]]
+        colours[painted] = colours[painted] & 0xFF000000 | on_screen(factors * m.colours[painted]) @ np.array([1, 1 << 8, 1 << 16])
     columns = [place, np.round(n * 127).astype("i1"), colours[:, None], m.part.astype("u1")[:, None], octahedral(n), tangent, uv]
     rows = np.column_stack([np.ascontiguousarray(x).view("u1").reshape(len(x), -1) for x in columns])
     whole = np.ascontiguousarray(rows).view(np.dtype((np.void, rows.shape[1]))).reshape(-1)
@@ -298,7 +314,7 @@ def with_materials(m):
     b += b"TANG" + struct.pack("<i", len(rows)) + rows[:, 14:22].tobytes()
     if set_count:
         b += b"SETS" + struct.pack("<i", set_count) + b"".join(rows[:, 22 + 8 * k : 30 + 8 * k].tobytes() for k in range(set_count))
-    return b"BOD3", b + optical_sections(materials), counts
+    return b"BOD3", b + optical_sections(materials) + leaf_section(materials), counts
 
 
 def main(source, out, made_of, kind="forma", max_texture_size=0):

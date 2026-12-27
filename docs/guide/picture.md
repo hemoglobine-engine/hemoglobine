@@ -251,6 +251,7 @@ let render_settings = flat_renderer.RenderSettings {
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
 - `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx` or `.Aces`.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
+- `color_levels` gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/queens_domain` has 32 levels.
 
 A person can also grade the colours in another program, on a picture of the game, and save a table. `load_color_table` reads a .cube file with a 3D table:
 
@@ -342,6 +343,8 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
 
 ### Volumetric fog
+
+`RenderSettings.mist_density` is the thin mist of the whole scene. It takes the colour of the sky behind it. Below trees, in a cave or in a deep valley the mist gets less light than that: `mist_color` sets its light then.
 
 Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. Both samples can combine fog with `--materials` and `--waves`. Add `--trees` in Mountains or `--particles` in Forest.
 

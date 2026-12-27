@@ -6,6 +6,20 @@
     return uint(cluster.x + LIGHT_CLUSTERS.x * (cluster.y + LIGHT_CLUSTERS.y * cluster.z));
 }
 
+// A grid of 4 x 4 points, in steps from its middle. First come its corners and two points near the middle.
+static const float2 GRID[16] = {
+    float2(-1.5, -1.5), float2(1.5, -1.5), float2(-1.5, 1.5), float2(1.5, 1.5), float2(-0.5, -0.5), float2(0.5, 0.5), float2(-0.5, -1.5), float2(0.5, -1.5),
+    float2(-1.5, -0.5), float2(0.5, -0.5), float2(1.5, -0.5), float2(-1.5, 0.5), float2(-0.5, 0.5), float2(1.5, 0.5), float2(-0.5, 1.5), float2(0.5, 1.5)
+};
+
+// The share of the light at one point of a tile.
+[ForceInline] float lamp_share(ShadowTile tile, float2 uv, int page, float reference_depth, float uv_texel, float tile_size, bool has_moving) {
+    float2 place = float2(tile.right.w, tile.down.w) + clamp(uv, uv_texel, 1 - uv_texel) * tile_size;
+    float share = compare_layer_depth(lamp_still_map, place, page, reference_depth);
+    if (has_moving) share = min(share, compare_layer_depth(lamp_moving_map, place, page, reference_depth));
+    return share;
+}
+
 // `Light.tile_axes` in modules/rendering/lighting/lamp_shadows.blood has the same order of the faces.
 [ForceInline] float lamp_open(LightData light, float3 position) {
     float3 from_light = position - light.shadow_position.xyz, magnitude = abs(from_light);
@@ -29,11 +43,11 @@
     float step = max(uv_texel, 0.018 / (distance * light.shadow_tan_half)), tile_size = 1 / (uv_texel * LIGHT_PAGE_SIZE), visibility = 0;
     int page = int(tile.forward.w);
     bool has_moving = tile.forward.w > float(page);
-    for (int i = 0; i < 16; i++) {
-        float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step, place = float2(tile.right.w, tile.down.w) + clamp(uv + sample_offset, uv_texel, 1 - uv_texel) * tile_size;
-        float share = compare_layer_depth(lamp_still_map, place, page, reference_depth);
-        visibility += has_moving ? min(share, compare_layer_depth(lamp_moving_map, place, page, reference_depth)) : share;
-    }
+    // Most points lie in the full light or in the full shadow. There the first six say it all: a straight edge that crosses the grid parts its corners, and something thin meets the middle.
+    [ForceUnroll] for (int i = 0; i < 6; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
+    if (visibility <= 0) return 1 - light.shadow_position.w;
+    if (visibility >= 6) return 1;
+    [ForceUnroll] for (int i = 6; i < 16; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
     return lerp(1, visibility / 16, light.shadow_position.w);
 }
 

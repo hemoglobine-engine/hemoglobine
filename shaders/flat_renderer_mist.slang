@@ -19,7 +19,8 @@
         float4 haze = haze_before(p);
         light.rgb = light.rgb * haze.a + haze.rgb * light.a;
     }
-    float3 distant = lerp(light.rgb, sky_to(normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))) * light.a, lost);
+    float3 behind = settings.mist_color.a > 0 ? settings.mist_color.rgb : sky_to(normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z)));
+    float3 distant = lerp(light.rgb, behind * light.a, lost);
     float4 volume = fog_before(p);
     return distant * volume.a + volume.rgb * light.a;
 }

@@ -40,6 +40,11 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
 
 [ForceInline] float3 linear_tint(Stand instance) { return to_linear(unpackUnorm4x8ToFloat(instance.tint).rgb); }
 
+// Linear. A material without colours at its vertices takes no notice of it.
+[ForceInline] float3 vertex_color(uint i) { return to_linear(unpackUnorm4x8ToFloat(tints[i]).rgb); }
+
+[ForceInline] float3 painted(float3 tint, float3 own) { return (material_data.flags & MATERIAL_HAS_VERTEX_COLORS) != 0 ? tint * own : tint; }
+
 [ForceInline] bool has_map(uint number) { return (material_data.flags >> number & 1) != 0; }
 
 [ForceInline] float4 sample_map(Texture2D<float4> map, uint number, float2 place) {

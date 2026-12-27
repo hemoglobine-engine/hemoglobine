@@ -40,7 +40,7 @@ Surface textured_solid_fs(TexturedVertex in) {
     return out;
 }
 
-struct MaterialVertex { float4 at : SV_Position; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 now : NOW; float3 before : BEFORE; };
+struct MaterialVertex { float4 at : SV_Position; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; float3 now : NOW; float3 before : BEFORE; };
 
 [shader("vertex")]
 MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -52,6 +52,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
     out.tangent = corner.tangent;
     out.uv = corner.uv;
     out.tint = linear_tint(instance);
+    out.own_color = vertex_color(i);
     out.now = place_now(out.at);
     out.before = place_before(last_placed(instance, verts[i]));
     return out;
@@ -60,16 +61,16 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 // The front of a model turns clockwise, and the engine counts what turns the other way as the front. So `is_behind` is `SV_IsFrontFace`.
 [ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
     float3 numbers = occlusion_roughness_metal(in.uv);
-    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv));
+    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.z);
 }
 
 [shader("fragment")]
-SurfaceOutput material_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) { return material_surface(in, base_color(in.uv, in.tint).rgb, is_behind); }
+SurfaceOutput material_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) { return material_surface(in, base_color(in.uv, painted(in.tint, in.own_color)).rgb, is_behind); }
 
 // It stands alone, because a shader that can leave a point out makes the graphics card test the depth later. The point goes last, so that its neighbours still know how fast the maps change.
 [shader("fragment")]
 SurfaceOutput masked_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) {
-    float4 color = base_color(in.uv, in.tint);
+    float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     SurfaceOutput out = material_surface(in, color.rgb, is_behind);
     if (is_cut_out(color.a)) discard;
     return out;

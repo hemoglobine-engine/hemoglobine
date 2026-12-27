@@ -94,7 +94,19 @@ float4 film_table_fs(Full in) : SV_Target {
     return color * (1 + noise * film.grain * (1 - 0.8 * sqrt(dot(saturate(color), float3(0.2126, 0.7152, 0.0722)))));
 }
 
-[ForceInline] float4 on_screen(float3 color, float2 pixel) { return float4(with_grain(color, pixel) + (hash21(pixel) - 0.5) / 255, 1); }
+// The order in which the pixels of a square of 4 x 4 go to the next step (Bayer, "An Optimum Method for Two-Level Rendition of Continuous-Tone Pictures", 1973).
+static const float DITHER_RANKS[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+[ForceInline] float3 in_levels(float3 color, float2 pixel) {
+    uint2 cell = uint2(pixel) % 4;
+    float steps = film.color_levels - 1, offset = film.ordered_dither * ((DITHER_RANKS[cell.y * 4 + cell.x] + 0.5) / 16 - 0.5);
+    return saturate(floor(color * steps + 0.5 + offset) / steps);
+}
+
+[ForceInline] float4 on_screen(float3 color, float2 pixel) {
+    color = with_grain(color, pixel);
+    return float4(film.color_levels > 0 ? in_levels(color, pixel) : color + (hash21(pixel) - 0.5) / 255, 1);
+}
 
 [shader("fragment")]
 float4 show_fs(Full in) : SV_Target { return on_screen(to_srgb(fits(exposed_light(in.at.xy))), in.at.xy); }

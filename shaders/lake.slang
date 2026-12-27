@@ -1,6 +1,8 @@
 #include "flat_renderer_sun.slang"
 #include "flat_renderer_mist.slang"
 #include "flat_renderer_fog.slang"
+#include "screen_trace.slang"
+#include "sky_openness.slang"
 
 struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; };
 
@@ -94,6 +96,20 @@ LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
     return sample_linear(bed_color, uv).rgb;
 }
 
+// No source for these three: the points along a ray, how deep things go behind what the picture shows, and how bright something is that hides the sky from the water, as a share of the light of the sky.
+static const uint MIRROR_STEPS = 24;
+static const float MIRROR_THICKNESS = 0.6, HIDDEN_LIGHT = 0.06;
+
+// The picture itself shows most of what still water mirrors. A ray that leaves the picture asks the depth maps of the sky if something stands above the water there, such as the vault over a canal.
+[ForceInline] float3 mirrored_scene(float3 position, float3 way) {
+    float3 beyond = sky_to(way);
+    if (optics.mirror_distance <= 0) return beyond;
+    ScreenHit hit = trace_screen(bed_depth, position, way, optics.mirror_distance, MIRROR_STEPS, MIRROR_THICKNESS);
+    float3 shown = hit.share > 0 ? sample_linear(bed_color, hit.pixel * view.size.zw).rgb : float3(0);
+    if (hit.share >= 1) return shown;
+    return lerp(lerp(HIDDEN_LIGHT * lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6), beyond, sky_seen(sky_depths, position, way)), shown, hit.share);
+}
+
 [shader("fragment")]
 float4 wave_lake_fs(LakeFragment in) : SV_Target {
     if (in.depth <= 0) discard;
@@ -113,13 +129,15 @@ float4 wave_lake_fs(LakeFragment in) : SV_Target {
     float open = sunlight(in.world, float3(0, 1, 0), view_depth(in.world)) * light_under_clouds(in.world);
     float3 sun = sky_colors.sun.rgb * open;
     float3 ambient = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    // Below a roof the water itself gets less light too.
+    if (optics.mirror_distance > 0) ambient *= max(sky_seen(sky_depths, in.world, float3(0, 1, 0)), HIDDEN_LIGHT);
     float3 light = ambient + sun * saturate(view.sun.y);
     // Beer-Lambert attenuation. No source for the artistic foam thresholds or
     // for this shallow-water approximation of focused sunlight at the bed.
     float density = path / max(lake.clear_depth, 1e-3);
     float3 kept = exp(-max(0, optics.absorption.rgb) * density);
     float3 body = to_linear(lerp(lake.deep_color.rgb, lake.shallow_color.rgb, exp(-density))) * light;
-    float3 shine = sky_to(reflected) * mirror + sun * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float3 shine = mirrored_scene(in.world, reflected) * mirror + sun * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
     float focus = max(0, 1 / max(0.25, 1 + 0.25 * path * wave.w) - 1);
     background *= 1 + focus * optics.caustics * open * saturate(view.sun.y) * exp(-density);
     float shore = smoothstep(0.0, 0.08, in.depth);

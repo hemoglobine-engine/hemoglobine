@@ -20,8 +20,8 @@ import tangents
 NUMBERS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 GLOW, GLASS, REFRACTION, GLOSS, MOVED = "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_specular", "KHR_texture_transform"
-VOLUME = "KHR_materials_volume"
-EXTENSIONS = {GLOW, GLASS, REFRACTION, GLOSS, MOVED, VOLUME}
+VOLUME, LEAF = "KHR_materials_volume", "KHR_materials_diffuse_transmission"
+EXTENSIONS = {GLOW, GLASS, REFRACTION, GLOSS, MOVED, VOLUME, LEAF}
 ALPHA_MODES = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
 WRAPS = {10497: 0, 33648: 1, 33071: 2}
 # glTF 2.0 sampler.magFilter and sampler.minFilter. The material renderer
@@ -68,6 +68,10 @@ class Material:
     thickness: float = 0.0
     attenuation_distance: float = 0.0
     attenuation_color: list = field(default_factory=lambda: [1, 1, 1])
+    # The share of the light that a thin leaf lets through and scatters.
+    diffuse_transmission: float = 0.0
+    # Some triangle of it has a colour at each corner, in `Model.colours`.
+    has_colours: bool = False
 
 
 @dataclass
@@ -79,6 +83,8 @@ class Model:
     coordinates: np.ndarray
     material: np.ndarray
     part: np.ndarray
+    # Linear, from COLOR_0, and 1 where the file has none.
+    colours: np.ndarray
     names: list
     materials: list
     json_materials: list
@@ -173,15 +179,15 @@ class File:
         accessor = self.entry("accessors", index, label)
         if "sparse" in accessor or "bufferView" not in accessor:
             stop(self.model, f"{label} needs a dense accessor. Export a complete buffer view")
-        texcoord = name.startswith("TEXCOORD_")
+        texcoord, colour = name.startswith("TEXCOORD_"), name.startswith("COLOR_")
         kind, normalized = accessor.get("componentType"), accessor.get("normalized", False)
         if name == "indices":
             shape = "SCALAR"
             if kind not in (5121, 5123, 5125) or normalized:
                 stop(self.model, f"{label} must use unsigned integers without normalization")
         else:
-            shape = "VEC2" if texcoord else "VEC4" if name == "TANGENT" else "VEC3"
-            if not ((kind == 5126 and not normalized) or (texcoord and kind in (5121, 5123) and normalized)):
+            shape = "VEC2" if texcoord else "VEC4" if name == "TANGENT" or colour and accessor.get("type") == "VEC4" else "VEC3"
+            if not ((kind == 5126 and not normalized) or ((texcoord or colour) and kind in (5121, 5123) and normalized)):
                 stop(self.model, f"invalid component type for {label}")
         rows = accessor.get("count")
         if type(rows) is not int or rows < 1 or accessor.get("type") != shape:
@@ -351,6 +357,7 @@ class File:
             m.get("name", ""), pbr.get("baseColorFactor", [1, 1, 1, 1]), pbr.get("metallicFactor", 1), pbr.get("roughnessFactor", 1), (normal or {}).get("scale", 1), strength, emission,
             ALPHA_MODES[alpha], m.get("alphaCutoff", 0.5), m.get("doubleSided", False), transmission, ior,
             specular, color(gloss, "specularColorFactor"), maps, sets, thickness, distance, color(volume, "attenuationColor"),
+            factor(more.get(LEAF, {}).get("diffuseTransmissionFactor", 0), "diffuseTransmissionFactor", 1),
         )
         if made.alpha_mode and maps[0] and made.base_color[3] == 1 and transmission == 0 and not has_transparency(list(self.pictures.values())[maps[0].picture]):
             print(f"levels.py: warning: {self.model}: the material {made.name} needs a transparent picture, and its base colour texture has no transparency", file=sys.stderr)
@@ -390,7 +397,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
     file = File(path, model)
     j, originals, variants = file.j, {}, {}
     made, json_materials = [], []
-    columns = {name: [] for name in ("places", "normals", "tangents", "coordinates", "material", "part")}
+    columns = {name: [] for name in ("places", "normals", "tangents", "coordinates", "material", "part", "colours")}
 
     # A shared material in the editor can use UVs even if the original material had no images.
     # A single file can reuse a material on primitives with different vertex attributes.
@@ -444,8 +451,17 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         normal = normal / np.maximum(np.linalg.norm(normal, axis=1), 1e-20)[:, None]
         for name, column in (("places", place), ("normals", normal), ("material", np.full(len(corners), index)), ("part", np.full(len(corners), part, "<u4"))):
             columns[name].append(column)
+        colours = np.ones((len(corners), 3))
         if "COLOR_0" in attributes:
-            file.left_out.add("vertex colours")
+            if is_plain:
+                file.left_out.add("vertex colours")
+            else:
+                given = file.vertex_attribute(attributes, "COLOR_0", len(own), piece).astype(float)
+                if given.shape[1] > 3 and (given[:, 3] < 1).any():
+                    file.left_out.add("the opacity of vertex colours")
+                colours = given[corners, :3].clip(0, 1)
+                material.has_colours = True
+        columns["colours"].append(colours)
         if is_plain:
             return
         sources = material.sets

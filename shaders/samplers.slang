@@ -26,6 +26,15 @@
     }
 }
 
+[ForceInline] float4 gather_alphas(Texture2D<float4> image, float2 place) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);");
+        __intrinsic_asm "$0.gather(nearest_sampler, $1, int2(0), component::w)";
+    default: return image.GatherAlpha(nearest_sampler_slot, place);
+    }
+}
+
 [ForceInline] float4 gather_depths(DepthTexture2D depth_map, float2 place) {
     __target_switch {
     case metal:

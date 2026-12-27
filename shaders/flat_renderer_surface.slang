@@ -20,8 +20,8 @@ static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STAN
 static const float REFLECTANCE_OF_GLASS = 0.04;
 static const float4 DEFAULT_OPTICS = float4(REFLECTANCE_OF_GLASS, REFLECTANCE_OF_GLASS, REFLECTANCE_OF_GLASS, 1);
 
-[ForceInline] SurfaceOutput material_surface_output(float3 normal, float3 color, float occlusion, float roughness, float metallic, float2 motion, float4 optics = DEFAULT_OPTICS) {
-    return { float4(normal, 0), float4(to_srgb(color), (1 - saturate(roughness)) * 127 / 255), float4(occlusion, roughness, metallic, (SURFACE_HAS_MOTION | SURFACE_HAS_MATERIAL) / 255.0), motion, float4(sqrt(saturate(optics.rgb)), optics.a) };
+[ForceInline] SurfaceOutput material_surface_output(float3 normal, float3 color, float occlusion, float roughness, float metallic, float2 motion, float4 optics = DEFAULT_OPTICS, float through_leaf = 0) {
+    return { float4(normal, through_leaf), float4(to_srgb(color), (1 - saturate(roughness)) * 127 / 255), float4(occlusion, roughness, metallic, (SURFACE_HAS_MOTION | SURFACE_HAS_MATERIAL) / 255.0), motion, float4(sqrt(saturate(optics.rgb)), optics.a) };
 }
 
 // A legacy pixel uses the old shine and glow encoding and ignores optics.

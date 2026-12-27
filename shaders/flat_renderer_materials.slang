@@ -33,7 +33,7 @@ float4 material_light_fs(MaterialLightVertex in) : SV_Target {
     return light;
 }
 
-struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation float3 scale : SCALE; };
+struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation float3 scale : SCALE; };
 
 [shader("vertex")]
 BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -46,6 +46,7 @@ BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
     out.tangent = corner.tangent;
     out.uv = corner.uv;
     out.tint = linear_tint(instance);
+    out.own_color = vertex_color(i);
     out.opacity = instance.more.x;
     out.scale = float3(length(float3(instance.x.x, instance.y.x, instance.z.x)), length(float3(instance.x.y, instance.y.y, instance.z.y)), length(float3(instance.x.z, instance.y.z, instance.z.z)));
     out.emissive = emissive_light(instance);
@@ -57,7 +58,7 @@ BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
 struct BlendedPoint { SurfacePoint surface; float opacity, roughness; bool is_cut; };
 
 [ForceInline] BlendedPoint blended_point(BlendedVertex in, bool is_behind) {
-    float4 color = base_color(in.uv, in.tint);
+    float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     float3 numbers = occlusion_roughness_metal(in.uv);
     BlendedPoint point;
     point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true };

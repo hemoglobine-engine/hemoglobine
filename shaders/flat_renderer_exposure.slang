@@ -26,6 +26,8 @@ static const float LEAST_BRIGHTNESS = log2(0.001), MOST_BRIGHTNESS = 3;
 
 [shader("fragment")]
 float4 exposure_fs(Full in) : SV_Target {
+    // A game that holds the exposure leaves nothing to measure.
+    if (exposure_data.blend >= 1 && exposure_data.min_exposure >= exposure_data.max_exposure) return float4(exposure_data.max_exposure);
     uint width, height;
     measured_light.GetDimensions(width, height);
     float mip = max(log2(float(width) / EXPOSURE_COLUMNS), 0.0), sorted[EXPOSURE_SAMPLES];

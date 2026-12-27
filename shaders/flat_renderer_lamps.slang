@@ -16,6 +16,8 @@
     // Keep the wall approximation outside the grid. Inside, the traced
     // bounce already includes lamps and can see a door blocking their light.
     float within = share_of_room(sky) * (1 - probe_coverage);
+    // It is the same for every lamp.
+    float3 wall_shine = within > 0 && surface.has_material ? mirrored_share(surface, to_eye) : float3(0);
     uint cluster = lamp_cluster_at(surface.position), end = lamp_lists[cluster + 1];
     for (uint i = lamp_lists[cluster]; i < end; i++) {
         LightData lamp = lamp_rows[lamp_lists[i]];
@@ -24,9 +26,11 @@
         if (distance >= lamp.position_range.w) continue;
         float3 to_lamp = -from_lamp / max(distance, 1e-4), color = lamp.color.rgb * lamps.night * lamp_attenuation(lamp, from_lamp, distance);
         float facing = dot(surface.normal, to_lamp), on = saturate(facing);
-        float3 from_walls = lamp_light_from_walls(color, within, facing, distance) * surface.occlusion;
-        sum.diffuse += from_walls;
-        if (surface.has_material) sum.shine += from_walls * mirrored_share(surface, to_eye);
+        if (within > 0) {
+            float3 from_walls = lamp_light_from_walls(color, within, facing, distance) * surface.occlusion;
+            sum.diffuse += from_walls;
+            sum.shine += from_walls * wall_shine;
+        }
         bool has_size = any(lamp.half_tube != 0);
         if (on <= 0 && !has_size) continue;
         LampReflection reflection = { on / (distance * distance + lamp.color.w), to_lamp, 1 };

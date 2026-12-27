@@ -2,6 +2,7 @@
 #include "flat_renderer_fog.slang"
 #include "flat_renderer_weather.slang"
 #include "fullscreen.slang"
+#include "screen_trace.slang"
 
 [ForceInline] float4 sample_room_cube(TextureCubeArray<float4> image, float3 direction, uint layer, float mip) {
     __target_switch {
@@ -36,55 +37,13 @@
     return float4(sample_room_cube(room_maps, direction, selected, mip).rgb, weight);
 }
 
-// Projected stepping with perspective-correct depth (McGuire and Mara,
-// Efficient GPU Screen-Space Ray Tracing, 2014). No source for the stride,
-// bias, refinement count or fade distances.
+// What the picture itself shows in the mirror. The last number is how much that counts.
 [ForceInline] float4 screen_reflection(float3 position, float3 normal, float3 way, float roughness) {
     if (roughness >= reflection.max_roughness || reflection.distance <= 0) return 0;
-    float3 origin = position + normal * 0.015;
-    float distance = reflection.distance;
-    float towards_camera = dot(way, view.back.xyz);
-    if (towards_camera > 0) distance = min(distance, (view_depth(origin) - view.near_distance) / towards_camera);
-    if (distance <= 0) return 0;
-    float4 a = to_clip(origin), b = to_clip(origin + way * distance);
-    if (a.w <= 0 || b.w <= 0) return 0;
-    float2 start = (a.xy / a.w * float2(0.5, -0.5) + 0.5) * view.size.xy;
-    float2 travel = (b.xy / b.w - a.xy / a.w) * float2(0.5, -0.5) * view.size.xy;
-    if (any(start < 0) || any(start >= view.size.xy)) return 0;
-    float2 edge = select(travel > 0, view.size.xy - start, start);
-    float2 exits = edge / max(abs(travel), 1e-5);
-    float end = min(1.0, min(exits.x, exits.y));
-    float span = max(abs(travel.x), abs(travel.y)) * end;
-    if (span < 2) return 0;
-    uint count = min(reflection.steps, uint(ceil(span / 2)));
-    float previous = 0;
-    for (uint i = 1; i <= count; i++) {
-        float t = end * i / count;
-        float2 pixel = start + travel * t;
-        if (any(pixel < 0) || any(pixel >= view.size.xy)) break;
-        float depth = surface_depth[uint2(pixel)];
-        float inverse = lerp(1 / a.w, 1 / b.w, t);
-        if (depth <= view.near_distance * inverse) { previous = t; continue; }
-        // At the first crossing, bracket the visible front of the hit.
-        for (uint refine = 0; refine < 5; refine++) {
-            float mid = (previous + t) * 0.5;
-            float d = surface_depth[uint2(start + travel * mid)];
-            if (d <= view.near_distance * lerp(1 / a.w, 1 / b.w, mid)) previous = mid;
-            else t = mid;
-        }
-        pixel = start + travel * t;
-        depth = surface_depth[uint2(pixel)];
-        float gap = 1 / lerp(1 / a.w, 1 / b.w, t) - view.near_distance / max(depth, 1e-8);
-        if (gap < 0 || gap > reflection.thickness || length(pixel - start) < 1.5) break;
-        if (dot(surface_normal[uint2(pixel)].xyz, way) >= 0) break;
-        float2 uv = pixel * view.size.zw;
-        float2 border = min(uv, 1 - uv);
-        float confidence = smoothstep(0, 0.05, min(border.x, border.y)) * (1 - smoothstep(0.8, 1.0, t));
-        confidence *= 1 - smoothstep(0.8 * reflection.max_roughness, reflection.max_roughness, roughness);
-        float mip = log2(1 + length(pixel - start) * roughness * roughness);
-        return float4(sample_mip(opaque_light, uv, mip).rgb, confidence);
-    }
-    return 0;
+    ScreenHit hit = trace_screen(surface_depth, position + normal * 0.015, way, reflection.distance, reflection.steps, reflection.thickness);
+    if (hit.share <= 0 || dot(surface_normal[uint2(hit.pixel)].xyz, way) >= 0) return 0;
+    float mip = log2(1 + hit.pixels_away * roughness * roughness);
+    return float4(sample_mip(opaque_light, hit.pixel * view.size.zw, mip).rgb, hit.share * (1 - smoothstep(0.8 * reflection.max_roughness, reflection.max_roughness, roughness)));
 }
 
 // Replace only the single-bounce sky term. Direct lighting, diffuse light,
