@@ -1,35 +1,52 @@
-# Dwar animation checkpoint
+# Dwar animation report
 
-**201 of 208 sources have current builds on the Hemoglobine integration branch.** This includes 141 of 148 human sources and all 60 animal sources. Across speed and side variants, 227 of 234 stored outputs have current records. Each source can produce several clips for different speeds or directions. A build counts only when every variant has current source records. The separate examples stay outside Dwar coverage. The playback evidence and unresolved issues are tracked separately.
+**All 208 original animation sources are built on the Hemoglobine integration branch.** The Dwar integration checkout loads all 124 named human requests with zero unknown clips and zero stand-ins. This is build and offline playback coverage. Visual approval and release are separate.
 
-## What changed and why
+| What is counted | Built | Why the counts differ |
+|---|---:|---|
+| Original sources | 208 / 208 | 148 human and 60 animal movements |
+| Original outputs | 234 / 234 | Speed and side variants give 164 human and 70 animal clips |
+| Additional Dwar outputs | 10 / 10 | Nine dedicated replacements and one transition between kneeling and crouching |
+| Installed production clips | 244 / 244 | Each of the 174 human and 70 animal files has a matching solved source record and a byte-identical rebuild |
+| Named human requests | 124 / 124 | Dwar selects these explicitly. Its locomotion graph and animal graphs also use the library. |
 
-| Feature | Effect in Dwar |
+The running demonstration and the first-person rifle reload were built and checked separately. They stay outside the third-person library. That is why the module inventory lists two unstored examples.
+
+## What changed for the player
+
+| Feature | What it fixes |
 |---|---|
-| Animal locomotion and actions | All 60 animal sources have builds. The hare switches from diagonal trot to rotary gallop at the higher speeds. The bear can shift its weight onto its hind paws, rear up and strike on the game’s damage cue. Only the striking arm overrides a moving gait. |
-| Riding and passenger aim | Both hands track the controls. Bicycle feet follow the crank. The motorcyclist can rise over the pegs. A seated passenger can aim to either side without moving the shoes off their targets. |
-| Signals and small gestures | Surrender, stop, pointing, guards, a head scan, speech, shouting, smoking and adjustments use the actor’s own landmarks. The measured cuff contact stays within 0.022 mm. |
-| Paired actions | The shove and fall now share one timeline. The first partner checks found a hand penetrating another body by 109.6 mm during the rear restraint. Fitting the hand to the moving partner reduced that to 1.864 mm. |
-| Injuries and support | Pressing a wound, treatment, a side fall and the passive drag and carry poses use real support contacts. The carried pose has a separate shoulder test because the foot-only checker interprets the passenger as falling. |
-| Existing traversal and tools | Walking, running, braking, turning, crouching, crawling, climbing, vaults and tool handling retain their original measurement checks. The two vaults kept wrist drift below 1.3 mm. |
-| Water and fishing | Swimming and treading water have their own body support. Five rod actions cover waiting, casting, setting the hook, reeling and fighting a fish. The reel follows the actual grip. Both hands remain on the rod through the final key. |
-| Archery and disarming | Bow draw ends on the exact starting pose for release. The string reaches the cheek. The two sides of a disarm agree on when hands meet and when possession changes. |
-| Boarding and climbing | Entry and exit track the door and wheel. Mounting uses the seat and controls. The slope has fixed palm and toe prints and no longer borrows the ladder grip. |
-| Ground work | Picking up, gathering, setting a trap, cooking and cutting wire follow the measured contact positions. Rolling and opening a bedroll use their two different game clocks. |
+| Movement and stopping | Feet follow measured landing points. Run starts preserve the arm swing. Sprint braking rolls over the front of the shoe and keeps the requested stop timing. |
+| Falling, recovering and crawling | Getting off the back and rising from prone use different supports. The character can leave the ground on one knee, move into a crouch or crawl, and return to standing without sliding back to the old position. |
+| Hands, weapons and equipment | A downed rifle and pistol reload now have their own grips. The magazine changes hands on the fitted model. Bow draw meets release at the same pose. Each fishing action follows the rod and reel. |
+| Two-person actions | Shoving, restraining, disarming, dragging and carrying use the moving partner's contact points. A one-sided reach could previously miss the other person by more than 40 cm during a drag. |
+| Work, treatment and gestures | Sorting, digging, gathering, hiding a body, setting a snare, cooking, treating a wound, throwing and handling a bedroll have distinct movements. Kneeling speech and snare restraint have their own timing. |
+| Traversal, water and vehicles | The slope uses palm and toe contacts. Vaults keep the hands on the obstacle. Swimming uses water support, passengers keep their shoes planted and bicycle feet follow the crank. |
+| Animals | The hare changes gait with speed. A bear can rear or swipe while the other paws support it. A grazing goose can reach the grass as it walks. Birds and fish use the animal measurements in chapter 12. |
 
-## Verification boundaries
+## What the measurements show
 
-Motion comes from the supplied animation compendium. The engine and Dwar provide geometry, interaction points, speed requests and event times. No in-game test has been run. The local integration branches are `codex/compendium-all` for Hemoglobine and `codex/compendium-capture-01a2af90` for Dwar. The main checkouts were left untouched.
+- Crouch foot slide fell from 76.8 mm to 3.0 mm. The Compendium allows 5 mm. A toe that moved 171 mm while getting up now moves 3.8 mm.
+- Two elbow hitches during recovery fell from 2.85 to 0.16 m/s and from 0.65 to 0.12 m/s in one-frame speed change. All 23 fitted recovery routes passed their body and hand checks.
+- All 244 outputs have offline playback evidence covering 342,410 human and 508,318 animal samples. The human hand meshes were also checked at 374,717 poses. No separate fingers crossed and no held prop failed its mesh check.
 
-The original checker results remain visible even where a separate physical measurement explains a failure. The carried passenger still fails the original free-fall test. The supporting shoulder has 0.00012 mm separation and the pair’s combined balance margin is 42.24 mm in the measured reference stance. Some hand capsule warnings come from continuous finger webbing. Mesh crossings between separate digits are counted independently. Hip folds, high-speed braking, downhill travel, moving goose grazing, fall clearance and rifle gaze timing still need review.
+## What remains visible in the checks
 
-## Remaining original work
+**Six raw support failures** remain in the human library. The foot-based check interprets carrying, rolling after a shove, vehicle entry and exit, swimming and treading water as free fall. The [support measurements](compendium.md#full-body-support-where-neither-shoe-is-on-the-ground) check the shoulder, floor, seat or water in each case.
 
-Seven original sources remain in progress. These are sorting, digging, both throws, the two active hauling motions and hiding a body. The separate consumer check resolves 108 of 123 Dwar human requests. Six declared substitutes still need dedicated work on kneeling speech, snare restraint, healing, downed rifle, pistol reload and prone transitions. Three previous substitutes now have dedicated clips. The reverse clock check matched every rise key, but the prone handoff requires a face-down endpoint. The two inventories count different things and overlap.
+**The extra finger capsule check flags all 174 human clips.** The surface check found 2,243,659 lines inside continuous finger webbing and 3,747 inconclusive lines. The latter remain unresolved. Same-side folds in the hip mesh are also recorded.
+
+**The original checkers reported 26 warnings** about knee swing, pelvis movement, limp timing and gaze. Ten point-contact scenes have no solid object for the trunk check. The raw hand and body traces are retained.
+
+On ramps and stairs, both bodies pass the foot and joint checks. All eight descent captures retain the flat-walk pelvis-height failure. The body travels downhill during the interval the checker expects it to rise. The full terrain results remain separate from the stored-clip totals.
+
+## Delivery
+
+The local branches are `codex/compendium-all` in Hemoglobine and `codex/compendium-capture-01a2af90` in Dwar. The engine revision selected by Dwar is recorded in its `tools/engine.version`. No game was launched. Only play can establish how movement reads with the camera, clothing, real obstacles and changing terrain. The main checkouts were left untouched.
 
 ## Backlog of new ideas
 
 - Draw the measured vault wall in review sheets so the edge clearance is visible.
-- Show complete partner meshes side by side on the same playback timeline.
+- Show both partners' complete meshes side by side on the same playback timeline.
 
 [Measurements and reproduction steps](compendium.md)
