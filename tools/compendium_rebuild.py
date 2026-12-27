@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 import built_clips as clips
-from compendium_inventory import EXAMPLES, sources, state
+from compendium_inventory import EXAMPLES, TRANSFERS, sources, state
 
 
 def main():
@@ -21,10 +21,18 @@ def main():
     failed = False
     different = total = 0
     # Freeze the list before starting slow high-resolution skin builds.
-    jobs = {rig: sorted(n for group in sources(rig).values() for n in group
-                        if state(rig, n) == "candidate") for rig in clips.creatures()}
-    extras = clips.compendium_names() - EXAMPLES - set(jobs[clips.HUMAN])
-    jobs[clips.HUMAN].extend(sorted(name for name in extras if state(clips.HUMAN, name) == "candidate"))
+    jobs = {rig: {n for group in sources(rig).values() for n in group} for rig in clips.creatures()}
+    jobs[clips.HUMAN].update((clips.compendium_names() - EXAMPLES) | TRANSFERS)
+    for rig, names in jobs.items():
+        for name in sorted(names):
+            verdict = state(rig, name)
+            if verdict != "candidate":
+                print(rig, name, verdict, flush=True)
+                failed = True
+    if failed:
+        print("Fix missing, stale or unresolved production builds before comparison")
+        return 1
+    expected = sum(map(len, jobs.values()))
     if args.since:
         # Only skip if both artifacts still match the prior successful build.
         with (args.since/"comparison.tsv").open(newline="") as previous:
@@ -39,7 +47,8 @@ def main():
     with (out/"comparison.tsv").open("w", newline="") as report:
         writer = csv.writer(report, delimiter="\t")
         writer.writerow(["rig", "clip", "result"])
-        for creature, names in jobs.items():
+        for creature, pending in jobs.items():
+            names = sorted(pending)
             if not names:
                 continue
             folder = out/creature
@@ -63,8 +72,8 @@ def main():
                     print(creature, *changed, flush=True)
             report.flush()
             print(creature, len(names), "compared", flush=True)
-    print(total, "outputs,", different, "differences")
-    return int(failed or total == 0 or different != 0)
+    print(total, "rebuilt,", expected - total, "matched previous pairs,", different, "differences")
+    return int(failed or expected == 0 or different != 0)
 
 
 if __name__ == "__main__":
