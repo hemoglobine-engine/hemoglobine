@@ -8,6 +8,8 @@ Run `python3 -I samples/room/tools/furnish.py` from the engine root to rebuild. 
 
 The garland mesh uses an original braided cable, brass sockets and four opal bulbs per span. The four wall runs use 22 spans. Five shorter drops light the shelves. At four lamps per span, the room has 108 decorative lights plus the pendant and outside lantern. The wall switch still controls the pendant alone.
 
+The candle on the table is a taper of wax without a flame. `candle` in `samples/room/tools/furnish.py` builds it with `KHR_materials_diffuse_transmission` and `KHR_materials_volume`, so the pendant lamp shines through its body. Its size, colour, roughness, transmission share and absorption have no source. Run `python3 -I samples/room/tools/furnish.py --only candle` from the engine root to rebuild it alone.
+
 ## Door sound
 
 Press E near the door. Both [recorded effects](sounds/SOURCES.md) play at the center of the doorway. The camera is the listener, so moving it behind the wall muffles the sound while it plays.

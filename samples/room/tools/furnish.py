@@ -127,15 +127,46 @@ def garland(folder):
     strand.save(folder)
 
 
+def candle(folder):
+    """A taper of wax, closed at both ends. Light goes through its body: KHR_materials_diffuse_transmission and KHR_materials_volume."""
+    radius, height, sides = 0.011, 0.2, 24  # no source
+    # Rings from the top to the bottom, with the triangles of `lathe` in `garland`.
+    rings = [(height, 0), (height, radius), (0, radius), (0, 0)]
+    points = []
+    for (h, r), (k, s) in zip(rings, rings[1:]):
+        for i in range(sides):
+            a, b = math.tau * i / sides, math.tau * (i + 1) / sides
+            p, q = (r * math.cos(a), h, r * math.sin(a)), (r * math.cos(b), h, r * math.sin(b))
+            u, v = (s * math.cos(a), k, s * math.sin(a)), (s * math.cos(b), k, s * math.sin(b))
+            if r:
+                points.extend((p, q, v))
+            if s:
+                points.extend((p, v, u))
+    # The thickness is the diameter, the longest straight way across the taper. No source for the colour, the roughness, the share and the absorption.
+    wax = dict(name="Wax", pbrMetallicRoughness=dict(baseColorFactor=[0.93, 0.89, 0.78, 1], metallicFactor=0, roughnessFactor=0.6),  # no source
+               extensions={"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.5},  # no source
+                           "KHR_materials_volume": {"thicknessFactor": 2 * radius, "attenuationDistance": 2 * radius, "attenuationColor": [0.95, 0.6, 0.3]}})  # no source
+    taper = Mesh("candle", [wax])
+    taper.triangles(0, points)
+    taper.save(folder, extensions=["KHR_materials_diffuse_transmission", "KHR_materials_volume"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", type=Path, nargs="?", default=Path.home() / ".local/share/hemoglobine/sources/polyhaven")
-    sources = parser.parse_args().sources
+    parser.add_argument("--only", choices=["candle"], help="build this model alone, without the Poly Haven sources")
+    arguments = parser.parse_args()
+    sources = arguments.sources
     output = ROOM / "assets/models"
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
+        if arguments.only == "candle":
+            candle(folder)
+            subprocess.run([IMPORT, folder, output], check=True)
+            return
         finishes(folder, sources)
         garland(folder)
+        candle(folder)
         subprocess.run([IMPORT, "--max-texture-size", "1024", folder, output], check=True)
         subprocess.run([IMPORT, "--max-texture-size", "1024", sources / "models" / VASE, output, VASE + "_2k"], check=True)
 
