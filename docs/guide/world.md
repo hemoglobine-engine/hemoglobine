@@ -281,7 +281,7 @@ For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw wi
 
 ### Cull outdoor surfaces against the current frame
 
-Mountains uses the camera patch path and adds the canopy under `--trees`. Forest uses both by default. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Rows with individual leaves draw directly. The remaining meshes and sprites keep separate draws in distance order. Sun shadows keep their own view.
+Mountains uses the camera patch path and adds the canopy under `--trees`. Forest uses both by default. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Rows with individual leaves draw directly. The remaining meshes and sprites keep separate draws in distance order. Models are tested after the outdoor pass, so terrain and trees that were drawn can hide them. Sun shadows keep their own view.
 
 For a custom scene, call `app.renderer.begin_outdoor()` after the ground and canopy updates. Pass its result to `ground.prepare_patches` and `canopy.prepare_cards` before `app.begin_shadow_pass`. In the first surface pass draw `ground.draw_occluders`, then call `surface.after_occluders()` once. Draw `ground.draw_remaining` and `canopy.draw_cards` in the returned pass. See [Forest's camera and shadow draws](../../samples/forest/woodland.blood).
 
