@@ -1,0 +1,106 @@
+namespace game_editor
+
+const PAIRS_FILE: str = "animation_pairs.json"
+
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct StoredDistance { file: str, number: str, x: f32 = 0.0, z: f32 = 0.0 }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct PairRow { clip: str, partner: str, x: f32 = 0.0, z: f32 = 0.0, yaw: f32 = 0.0, distance: Option<StoredDistance> = .None, source: str = "" }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct PairTable { pairs: Vec<PairRow> }
+
+struct ClipPair { clip: str, partner: str, place: animation.Root }
+@derive(Copy) struct ClipPartner { clip_index: u64, place: animation.Root }
+
+fn load_pairs(assets: str) -> Vec<ClipPair> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let path = "$assets/$PAIRS_FILE"
+    if !std.sys.Fs.exists(path)? { return [] }
+    let table: PairTable = data_tables.load(path)?
+    let pairs: Vec<ClipPair> = []
+    for i in 0..table.pairs.len() {
+        let row: view PairRow = table.pairs[i]
+        if row.clip == "" || row.partner == "" || row.clip == row.partner {
+            fail data_tables.make_error("$PAIRS_FILE: row ${i + 1} needs two different clip names")
+        }
+        let x = row.x
+        let z = row.z
+        if row.distance is .Some(distance) {
+            if distance.file.starts_with("/") || distance.file.contains("..") {
+                fail data_tables.make_error("$PAIRS_FILE: row ${i + 1} needs a file inside the assets folder")
+            }
+            let file = "$assets/${distance.file}"
+            let value = data_tables.read_json(file)?
+            let number = data_tables.require_number(value, distance.number, file)?.to_f32()
+            x += distance.x * number
+            z += distance.z * number
+        }
+        // A half turn in the table is 180 degrees, or pi radians in animation.Root.
+        let place = animation.Root { x, z, yaw: row.yaw * std.f32.PI / 180.0 }
+        pairs.push(ClipPair { clip: row.clip.clone(), partner: row.partner.clone(), place })
+    }
+    pairs
+}
+
+fn check_pairs(pairs: [ClipPair], clips: clip_editor.ClipEditor) fails { data_tables.DataError } {
+    for pair in pairs {
+        if clips.find_clip(pair.clip).is_none() { fail data_tables.make_error("$PAIRS_FILE: no clip is called ${pair.clip}") }
+        if clips.find_clip(pair.partner).is_none() { fail data_tables.make_error("$PAIRS_FILE: no clip is called ${pair.partner}") }
+    }
+}
+
+// The first match wins in either direction. Both drag and hide_body use dragged.
+fn find_pair(pairs: [ClipPair], name: str) -> Option<(u64, bool)> {
+    for i in 0..pairs.len() {
+        if pairs[i].clip == name { return .Some((i, false)) }
+        if pairs[i].partner == name { return .Some((i, true)) }
+    }
+    .None
+}
+
+// Follow Clip.place for the time reported to the editor and for held props.
+fn sampled_time(clip: animation.Clip, time: f32) -> f32 {
+    if clip.loops { std.f32.rem_euclid(time, clip.duration()) } else { std.f32.clamp(time, 0.0, clip.duration()) }
+}
+
+fn AnimationPanel.partner(panel: AnimationPanel) -> Option<ClipPartner> {
+    if panel.clips.is_empty() || panel.clips[0].clips.is_empty() { return .None }
+    let clips: view clip_editor.ClipEditor = panel.clips[0]
+    let .Some(clip) = clips.entry().clip else { return .None }
+    // ClipEditor.update_pose puts travelling loops on a moving floor.
+    let travel = clip.roots[clip.count - 1]
+    if clip.loops && (travel.x != 0.0 || travel.z != 0.0) { return .None }
+    let .Some((i, is_reversed)) = find_pair(panel.pairs, clips.entry().name) else { return .None }
+    let pair: view ClipPair = panel.pairs[i]
+    let other: view str = if is_reversed { pair.clip } else { pair.partner }
+    let .Some(clip_index) = clips.find_clip(other) else { return .None }
+    .Some(ClipPartner { clip_index, place: if is_reversed { pair.place.inverse() } else { pair.place } })
+}
+
+fn AnimationPanel.partner_seconds(panel: AnimationPanel) -> f32 {
+    let .Some(partner) = panel.partner() else { return 0.0 }
+    let .Some(clip) = panel.clips[0].clips[partner.clip_index].clip else { return 0.0 }
+    sampled_time(clip, panel.clips[0].visible_time())
+}
+
+fn AnimationPanel.partner_pose(panel: AnimationPanel) -> Option<armature.Pose> {
+    let .Some(partner) = panel.partner() else { return .None }
+    let .Some(clip) = panel.clips[0].clips[partner.clip_index].clip else { return .None }
+    let rig: view armature.Skeleton = panel.clips[0].kit.rig
+    let pose = rig.rest_pose()
+    clip.pose_at(rig, panel.clips[0].visible_time(), mut pose)
+    let placed = rig.rest_pose()
+    rig.place(pose, partner.place.transform(0.0), mut placed)
+    .Some(move placed)
+}
+
+fn AnimationPanel.partner_props(panel: AnimationPanel) -> Vec<(str, armature.Transform)> {
+    let .Some(placed) = panel.partner_pose() else { return [] }
+    let .Some(partner) = panel.partner() else { return [] }
+    let .Some(clip) = panel.clips[0].clips[partner.clip_index].clip else { return [] }
+    let rig: view armature.Skeleton = panel.clips[0].kit.rig
+    let time = panel.partner_seconds()
+    let props: Vec<(str, armature.Transform)> = []
+    for held in clip.held {
+        // Same tolerance in seconds as ClipEditor.held_props.
+        if time < held.from - 1.0e-4 || time > held.to + 1.0e-4 { continue }
+        props.push((held.prop.clone(), placed.global[rig.hands[held.hand.to_u64()].bone.to_u64()].mul(held.transform())))
+    }
+    props
+}
