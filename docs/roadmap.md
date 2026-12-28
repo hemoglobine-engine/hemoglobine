@@ -266,7 +266,7 @@ Samplers with a slot on both targets, which a draw binds:
 |---|---|---|---|
 | 0, 1 | The two ways in which the maps of a material end at their edges. Linear, with an anisotropy of 8 | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 
-The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`. The shaders of `samples/studio` take fragment buffers 0 and 1 and fragment textures 0 to 2.
+The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`.
 
 The sky uses these slots when a game supplies an atmosphere.
 
@@ -299,7 +299,7 @@ Textures from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as 
 
 A new panel `Sound` is one new file and at most four lines in `root.blood`:
 
-1. Write `panels/sound.blood` with `const SOUND: str = "sound"` and `fn sound_panel() -> Panel`. The struct `Panel` in `panel.blood` says what a panel can give: its edge, the words on its tab, its `draw`, and when the window calls it. All fields but the first four have a default.
+1. Write `panels/sound.blood` with `const SOUND: str = "sound"` and `fn sound_panel() -> Panel`. The struct `Panel` in `panel.blood` says what a panel can give: its edge, the words on its tab, its `draw`, the panels at the other edges that it `brings` to the front, and when the window calls it. All fields but the first four have a default.
 2. Add `sound_panel()` to `every_panel`. A panel without state and without messages of its own is done now: it has its tab, and `show` of an agent opens it by its name. Without this line the compiler says nothing, and the tab is missing.
 3. If the panel remembers something, write `struct SoundPanel` with a default for each field, and add `sound: SoundPanel = SoundPanel {}` to `Panels`. The panel finds it in `editor.panels.sound`.
 4. If it has buttons or fields, write `enum SoundMsg` and `Editor.receive_sound`, and add `Sound(SoundMsg)` to `Msg` and its line to `pass_on`. The compiler names the line that is missing.
@@ -425,7 +425,7 @@ Mac compilers share a [managed developer cache](guide/picture.md#compile-the-eng
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
 - `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
-- The character renderer and the studio use `camera.metal`. Keep the camera transforms, fullscreen triangle and color conversion there in sync with `camera.slang`, `fullscreen.slang` and `color_space.slang`.
+- The character renderer uses `camera.metal`. Keep the camera transforms, fullscreen triangle and color conversion there in sync with `camera.slang`, `fullscreen.slang` and `color_space.slang`.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.

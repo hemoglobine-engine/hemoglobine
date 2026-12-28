@@ -1,0 +1,610 @@
+namespace clip_editor
+
+// What a person changes at the moment, and how the clip was before.
+pub struct Drag {
+    pub control: Option<BodyControl> = .None
+    pub has_moved: bool = false
+    priv key: u64 = 0
+    priv undo_source: Option<authoring.ClipSource> = .None
+    priv start_source: Option<authoring.ClipSource> = .None
+    priv start_pose: Option<armature.Pose> = .None
+}
+
+@derive(Copy, Eq) pub enum ClipStatus { Checking, Unsolved, Solved, Approved }
+
+pub struct ClipEntry {
+    pub name: str
+    pub path: str
+    // Its motion comes from the measured tables of the compendium, and `path` is the request for it.
+    pub is_measured: bool = false
+    // Only a clip from keyframes has it. A clip without a source and without a motion is there to look at.
+    pub source: Option<authoring.ClipSource> = .None
+    pub clip: Option<animation.Clip> = .None
+    pub issues: Vec<Issue> = []
+    pub error: str = ""
+    priv file_text: str = ""
+    priv motion: Option<MotionSource> = .None
+    priv requested_revision: u64 = 0
+    priv shown_revision: u64 = 0
+    priv checked_revision: u64 = 0
+    priv needs_solve: bool = false
+    priv plan: Option<authoring.Plan> = .None
+    priv undo_stack: Vec<authoring.ClipSource> = []
+    priv redo_stack: Vec<authoring.ClipSource> = []
+    priv first_source: Option<authoring.ClipSource> = .None
+    priv lesson: Option<authoring.Lesson> = .None
+    priv is_approval_pending: bool = false
+    priv has_unsaved_changes: bool = false
+    // A person has changed the clip here, so its solved file belongs to the game.
+    priv is_edited: bool = false
+    // The solved clip that the game does not have yet.
+    priv waiting_file: Vec<u8> = []
+    priv changed_at: f64 = 0.0
+    priv last_value: Option<(u64, authoring.Number, f64)> = .None
+}
+
+// The clips of one folder of assets with the one that a person works on. It has no window and starts no thread: it puts its work into `jobs`, and the owner brings the results back.
+pub struct ClipEditor {
+    pub assets: str
+    pub kit: authoring.Kit
+    pub clips: Vec<ClipEntry> = []
+    pub selected_clip: u64 = 0
+    pub selected_key: Option<u64> = .None
+    pub is_playing: bool = true
+    pub playback_speed: f32 = 1.0
+    pub pose: armature.Pose
+    pub drag: Drag = Drag {}
+    pub jobs: Vec<Job> = []
+    pub batch: u64 = 0
+    // What the person should read. The owner takes it.
+    pub message: str = ""
+    priv time: f32 = 0.0
+    priv finished_loops: f32 = 0.0
+    priv revision: u64 = 0
+    priv now: f64 = 0.0
+}
+
+pub const FRAMES_PER_SECOND: f32 = 60.0
+// The height of the hips over the ground, in metres. A camera that looks there has the whole body in its middle. No source.
+pub const HIP_HEIGHT: f32 = 0.92
+
+// The next numbers are choices for the hand of a person at the mouse. No source.
+priv const KEY_SNAP_SECONDS: f32 = 0.12
+priv const SAVE_DELAY: f64 = 0.3
+priv const PAUSE_BEFORE_REPEAT: f32 = 0.6
+priv const MAX_UNDO: u64 = 200
+// Changes of one value that follow each other within this time are one step for the undo.
+priv const SAME_CHANGE_SECONDS: f64 = 1.0
+// A body that walks on the spot jumps back by whole tiles of the floor, so nobody sees it.
+priv const FLOOR_TILE_SIZE: f32 = 1.0
+
+pub fn ClipEntry.is_checking(entry: ClipEntry) -> bool { entry.checked_revision < entry.requested_revision || entry.needs_solve }
+// The game still plays a clip from older sources.
+pub fn ClipEntry.waits_for_game(entry: ClipEntry) -> bool { entry.waiting_file.len() > 0 }
+pub fn ClipEntry.duration(entry: ClipEntry) -> f32 { if entry.clip is .Some(clip) { std.f32.max(clip.duration(), 0.01) } else { 1.0 } }
+pub fn ClipEntry.status(entry: ClipEntry) -> ClipStatus {
+    if entry.is_checking() || entry.checked_revision == 0 { return .Checking }
+    if entry.error != "" || entry.issues.len() > 0 { return .Unsolved }
+    if entry.is_approved() { .Approved } else { .Solved }
+}
+priv fn ClipEntry.is_approved(entry: ClipEntry) -> bool {
+    if entry.lesson is .Some(lesson) { if entry.source is .Some(source) { return lesson.fits(source) } }
+    false
+}
+
+// `batch` is higher than that of every job that came before, also from another editor.
+pub fn ClipEditor.load(assets: str, batch: u64) -> ClipEditor needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let kit = authoring.Kit.load(assets, HUMAN)?
+    let pose = kit.rig.rest_pose()
+    let editor = ClipEditor { assets: "$assets", kit: move kit, pose: move pose, batch }
+    let folder = animation_folder(assets, HUMAN)
+    // The build takes a measured clip from the compendium, even if there are keyframes of the same name. So those keyframes never reach the game, and nobody can change them here.
+    for name in names_in("$folder/clips", ".json")? { if !is_compendium_clip(assets, HUMAN, name)? { editor.add_clip("$folder/clips/$name.json", name)? } }
+    editor.read_gaits()?
+    // Measured clips and those of other tools are here to look at.
+    for name in names_in("$folder/built", ".clip")? { if !editor.clips.any({ entry => entry.name == name }) { editor.add_built(name)? } }
+    editor.request_all()
+    editor
+}
+
+priv fn names_in(folder: str, extension: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { return [] }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? { if entry.name.ends_with(extension) { names.push("${entry.name[0..entry.name.len() - extension.len()]}") } }
+    names.sort()
+    names
+}
+
+pub fn ClipEditor.entry(editor: ClipEditor) -> view ClipEntry { editor.clips[editor.selected_clip] }
+
+priv fn ClipEditor.add_clip(mut editor: ClipEditor, path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let entry = ClipEntry { name: "$name", path: "$path" }
+    let text = read_text(path)?
+    entry.read_source(text) catch { data_tables.DataError { message } => { entry.error = message.clone() } }
+    entry.lesson = authoring.read_lesson(editor.assets, name)?
+    editor.clips.push(move entry)
+}
+
+priv fn ClipEditor.add_built(mut editor: ClipEditor, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = animation_folder(editor.assets, HUMAN)
+    let is_measured = is_compendium_clip(editor.assets, HUMAN, name)?
+    editor.clips.push(ClipEntry { name: "$name", path: if is_measured { "$folder/compendium/$name.json" } else { "$folder/built/$name.clip" }, is_measured })
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        std.Malformed { .. } => fail data_tables.make_error("$path is not a text file")
+    }
+}
+
+priv fn ClipEntry.read_source(mut entry: ClipEntry, text: str) fails { data_tables.DataError } {
+    let source: authoring.ClipSource = std.json.decode_bytes(std.bytes.of_str(text)) catch { std.json.Bad { field, .. } => fail data_tables.make_error("${entry.name}.json has an error: ${field ?? "it is not valid JSON"}") }
+    entry.file_text = "$text"
+    entry.first_source = .Some(source.clone())
+    entry.source = .Some(move source)
+    entry.error = ""
+}
+
+priv fn ClipEditor.add_generated(mut editor: ClipEditor, name: str, path: str, motion: MotionSource) {
+    if editor.clips.find_index({ entry => entry.name == name }) is .Some(i) { editor.clips[i].motion = .Some(motion.clone()) } else { editor.clips.push(ClipEntry { name: "$name", path: "$path", motion: .Some(motion.clone()) }) }
+}
+
+priv fn ClipEditor.read_gaits(mut editor: ClipEditor) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let folder = animation_folder(editor.assets, HUMAN)
+    if !std.sys.Fs.exists("$folder/gaits.json")? { return }
+    let gait_table = authoring.GaitsData.load("$folder/gaits.json")?
+    let step_table = load_steps(folder)?
+    for gait in gait_table.clips()? { if !is_compendium_clip(editor.assets, HUMAN, gait.name)? { editor.add_generated(gait.name, "$folder/gaits.json", .Gait(gait.clone())) } }
+    for own in step_table.steps { if !is_compendium_clip(editor.assets, HUMAN, own.name)? { if step_table.motion(own.name, gait_table)? is .Some(steps) { editor.add_generated(own.name, "$folder/steps.json", .Steps(steps.clone())) } } }
+}
+
+priv fn ClipEditor.kit_for_clip(editor: ClipEditor, i: u64) -> authoring.Kit { if editor.clips[i].source is .Some(source) { editor.kit.kit_for(source, editor.clips[i].lesson) } else { editor.kit.clone() } }
+
+priv fn ClipEditor.request(mut editor: ClipEditor, i: u64, kind: JobKind) {
+    // A source with an error has nothing to solve. Its error stays.
+    if editor.clips[i].error != "" && editor.clips[i].source.is_none() { return }
+    let motion: Option<MotionSource> = if editor.clips[i].source is .Some(source) { .Some(.Keyframes(source.clone())) } else { editor.clips[i].motion.clone() }
+    editor.revision += 1
+    editor.clips[i].requested_revision = editor.revision
+    if !(kind is JobKind.Draft) { editor.clips[i].needs_solve = false }
+    editor.jobs.push(Job { name: editor.clips[i].name.clone(), revision: editor.revision, batch: editor.batch, is_chosen: i == editor.selected_clip, motion: move motion, kind: kind.clone(), kit: editor.kit_for_clip(i), assets: editor.assets.clone() })
+}
+
+priv fn ClipEditor.request_built(mut editor: ClipEditor, i: u64) { editor.request(i, .LoadBuilt("${animation_folder(editor.assets, HUMAN)}/built/${editor.clips[i].name}.clip")) }
+
+// The clip that the person sees comes first.
+priv fn ClipEditor.request_all(mut editor: ClipEditor) {
+    editor.batch += 1
+    let selected = editor.selected_clip
+    for pass in 0..2u64 { for i in 0..editor.clips.len() { if (i == selected) == (pass == 0) { editor.request_built(i) } } }
+}
+
+pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs { std.sys.Fs } {
+    let .Some(i) = editor.clips.find_index({ entry => entry.name == result.name }) else { return }
+    if result.batch != editor.batch || result.revision <= editor.clips[i].shown_revision { return }
+    let JobResult { revision, is_draft, plan, clip, solved_file, issues, error, .. } = move result
+    editor.clips[i].shown_revision = revision
+    if plan.is_some() { editor.clips[i].plan = move plan }
+    if clip.is_some() { editor.clips[i].clip = move clip }
+    if is_draft && error == "" { return }
+    editor.clips[i].checked_revision = revision
+    editor.clips[i].issues = move issues
+    editor.clips[i].error = move error
+    editor.clips[i].waiting_file = move solved_file
+    if editor.clips[i].is_edited && !editor.clips[i].is_checking() { editor.give_to_game(i) }
+    editor.finish_approval(i)
+}
+
+// The game plays the built clip. The record beside it says from which sources it came.
+pub fn ClipEditor.give_to_game(mut editor: ClipEditor, i: u64) needs { std.sys.Fs } {
+    if !editor.clips[i].waits_for_game() { return }
+    let file = std.mem.take(mut editor.clips[i].waiting_file)
+    let name = editor.clips[i].name.clone()
+    let path = "${animation_folder(editor.assets, HUMAN)}/built/$name"
+    try {
+        let record = source_record(editor.assets, HUMAN, name, file, true)?
+        saved_files.save("$path.clip", file)?
+        saved_files.save("$path.sources", std.bytes.of_str(record))?
+        editor.clips[i].is_edited = false
+        editor.message = "$name is solved, and the game has it"
+    } catch {
+        data_tables.DataError { message } => { editor.message = message.clone() }
+        std.sys.IoError { path, .. } => { editor.message = "Could not write $path" }
+    }
+}
+
+// Takes over a file that another program has changed.
+pub fn ClipEditor.reload_file(mut editor: ClipEditor, path: str) needs { std.sys.Fs } {
+    let is_clip = path.starts_with("${animation_folder(editor.assets, HUMAN)}/clips/")
+    try {
+        if is_clip { return editor.reload_clip(path)? }
+        if path.ends_with(".clip") { return editor.reload_built(path)? }
+        if path.ends_with("/gaits.json") || path.ends_with("/steps.json") { editor.read_gaits()? } else { editor.kit = authoring.Kit.load(editor.assets, HUMAN)? }
+        editor.message = "Reloaded ${path[editor.assets.len() + 1..path.len()]}"
+        editor.request_all()
+    } catch {
+        data_tables.DataError { message } => { editor.message = message.clone() }
+        std.sys.IoError { path, .. } => { editor.message = "Could not read $path" }
+    }
+}
+
+// The build has written a clip. One that this editor solves itself is here already.
+priv fn ClipEditor.reload_built(mut editor: ClipEditor, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = "${animation_folder(editor.assets, HUMAN)}/built/".len()
+    let name = "${path[start..path.len() - ".clip".len()]}"
+    if !editor.clips.any({ entry => entry.name == name }) { editor.add_built(name)? }
+    let .Some(i) = editor.clips.find_index({ entry => entry.name == name }) else { return }
+    if editor.clips[i].source.is_some() || editor.clips[i].motion.is_some() { return }
+    editor.message = "Reloaded $name"
+    editor.request_built(i)
+}
+
+priv fn ClipEditor.reload_clip(mut editor: ClipEditor, path: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let start = "${animation_folder(editor.assets, HUMAN)}/clips/".len()
+    let name = "${path[start..path.len() - ".json".len()]}"
+    if is_compendium_clip(editor.assets, HUMAN, name)? { return }
+    let text = read_text(path)?
+    let i = editor.clips.find_index({ entry => entry.path == path }) ?? editor.clips.len()
+    if i == editor.clips.len() { editor.clips.push(ClipEntry { name: move name, path: "$path" }) }
+    if editor.clips[i].file_text == text { return }
+    let old_source = editor.clips[i].source.clone()
+    editor.clips[i].read_source(text)?
+    if old_source is .Some(old) { editor.clips[i].push_undo(old) }
+    editor.clips[i].has_unsaved_changes = false
+    if i == editor.selected_clip {
+        editor.drag = Drag {}
+        editor.validate_selected_key()
+    }
+    editor.message = "Reloaded ${editor.clips[i].name}.json"
+    editor.request(i, .Draft)
+    editor.request(i, .Solve)
+}
+
+priv fn ClipEditor.validate_selected_key(mut editor: ClipEditor) {
+    let key_count = if editor.entry().source is .Some(source) { source.keys.len() } else { 0 }
+    if editor.selected_key is .Some(key) { if key >= key_count { editor.selected_key = .None } }
+}
+
+pub fn ClipEditor.find_clip(editor: ClipEditor, name: str) -> Option<u64> { editor.clips.find_index({ entry => entry.name == name }) }
+
+pub fn ClipEditor.select_clip(mut editor: ClipEditor, i: u64) {
+    if i == editor.selected_clip || i >= editor.clips.len() { return }
+    editor.end_drag()
+    editor.selected_clip = i
+    editor.selected_key = .None
+    editor.time = 0.0
+    editor.finished_loops = 0.0
+    if editor.clips[i].source.is_some() && editor.clips[i].plan.is_none() { editor.request_built(i) }
+}
+
+pub fn ClipEditor.toggle_playback(mut editor: ClipEditor) {
+    let is_at_end = editor.time >= editor.entry().duration() - 1.0e-3
+    editor.time = if !editor.is_playing && is_at_end { 0.0 } else { editor.visible_time() }
+    editor.is_playing = !editor.is_playing
+}
+
+// `now` counts the seconds of the owner. The save waits for a pause in the changes.
+pub fn ClipEditor.advance(mut editor: ClipEditor, now: f64) {
+    let dt = std.f64.clamp(now - editor.now, 0.0, 0.25).to_f32()
+    editor.now = now
+    if !editor.is_playing || editor.clips.is_empty() { return }
+    let .Some(loops) = (if editor.entry().clip is .Some(clip) { Option.Some(clip.loops) } else { Option<bool>.None }) else { return }
+    let duration = editor.entry().duration()
+    editor.time += dt * editor.playback_speed
+    if loops {
+        while editor.time >= duration {
+            editor.time -= duration
+            editor.finished_loops += 1.0
+        }
+    } else if editor.time > duration + PAUSE_BEFORE_REPEAT * editor.playback_speed { editor.time = 0.0 }
+}
+
+pub fn ClipEditor.visible_time(editor: ClipEditor) -> f32 { std.f32.clamp(editor.time, 0.0, editor.entry().duration()) }
+
+pub fn ClipEditor.go_to_time(mut editor: ClipEditor, time: f32) {
+    editor.time = std.f32.clamp(time, 0.0, editor.entry().duration())
+    editor.is_playing = false
+}
+
+pub fn ClipEditor.step_frames(mut editor: ClipEditor, count: f32) { editor.go_to_time((std.f32.round(editor.visible_time() * FRAMES_PER_SECOND) + count) / FRAMES_PER_SECOND) }
+
+// Puts the body into the pose of the present time, and gives the place between the hips and the ground that a camera looks at.
+pub fn ClipEditor.update_pose(mut editor: ClipEditor) -> math.Vec3 {
+    let .Some(clip) = editor.entry().clip else {
+        editor.pose = editor.kit.rig.rest_pose()
+        return math.Vec3.new(0.0, HIP_HEIGHT, 0.0)
+    }
+    let time = editor.visible_time()
+    let loop_travel = clip.roots[clip.count - 1]
+    let travels = clip.loops && (loop_travel.x != 0.0 || loop_travel.z != 0.0)
+    let root = clip.root_at(if travels { std.f32.min(time, clip.duration() * 0.99999) } else { time })
+    if travels {
+        root.x = std.f32.rem_euclid(root.x + loop_travel.x * editor.finished_loops, FLOOR_TILE_SIZE)
+        root.z = std.f32.rem_euclid(root.z + loop_travel.z * editor.finished_loops, FLOOR_TILE_SIZE)
+    }
+    let pose = editor.kit.rig.rest_pose()
+    clip.pose_with_root(editor.kit.rig, time, root, mut pose)
+    editor.pose = move pose
+    math.Vec3.new(root.x, HIP_HEIGHT, root.z)
+}
+
+// The place of the eye and the direction of the walk, for a camera in the first person.
+pub fn ClipEditor.eye_transform(editor: ClipEditor) -> armature.Transform {
+    let yaw = if editor.entry().clip is .Some(clip) { clip.root_at(editor.visible_time()).yaw } else { 0.0 }
+    armature.Transform { p: editor.kit.rig.site_at(editor.pose, editor.kit.rig.eye).p, q: math.Quat.from_rotation_y(yaw) }
+}
+
+// The props in the hands at the present time, with their places in the world.
+pub fn ClipEditor.held_props(editor: ClipEditor) -> Vec<(str, armature.Transform)> {
+    let props: Vec<(str, armature.Transform)> = []
+    let time = editor.visible_time()
+    if editor.entry().clip is .Some(clip) { for held in clip.held {
+        if time < held.from - 1.0e-4 || time > held.to + 1.0e-4 { continue }
+        props.push((held.prop.clone(), editor.pose.global[editor.kit.rig.hands[held.hand.to_u64()].bone.to_u64()].mul(held.transform())))
+    } }
+    props
+}
+
+pub fn ClipEditor.begin_control_drag(mut editor: ClipEditor, control: BodyControl) {
+    editor.go_to_time(editor.visible_time())
+    if editor.entry().source.is_none() {
+        editor.message = "This clip has no keyframes to change"
+        return
+    }
+    if editor.entry().plan.is_none() {
+        editor.message = "This clip has no pose yet"
+        return
+    }
+    let source = editor.entry().source.clone()
+    if source is .Some(own) { if own.nearest_key(editor.time, KEY_SNAP_SECONDS) is .Some(key) { editor.selected_key = .Some(key) } }
+    editor.drag = Drag { control: .Some(control), undo_source: source.clone(), start_source: move source, start_pose: .Some(editor.pose.clone()) }
+}
+
+priv fn ClipEditor.find_or_insert_dragged_key(mut editor: ClipEditor) fails { data_tables.DataError } {
+    let .Some(source) = editor.drag.undo_source else { return }
+    if source.nearest_key(editor.time, KEY_SNAP_SECONDS) is .Some(key) { editor.drag.key = key } else {
+        let extended_source = source.clone()
+        editor.drag.key = extended_source.add_key(editor.kit, editor.time, editor.pose)?
+        editor.drag.start_source = .Some(move extended_source)
+    }
+    editor.selected_key = .Some(editor.drag.key)
+}
+
+priv fn ClipEditor.source_with_moved_control(editor: ClipEditor, control: BodyControl, offset: math.Vec3) -> authoring.ClipSource fails { data_tables.DataError } {
+    let (.Some(start_source), .Some(pose), .Some(plan)) = (editor.drag.start_source.clone(), editor.drag.start_pose.clone(), editor.entry().plan.clone()) else { fail data_tables.make_error("This clip has no pose yet") }
+    let source = move start_source
+    let key = editor.drag.key
+    match control {
+        .Hand(hand) => source.move_hand(editor.kit, plan, key, hand, pose, offset)?
+        .Elbow(hand) => source.move_elbow(editor.kit, key, hand, pose, offset)?
+        .Foot(foot) => source.move_foot(editor.kit, key, foot, offset)?
+        .Hips => source.move_hips(editor.kit, key, pose, offset)?
+        .Look => source.move_look(editor.kit, key, pose, offset)?
+    }
+    source
+}
+
+// `offset` is the way in metres since the drag began.
+pub fn ClipEditor.drag_control(mut editor: ClipEditor, offset: math.Vec3) {
+    let .Some(control) = editor.drag.control else { return }
+    try {
+        if !editor.drag.has_moved {
+            editor.find_or_insert_dragged_key()?
+            editor.drag.has_moved = true
+        }
+        let source = editor.source_with_moved_control(control, offset)?
+        editor.update_source(source)
+    } catch { data_tables.DataError { message } => {
+        editor.message = message.clone()
+        editor.drag = Drag {}
+    } }
+}
+
+pub fn ClipEditor.begin_key_drag(mut editor: ClipEditor, key: u64) {
+    let source = editor.entry().source.clone()
+    let .Some(own) = source.clone() else { return }
+    if key >= own.keys.len() { return }
+    editor.selected_key = .Some(key)
+    editor.go_to_time(own.keys[key].time)
+    editor.drag = Drag { key, undo_source: source.clone(), start_source: move source }
+}
+
+pub fn ClipEditor.drag_key_to(mut editor: ClipEditor, time: f32) {
+    let .Some(start_source) = editor.drag.start_source else { return }
+    let source = start_source.clone()
+    source.set_number(editor.drag.key, .Time, time)
+    let moved_to = source.keys[editor.drag.key].time
+    editor.drag.has_moved = true
+    editor.update_source(source)
+    editor.go_to_time(moved_to)
+}
+
+pub fn ClipEditor.end_drag(mut editor: ClipEditor) {
+    if editor.drag.has_moved { if editor.drag.undo_source is .Some(source) { editor.clips[editor.selected_clip].push_undo(source) } }
+    editor.drag = Drag {}
+}
+
+// A value of the chosen keyframe.
+pub fn ClipEditor.set_value(mut editor: ClipEditor, number: authoring.Number, value: f32) {
+    let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
+    let i = editor.selected_clip
+    let is_same_change = if editor.clips[i].last_value is .Some((last_key, last_number, at)) { last_key == key && last_number == number && editor.now - at < SAME_CHANGE_SECONDS } else { false }
+    if !is_same_change { editor.clips[i].push_undo(source) }
+    editor.clips[i].last_value = .Some((key, number, editor.now))
+    source.set_number(key, number, value)
+    let time = source.keys[key].time
+    editor.update_source(source)
+    editor.go_to_time(time)
+}
+
+priv fn ClipEditor.update_source(mut editor: ClipEditor, source: authoring.ClipSource) {
+    let i = editor.selected_clip
+    editor.clips[i].source = .Some(source.clone())
+    editor.clips[i].has_unsaved_changes = true
+    editor.clips[i].is_edited = true
+    editor.clips[i].changed_at = editor.now
+    editor.clips[i].needs_solve = true
+    editor.request(i, .Draft)
+}
+
+priv fn ClipEntry.push_undo(mut entry: ClipEntry, source: authoring.ClipSource) {
+    entry.undo_stack.push(source.clone())
+    entry.is_approval_pending = false
+    entry.last_value = .None
+    if entry.undo_stack.len() > MAX_UNDO { let _ = entry.undo_stack.remove(0) catch { _ => return } }
+    entry.redo_stack.clear()
+}
+
+priv fn ClipEditor.commit_edit(mut editor: ClipEditor, source: authoring.ClipSource) {
+    if editor.entry().source.clone() is .Some(old_source) { editor.clips[editor.selected_clip].push_undo(old_source) }
+    editor.update_source(source)
+    editor.validate_selected_key()
+}
+
+pub fn ClipEditor.undo(mut editor: ClipEditor) {
+    let i = editor.selected_clip
+    let .Some(source) = editor.clips[i].source.clone() else { return }
+    let older_source = editor.clips[i].undo_stack.pop() catch { _ => return }
+    editor.clips[i].redo_stack.push(source.clone())
+    editor.take_keys_of(move source, older_source)
+}
+
+pub fn ClipEditor.redo(mut editor: ClipEditor) {
+    let i = editor.selected_clip
+    let .Some(source) = editor.clips[i].source.clone() else { return }
+    let newer_source = editor.clips[i].redo_stack.pop() catch { _ => return }
+    editor.clips[i].undo_stack.push(source.clone())
+    editor.take_keys_of(move source, newer_source)
+}
+
+priv fn ClipEditor.take_keys_of(mut editor: ClipEditor, move source: authoring.ClipSource, other: authoring.ClipSource) {
+    editor.clips[editor.selected_clip].last_value = .None
+    source.keys = other.keys.clone()
+    editor.update_source(source)
+    editor.validate_selected_key()
+}
+
+pub fn ClipEditor.insert_key(mut editor: ClipEditor) {
+    editor.go_to_time(editor.visible_time())
+    let .Some(source) = editor.entry().source.clone() else { return }
+    let key = source.add_key(editor.kit, editor.time, editor.pose) catch { data_tables.DataError { message } => {
+        editor.message = message.clone()
+        return
+    } }
+    editor.commit_edit(source)
+    editor.selected_key = .Some(key)
+}
+
+pub fn ClipEditor.delete_key(mut editor: ClipEditor) {
+    let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
+    source.remove_key(editor.kit, key) catch { data_tables.DataError { message } => {
+        editor.message = message.clone()
+        return
+    } }
+    editor.selected_key = .None
+    editor.commit_edit(source)
+}
+
+pub fn ClipEditor.toggle_pass_through(mut editor: ClipEditor) {
+    let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
+    source.keys[key].pass = !source.keys[key].pass
+    editor.commit_edit(source)
+}
+
+pub fn ClipEditor.select_key(mut editor: ClipEditor, key: u64) {
+    let .Some(source) = editor.entry().source else { return }
+    if key >= source.keys.len() { return }
+    let time = source.keys[key].time
+    editor.go_to_time(time)
+    editor.selected_key = .Some(key)
+}
+
+pub fn ClipEditor.select_neighbor_key(mut editor: ClipEditor, is_next: bool) {
+    let time = editor.visible_time()
+    let neighbor: Option<u64> = .None
+    if editor.entry().source is .Some(source) { for i in 0..source.keys.len() {
+        if is_next && source.keys[i].time > time + 1.0e-3 && neighbor.is_none() { neighbor = .Some(i) }
+        if !is_next && source.keys[i].time < time - 1.0e-3 { neighbor = .Some(i) }
+    } }
+    if neighbor is .Some(key) { editor.select_key(key) }
+}
+
+// The approval waits for the solver. An approved clip is an example from which the style learns.
+pub fn ClipEditor.approve_clip(mut editor: ClipEditor) needs { std.sys.Fs } {
+    editor.save(true)
+    let i = editor.selected_clip
+    let name = editor.clips[i].name.clone()
+    if editor.clips[i].source.is_none() {
+        editor.message = "$name has no keyframes, so the style cannot learn from it"
+        return
+    }
+    if editor.clips[i].is_approved() {
+        editor.message = "$name is already approved"
+        return
+    }
+    editor.clips[i].is_approval_pending = true
+    if editor.clips[i].is_checking() { editor.message = "$name will be approved when it is solved" }
+    editor.finish_approval(i)
+}
+
+priv fn ClipEditor.finish_approval(mut editor: ClipEditor, i: u64) needs { std.sys.Fs } {
+    if !editor.clips[i].is_approval_pending || editor.clips[i].status() == .Checking { return }
+    editor.clips[i].is_approval_pending = false
+    let name = editor.clips[i].name.clone()
+    let .Some(source) = editor.clips[i].source.clone() else { return }
+    if editor.clips[i].status() == .Unsolved {
+        editor.message = "$name is not approved, because it is not solved"
+        return
+    }
+    let first = if editor.clips[i].lesson is .Some(lesson) { lesson.first.clone() } else { source.clone() }
+    if !editor.write_lesson(i, authoring.Lesson { first: move first, corrected: move source, style: editor.kit.style.clone(), approved: true }) { return }
+    editor.message = "$name is approved"
+    // The lesson is one of the sources, so the record of the built clip needs a new line.
+    let path = "${animation_folder(editor.assets, HUMAN)}/built/$name"
+    try { saved_files.save("$path.sources", std.bytes.of_str(source_record(editor.assets, HUMAN, name, std.sys.Fs.read("$path.clip")?, true)?))? } catch { _ => { editor.message = "$name is approved, but its built clip needs a new record" } }
+}
+
+priv fn ClipEditor.write_lesson(mut editor: ClipEditor, i: u64, lesson: authoring.Lesson) -> bool needs { std.sys.Fs } {
+    try { saved_files.save(authoring.lesson_path(editor.assets, editor.clips[i].name), std.bytes.of_str(std.json.encode(lesson)))? } catch { std.sys.IoError { path, .. } => {
+        editor.message = "Could not write $path"
+        return false
+    } }
+    editor.clips[i].lesson = .Some(lesson.clone())
+    true
+}
+
+priv fn ClipEditor.record_correction(mut editor: ClipEditor, i: u64) needs { std.sys.Fs } {
+    let (.Some(first), .Some(source)) = (editor.clips[i].first_source.clone(), editor.clips[i].source.clone()) else { return }
+    if editor.clips[i].lesson is .Some(lesson) { first = lesson.first.clone() }
+    let _ = editor.write_lesson(i, authoring.Lesson { first: move first, corrected: move source, style: editor.kit.style.clone() })
+}
+
+// Writes what has changed, and lets the solver work on it. A person who still drags is not ready.
+pub fn ClipEditor.save(mut editor: ClipEditor, saves_now: bool) needs { std.sys.Fs } {
+    if !saves_now && editor.drag.has_moved { return }
+    for i in 0..editor.clips.len() {
+        if !editor.clips[i].needs_solve && !editor.clips[i].has_unsaved_changes { continue }
+        if !saves_now && editor.now - editor.clips[i].changed_at < SAVE_DELAY { continue }
+        if editor.clips[i].has_unsaved_changes {
+            editor.clips[i].has_unsaved_changes = false
+            editor.clips[i].write_source() catch {
+                data_tables.DataError { message } => { editor.message = message.clone() }
+                std.sys.IoError { path, .. } => { editor.message = "Could not write $path" }
+            }
+            editor.record_correction(i)
+        }
+        // The solver takes the lesson that has just been written.
+        if editor.clips[i].needs_solve { editor.request(i, .Solve) }
+    }
+}
+
+priv fn ClipEntry.write_source(mut entry: ClipEntry) needs { std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
+    let .Some(source) = entry.source else { return }
+    let text = authoring.with_keys(entry.file_text, source.keys)?
+    if text == entry.file_text { return }
+    let text_on_disk = std.sys.Fs.read_text(entry.path) catch { _ => entry.file_text.clone() }
+    if text_on_disk != entry.file_text { fail data_tables.make_error("Not saved: another program changed ${entry.name}.json at the same time") }
+    saved_files.save(entry.path, std.bytes.of_str(text))?
+    entry.file_text = move text
+}

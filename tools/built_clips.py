@@ -50,7 +50,7 @@ def compendium_files(path, creature=HUMAN):
     return files
 
 
-# Must match source_files in samples/studio/clip_sources.blood.
+# Must match source_files in modules/characters/clip_editor/source_record.blood.
 def source_files(creature, name):
     folder = "animation" if creature == HUMAN else f"animation/{creature}"
     if name != "human" and (path := ASSETS / f"{folder}/compendium/{name}.json").exists():
