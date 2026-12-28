@@ -5,9 +5,12 @@ Only a person starts it. It opens Room twice in a full-screen window, first with
 --reflection-spread. In each it switches the lamp, the clock, the door, a table and the light of the harness, and
 writes what Room measured into the folder OUT. At the end it asks two questions about what the person saw.
 It needs samples/room/out/room. docs/guide/picture.md, section Reflections, says what the numbers mean.
+On macOS with cjpeg, REFLECTION_PICTURES=1 repeats the spread changes for pictures after scoring.
+OUT --material runs the separate probe-only table colour and motion check.
 """
 import json
 import os
+import re
 import socket
 import statistics
 import subprocess
@@ -58,6 +61,13 @@ class Game:
             if "error" in answer:
                 raise SystemExit(f"FAIL {command}: {answer['error']}")
             return answer["result"]
+
+
+def measurements(row):
+    # Preserve numeric fields for readers of the session files.
+    if os.environ.get("REFLECTION_UNDER_LOAD"):
+        row["timings"] = "measured under load"
+    return row
 
 
 def values(game):
@@ -120,7 +130,7 @@ def scenario(game, label, spread, out):
         exercised = trigger(game, row, before, state)
         record = {"row": row, "exercised": exercised}
         if exercised:
-            wait = game.ask("run", {"seconds": WAIT_SECONDS, "until": [{"value": "reflection_refreshes", "above": count}], "fast": False, "hold": False}, timeout=WAIT_SECONDS * 4 + 60)
+            wait = wait_refresh(game, count)
             advance(game, 0.5)
             after = values(game)
             profile = after.get("reflection_profile")
@@ -136,9 +146,9 @@ def scenario(game, label, spread, out):
             record["stale"] = record["reached"] and not record["failed"]
             record["stall"] = record["reached"] and interval is not None and interval <= STALL_NS
             record["spread"] = (not spread) or record["steps"] == record["faces"] + 1
-        rows.append(record)
+        rows.append(measurements(record))
     result = {"label": label, "spread": spread, "idle_interval_median_ns": statistics.median(idle), "idle_interval_max_ns": max(idle), "rows": rows}
-    (out / f"{label}.json").write_text(json.dumps(result, indent=1))
+    (out / f"{label}.json").write_text(json.dumps(measurements(result), indent=1))
     return result
 
 
@@ -160,14 +170,14 @@ def drop(game, out):
     return result
 
 
-def start(mode, out):
+def start(mode, out, extra=()):
     env = os.environ.copy()
     for name in ("ROOM", "BLOOD_THREADS", "HEMOGLOBINE_GPU_OCCLUSION", "HEMOGLOBINE_PICTURE"):
         env.pop(name, None)
     # docs/mac-engine/capture.md:13-16, and its Room row at line 23.
     env.update({"HEMOGLOBINE_GRAPHICS": "metal", "HEMOGLOBINE_QUALITY": "high", "HEMOGLOBINE_FULL_DISPLAY": "1", "HEMOGLOBINE_HARNESS": "window"})
     log = open(out / f"room-{mode}.log", "w")
-    process = subprocess.Popen([str((ROOM / "out" / "room").resolve()), "--bounce", "--reflections", f"--reflection-{mode}"], cwd=ROOM, env=env, stdout=log, stderr=subprocess.STDOUT)
+    process = subprocess.Popen([str((ROOM / "out" / "room").resolve()), "--bounce", "--reflections", f"--reflection-{mode}", *extra], cwd=ROOM, env=env, stdout=log, stderr=subprocess.STDOUT)
     info = Path.home() / "Library/Caches/hemoglobine/sessions" / f"{process.pid}.json"
     for _ in range(START_SECONDS):
         if info.exists():
@@ -192,6 +202,160 @@ def stop(process, game):
         process.kill()
 
 
+def picture(game, out, name, **options):
+    """Read Room's own BGRA surface (docs/harness.md) and release the lease before encoding."""
+    import ctypes as c
+
+    framework = "/System/Library/Frameworks"
+    io = c.CDLL(f"{framework}/IOSurface.framework/IOSurface")
+    cf = c.CDLL(f"{framework}/CoreFoundation.framework/CoreFoundation")
+    io.IOSurfaceLookup.restype = io.IOSurfaceGetBaseAddress.restype = c.c_void_p
+    io.IOSurfaceGetBytesPerRow.restype = c.c_size_t
+    answer = game.ask("look", options)
+    number = answer["surface"]
+    try:
+        surface = c.c_void_p(io.IOSurfaceLookup(c.c_uint32(number)))
+        if not surface:
+            raise SystemExit("Room's look surface is missing")
+        try:
+            read_only = 1  # kIOSurfaceLockReadOnly
+            if io.IOSurfaceLock(surface, read_only, None):
+                raise SystemExit("Could not read Room's look surface")
+            try:
+                address = io.IOSurfaceGetBaseAddress(surface)
+                stride = io.IOSurfaceGetBytesPerRow(surface)
+                x, y, w, h = answer["crop"]
+                if not address or stride < 4 * (x + w) or y + h > answer["height"]:
+                    raise SystemExit("Invalid look crop")
+                bgra = b"".join(c.string_at(address + row * stride + 4 * x, 4 * w) for row in range(y, y + h))
+            finally:
+                io.IOSurfaceUnlock(surface, read_only, None)
+        finally:
+            cf.CFRelease(surface)
+    finally:
+        game.ask("release", {"surface": number})
+    rgb = bytearray(3 * w * h)
+    rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
+    ppm = f"P6\n{w} {h}\n255\n".encode() + rgb
+    subprocess.run(["cjpeg", "-outfile", str(out / f"{name}.jpg")], input=ppm, check=True)
+    (out / f"{name}.json").write_text(json.dumps(answer, indent=1))
+    return w, h, rgb
+
+
+def watch_changes(game, out):
+    """Repeat the changes for pictures only. Looks never contribute to the scored rows."""
+    out.mkdir(exist_ok=True)
+    state = {}
+    picture(game, out, "start", with_interface=True)
+    for row in ROWS:
+        start = values(game)
+        if not trigger(game, row, start, state):
+            continue
+        for stage in ("early", "middle"):
+            picture(game, out, f"{row}-{stage}", with_interface=True)
+        wait_refresh(game, start["reflection_refreshes"])
+        advance(game, 0.5)
+        picture(game, out, f"{row}-end", with_interface=True)
+
+
+def wait_refresh(game, count):
+    return game.ask("run", {"seconds": WAIT_SECONDS, "until": [{"value": "reflection_refreshes", "above": count}],
+                            "fast": False, "hold": False}, timeout=WAIT_SECONDS * 4 + 60)
+
+
+def material(out):
+    """Change just the table colour, restore it, then move the table every frame."""
+    out.mkdir(exist_ok=True)
+    revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
+    (out / "revision.txt").write_text(revision + "\n")
+    process = start("spread", out, ["--reflection-proof"])
+    game = Game(process.pid)
+    evidence = []
+    names = [item for item in NAMES if item != "reflection_profile"] + [
+        "reflection_frame", "reflection_models", "reflection_installed_models", "reflection_running_models",
+        "reflection_deferred_frames", "trace_distance", "table_blue", "table_moving", "table_position",
+    ]
+
+    def record(stage):
+        sample = game.ask("values", {"names": names})
+        evidence.append(measurements(dict(stage=stage, **sample)))
+        return sample
+
+    def vase(stage):
+        w, h, pixels = picture(game, out, stage, object="brass_vase_01_2k", **{"from": "Front"})
+        sample = record(stage)
+        # Rectangles inside the first Room front view of the vase, on a 537 x 537 preview.
+        # No source for the sampling choices. Use the surface before JPEG compression.
+        for label, (left, top, right, bottom) in {
+            "neck": (282, 105, 287, 128), "bowl": (300, 282, 311, 300),
+            "table": (450, 342, 480, 356), "wall": (40, 102, 90, 130),
+        }.items():
+            points = [3 * (y * w + x) for y in range(top * h // 537, bottom * h // 537)
+                      for x in range(left * w // 537, right * w // 537)]
+            evidence[-1][label] = [statistics.fmean(pixels[i + channel] for i in points) for channel in range(3)]
+        return sample
+
+    try:
+        advance(game, WARM_UP_SECONDS)
+        (out / "describe.json").write_text(json.dumps(game.ask("describe"), indent=1))
+        original = vase("original")
+        if original.get("trace_distance") != 0 or original["table_blue"] or original["reflection_failed"]:
+            raise SystemExit("Room did not start in the original probe-only view")
+        for stage in ("blue", "restored"):
+            count = evidence[-1]["reflection_refreshes"]
+            game.ask("play", {"script": "key B"})
+            sample = record(stage + "-edit")
+            deadline = time.monotonic() + START_SECONDS
+            while sample["reflection_refreshes"] == count and not sample["reflection_failed"]:
+                sample = record(stage + "-drawing")
+                if time.monotonic() > deadline:
+                    raise SystemExit("Room did not finish the material change")
+            advance(game, 0.5)
+            final = vase(stage)
+            if (final["table_blue"] != (stage == "blue") or final["table_position"] != original["table_position"]
+                    or final["reflection_failed"] or final["reflection_refreshes"] != count + 1
+                    or final["reflection_installed_models"] != final["reflection_models"]
+                    or final["reflection_steps"] != final["reflection_faces"] + 1):
+                raise SystemExit(f"Unexpected {stage} counters")
+        # Do the edits again for intermediate pictures. A look draws an extra frame.
+        for stage in ("blue-pending", "restored-pending"):
+            count = evidence[-1]["reflection_refreshes"]
+            game.ask("play", {"script": "key B"})
+            vase(stage)
+            wait_refresh(game, count)
+            advance(game, 0.5)
+            final = record(stage + "-complete")
+        count = final["reflection_refreshes"]
+        deadline = time.monotonic() + START_SECONDS
+        game.ask("play", {"script": "key L"})
+        sample = record("moving")
+        # Observe two complete snapshots so that the second can follow the first.
+        while sample["reflection_refreshes"] < count + 2 and not sample["reflection_failed"]:
+            sample = record("moving")
+            if time.monotonic() > deadline:
+                raise SystemExit("Room did not publish during motion")
+        game.ask("play", {"script": "key L"})
+        deadline = time.monotonic() + START_SECONDS
+        end = record("settling")
+        while end["reflection_capturing"] or end["reflection_installed_models"] != end["reflection_models"]:
+            if time.monotonic() > deadline or end["reflection_failed"]:
+                break
+            end = record("settling")
+        end = record("stopped")
+        moving = [row for row in evidence if row["stage"] == "moving"]
+        started = {row["reflection_running_models"] for row in moving}
+        published = {row["reflection_installed_models"] for row in moving if row["reflection_refreshes"] > count}
+        if len(published) < 2 or not published.issubset(started):
+            raise SystemExit("The completed snapshots did not match the captured poses")
+        if (sample["reflection_failed"] or not sample["table_moving"] or sample["reflection_installed_models"] >= sample["reflection_models"]
+                or end["table_moving"] or end["reflection_failed"] or end["reflection_capturing"]
+                or end["reflection_installed_models"] != end["reflection_models"] or end["reflection_restarts"] != original["reflection_restarts"]):
+            raise SystemExit("Unexpected motion counters")
+    finally:
+        stop(process, game)
+        (out / "counters.json").write_text(json.dumps(evidence, indent=1))
+
+
 def session(mode, out):
     process = start(mode, out)
     game = Game(process.pid)
@@ -210,6 +374,8 @@ def session(mode, out):
         if mode == "spread":
             results.append(scenario(game, "spread2", True, out))
             results.append(drop(game, out))
+            if os.environ.get("REFLECTION_PICTURES"):
+                watch_changes(game, out / "pictures")
     finally:
         stop(process, game)
     return results
@@ -223,6 +389,9 @@ def ask_person(question):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[2] == "--material":
+        material(Path(sys.argv[1]).resolve() / "material")
+        return 0
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     out = Path(sys.argv[1]).resolve()
@@ -269,6 +438,9 @@ def main():
                 f"spread {'PASS' if row['spread'] else 'FAIL'}, last {row['last_ns']} ns, steps {row['steps']}, step max {row['step_max_ns']} ns, "
                 f"interval max {row['interval_max_ns']} ns, wait {row['game_seconds']} s"
             )
+    if os.environ.get("REFLECTION_UNDER_LOAD"):
+        lines = [re.sub(r"(?:[\d.]+ (?:ns|s)\b|(?:burst_max_ns|face_cost_max_ns) \d+)", r"\g<0> (measured under load)", line)
+                 for line in lines]
     (out / "result.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     return 0 if all(" FAIL" not in line for line in lines[4:8]) else 1
