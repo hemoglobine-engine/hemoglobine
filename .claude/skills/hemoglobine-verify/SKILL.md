@@ -26,7 +26,7 @@ Never play a game in real time to reach a place, and never search a picture of t
 
 ## Faults in the levels
 
-A line such as `FAIL overlap: Crate 26 stands 0.3 m deep in Pillar 6, and 0.05 m is allowed (samples/level_editor/level.json)` names the rule, the object with its number, what was measured, what is allowed, and the file. New faults come with the next answer of any tool, also for a level that you change inside of the running game and have not saved.
+A line such as `FAIL overlap: Crate 26 stands 0.3 m deep in Pillar 6, and 0.05 m is allowed (level.json)` names the rule, the object with its number, what was measured, what is allowed, and the file. New faults come with the next answer of any tool, also for a level that you change inside of the running game and have not saved.
 
 Repair the cause. Do not write a fault into `known_faults.json`, and do not make a tolerance in `rules.json` or `kinds.json` larger to silence it: a person decides that. The server says it when that file accepts more than before.
 

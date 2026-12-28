@@ -75,6 +75,10 @@ pub struct Renderer {
     priv cull_parts: Vec<CullPart> = []
     priv list_count: u64 = 0
     priv visible_count: u64 = 0
+    // Places in the camera list of the rows that `list_occluders` chose, ascending. They keep their memory.
+    priv occluder_places: Vec<u32> = []
+    priv occluder_scores: Vec<f32> = []
+    priv occluder_list: Option<u64> = .None
     // It tells how much there will be to sort, because two frames that follow each other are much alike.
     priv last_visible_count: u64 = 0
     priv emissive_count: u64 = 0
@@ -457,6 +461,8 @@ priv fn Renderer.start_frame(mut renderer: Renderer, instances: Instances, view:
     renderer.frame_number += 1
     if renderer.trace_work { renderer.work.reset(renderer.frame_number); renderer.work.slot = renderer.frame_number % BUFFERS_PER_RING }
     renderer.list_count = 0
+    renderer.occluder_places.clear()
+    renderer.occluder_list = .None
     renderer.last_visible_count = renderer.visible_count
     renderer.visible_count = 0
     renderer.has_written_rows = false
@@ -697,6 +703,71 @@ pub fn Renderer.list_instances(mut renderer: Renderer, instances: Instances, han
     }
     renderer.lists = move lists
     renderer.place_lists(list_number)
+    list_number
+}
+
+// No source. The same count as the direct prefix, one block of rows.
+priv const OCCLUDER_ROWS: u64 = ROWS_PER_BLOCK
+
+pub fn Renderer.occluders(renderer: Renderer) -> Option<u64> { renderer.occluder_list }
+
+// Call it after `cull_views` and before `upload`. It picks the tested rows of `list` with the
+// largest apparent size and makes a list that draws only them, before the depth pyramid.
+pub fn Renderer.list_occluders(mut renderer: Renderer, list: u64) -> u64 {
+    let started = if renderer.trace_work { std.perf.now_ns() } else { 0 }
+    let places = std.mem.take(mut renderer.occluder_places)
+    let scores = std.mem.take(mut renderer.occluder_scores)
+    places.clear()
+    scores.clear()
+    let least: u64 = 0
+    for call in renderer.lists[list].draw_calls {
+        if !call.level.has_surface { continue }
+        let direct = call.occluder_rows()
+        for place in (call.first_instance + direct)..(call.first_instance + call.instance_count) {
+            let slot = renderer.lists[list].visible_instances[place].to_u64()
+            let block: view InstanceBlock = renderer.blocks[slot / ROWS_PER_BLOCK]
+            let lo = block.low(slot % ROWS_PER_BLOCK)
+            let hi = block.high(slot % ROWS_PER_BLOCK)
+            let away = renderer.eye.sub(renderer.eye.max(lo).min(hi)).length_sq()
+            let score = if away > 0.0 { hi.sub(lo).length_sq() / away } else { std.f32.INFINITY }
+            if places.len() < OCCLUDER_ROWS {
+                places.push(place.to_u32())
+                scores.push(score)
+                if score < scores[least] { least = places.len() - 1 }
+                continue
+            }
+            if score > scores[least] {
+                places[least] = place.to_u32()
+                scores[least] = score
+                least = 0
+                for i in 1..scores.len() {
+                    if scores[i] < scores[least] { least = i }
+                }
+            }
+        }
+    }
+    places.sort()
+    let block_count = renderer.blocks.len()
+    let list_number = renderer.add_lists(1)
+    let lists = std.mem.take(mut renderer.lists)
+    lists[list_number].rows.clear()
+    for _ in 0..block_count { lists[list_number].rows.push(0) }
+    for place in places {
+        let slot = lists[list].visible_instances[place.to_u64()].to_u64()
+        lists[list_number].rows[slot / ROWS_PER_BLOCK] |= 1u64 << (slot % ROWS_PER_BLOCK)
+    }
+    let sorted = if renderer.trace_work { std.perf.now_ns() } else { 0 }
+    lists[list_number].fill(renderer, .Visible)
+    if renderer.trace_work {
+        let end = std.perf.now_ns()
+        renderer.work.views_ns += end - started
+        renderer.work.add(list_number, ViewTime { thread: std.perf.thread_id(), cull_ns: sorted - started, sort_ns: end - sorted })
+    }
+    renderer.lists = move lists
+    renderer.place_lists(list_number)
+    renderer.occluder_places = move places
+    renderer.occluder_scores = move scores
+    renderer.occluder_list = .Some(list_number)
     list_number
 }
 

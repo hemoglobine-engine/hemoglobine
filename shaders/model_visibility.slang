@@ -31,8 +31,8 @@ void reduce_camera_depth(uint2 cell : SV_DispatchThreadID) { reduce_cells(cell, 
 [numthreads(8, 8, 1)]
 void reduce_depth(uint2 cell : SV_DispatchThreadID) { reduce_cells(cell, false); }
 
-// The first and last world-space corner, followed by the original row number.
-struct Candidate { float3 low; uint row; float3 high; uint unused; };
+// The first and last world-space corner, the original row number, and 1 for a row that is drawn before the pyramid.
+struct Candidate { float3 low; uint row; float3 high; uint skip; };
 [[vk::binding(1, 0)]] StructuredBuffer<Candidate> boxes : register(t1);
 [[vk::binding(2, 0)]] StructuredBuffer<uint4> batches : register(t2);
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> kept_rows : register(u3);
@@ -93,7 +93,7 @@ void compact_visible(uint batch : SV_GroupID, uint lane : SV_GroupIndex) {
         if (i + lane < data.y) {
             Candidate box = boxes[data.x + i + lane];
             row = box.row;
-            keep = could_see(box);
+            keep = box.skip == 0 && could_see(box);
         }
         prefix[lane] = keep ? 1 : 0;
         GroupMemoryBarrierWithGroupSync();

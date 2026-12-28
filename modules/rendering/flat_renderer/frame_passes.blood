@@ -56,6 +56,11 @@ fn Renderer.record_output(mut renderer: Renderer, frame: platform.Frame, data: F
     renderer.graph = .Some(move graph)
 }
 
+// The latest end of a recording job of this frame, on the clock of `std.perf.now_ns`. 0 without a graph or a job.
+pub fn Renderer.recording_end_ns(renderer: Renderer) -> u64 {
+    if renderer.graph is .Some(graph) { graph.recording_end_ns() } else { 0 }
+}
+
 // For a view that only gives a depth. One part for each draw of the models, and the last one for the characters. A character counts as one draw, because its renderer does not say how many it takes.
 fn Renderer.list_size(renderer: Renderer, list: u64) -> render_graph.PassSize {
     let model_draws = renderer.model_draws.draw_count(list)
@@ -84,6 +89,7 @@ priv fn Renderer.add_surface_passes(renderer: Renderer, mut graph: render_graph.
     let first_clear = if people > 0 { Option<platform.ClearColor>.None } else { cleared }
     let depth = if people > 0 { render_graph.DepthTarget { texture: targets.depth.as_ref() } } else { cleared_depth(targets.depth) }
     let model_draws = renderer.model_draws.draw_count(lists.camera)
+    let occluder_draws = if renderer.visibility.active() { if renderer.model_draws.occluders() is .Some(list) { renderer.model_draws.draw_count(list) } else { 0 } } else { 0 }
     graph.add_render_pass(
         .Surface, "surface"
         [
@@ -91,27 +97,14 @@ priv fn Renderer.add_surface_passes(renderer: Renderer, mut graph: render_graph.
             platform.ColorTarget { texture: targets.material.as_ref(), clear_color: cleared }, platform.ColorTarget { texture: targets.motion.as_ref(), clear_color: cleared }
             platform.ColorTarget { texture: targets.optics.as_ref(), clear_color: cleared }
         ]
-        .Some(depth), [], render_graph.PassSize { draws: model_draws, parts: std.num.max(model_draws, 1) }
+        .Some(depth), [], render_graph.PassSize { draws: model_draws + occluder_draws, parts: std.num.max(model_draws + occluder_draws, 1) }
     )
-    if renderer.visibility.depth_id() is .Some(pyramid) {
-        let indirect = renderer.visibility.output_ids()
-        graph.add_compute_pass(.ReduceDepth, "depth pyramid", [targets.depth.as_ref().resource_id()], [pyramid])
-        graph.add_compute_pass(.CompactRows, "visible instances", [pyramid], indirect)
-        graph.add_render_pass(
-            .VisibleRows, "indirect surfaces"
-            [
-                platform.ColorTarget { texture: targets.normal.as_ref() }, platform.ColorTarget { texture: targets.tint.as_ref() }
-                platform.ColorTarget { texture: targets.material.as_ref() }, platform.ColorTarget { texture: targets.motion.as_ref() }
-                platform.ColorTarget { texture: targets.optics.as_ref() }
-            ]
-            .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }), indirect
-            render_graph.PassSize { draws: model_draws, parts: std.num.max(model_draws, 1) }
-        )
-    }
-    graph.leave_open()
-    // The game's first open pass supplies the nearby terrain occluders.
-    // Rebuild after that prefix, including any compacted model surfaces.
-    if renderer.outdoor.active() && renderer.visibility.depth_id(true) is .Some(pyramid) {
+    // With outdoor lists the game draws the nearest terrain ring into the open surface pass,
+    // and the other patches and the tree cards into the open outdoor pass. The models are
+    // tested after both, so drawn terrain and cards can hide them.
+    let outdoor_pyramid: Option<platform.ResourceId> = if renderer.outdoor.active() { renderer.visibility.depth_id(true) } else { .None }
+    if outdoor_pyramid is .Some(pyramid) {
+        graph.leave_open()
         let indirect = renderer.outdoor.output_ids()
         graph.add_compute_pass(.ReduceDepth, "outdoor depth pyramid", [targets.depth.as_ref().resource_id()], [pyramid])
         graph.add_compute_pass(.CompactOutdoor, "outdoor visibility", [pyramid], indirect)
@@ -127,6 +120,22 @@ priv fn Renderer.add_surface_passes(renderer: Renderer, mut graph: render_graph.
         )
         graph.leave_open()
     }
+    if renderer.visibility.depth_id() is .Some(pyramid) {
+        let indirect = renderer.visibility.output_ids()
+        graph.add_compute_pass(.ReduceDepth, "depth pyramid", [targets.depth.as_ref().resource_id()], [pyramid])
+        graph.add_compute_pass(.CompactRows, "visible instances", [pyramid], indirect)
+        graph.add_render_pass(
+            .VisibleRows, "indirect surfaces"
+            [
+                platform.ColorTarget { texture: targets.normal.as_ref() }, platform.ColorTarget { texture: targets.tint.as_ref() }
+                platform.ColorTarget { texture: targets.material.as_ref() }, platform.ColorTarget { texture: targets.motion.as_ref() }
+                platform.ColorTarget { texture: targets.optics.as_ref() }
+            ]
+            .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }), indirect
+            render_graph.PassSize { draws: model_draws, parts: std.num.max(model_draws, 1) }
+        )
+        if outdoor_pyramid.is_none() { graph.leave_open() }
+    } else if outdoor_pyramid.is_none() { graph.leave_open() }
     if lists.probed is .Some(probed) && renderer.probe.textures is .Some(textures) {
         graph.add_render_pass(.Probe, "probe", [], .Some(cleared_depth(textures.drawn)), [], renderer.list_size(probed.models))
         graph.add_commands(.ProbeCopies, "probe copies", [textures.drawn.as_ref().resource_id(), targets.depth.as_ref().resource_id()], [textures.alone.as_ref().resource_id(), textures.scene.as_ref().resource_id()])
@@ -157,13 +166,13 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     graph.add_commands(.SkyLight, "sky light", [depth, normal, renderer.ambient_sky.visible_depth().resource_id(), air[3]], [sky])
     let (sun_shadows, moving_shadows) = (renderer.sun_shadows.still_maps.as_ref().resource_id(), renderer.sun_shadows.moving_maps.as_ref().resource_id())
     let (lamp_shadows, moving_lamp_shadows) = (renderer.lights.still_map.as_ref().resource_id(), renderer.lights.moving_map.as_ref().resource_id())
-    renderer.add_surroundings_passes(mut graph)
+    if !renderer.drawing_local_probe { renderer.add_surroundings_passes(mut graph) }
     let around = renderer.surroundings.light.read()
     let inputs = [depth, normal, tint, material, optics, sky, sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.volume_fog.picture().resource_id(), normal, normal, normal]
     let used = inputs.len() - 3
     if renderer.diffuse.images() is .Some(probes) {
         let outputs = [probes[0].resource_id(), probes[1].resource_id()]
-        if renderer.diffuse.needs_update() { graph.add_compute_pass(.DiffuseBounce, "diffuse bounce", [], outputs) }
+        if !renderer.drawing_local_probe && renderer.diffuse.needs_update() { graph.add_compute_pass(.DiffuseBounce, "diffuse bounce", [], outputs) }
         inputs[used] = outputs[0]
         inputs[used + 1] = outputs[1]
         used += 2
@@ -190,7 +199,9 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     let lit = renderer.reflections.light_target(targets.light.as_ref())
     graph.add_commands(.Lighting, "lighting", inputs[0..used], [lit.resource_id()])
     if renderer.reflections.opaque.is_some() {
-        graph.add_commands(.ReflectionLevels, "reflection levels", [], [lit.resource_id()])
+        if data.settings.reflections is .Some(config) && config.distance > 0.0 {
+            graph.add_commands(.ReflectionLevels, "reflection levels", [], [lit.resource_id()])
+        }
         graph.add_commands(.Reflections, "reflections", [lit.resource_id(), depth, normal, tint, sky, material, optics, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_view, renderer.volume_fog.picture().resource_id(), renderer.reflections.rooms.texture().resource_id()], [targets.light.as_ref().resource_id()])
     }
     let lists = data.lists
@@ -307,7 +318,14 @@ priv fn Renderer.record_parts(renderer: Renderer, pass: platform.RenderPass, eng
         .LampShadows(page) => renderer.record_still_lamp_page(pass, page, first_part, end_part, lists.lamps.first_still)
         .MovingLampShadows(page) => renderer.record_moving_lamp_page(pass, page, first_part, end_part, lists.lamps.first_moving)
         .People => renderer.character_draws.draw(pass, renderer.view, lists.camera, false)
-        .Surface => renderer.model_draws.draw_surface_group(pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part }, renderer.visibility.active())
+        .Surface => {
+            let tested = renderer.visibility.active()
+            let own = renderer.model_draws.draw_count(lists.camera)
+            renderer.model_draws.draw_surface_group(pass, renderer.view, lists.camera, model_renderer.DrawRange { first: std.num.min(first_part, own), end: std.num.min(end_part, own) }, tested)
+            if tested && end_part > own { if renderer.model_draws.occluders() is .Some(list) {
+                renderer.model_draws.draw_surfaces(pass, renderer.view, list, model_renderer.DrawRange { first: std.num.max(first_part, own) - own, end: end_part - own })
+            } }
+        }
         .VisibleRows => renderer.visibility.draw_remaining(renderer.model_draws, pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part })
         .Probe => { if lists.probed is .Some(probed) { renderer.draw_view(pass, renderer.view, probed.models, probed.characters, first_part, end_part) } }
         .Mirror => { if lists.mirrored is .Some(list) { renderer.record_mirror(pass, list, first_part, end_part, data, mut upload) } }
@@ -360,7 +378,10 @@ priv fn Renderer.record_commands(renderer: Renderer, frame: platform.Frame, engi
         }
         .SkyLight => renderer.ambient_sky.draw(frame, renderer.view, data.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref(), renderer.measured_sky())
         .ReflectionLevels => { if renderer.reflections.opaque is .Some(source) { frame.generate_mipmaps(source) } }
-        .Reflections => renderer.resolve_reflections(frame, data, mut upload)
+        .Reflections => {
+            if renderer.reflection_rect is .Some(rect) { renderer.resolve_receiver(frame, data, mut upload, rect) }
+            else { renderer.resolve_reflections(frame, data, mut upload) }
+        }
         .NearShadows => renderer.near_shadows.draw(frame, renderer.view, targets)
         .Lighting => {
             // The order is that of the slots in shaders/flat_renderer_surface.slang, with the light of the sky from flat_renderer_ambient.slang as number 3.

@@ -1,0 +1,223 @@
+namespace fire_view
+
+@derive(Copy) priv struct Carry { flame: f32 = 0.0, smoke: f32 = 0.0, ember: f32 = 0.0 }
+
+pub struct Fires {
+    priv pipeline: platform.Pipeline
+    priv flame_pipeline: platform.Pipeline
+    priv flame_buffers: platform.RingBuffer
+    priv burners: Vec<FlameData> = []
+    priv depth_state: platform.DepthState
+    priv buffers: platform.RingBuffer
+    priv wind: math.Vec3 = math.Vec3.ZERO
+    priv seconds: f32 = 0.0
+    priv flames: Vec<Flame> = []
+    priv styles: Vec<FlameStyle> = []
+    priv plumes: Vec<Plume> = []
+    priv carries: Vec<Carry> = []
+    priv columns: Vec<ShimmerData> = []
+}
+
+pub fn Fires.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Fires needs { platform.Rt } fails { platform.GpuError } {
+    let descriptor = platform.PipelineDescriptor {
+        vertex_function: "shimmer_vs", fragment_function: "shimmer_fs",
+        color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
+        blend: .PremultipliedAlpha
+    }
+    Fires {
+        flame_pipeline: gpu.create_pipeline(shaders.library("fire_view")?, platform.PipelineDescriptor {
+            vertex_function: "flame_vs", fragment_function: "flame_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT]
+            depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+        })?
+        flame_buffers: gpu.create_ring_buffer(platform.shader_size<FlameData>())
+        pipeline: gpu.create_pipeline(shaders.library("fire_view")?, descriptor)?
+        depth_state: gpu.create_depth_state(.GreaterEqual, false)
+        buffers: gpu.create_ring_buffer(4096) // Initial bytes as in effects_view/particle_renderer.blood:19.
+    }
+}
+
+// Add the flames in the same order each frame to keep their fractional counts.
+pub fn Fires.begin(mut fires: Fires, wind: math.Vec3, seconds: f32) {
+    fires.wind = wind
+    fires.seconds = seconds
+    fires.flames.clear()
+    fires.styles.clear()
+    fires.plumes.clear()
+}
+
+pub fn Fires.add(mut fires: Fires, flame: Flame, style: FlameStyle) -> u64 {
+    let index = fires.flames.len()
+    fires.flames.push(flame)
+    fires.styles.push(style)
+    fires.plumes.push(flame.plume(style))
+    if fires.carries.len() <= index { fires.carries.push(Carry {}) }
+    index
+}
+
+pub fn Fires.light(fires: Fires, index: u64) -> LightState {
+    fires.plumes[index].light(fires.flames[index], fires.wind, fires.seconds)
+}
+
+pub fn Fires.plume(fires: Fires, index: u64) -> Plume { fires.plumes[index] }
+
+priv fn births(mut carry: f32, rate: f32, dt: f32) -> u64 {
+    if rate == 0.0 { return 0 }
+    carry += rate * dt
+    let n = std.f32.floor(carry)
+    carry -= n
+    if n >= 1.0 { n.to_u64() } else { 0 }
+}
+
+// The plume widens with the distance risen. effects/curves.blood:28 caps size keys at 16.
+priv fn smoke_size(p: Plume, s: FlameStyle, diameter: f32, share: f32) -> f32 {
+    std.f32.min(16.0, 1.0 + PLUME_SPREAD * (p.rise_speed / p.smoke_drag) * (1.0 - std.f32.exp(-p.smoke_drag * s.smoke_seconds * share)) / (diameter * 0.5))
+}
+
+pub fn Fires.emit(mut fires: Fires, mut particles: effects_view.GpuParticles, dt: f32) {
+    let w = fires.wind
+    for i in 0..fires.flames.len() {
+        let f = fires.flames[i]
+        if f.intensity <= 0.0 { continue }
+        let s = fires.styles[i]
+        let p = fires.plumes[i]
+        let v = p.rise_speed
+        let gust = s.turbulence * v
+        let eddy = s.eddy_share * f.diameter
+        // The ribbon length and birth box each span half the flame radius.
+        let spread = f.diameter * 0.25
+        let origin = f.base.add(math.Vec3.new(0.0, spread, 0.0))
+        let rate = s.flame_motes / p.lifetime * f.intensity * (1.0 + p.puff_depth * std.f32.cos(p.puff_rate * fires.seconds + p.puff_phase))
+        let carry = fires.carries[i]
+        let flames = births(mut carry.flame, rate, dt)
+        let smoke = births(mut carry.smoke, s.smoke_rate * f.intensity, dt)
+        let embers = births(mut carry.ember, s.ember_rate * f.intensity, dt)
+        fires.carries[i] = carry
+        if flames > 0 {
+            let _ = particles.emit(effects.GpuBurst {
+                origin, spread, acceleration: math.Vec3.new(0.0, p.lift, 0.0), drag: p.drag
+                lifetime: p.lifetime, radius: spread, bounce: -1.0, soft_distance: spread
+                color: s.color, opacity: s.flame_opacity, glow: s.flame_glow, shape: .Ribbon
+                curves: effects.ParticleCurves {
+                    // Taper to a point as in samples/flooded_ruin/ruin_models.py:273.
+                    size: effects.LifeCurve { start: 1.0, middle: 0.5, end: 0.0 }
+                    opacity: effects.LifeCurve { start: 1.0, middle: 1.0, end: 0.0 } // no source
+                }
+                turbulence: gust, eddy_size: eddy
+            }, flames)
+        }
+        if smoke > 0 {
+            let _ = particles.emit(effects.GpuBurst {
+                origin: f.base.add(math.Vec3.new(0.0, f.height, 0.0)).add(p.lean(w, f.height)), spread
+                velocity: math.Vec3.new(w.x, v, w.z), drag: p.smoke_drag
+                lifetime: s.smoke_seconds, radius: f.diameter * 0.5, soft_distance: f.diameter * 0.5
+                bounce: 0.0 // no source
+                color: s.smoke_color, opacity: s.smoke_opacity, glow: 0.0, shape: .Smoke
+                curves: effects.ParticleCurves {
+                    size: effects.LifeCurve { start: 1.0, middle: smoke_size(p, s, f.diameter, 0.5), end: smoke_size(p, s, f.diameter, 1.0) }
+                    opacity: effects.LifeCurve { start: 0.0, middle: 1.0, end: 0.0 } // no source
+                }
+                turbulence: gust
+                eddy_size: f.diameter // no source
+            }, smoke)
+        }
+        if embers > 0 {
+            // The gas just carries an ember with terminal fall speed v.
+            let _ = particles.emit(effects.GpuBurst {
+                origin, spread, velocity: math.Vec3.new(0.0, v, 0.0), velocity_jitter: math.Vec3.new(gust, gust, gust)
+                acceleration: math.Vec3.new(0.0, -GRAVITY, 0.0), drag: GRAVITY / v
+                lifetime: s.ember_seconds, radius: s.ember_radius, bounce: s.ember_bounce, soft_distance: 0.0
+                color: s.color, opacity: 1.0, glow: s.ember_glow
+                curves: effects.ParticleCurves {
+                    opacity: effects.LifeCurve { start: 1.0, middle: 1.0, end: 0.0 } // no source
+                    glow: effects.LifeCurve { start: 1.0, middle: 1.0, end: 0.0 }
+                }
+                turbulence: gust, eddy_size: eddy
+            }, embers)
+        }
+    }
+    particles.set_wind(fires.wind)
+}
+
+pub fn Fires.request(fires: Fires, mut renderer: flat_renderer.Renderer) {
+    for i in 0..fires.flames.len() {
+        if (fires.styles[i].shimmer > 0.0 || fires.styles[i].flame_motes > 0.0) && fires.flames[i].intensity > 0.0 {
+            renderer.request_refraction()
+            return
+        }
+    }
+}
+
+// Call it first in the scene pass, before water and before the particles.
+// It shows the opaque picture, so a transparent thing behind the column is not in it.
+pub fn Fires.draw_shimmer(mut fires: Fires, pass: platform.RenderPass, renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    fires.columns.clear()
+    for i in 0..fires.flames.len() {
+        let s = fires.styles[i]
+        let f = fires.flames[i]
+        if s.shimmer > 0.0 && f.intensity > 0.0 {
+            let p = fires.plumes[i]
+            fires.columns.push(ShimmerData {
+                base: platform.float4_from(f.base, p.column_height)
+                lean: platform.float4_from(p.lean(fires.wind, p.column_height), p.column_half_width)
+                heat: platform.float4(std.f32.pow(p.heat, 0.4), p.rise_speed, s.shimmer_eddy, s.shimmer * f.intensity)
+                rises: platform.float4(p.flame_rise, p.intermittent_rise, p.plume_rise, AMBIENT)
+                // Refractivity scales with p/T (PDG, Gas densities and optical properties).
+                optics: platform.float4(AIR_REFRACTIVITY * AIR_REFRACTIVITY_AT / AMBIENT, 0.0, 0.0, 0.0)
+            })
+        }
+    }
+    if fires.columns.len() == 0 { return }
+    let .Some(behind) = renderer.refraction_view() else { return }
+    fires.buffers.next_buffer(fires.columns.len() * platform.shader_size<ShimmerData>()).write_values(0, fires.columns)
+    pass.set_cull_mode(.None)
+    pass.set_depth_state(fires.depth_state)
+    pass.set_pipeline(fires.pipeline)
+    pass.set_vertex_data(camera.VIEW_SLOT, renderer.view.constants)
+    pass.set_vertex_buffer(COLUMN_SLOT, fires.buffers.current_buffer(), 0)
+    pass.set_fragment_texture(BEHIND_COLOR_SLOT, behind.color)
+    pass.set_fragment_texture(BEHIND_DEPTH_SLOT, behind.depth)
+    pass.draw(.TriangleStrip, 0, 4, fires.columns.len(), 0)
+}
+
+// Integrate the continuous luminous gas after water, before the drifting
+// ribbons, smoke and embers. Each instance clips its rays to the copied depth.
+pub fn Fires.draw_flames(mut fires: Fires, pass: platform.RenderPass, renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    fires.burners.clear()
+    for i in 0..fires.flames.len() {
+        let f = fires.flames[i]
+        let s = fires.styles[i]
+        if f.intensity <= 0.0 || s.flame_motes <= 0.0 || s.flame_opacity <= 0.0 || s.flame_glow <= 0.0 { continue }
+        let p = fires.plumes[i]
+        let radius = f.diameter * 0.5
+        let eddy = s.eddy_share * f.diameter
+        let slope = p.lean(fires.wind, 1.0).add(math.Vec3.Y)
+        // Estimate the layers along a chord from the square root of the live count. no source
+        let thickness = s.flame_opacity * std.f32.sqrt(s.flame_motes) * fires.light(i).factor
+        fires.burners.push(FlameData {
+            source: platform.float4_from(f.base, f.height)
+            slope: platform.float4_from(slope, radius)
+            color: platform.float4_from(s.color.scale(s.flame_glow), thickness)
+            flow: platform.float4(fires.seconds / p.lifetime, radius / eddy, f.height / eddy, p.puff_phase)
+            pulse: platform.float4(p.puff_rate * fires.seconds + p.puff_phase, p.puff_rate * p.lifetime, p.puff_depth, s.turbulence * p.rise_speed * p.lifetime / radius)
+        })
+    }
+    if fires.burners.is_empty() { return }
+    let .Some(behind) = renderer.refraction_view() else { return }
+    fires.flame_buffers.next_buffer(fires.burners.len() * platform.shader_size<FlameData>()).write_values(0, fires.burners)
+    pass.set_cull_mode(.None)
+    pass.set_depth_state(fires.depth_state)
+    pass.set_pipeline(fires.flame_pipeline)
+    pass.set_vertex_data(camera.VIEW_SLOT, renderer.view.constants)
+    pass.set_vertex_buffer(FLAME_SLOT, fires.flame_buffers.current_buffer(), 0)
+    pass.set_fragment_texture(BEHIND_DEPTH_SLOT, behind.depth)
+    pass.draw(.TriangleStrip, 0, 4, fires.burners.len(), 0)
+}
+
+pub fn Fires.reset(mut fires: Fires) {
+    for carry in mut fires.carries { carry = Carry {} }
+}
+
+pub fn Fires.free(move fires: Fires) needs { platform.Rt } {
+    fires.flame_buffers.free()
+    fires.buffers.free()
+}

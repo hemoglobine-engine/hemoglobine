@@ -64,6 +64,7 @@ These files must compile without an edit. So every public call that they use kee
 | Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
 | The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
+| Light through a body | `flat_renderer_scatter.slang` | `scattered_light`, `sun_path`, `lamp_path`, `skin_extinction`, `is_person_skin` |
 | What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
@@ -76,7 +77,7 @@ These files must compile without an edit. So every public call that they use kee
 A model of version 3 of `docs/model_format.md` has real materials. Its surface goes into the same targets as the others, with the flag `SURFACE_HAS_MATERIAL` in the alpha of the material target. With the flag a surface follows "Physically Based Rendering in Filament", and without it nothing has changed. The calls are in `modules/rendering/model_renderer/materials.blood` and `material_draws.blood`.
 
 - Each draw binds its material directly, and there is no argument buffer. A worker binds only the textures of what it draws, no encoder has to name the textures of a whole group with `useResource`, and Vulkan can do the same.
-- A material draw binds up to six maps for solid surfaces, one for masked shadows or outlines, two for emission, seven for blending and nine for glass. Each draw uses at most two material samplers. Consecutive ranges reuse unchanged bindings.
+- A material draw binds up to six maps for solid surfaces, one for masked shadows or outlines, three for emission and for light through a body, seven for blending and nine for glass. Each draw uses at most two material samplers. Consecutive ranges reuse unchanged bindings.
 - The light of a material needs no target. The ranges that have some are drawn a second time in the scene pass, where the light of the instances is added too. It counts as a share of `glow_strength`, like the glow of a model without materials.
 - Alpha mode `Mask` cuts out in the surface, in all shadow maps and in the outline. `Blend` and glass throw no shadow, like the panes of the older models.
 - What is blended goes from back to front by model, and not by range. A surface with two sides draws its back first.
@@ -92,15 +93,15 @@ A surface with a real material mirrors the sky and the ground. `modules/renderin
 - `sky_without_sun` in `flat_renderer_sky.slang` is the only place where the light from the surroundings gets the sky from. Who gives the sky a new input also adds it to the inputs in `Renderer.plan_surroundings`. Without that the light stays as it was when the sky changes.
 - One sky takes five frames: the six faces of 256 texels with the light on matt surfaces, then the rougher levels. The last result is on the screen until the next one is complete. The first result comes in one frame, and so does that of `Renderer.draw`. With clouds the sky changes in each frame, so one result follows the other. A sky that stands still costs nothing, and neither does a game without a real material.
 - The 24 directions of `skylight` still say how much of the sky a place sees. That share darkens the light on matt surfaces and, after Lagarde and de Rousiers, what is mirrored. A mirror in a room shows the sky dimmed, but not the walls.
-- The alpha of the normal target is the fraction of sunlight transmitted by a leaf. Opaque surfaces and the character renderer write zero. Decals only change the tint.
+- The alpha of the normal target is the fraction of sunlight transmitted by a leaf. Opaque surfaces and the character renderer write zero. A material with a thickness writes zero too, and its second draw adds the light through its body. Decals only change the tint.
 - The sky keeps each still depth tile with the projection that produced it. A stationary view reuses all tiles. A moving focus recenters up to three per frame. A jump or a change in a still caster refreshes all directions. Moving models and characters draw over a fresh copy of the cached atlas, so their old shadows disappear on the next frame. Both the sky light and precipitation read that combined depth.
 - The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
 
 ### Opaque visibility
 
-For a large camera list, the first surface pass draws an ordered prefix of at least 64 instances. A draw that crosses the prefix boundary can split only when it has one nonempty surface range. This keeps all instances of the first material ahead of the next material on equal-depth pixels. The depth also includes earlier draws. The GPU builds a pyramid of minimum depth because a smaller depth lies farther from the eye. It keeps boxes crossing the near plane and clamps projected bounds to the viewport before indexing. A parallel prefix sum preserves row order within a batch. The second pass draws the remaining rows in order, using indirect commands for compacted ranges and ordinary draws for everything else. This preserves equal-depth ties. The pass stays open for the game. Later terrain and canopy draws cannot occlude these rows.
+The first surface pass draws an ordered prefix of at least 64 instances and up to 64 more rows with the largest apparent size. A draw that crosses the prefix boundary can split only when it has one nonempty surface range. This keeps all instances of the first material ahead of the next material on equal-depth pixels. The depth also includes earlier draws. The GPU builds a pyramid of minimum depth because a smaller depth lies farther from the eye. It keeps boxes crossing the near plane and clamps projected bounds to the viewport before indexing. A parallel prefix sum preserves row order within a batch. The second pass draws the remaining rows in order, using indirect commands for compacted ranges and ordinary draws for everything else. This preserves equal-depth ties. With outdoor lists the surface pass stays open for the nearest terrain ring, the outdoor pass follows, and the models are tested after it. So drawn terrain and tree cards can hide models.
 
-Workers select the camera frustum and levels of detail and cull shadow views. Plain, textured, opaque and masked ranges can compact when their draw has at least 64 instances. Each group compacts a single row list. A template per surface describes the first index, index count and command run. Workers issue indirect draws in surface order using that same row list. Transparent ranges retain their own sorting pass. The pyramid requires single-sampled depth, at least 1,024 candidates after the prefix and at most 65,535 indirect commands across all groups and ranges. A single eligible draw with one surface therefore needs at least 1,088 visible instances. Set `renderer.gpu_occlusion = false` to keep one surface pass. The cutoffs are estimates. Scene timings and image equivalence remain open.
+Workers select the camera frustum and levels of detail and cull shadow views. Plain, textured, opaque and masked ranges compact for a draw of any size. Each group compacts a single row list. A template per surface describes the first index, index count and command run. Workers issue indirect draws in surface order using that same row list. Transparent ranges retain their own sorting pass. The pyramid requires single-sampled depth, at least one tested row and at most 65,535 indirect commands across all groups and ranges. Set `renderer.gpu_occlusion = false` to keep one surface pass. The cutoffs are estimates. Scene timings and image equivalence remain open.
 
 ### Slots of the shaders
 
@@ -119,6 +120,8 @@ Vertex buffers:
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 2, 3 | Simulated particles and sorted indices | `effects_view` | `gpu_particles` |
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
+| 1 | Shimmer columns | `fire_view` | `fire_view` |
+| 2 | Flame volumes | `fire_view` | `fire_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
 | 5 | Wave tiling | `water_view` | `lake` |
@@ -187,6 +190,7 @@ Fragment textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Opaque depth copy for soft particles | `effects_view` | `gpu_particles` |
+| 0, 1 | Opaque light and depth behind shimmer, depth for flame volumes | `fire_view` | `fire_view` |
 | 0, 1, 2, 4, 5 | Depth, normal, tint, material and optics | `flat_renderer` | `flat_renderer_surface`, for lighting and reflections |
 | 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |

@@ -66,21 +66,21 @@ priv fn TreeRenderer.with_pool(move trees: TreeStore, move highs: Vec<f32>, tree
 pub fn TreeRenderer.update_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool) needs { platform.Rt } {
     tree_renderer.pool.next_frame()
     tree_renderer.chunk_upload_bytes = 0
-    let n = tree_renderer.collect_visible(gpu, view, hidden)
+    let view_distance = tree_renderer.bounds.view_distance
+    let n = tree_renderer.collect_visible(gpu, view, hidden, view_distance)
     let _ = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids)
     tree_renderer.visible.upload(n)
 }
 
-// The canopy uses world-up cards and one range-sorted list. Near trees use
-// crossed cards, far ones draw only the camera-facing impostor. Preserve the
-// order within a bucket but never split a bucket between the two draws.
-fn TreeRenderer.update_cards(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, cut: f32) -> u64 needs { platform.Rt } {
+// Order by distance relative to each tree's mesh budget. A bucket
+// straddling the end of the fade belongs to the more detailed draw.
+fn TreeRenderer.update_cards(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, cut: f32, view_distance: f32, mesh_reach: f32, height_reach: f32) -> (u64, u64) needs { platform.Rt } {
     tree_renderer.pool.next_frame()
     tree_renderer.chunk_upload_bytes = 0
-    let n = tree_renderer.collect_visible(gpu, view, hidden, true)
-    let near = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids, cut)
+    let n = tree_renderer.collect_visible(gpu, view, hidden, view_distance, true, mesh_reach, height_reach)
+    let ranges = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids, cut)
     tree_renderer.visible.upload(n)
-    near
+    ranges
 }
 
 // Once for each cascade whose pass is open. `light` is the view of the sun for the same cascade.
@@ -109,6 +109,7 @@ pub fn TreeRenderer.needs_shadow_draw(tree_renderer: TreeRenderer, cascade: u64 
 pub fn TreeRenderer.mark_shadow_map_drawn(mut tree_renderer: TreeRenderer, cascade: u64 = 0) { tree_renderer.shadow_lists[cascade].is_current = true }
 
 pub fn TreeRenderer.count(tree_renderer: TreeRenderer, tree_pass: TreePass, cascade: u64 = 0) -> u64 { if tree_pass == .Camera { tree_renderer.visible.count } else { tree_renderer.shadow_lists[cascade].trees.count } }
+pub fn TreeRenderer.max_height(tree_renderer: TreeRenderer) -> f32 { tree_renderer.bounds.height * 1.1 }
 pub fn TreeRenderer.usage(tree_renderer: TreeRenderer) -> (u64, u64) { tree_renderer.pool.usage() }
 
 pub fn TreeRenderer.residency(tree_renderer: TreeRenderer) -> tile_streaming.Residency {
@@ -155,9 +156,9 @@ priv fn TreeRenderer.load_chunk(mut tree_renderer: TreeRenderer, gpu: platform.G
     at.to_i64() - first.to_i64()
 }
 
-priv fn TreeRenderer.cull_chunks(mut tree_renderer: TreeRenderer, eye: math.Vec3, hidden: (math.Vec2, math.Vec2) -> bool, near: (math.Vec3, math.Vec3) -> bool) {
+priv fn TreeRenderer.cull_chunks(mut tree_renderer: TreeRenderer, eye: math.Vec3, view_distance: f32, hidden: (math.Vec2, math.Vec2) -> bool, near: (math.Vec3, math.Vec3) -> bool) {
     tree_renderer.chunks.clear()
-    let (at, reach) = (math.Vec2.new(eye.x, eye.z), math.Vec2.new(tree_renderer.bounds.view_distance, tree_renderer.bounds.view_distance))
+    let (at, reach) = (math.Vec2.new(eye.x, eye.z), math.Vec2.new(view_distance, view_distance))
     let (c0, c1, r0, r1) = tree_renderer.store.chunk_range(at.sub(reach), at.add(reach))
     let n = (c1 + TREE_BLOCK_SIZE - 1) / TREE_BLOCK_SIZE - c0 / TREE_BLOCK_SIZE
     for r in r0..r1 {
@@ -179,33 +180,43 @@ priv fn TreeRenderer.cull_chunks(mut tree_renderer: TreeRenderer, eye: math.Vec3
     }
 }
 
-// canopy.slang spans at most 26% of the height on either side. The
-// flexibility cap in tree_sway bounds wind and gust displacement at 1.02 m.
+// The crown and its projections fit inside a sphere centered halfway
+// up the trunk. No source for the extra margin beyond tree_sway's cap.
 priv const CARD_SWAY_MARGIN: f32 = 1.25
-fn TreeBounds.card_radius(bounds: TreeBounds) -> f32 { std.f32.max(bounds.half_width, 0.26 * bounds.height) + CARD_SWAY_MARGIN }
+fn TreeBounds.card_radius(bounds: TreeBounds) -> f32 { std.f32.max(bounds.half_width, 0.60 * bounds.height) + CARD_SWAY_MARGIN }
 
-fn TreeRenderer.add_cards(trees: TreeRenderer, mut list: model_renderer.OutdoorList) {
+fn TreeRenderer.add_cards(trees: TreeRenderer, mut list: model_renderer.OutdoorList, first: u64) {
     let count = trees.count(.Camera)
     let radius = trees.bounds.card_radius()
-    let low = math.Vec3.new(-radius, -1.0, -radius)
-    let top = math.Vec3.new(radius, trees.bounds.height + 1.0, radius)
-    for i in 0..count {
+    let low = math.Vec3.new(-radius, -trees.bounds.height * 0.1, -radius)
+    let top = math.Vec3.new(radius, trees.bounds.height * 1.1, radius)
+    for i in first..count {
         let id = trees.visible.ids[i]
         let (lo, hi) = trees.store.chunk_bounds(trees.chunk_by_id[id.to_u64()].to_u64())
         list.add(id, lo.add(low), hi.add(top))
     }
 }
 
-priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, by_range: bool = false) -> u64 needs { platform.Rt } {
+// Same metric as canopy_vs. The minimum keeps felled rows finite.
+priv fn crown_range(foot: [f32], eye: math.Vec3, height: f32, metres: f32, heights: f32) -> f32 {
+    let limit = std.f32.max(0.001, std.f32.min(metres, height * foot[3] * heights))
+    let distance = math.Vec3.new(foot[0], foot[1], foot[2]).distance(eye)
+    // Past both mesh runs, sort by world range. A seedling with a tiny
+    // scale cannot stretch a bucket over the entire near field.
+    if distance > 2.0 * limit { 2.0 + distance / std.f32.max(metres, 1.0) } else { distance / limit }
+}
+
+priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, view_distance: f32, by_range: bool = false, mesh_reach: f32 = 0.0, height_reach: f32 = 0.0) -> u64 needs { platform.Rt } {
     let sight = view.frustum()
     let up = if by_range { math.Vec3.Y } else { view.cam.up }
     let ahead = math.Vec3.new(-view.cam.back.x, 0.0, -view.cam.back.z).normalize_or_zero()
     let reach = up.scale(tree_renderer.bounds.height)
     let radius = if by_range { tree_renderer.bounds.card_radius() } else { tree_renderer.bounds.half_width }
-    let low = math.Vec3.new(std.f32.min(reach.x, 0.0) - radius, -1.0, std.f32.min(reach.z, 0.0) - radius)
-    let top = math.Vec3.new(std.f32.max(reach.x, 0.0) + radius, reach.y + 1.0, std.f32.max(reach.z, 0.0) + radius)
+    let margin = if by_range { tree_renderer.bounds.height * 0.1 } else { 1.0 }
+    let low = math.Vec3.new(std.f32.min(reach.x, 0.0) - radius, -margin, std.f32.min(reach.z, 0.0) - radius)
+    let top = math.Vec3.new(std.f32.max(reach.x, 0.0) + radius, reach.y + margin, std.f32.max(reach.z, 0.0) + radius)
     let n: u64 = 0
-    tree_renderer.cull_chunks(view.cam.eye, hidden, { lo, hi => sight.intersects_box(lo.add(low), hi.add(top)) })
+    tree_renderer.cull_chunks(view.cam.eye, view_distance, hidden, { lo, hi => sight.intersects_box(lo.add(low), hi.add(top)) })
     for m in 0..tree_renderer.chunks.len() {
         let q = tree_renderer.chunks[m].to_u64()
         let (from, upto) = tree_renderer.store.chunk_bounds(q)
@@ -222,9 +233,11 @@ priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platf
         }
         if sight.contains_box(from.add(low), upto.add(top)) {
             for i in first..last {
+                let tree = TreeData.read_floats(t, i * FLOATS_PER_TREE)
+                let foot = std.simd.f32x4.to_array(tree.foot)
+                if foot[3] <= 0.0 { continue }
                 tree_renderer.found_ids[n] = (i.to_i64() + to).to_u32()
-                let foot = tree_renderer.store.foot(i)
-                tree_renderer.sort_keys[n] = if by_range { math.Vec3.new(foot[0], foot[1], foot[2]).distance(view.cam.eye) } else { foot[0] * ahead.x + foot[2] * ahead.z }
+                tree_renderer.sort_keys[n] = if by_range { crown_range(foot, view.cam.eye, tree_renderer.heights[tree.variant.to_u64()], mesh_reach, height_reach) } else { foot[0] * ahead.x + foot[2] * ahead.z }
                 n += 1
             }
             continue
@@ -232,18 +245,19 @@ priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platf
         for i in first..last {
             let tree = TreeData.read_floats(t, i * FLOATS_PER_TREE)
             let foot = std.simd.f32x4.to_array(tree.foot)
+            if foot[3] <= 0.0 { continue }
             let half = tree_renderer.heights[tree.variant.to_u64()] * foot[3] * 0.5
             let x = foot[0] + up.x * half
             let y = foot[1] + up.y * half
             let z = foot[2] + up.z * half
-            let r = if by_range { half * 1.13 + CARD_SWAY_MARGIN } else { half + 0.6 }
+            let r = if by_range { half * 1.20 + CARD_SWAY_MARGIN } else { half + 0.6 }
             let out = for k in 0..5 {
                 let m = sight.normals[k]
                 if m.x * x + m.y * y + m.z * z < sight.distances[k] - r { break true }
             } else { false }
             if out { continue }
             tree_renderer.found_ids[n] = (i.to_i64() + to).to_u32()
-            tree_renderer.sort_keys[n] = if by_range { math.Vec3.new(foot[0], foot[1], foot[2]).distance(view.cam.eye) } else { foot[0] * ahead.x + foot[2] * ahead.z }
+            tree_renderer.sort_keys[n] = if by_range { crown_range(foot, view.cam.eye, tree_renderer.heights[tree.variant.to_u64()], mesh_reach, height_reach) } else { foot[0] * ahead.x + foot[2] * ahead.z }
             n += 1
         }
     }
@@ -256,9 +270,11 @@ priv fn TreeRenderer.collect_shadow_casters(
     let n: u64 = 0
     let ax = std.f32.abs(light_mask.matrix[0]) + std.f32.abs(light_mask.matrix[2])
     let ay = std.f32.abs(light_mask.matrix[4]) + std.f32.abs(light_mask.matrix[6])
-    let low = math.Vec3.new(-tree_renderer.bounds.half_width, -0.5, -tree_renderer.bounds.half_width)
-    let top = math.Vec3.new(tree_renderer.bounds.half_width, tree_renderer.bounds.height, tree_renderer.bounds.half_width)
-    tree_renderer.cull_chunks(eye, hidden, { lo, hi => light_mask.coverage(lo.add(low), hi.add(top)) > 0 })
+    let radius = tree_renderer.bounds.card_radius()
+    let low = math.Vec3.new(-radius, -tree_renderer.bounds.height * 0.1, -radius)
+    let top = math.Vec3.new(radius, tree_renderer.bounds.height * 1.1, radius)
+    let view_distance = tree_renderer.bounds.view_distance
+    tree_renderer.cull_chunks(eye, view_distance, hidden, { lo, hi => light_mask.coverage(lo.add(low), hi.add(top)) > 0 })
     for m in 0..tree_renderer.chunks.len() {
         let q = tree_renderer.chunks[m].to_u64()
         let (from, upto) = tree_renderer.store.chunk_bounds(q)
@@ -269,14 +285,15 @@ priv fn TreeRenderer.collect_shadow_casters(
             let tree = TreeData.read_floats(t, i * FLOATS_PER_TREE)
             let foot = std.simd.f32x4.to_array(tree.foot)
             let (fx, fy, fz, scale) = (foot[0], foot[1], foot[2], foot[3])
+            if scale <= 0.0 { continue }
             if some == 1 {
                 let half = tree_renderer.heights[tree.variant.to_u64()] * scale * 0.5
-                let width = tree_renderer.bounds.crown_radius * scale
+                let width = std.f32.max(tree_renderer.bounds.crown_radius * scale, half * 1.2)
                 let y = fy + half
                 let cx = light_mask.matrix[0] * fx + light_mask.matrix[1] * y + light_mask.matrix[2] * fz + light_mask.matrix[3]
                 let cy = light_mask.matrix[4] * fx + light_mask.matrix[5] * y + light_mask.matrix[6] * fz + light_mask.matrix[7]
-                let ex = ax * width + std.f32.abs(light_mask.matrix[1]) * half
-                let ey = ay * width + std.f32.abs(light_mask.matrix[5]) * half
+                let ex = ax * width + std.f32.abs(light_mask.matrix[1]) * half * 1.2
+                let ey = ay * width + std.f32.abs(light_mask.matrix[5]) * half * 1.2
                 if cx + ex <= 0.0 || cy + ey <= 0.0 || cx - ex >= 64.0 || cy - ey >= 64.0 { continue }
                 let b = bit_range(std.f32.max(cx - ex, 0.0).to_u64(), std.f32.min(cx + ex, 63.0).to_u64())
                 let on = for r in std.f32.max(cy - ey, 0.0).to_u64()..std.f32.min(cy + ey, 63.0).to_u64() + 1 {
@@ -292,8 +309,8 @@ priv fn TreeRenderer.collect_shadow_casters(
     n
 }
 
-priv fn bucket_sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, buckets: u64, mut out: [u32], cut: f32 = std.f32.INFINITY) -> u64 {
-    if n == 0 { return 0 }
+priv fn bucket_sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, buckets: u64, mut out: [u32], cut: f32 = std.f32.INFINITY) -> (u64, u64) {
+    if n == 0 { return (0, 0) }
     let lo = std.f32.INFINITY
     let hi = std.f32.NEG_INFINITY
     for i in 0..n {
@@ -304,13 +321,15 @@ priv fn bucket_sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, bucket
     for i in 0..buckets + 1 { starts[i] = 0 }
     for i in 0..n { starts[((keys[i] - lo) * scale).to_u64() + 1] += 1 }
     for i in 0..buckets { starts[i + 1] += starts[i] }
-    let near = if cut <= lo { 0 } else if cut >= hi { n } else { starts[((cut - lo) * scale).to_u64() + 1].to_u64() }
+    let near = if cut < lo { 0 } else if cut >= hi { n } else { starts[((cut - lo) * scale).to_u64() + 1].to_u64() }
+    let leaf_cut = cut * LEAF_REACH
+    let leaves = if leaf_cut < lo { 0 } else if leaf_cut >= hi { n } else { starts[((leaf_cut - lo) * scale).to_u64() + 1].to_u64() }
     for i in 0..n {
         let b = ((keys[i] - lo) * scale).to_u64()
         out[starts[b].to_u64()] = found[i]
         starts[b] += 1
     }
-    near
+    (near, leaves)
 }
 
 pub fn TreeRenderer.fell(mut tree_renderer: TreeRenderer, at: math.Vec2) needs { platform.Rt } {

@@ -20,7 +20,7 @@ screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a l
 screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 ```
 
-- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. `samples/level_editor/kinds.json` shows it.
+- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. See [the project palette](../../templates/new_game/kinds.json). With a `terrain.json` in the same folder, float and sink count from the sculpted height under the object.
 - `rules.json` beside the level says what must be true in it. `{"rules": [{"rule": "reach", "from": "PlayerStart", "to": "Gem", "within": 0.8}, {"rule": "count", "of": "Gem", "at_least": 1}]}` means that a player walks from the point to each gem, and that there is a gem. `from` and `to` are a kind, a point or an area. `walker` gives the `radius`, `height` and `step_height` of the player, and `"levels": ["level.json"]` in a rule names the levels that it is for.
 - An object has a `position`, which means that a person put it there, or relations, never both. `{"id": 25, "kind": "Crate", "against": "wall 8", "at": "south edge"}` stands at the wall and follows it when the wall moves. The keys are `on`, `against`, `beside`, `between`, `in`, `at`, `gap` and `facing`, and `row`, `ring`, `grid` or `scatter` as `"2 of 5"`. A thing is named by its kind and its number. Beside, between or against something the front takes the quarter turn that is nearest to `facing`. An area that is called `floor` or `north` is meant before the ground or the compass. North is -z, and the front of a thing is +z.
 - `gap` has a name and no length: `touching`, `a walker fits through` or `out of reach`. The `walker` of `rules.json` and the sizes in `kinds.json` give the meters. It goes with `beside`, `between`, a row, a ring, a grid or a scatter. What stands `against` something touches it, so there `gap` is only between the members of a row. A ring around `beside` keeps it from the thing in the middle, and a ring in an area between its members. A `gap` that nothing can keep is refused.
@@ -38,16 +38,15 @@ screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 - The editor shows each key of the data of an object. An `Option` that is `.None` has no key in the list, so give each value a default.
 - Points and paths have no scale. A group scales each object at its own place.
 - Cmd+W and Cmd+Q end the game, also in the editor. Save before.
-- `samples/level_editor` shows all of this. There F1 opens the editor in each build.
 
 ## Which games can edit a level?
 
-The Level panel becomes available after the running game answers `level` with its items. The Object panel then reads their properties with `level_item`. The two games with a root `level.json` share placement, transforms, hierarchy, layers, prefabs, undo, redo, recovery and save commands. Each game decides how a changed level affects play.
+The Level panel becomes available after the running game answers `level` with its items. The Object panel then reads their properties with `level_item`. Games using `level_commands` share placement, transforms, hierarchy, layers, prefabs, undo, redo, recovery and save commands. Each game decides how a changed level affects play.
 
 | Project | Level commands | What works during play |
 |---|---|---|
-| [Starter](../../samples/starter/main.blood) and games created from it | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
-| [Level Editor](../../samples/level_editor/main.blood) | Its custom loop registers all 18 with `.Game`. The extra `level_select` synchronizes selection with its F1 screen. | Level and Object edits update the five shape kinds, walls, exit and guard path. The new start position applies on restart. The sample uses its own sky and draws shapes. Its loop does not apply saved Light settings, fixtures, model materials, terrain, particles or timeline files. |
+| [New projects](start.md#new-project-files) | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
+| [Flooded Ruin](../../samples/flooded_ruin/main.blood) | Its custom frame loop registers the `.Workbench` commands. | Level edits refresh the scene and collision data. The game can refuse changes it cannot display. |
 | [Hills](../../samples/hills/cells.blood) | Open. No level commands. | The optional stream loads three display cells. The editor cannot change or save their contents. |
 | [Room](../../samples/room/main.blood) and [Country Roads](../../samples/country_roads/main.blood) | Open. No level commands. | Room reads a scene file and Country Roads reads a road network. Neither has a Level panel for editing that source. |
 | Forest, Mountains, Outpost, Crates, Driving, Tactics, Short Story, Hello and Widget Gallery | Open. No level commands. | These samples construct their scenes in code or use game-specific data. Project panels such as Assets, Material, Terrain, Particles and Timeline can open independently of support for those files in play. |
@@ -66,7 +65,17 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
 
-Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. The Level Editor sample checks for `PlayerStart`, `Exit` and `Guard` before accepting changes during play. An incomplete F1 draft can stay open while paused. Restore the missing item before saving or returning to play.
+Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. Check any required spawn points and paths before accepting a change.
+
+### Prove a level round trip
+
+From the engine folder, pass the path of a built rules project to `tools/level_roundtrip.py`. It reads the package entry from `package.blood` and looks for the executable in the project’s `out/` folder. Close the game and the editor first.
+
+- `play PROJECT --out DIR` compares saved objects, terrain and timeline data with the running game. Pass `--checker PROGRAM` to check the level on disk as well.
+- Use a disposable project with a clean Git status and the unchanged template level for the other modes. `edit PROJECT --out DIR` checks ordered selection, refused edits, layers, prefabs, undo, save and reopen. Pass `--inspect PROGRAM` to compare consecutive saves.
+- `play PROJECT --fixture --out DIR` temporarily adds terrain, crates and a timeline. `window PROJECT --out DIR` checks selection through the headless editor. The driver restores the original level and removes its temporary files.
+
+`play_world` is read-only. It reports objects, movements, terrain heights, timeline cues and the ground used by the rules and renderer at the positions in `ground_at`.
 
 ## Ground and water
 
@@ -232,7 +241,7 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 
 ### Paint the ground
 
-Use `--materials` in Forest to draw the existing hills with layered soil, grass, rock and gravel. The trees use wind-driven leaf cards at the original planting positions. The sample builds a half-metre height grid from the same function used for collisions. It caches the grid and tree data under the user folder in packaged builds. Without this option it retains the coloured ground mesh and original tree models.
+Use `--materials` in Forest to draw the existing hills with layered soil, grass, rock and gravel. Both ground styles use the streamed canopy at the original planting positions. The sample builds a half-metre height grid from the same function used for collisions. It caches the grid and tree data under the user folder in packaged builds. Without this option the same terrain uses vertex colors.
 
 `samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
 
@@ -250,17 +259,33 @@ Use `--trees` in `samples/mountains` for 122,880 trees on the same height field.
 
 Add `canopy` to the shader files and include `plants_view.shader_header()`, `weather_view.shader_header()` and `plants_view.canopy_shader_header()`. Give `TreeRenderer.new` one height in metres per variant and bounds large enough for the tallest and widest tree including its sway. Even variants have a rounded crown and odd ones taper.
 
-Call `Canopy.update` once per frame after setting the camera. This prepares the visible list and the wind of two frames. Call `Canopy.draw` in the surface pass. Nearby trees have three masked cards. The side cards taper to zero near `CanopyStyle.impostor_distance`, leaving one camera-facing impostor. Wind bends the cards and writes motion for antialiasing.
+Create the canopy with `plants_view.Canopy.new(gpu, shaders, trees, plants_view.CanopyStyle {}, folder)?`. Give it filesystem access and the folder containing the four [tree materials](../../assets/terrain/SOURCE.md#tree-materials). The default is `assets/terrain`. The GPU needs BC5 and BC7. Keep the canopy alive while the camera moves and the tree pool streams.
 
-For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw the same mask with `.Shadow` and the cascade index. The shadow uses the rest pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
+The canopy builds two broadleaf and two conifer skeletons from `CanopyStyle.seed` on creation. Placement and variant determine the extra bends at forks, leaf arrangements, orientation, lean, width and tint. A tree keeps these when its chunk returns. All trees share the same index stream and projection atlas.
+
+Call `Canopy.update` once per frame after setting the camera. Call `Canopy.draw` in the surface pass for direct drawing. Wind and the previous camera position supply motion for antialiasing.
+
+| Distance from camera to root | Work per tree |
+|---|---|
+| Inside 36% of the mesh range | A tapered trunk, roots, branches, textured sprays and up to 1,152 individual folded leaves. The leaves shrink before the end of this range. |
+| Up to the mesh limit | The branch mesh and masked sprays use 2,810 triangles. From 72% to 100% of the range, complementary pixel masks crossfade the mesh and sprite. |
+| Farther away | One quad with two triangles. Three nearby projections supply blended coverage, color and normals for the current lighting. |
+
+The mesh range is the smaller of `impostor_distance` (52 metres by default) and the tree's height multiplied by `max(2, pixels_per_meter_at_1m / mesh_pixels)`. Larger `mesh_pixels` moves the switch closer to the camera. The default is 215. These values and the fade ranges are visual choices.
+
+At startup the GPU projects each skeleton at 16 bearings on seven elevation rings, plus one view at each pole. A straight-down view rotates the top projection in the tree's local coordinates. This gives 456 shared 144 × 144 tiles, about 48 MiB of RGBA8 across five mip levels before driver alignment. The atlas stores surface properties, so the sun and weather can change without rebuilding it.
+
+Trees shrink to nothing from 75% to 100% of `TreeBounds.view_distance`, using the larger of the absolute x and z distances. Sun shadows keep the full size. `Canopy.set_detail_switches(false)` extends the submitted mesh and leaf ranges beyond both fades and skips the streaming distance cut. The shader keeps the same fades. Forest and Mountains select this comparison mode with `--no-tree-switches`.
+
+For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw with `.Shadow` and the cascade index. Each tree casts a single projected mask from the sun's direction in its resting pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
 
 ### Cull outdoor surfaces against the current frame
 
-Mountains uses the camera patch path, with tree cards under `--trees`. Forest uses both under `--materials`. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Impostors and crossed cards keep their separate draws and distance order. Sun shadows keep their own view.
+Mountains uses the camera patch path and adds the canopy under `--trees`. Forest uses both by default. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Rows with individual leaves draw directly. The remaining meshes and sprites keep separate draws in distance order. Models are tested after the outdoor pass, so terrain and trees that were drawn can hide them. Sun shadows keep their own view.
 
 For a custom scene, call `app.renderer.begin_outdoor()` after the ground and canopy updates. Pass its result to `ground.prepare_patches` and `canopy.prepare_cards` before `app.begin_shadow_pass`. In the first surface pass draw `ground.draw_occluders`, then call `surface.after_occluders()` once. Draw `ground.draw_remaining` and `canopy.draw_cards` in the returned pass. See [Forest's camera and shadow draws](../../samples/forest/woodland.blood).
 
-Set `app.renderer.gpu_occlusion` to `false` before preparation for a direct comparison. A class also draws directly below 64 candidate rows, above the dispatch limit or with multisampled depth. Terrain with missing pages, a backdrop, cliffs, floors or trenches stays direct. `app.publish_outdoor()` reports `terrain_visibility` and `canopy_visibility` to the harness. Counts refer to patch and tree rows. Use the completed frame serial and validity flag when matching delayed counts to a view.
+Set `app.renderer.gpu_occlusion` to `false` before preparation for a direct comparison. A class also draws directly below 64 candidate rows, above the dispatch limit or with multisampled depth. Terrain with missing pages, a backdrop, cliffs, floors or trenches stays direct. `app.publish_outdoor()` reports `terrain_visibility` and `canopy_visibility` to the harness. Counts refer to patch and tree rows. Forest and Mountains also publish `canopy_detail` before GPU occlusion. `meshes` includes `trees_with_blades`. Add `sprites_only` to `meshes` for the total camera candidates. Use the completed frame serial and validity flag when matching delayed counts to a view.
 
 ### A large ground behind a loading page
 

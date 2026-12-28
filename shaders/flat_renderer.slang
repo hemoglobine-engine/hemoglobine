@@ -29,7 +29,7 @@
     Open sky = open_sky_at(pixel, surface);
     float coverage;
     float3 bounced = probe_indirect(surface.position, surface.normal, coverage);
-    float3 color = lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), bounced, coverage, is_quick);
+    float3 color = lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), bounced, coverage, is_quick, is_person_skin(uint2(pixel)));
     return float4(fogged(float4(color, 1), surface.position).rgb, 0);
 }
 

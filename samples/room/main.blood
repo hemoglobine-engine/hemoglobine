@@ -17,12 +17,19 @@ room                    a room and its yard, in a window
   --goal MS             adjusts resolution up to the chosen limit to target MS on the graphics card
   --fps                 shows the frame counter
   --bounce              traces diffuse light at Scene or High quality, automatic at Highest
-  --reflections         refreshes room cubes after lighting or door changes and traces screen reflections
+  --reflections         refreshes local reflections around the brass vase
+  --reflection-full     resolves across the window with screen traces and separate capture lighting
+  --reflection-burst    draws a whole set of room cubes in one frame gap, to measure it
+  --reflection-spread   draws at most one face between game frames
+  --reflection-budget P targets P percent of ordinary frame work for spread refreshes (1 to 100, default 4)
+  --reflection-steps N  screen trace steps per ray in a window (1 to 128, 0 for probes only)
+  --reflection-proof    with --reflections, B changes the table colour, L moves it, screen trace off
   --develop             shows frame timings and reloads shaders and talk.json on edits
                         Slang compiles in the background when more than one worker is available
   --behind              the window stays behind the others
   --seconds N           ends after N seconds
   --shot FILE           writes one picture as PNG and opens no window
+    --card NAME         with --shot: one model of assets/models alone, as the editor thumbnail shows it
     --at X,Z --yaw D --pitch D --third --open --dark --w W --h H
     --screen NAME       opens pack, notes, map, values, talk, tapes, radio, turns, rest or menu
     --points X,Y        holds the pointer at this place of the picture
@@ -39,6 +46,9 @@ priv const SETTLE_FRAMES: f64 = 90.0
 priv const FRAMES_PER_INPUT: u64 = 30
 priv const DATA_FOLDER: str = "Hemoglobine Room"
 
+// How a window refreshes the room cubes without an option. `tools/reflection_refresh.py` measures both ways.
+priv const SPREAD_REFLECTIONS: bool = true
+
 fn option_value(name: str) -> Option<str> needs { std.sys.Env } {
     let arguments = std.os.args()
     for i in 0..arguments.len() { if arguments[i] == name && i + 1 < arguments.len() { return .Some(arguments[i + 1].clone()) } }
@@ -48,6 +58,12 @@ fn has_flag(name: str) -> bool needs { std.sys.Env } { std.os.args().contains(na
 fn number_option(name: str, default_value: f64) -> f64 needs { std.sys.Env } {
     let .Some(text) = option_value(name) else { return default_value }
     std.num.parse_f64(text) ?? default_value
+}
+
+fn spreads_reflections() -> bool needs { std.sys.Env } {
+    if has_flag("--reflection-burst") { return false }
+    if has_flag("--reflection-spread") { return true }
+    SPREAD_REFLECTIONS
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -105,6 +121,13 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     }
     let app = application.App.new(config)?
     defer app.renderer.diffuse.clear()
+    if option_value("--card") is .Some(name) {
+        let .Some(path) = picture_path else { fail data_tables.make_error("--card needs --shot FILE") }
+        let target = app.draw_model_card("$assets/models", name)?
+        application.save_picture(target, path)?
+        target.free()
+        return
+    }
     // Highest can also be selected from the menu after loading.
     let _ = app.load_models(MODEL_GROUP, "$assets/models", model_names(scene)?, true)?
     let player_portrait = PlayerPortrait.new(app.renderer.gpu, app.shaders, model_renderer.load_model("$assets/models", "figure")?)?
@@ -119,6 +142,11 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     // Set the shot’s door pose and lamp state before the first capture.
     if picture_path.is_some() { place_player_for_picture(mut app, mut session) }
     let captures = if has_flag("--reflections") { RoomCaptures.start(mut app, mut session)? } else { RoomCaptures {} }
+    defer captures.free()
+    if has_flag("--reflection-proof") && !captures.rooms.is_empty() {
+        let table = session.level.instances[session.level.find_object("Table")?]
+        captures.proof = .Some(TableProof.new(mut app.renderer, table, assets)?)
+    }
     let save_worker = application.new_scoped_save_worker(save_files)
     if picture_path is .Some(path) {
         let target = app.renderer.gpu.create_texture(.Bgra8, number_option("--w", 1600.0).to_u64(), number_option("--h", 1000.0).to_u64(), true, false)
@@ -256,7 +284,7 @@ fn draw_picture(mut app: application.App, mut session: Session, target: platform
         session.game.sparks.draw(scene_pass.pass, app.renderer.view, 0.0)
         app.finish_scene(frame, target.as_ref(), move scene_pass)
         frame_times.push(frame.commit_and_measure())
-        captures.refresh(mut app, session)
+        captures.refresh(mut app, session, false)
     }
     if frame_times.len() > 4 {
         frame_times.sort()
@@ -277,9 +305,25 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
     app.finish_saves(save_worker)
     app.show_profiler(mut run, has_flag("--develop"))
     let seconds = number_option("--seconds", 0.0)
+    let spread = spreads_reflections()
+    let percent = number_option("--reflection-budget", captures.budget_percent)
+    if percent.is_finite() { captures.budget_percent = std.f64.clamp(percent, 1.0, 100.0) }
+    captures.local = !has_flag("--reflection-full")
+    if captures.local && !captures.rooms.is_empty() && session.level.names.find_index({ name => name == "Vase" }) is .Some(index) {
+        app.renderer.reflection_receiver = .Some(session.level.instances[index])
+    }
+    let tracing = flat_renderer.Reflections {}
+    // ReflectionPass.prepare accepts 1 to 128 steps. Distance zero skips screen tracing.
+    let steps = number_option("--reflection-steps", if captures.local { 0.0 } else { tracing.steps.to_f64() })
+    if steps.is_finite() {
+        if steps < 1.0 { tracing.distance = 0.0 }
+        else { tracing.steps = std.f64.min(steps, 128.0).to_u32() }
+    }
     while !app.input.quit_requested {
         poll_reloads(mut app)
+        app.defer_looks(captures.busy())
         let .Some(turn) = app.next_frame(mut run) else { continue }
+        let game_start = std.perf.now_ns()
         app.update_saves(save_worker)
         for event in app.take_save_events() { session.handle_save_event(mut app, event, turn.total_time) }
         for path in std.mem.take(mut app.changed_files) { session.reload_story(mut app, path, turn.total_time) }
@@ -301,6 +345,12 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         app.profiler.end()
         let step_fraction = app.steps.fraction
         let scene = update_scene(mut app, mut session, (turn.target.w.to_f32(), turn.target.h.to_f32()), step_fraction, turn.dt)
+        if scene.render_settings.reflections.is_some() { scene.render_settings.reflections = .Some(tracing) }
+        if captures.proof.take() is .Some(taken) {
+            let table = taken
+            table.show(mut app, mut scene, run.frame_count)
+            captures.proof = .Some(table)
+        }
         session.update_target(app.renderer.view, if is_walking { aim_point(app, run.is_mouse_locked()) } else { .None })
         app.profiler.begin("Screens")
         let drawn_state = session.frame_state(turn.dt, turn.total_time)
@@ -316,14 +366,38 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
             app.publish("reflection_last_ns", captures.last_ns)
             app.publish("reflection_failed", captures.last_failed)
             app.publish("reflection_profile", captures.measurement)
+            app.publish("reflection_steps", captures.steps)
+            app.publish("reflection_deferred_frames", captures.deferred_frames)
+            app.publish("reflection_pixels", app.renderer.reflection_pixels())
+            app.publish("reflection_budget_percent", captures.budget_percent)
+            app.publish("reflection_budget_frames", captures.budget_frames)
+            app.publish("reflection_game_cpu_ns", captures.game_cpu_ns)
+            app.publish("reflection_game_gpu_ns", captures.game_gpu_ns)
+            app.publish("reflection_gpu_ns", captures.gpu_ns)
+            app.publish("reflection_trace_steps", if captures.proof.is_some() || tracing.distance == 0.0 { 0 } else { tracing.steps })
+            app.publish("reflection_step_max_ns", captures.step_max_ns)
+            app.publish("reflection_interval_max_ns", captures.interval_max_ns)
+            app.publish("reflection_restarts", captures.restarts)
+            app.publish("reflection_capturing", captures.run.is_some())
+            app.publish("reflection_frame", run.frame_count)
+            app.publish("reflection_models", captures.latest_models)
+            app.publish("reflection_running_models", if captures.running is .Some(key) { key.models } else { 0 })
+            app.publish("reflection_installed_models", if captures.installed is .Some(key) { key.models } else { 0 })
+            app.publish("reflection_spread", spread)
+            app.publish("frame_interval_ns", captures.frame_interval_ns)
+            app.publish("reflection_quality", quality_name(app.renderer.quality()))
+            app.publish("lamp_on", session.game.is_lamp_on)
+            app.publish("door_open", session.game.is_door_open)
         }
         app.present_scene(mut run, move turn, move scene_pass)
-        if !run.has_pending_look() { captures.refresh(mut app, session) }
+        captures.mark_frame(game_start, run.window_gpu_seconds)
+        if !run.has_pending_look() && !app.look_waiting() { captures.refresh(mut app, session, spread) }
         if seconds > 0.0 && app.frame_time.total_seconds > seconds {
             std.sys.Stdio.eprintln("${run.frame_count} frames in $seconds s, ${app.fps_counter.label()}, ${(app.renderer.dynamic_resolution.scale * 100.0).round().to_u64()} % of the resolution")
             break
         }
     }
+    captures.drop_run()
     app.finish_saves(save_worker)
 }
 
@@ -336,23 +410,72 @@ priv fn room_sky(day: time_of_day.Day) -> skylight.Sky {
 // Camera movement and idle animation must not cause new cube captures.
 @derive(Copy, Eq) struct RoomSnapshot {
     door: bool, lamp: bool, year: u64, month: u64, date: u64, hour: u64, quality: flat_renderer.Quality, shaders: u64
-    models: u64, lamps: u64
+    models: u64, lamps: u64, rendering: u64
+}
+
+// Moving instances belong to the next cube. Lighting still belongs to all faces.
+priv fn RoomSnapshot.same_light(a: RoomSnapshot, b: RoomSnapshot) -> bool {
+    let adjusted = RoomSnapshot { models: b.models, ..a }
+    adjusted == b
 }
 
 priv fn RoomCaptures.snapshot(mut captures: RoomCaptures, app: application.App, game: Game) -> RoomSnapshot {
     let day = game.day
     let models = captures.models.observe(app.renderer.model_draws, app.renderer.instances, .Some(game.figure), .Some(game.ida))
+    captures.latest_models = models
     let lamps = captures.lamps.observe(app.renderer.lights)
     RoomSnapshot {
         door: game.is_door_open, lamp: game.is_lamp_on, year: day.year, month: day.month, date: day.day_of_month
-        hour: day.hour.to_bits(), quality: app.renderer.quality(), shaders: app.shaders.revision(), models, lamps
+        hour: day.hour.to_bits(), quality: app.renderer.quality(), shaders: app.shaders.revision(), models, lamps, rendering: app.rendering_revision()
     }
 }
 
+// The table is a version 2 model. Its material colour lives in TINT
+// (docs/model_format.md). Keep the shine byte and every vertex in place.
+@derive(Copy) priv struct TableProof {
+    priv table: model_renderer.InstanceHandle
+    priv original: model_renderer.ModelHandle
+    priv blue: model_renderer.ModelHandle
+    priv home: math.Vec3
+    priv changed: bool = false
+    priv moving: bool = false
+}
+
+priv fn TableProof.new(mut renderer: flat_renderer.Renderer, table: model_renderer.InstanceHandle, assets: str) -> TableProof
+        needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    let variant = model_renderer.load_model("$assets/models", "table")?
+    if variant.tints.is_empty() || variant.has_materials() { fail platform.GpuError { message: "expected a table with vertex colours" } }
+    // No source for the choice of saturated blue. TINT stores red in the low byte.
+    for tint in mut variant.tints { tint = (tint & 0xff000000) | 0x00ff0000 }
+    let loaded = renderer.load_models("reflection proof", [move variant], [], true)?
+    let instance = renderer.instances.get(table)
+    TableProof { table, original: instance.model, blue: loaded[0], home: instance.position }
+}
+
+priv fn TableProof.show(mut proof: TableProof, mut app: application.App, mut scene: application.Scene, frame: u64) {
+    scene.render_settings.reflections = .Some(flat_renderer.Reflections { distance: 0.0 })
+    if app.input.pressed.contains(.B) { proof.changed = !proof.changed }
+    if app.input.pressed.contains(.L) { proof.moving = !proof.moving }
+    let model = if proof.changed { proof.blue } else { proof.original }
+    let position = proof.home
+    // No source for the motion amplitude in metres or the phase advance per frame.
+    if proof.moving { position.x += 0.5 * std.f32.sin(frame.to_f32() * 0.1) }
+    app.renderer.instances.update(proof.table) { mut instance =>
+        instance.model = model
+        instance.position = position
+    }
+    app.publish("table_blue", proof.changed)
+    app.publish("table_moving", proof.moving)
+    app.publish_point("table_position", position)
+    if scene.render_settings.reflections is .Some(config) { app.publish("trace_distance", config.distance) }
+}
+
 struct RoomCaptures {
+    proof: Option<TableProof> = .None
     rooms: Vec<environment_light.RoomBox> = []
     models: model_renderer.ReflectedModels = model_renderer.ReflectedModels.new()
     lamps: lighting.ReflectedLamps = lighting.ReflectedLamps.new()
+    latest_models: u64 = 0
     completed: u64 = 0
     last_ns: u64 = 0
     last_failed: bool = false
@@ -361,14 +484,75 @@ struct RoomCaptures {
     installed: Option<RoomSnapshot> = .None
     failed: Option<RoomSnapshot> = .None
     pending: Option<RoomSnapshot> = .None
+    // The newest refresh: the calls that drew, the longest of them, and their sum.
+    steps: u64 = 0
+    deferred_frames: u64 = 0
+    // No source for the default share. Keep the full cube and vary how often we submit.
+    budget_percent: f64 = 4.0
+    local: bool = false
+    budget_frames: u64 = 0
+    game_cpu_ns: u64 = 0
+    game_gpu_ns: u64 = 0
+    gpu_ns: u64 = 0
+    step_max_ns: u64 = 0
+    run_ns: u64 = 0
+    // The time between two frames, and the longest one that held drawing of the newest refresh.
+    worked: bool = false
+    frame_mark_ns: u64 = 0
+    frame_interval_ns: u64 = 0
+    interval_max_ns: u64 = 0
+    // A spread capture in progress, the key that it draws, and how many were dropped.
+    run: Option<flat_renderer.RoomCaptureRun> = .None
+    running: Option<RoomSnapshot> = .None
+    restarts: u64 = 0
+}
+
+priv fn RoomCaptures.begin_attempt(mut captures: RoomCaptures) {
+    captures.steps = 0
+    captures.deferred_frames = 0
+    captures.budget_frames = 0
+    captures.game_cpu_ns = 0
+    captures.game_gpu_ns = 0
+    captures.gpu_ns = 0
+    captures.step_max_ns = 0
+    captures.run_ns = 0
+    captures.interval_max_ns = 0
+}
+
+priv fn RoomCaptures.note_work(mut captures: RoomCaptures, elapsed_ns: u64) {
+    captures.steps += 1
+    captures.step_max_ns = std.num.max(captures.step_max_ns, elapsed_ns)
+    captures.run_ns += elapsed_ns
+    captures.worked = true
+}
+
+// Call it once in each frame, before `refresh`. The drawing of one call counts in the interval that the next call measures.
+priv fn RoomCaptures.mark_frame(mut captures: RoomCaptures, game_start: u64, gpu_seconds: f64) {
+    let now = std.perf.now_ns()
+    if captures.run.is_some() {
+        captures.game_cpu_ns += now - game_start
+        if gpu_seconds > 0.0 { captures.game_gpu_ns += (gpu_seconds * 1.0e9).round().to_u64() }
+    }
+    if captures.frame_mark_ns != 0 {
+        captures.frame_interval_ns = now - captures.frame_mark_ns
+        if captures.worked { captures.interval_max_ns = std.num.max(captures.interval_max_ns, captures.frame_interval_ns) }
+    }
+    captures.frame_mark_ns = now
+    captures.worked = false
+}
+
+// The words of `flat_renderer.Quality.parse`, and `scene` for the preset without a word.
+priv fn quality_name(quality: flat_renderer.Quality) -> str {
+    match quality { .Scene => "scene", .Low => "low", .Medium => "medium", .High => "high", .Highest => "highest" }
 }
 
 priv fn enabled(quality: flat_renderer.Quality) -> bool { quality != .Low && quality != .Medium }
 
 // The player can move independently of the room. Leave both the player and
 // the player's shadow out of a cube that can persist across many frames.
-priv fn RoomCaptures.capture(mut captures: RoomCaptures, mut renderer: flat_renderer.Renderer, game: Game)
+priv fn RoomCaptures.capture(mut captures: RoomCaptures, mut renderer: flat_renderer.Renderer, game: Game, sky: skylight.Sky, settings: flat_renderer.RenderSettings)
         needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    captures.begin_attempt()
     let start = std.perf.now_ns()
     let figure = game.figure
     let visible = renderer.instances.get(figure).is_visible
@@ -380,18 +564,108 @@ priv fn RoomCaptures.capture(mut captures: RoomCaptures, mut renderer: flat_rend
     captures.measurement = .None
     let result = try {
         if captures.measure {
-            captures.measurement = .Some(renderer.measure_room_probes(captures.rooms, room_sky(game.day))?)
-        } else { renderer.capture_room_probes(captures.rooms, room_sky(game.day))? }
+            captures.measurement = .Some(renderer.measure_room_probes(captures.rooms, sky, settings)?)
+        } else { renderer.capture_room_probes(captures.rooms, sky, settings)? }
     }
     renderer.instances.update(figure) { mut instance =>
         instance.is_visible = visible
         instance.casts_shadow = casting
     }
     captures.last_ns = std.perf.now_ns() - start
+    captures.note_work(captures.last_ns)
     // The invalidation key may change without another capture attempt.
     captures.last_failed = !result.is_ok()
     result?
     captures.completed += 1
+}
+
+priv fn RoomCaptures.free(move captures: RoomCaptures) needs { platform.Rt } {
+    let RoomCaptures { run, .. } = move captures
+    if move run is .Some(active) { active.free() }
+}
+
+priv fn RoomCaptures.set_run(mut captures: RoomCaptures, move run: flat_renderer.RoomCaptureRun) needs { platform.Rt } {
+    if std.mem.replace(mut captures.run, .Some(move run)) is .Some(previous) { previous.free() }
+}
+
+priv fn RoomCaptures.busy(captures: RoomCaptures) -> bool needs { platform.Rt } {
+    if captures.run is .Some(active) { return active.busy() }
+    false
+}
+
+// The scene changed before the last face. The cubes of the dropped run would mix two scenes, so they go.
+priv fn RoomCaptures.drop_run(mut captures: RoomCaptures) needs { platform.Rt } {
+    let .Some(taken) = captures.run.take() else { return }
+    let run = move taken
+    run.free()
+    captures.running = .None
+    captures.restarts += 1
+}
+
+// One call of the engine with the player and the player's shadow out of the picture, as in `capture`.
+priv fn RoomCaptures.step_run(mut captures: RoomCaptures, mut renderer: flat_renderer.Renderer, game: Game, mut run: flat_renderer.RoomCaptureRun, sky: skylight.Sky, settings: flat_renderer.RenderSettings) -> bool
+        needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let start = std.perf.now_ns()
+    let figure = game.figure
+    let visible = renderer.instances.get(figure).is_visible
+    let casting = renderer.instances.get(figure).casts_shadow
+    renderer.instances.update(figure) { mut instance =>
+        instance.is_visible = false
+        instance.casts_shadow = false
+    }
+    let game_ns = std.num.max(captures.game_cpu_ns, captures.game_gpu_ns)
+    let budget_ns = (game_ns.to_f64() * captures.budget_percent / 100.0).to_u64()
+    let before = run.submissions()
+    let result = try { renderer.step_room_capture(mut run, sky, settings, 0.0, budget_ns)? }
+    captures.gpu_ns = run.gpu_ns()
+    renderer.instances.update(figure) { mut instance =>
+        instance.is_visible = visible
+        instance.casts_shadow = casting
+    }
+    // Collecting the filter result publishes the maps without another submission.
+    if result is .Ok(false) {
+        if run.submissions() > before { captures.note_work(std.perf.now_ns() - start) }
+        else {
+            captures.budget_frames += 1
+            captures.worked = true
+        }
+    }
+    result?
+}
+
+// One face in each frame gap, then the filter. The old maps stay on the screen until the new set is complete.
+priv fn RoomCaptures.step(mut captures: RoomCaptures, mut app: application.App, game: Game, key: RoomSnapshot)
+        needs { platform.Rt, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(taken) = captures.run.take() else { return }
+    let run = move taken
+    let sky = app.shown_sky(room_sky(game.day))
+    let settings = app.shown_settings(flat_renderer.RenderSettings {})
+    let done = captures.step_run(mut app.renderer, game, mut run, sky, settings) catch { platform.GpuError { message } => {
+        if !run.models_available(app.renderer) {
+            captures.set_run(move run)
+            captures.drop_run()
+            return
+        }
+        run.free()
+        captures.running = .None
+        captures.failed = .Some(key)
+        captures.last_failed = true
+        captures.last_ns = captures.run_ns
+        captures.measurement = .None
+        app.log.write(.Warning, "Could not refresh room reflections: $message")
+        return
+    } }
+    if !done {
+        captures.set_run(move run)
+        return
+    }
+    captures.measurement = if captures.measure { .Some(run.take_report()) } else { .None }
+    run.free()
+    captures.running = .None
+    captures.last_ns = captures.run_ns
+    captures.last_failed = false
+    captures.completed += 1
+    captures.installed = .Some(key)
 }
 
 // The indoor floor volumes already delimit the room. Capture at half height
@@ -412,7 +686,12 @@ priv fn RoomCaptures.start(mut app: application.App, mut session: Session) -> Ro
     if !captures.rooms.is_empty() && enabled(app.renderer.quality()) {
         let side = environment_light.ROOM_SIDE.to_f32()
         let _ = session.game.update_picture(session.level, mut app.renderer, 1.0, 0.0, side, side)
-        captures.capture(mut app.renderer, session.game)?
+        let sky = app.shown_sky(room_sky(session.game.day))
+        let settings = app.shown_settings(flat_renderer.RenderSettings {})
+        captures.capture(mut app.renderer, session.game, sky, settings) catch { platform.GpuError { message } => {
+            captures.free()
+            fail platform.GpuError { message: message.clone() }
+        } }
         let key = captures.snapshot(app, session.game)
         captures.installed = .Some(key)
     }
@@ -422,24 +701,52 @@ priv fn RoomCaptures.start(mut app: application.App, mut session: Session) -> Ro
 // Run only after the game frame has been committed. Keep the last good cube
 // through a door swing or sleep, and coalesce consecutive changes. The two
 // simulation poses must agree because the displayed door is interpolated.
-priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.App, session: Session)
+// Spread draws the first pose to completion. While it draws, newer poses
+// coalesce into the next refresh. Burst still waits for a settled scene.
+priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.App, session: Session, spread: bool)
         needs { platform.Rt, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if captures.rooms.is_empty() { return }
     let key = captures.snapshot(app, session.game)
+    if captures.busy() {
+        captures.deferred_frames += 1
+        captures.worked = true
+        return
+    }
     let end = if key.door { session.game.open_door_swing() } else { 0.0 }
     if !enabled(key.quality) || app.shaders.reloading() || session.screens.slept_hours.is_some() || session.game.previous.door_swing != end || session.game.current.door_swing != end {
         captures.pending = .None
+        captures.drop_run()
         return
     }
-    if captures.failed == .Some(key) { return }
-    captures.failed = .None
-    if captures.installed == .Some(key) { captures.pending = .None; return }
-    if captures.pending != .Some(key) { captures.pending = .Some(key); return }
-    captures.pending = .None
-    captures.capture(mut app.renderer, session.game) catch { platform.GpuError { message } => {
-        captures.failed = .Some(key)
-        app.log.write(.Warning, "Could not refresh room reflections: $message")
-        return
-    } }
-    captures.installed = .Some(key)
+    if captures.running is .Some(start) && !start.same_light(key) { captures.drop_run() }
+    if captures.run.is_none() {
+        if captures.failed == .Some(key) { return }
+        captures.failed = .None
+        if captures.installed == .Some(key) { captures.pending = .None; return }
+        let stable = spread && (captures.installed is .Some(last) && last.same_light(key) ||
+            captures.pending is .Some(previous) && previous.same_light(key))
+        if !stable && captures.pending != .Some(key) { captures.pending = .Some(key); return }
+        captures.pending = .None
+        if !spread {
+            let sky = app.shown_sky(room_sky(session.game.day))
+            let settings = app.shown_settings(flat_renderer.RenderSettings {})
+            captures.capture(mut app.renderer, session.game, sky, settings) catch { platform.GpuError { message } => {
+                captures.failed = .Some(key)
+                app.log.write(.Warning, "Could not refresh room reflections: $message")
+                return
+            } }
+            captures.installed = .Some(key)
+            return
+        }
+        let run = flat_renderer.RoomCaptureRun.new(captures.rooms, captures.measure, captures.local) catch { platform.GpuError { message } => {
+            captures.failed = .Some(key)
+            captures.last_failed = true
+            app.log.write(.Warning, "Could not refresh room reflections: $message")
+            return
+        } }
+        captures.begin_attempt()
+        captures.set_run(move run)
+        captures.running = .Some(key)
+    }
+    if captures.running is .Some(start) { captures.step(mut app, session.game, start) }
 }

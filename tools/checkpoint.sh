@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
 done
 if [ ${#samples[@]} -eq 0 ]; then
 	if "$stress"; then samples=(crates forest)
-	else samples=(hello crates forest hills mountains room outpost tactics driving short_story country_roads level_editor widget_gallery starter)
+	else samples=(hello crates forest hills mountains room outpost tactics driving short_story country_roads widget_gallery)
 	fi
 fi
 for sample in "${samples[@]}"; do
@@ -38,16 +38,12 @@ mkdir -p "$engine/out/checkpoints" || exit 1
 mkdir "$results" || { echo "Choose a fresh checkpoint name to keep previous results." >&2; exit 1; }
 failures=()
 
-# What each sample does before its picture. The starter waits for a key at its title.
-steps_of() { case $1 in starter) echo "key ENTER; wait 2" ;; *) echo "wait 2" ;; esac; }
-entry_of() { case $1 in level_editor) echo level_editor_sample ;; *) echo "$1" ;; esac; }
-
 # A sample that hangs is stopped after two minutes.
 play() { perl -e 'alarm shift; exec @ARGV or die' 120 "$@"; }
 
 # play_all SOURCE RESULTS COMMIT
 play_all() {
-	local source=$1 to=$2 sample entry folder steps workload start_failures=${#failures[@]}
+	local source=$1 to=$2 sample folder workload start_failures=${#failures[@]}
 	local -a options
 	mkdir -p "$to" || { failures+=("Cannot make $to"); return; }
 	{
@@ -61,9 +57,7 @@ play_all() {
 		echo "samples ${samples[*]}"
 	} > "$to/capture.txt"
 	for sample in "${samples[@]}"; do
-		entry=$(entry_of "$sample")
 		folder=$source/samples/$sample
-		steps=$(steps_of "$sample")
 		options=()
 		if "$showcase"; then
 			case $sample in
@@ -81,11 +75,11 @@ play_all() {
 		fi
 		echo "== $sample"
 		mkdir -p "$folder/out"
-		if ! (cd "$source" && "$BLOOD" build "$entry.main" -o "samples/$sample/out/$entry") >"$to/$sample.log" 2>&1; then failures+=("$to: $sample does not build"); continue; fi
+		if ! (cd "$source" && "$BLOOD" build "$sample.main" -o "samples/$sample/out/$sample") >"$to/$sample.log" 2>&1; then failures+=("$to: $sample does not build"); continue; fi
 		rm -f "$folder/out/checkpoint.png" "$folder/out/checkpoint_all.txt" "$folder/out/checkpoint_one.txt"
-		(cd "$folder" && unset BLOOD_THREADS && play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_all") >"$to/${sample}_default.log" 2>&1 || failures+=("$to: $sample ended with an error")
+		(cd "$folder" && unset BLOOD_THREADS && play "./out/$sample" ${options[@]+"${options[@]}"} --script "wait 2; shot checkpoint; profile on; wait 1.2; profile checkpoint_all") >"$to/${sample}_default.log" 2>&1 || failures+=("$to: $sample ended with an error")
 		mv "$folder/out/checkpoint.png" "$to/$sample.png" 2>/dev/null || failures+=("$to: $sample has no picture")
-		(cd "$folder" && BLOOD_THREADS=1 play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_one") >"$to/${sample}_one_worker.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
+		(cd "$folder" && BLOOD_THREADS=1 play "./out/$sample" ${options[@]+"${options[@]}"} --script "wait 2; shot checkpoint; profile on; wait 1.2; profile checkpoint_one") >"$to/${sample}_one_worker.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
 		cat "$to/${sample}_default.log" "$to/${sample}_one_worker.log" >>"$to/$sample.log"
 		for log in "$to/${sample}_default.log" "$to/${sample}_one_worker.log"; do
 			if [ -n "$workload" ]; then

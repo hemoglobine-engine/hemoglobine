@@ -204,6 +204,19 @@ Run `python3 -I tools/profile_workers.py solver` to build a release version of t
 
 Each invocation sets up independent hinges over flat ground and makes 24 warm-up steps. It times the next 120 fixed steps at 60 Hz, then writes the final state outside the timed interval. Each pair uses one worker and the default task pool in alternating order. The comparisons in `out/solver-*/results.md` cover the entire physics step, including collision detection. `captures.txt` includes the 95th percentile and the last step’s dispatch counts. The JSON files cover saved state. Equal files in these runs do not prove deterministic behaviour for other inputs or machines.
 
+## Physics parity across workers
+
+Alex runs `python3 -I tools/physics_parity.py capture FOLDER` on a Mac. `FOLDER` holds release builds of Crates and Driving. The command starts both without a window. It runs the scripted Crates yard four times each with one worker and with the default pool, in alternating order. It then records fixed steps of six scenarios with `BLOOD_THREADS=1`, `BLOOD_THREADS=2` and the default pool, each without a restore, with a restore in memory and with a restore through the JSON text. `python3 -I tools/physics_parity.py report FOLDER` starts nothing. It reads the phase report of steps 25 to 144 and compares the rows byte for byte. `FOLDER/results.md` holds the tables and the first difference of every failed comparison. Add `--baseline FOLDER` to compare the one-worker rows with an earlier capture.
+
+Measured on `Apple M5` with a working tree based on `48ad9ae0`. Pool width 10. Both workloads were measured under load. The speed verdict for both is **under load, not an acceptance**.
+
+| Workload | One ms | Default ms | One / default | Rows across workers | Rows after a restore |
+|---|---:|---:|---:|---|---|
+| Crates `--yard`, steps 25 to 144 | 2.8663 | 2.8608 | 1.00 | identical | identical |
+| 2,048 rollers, `tools/profile_workers.py solver` | 10.8376 | 7.6200 | 1.42 | identical | not compared |
+
+The six scenarios are Crates and Crates `--yard` at rest, rigid Driving at rest, three blasts beside the wall in Crates and in the yard, and a drive in the rigid van. Driving has fewer than 512 bodies, so its solver stays on the serial path with every worker count. Equal rows do not prove equal results for other inputs or machines. A save that passes through a file on disk is not compared.
+
 ## Metal command recording profile
 
 Run `python3 -I tools/profile_workers.py recording` on a Mac with Metal. The tool measures one render pass with 16, 1,024 and 16,384 point draws. The first frame starts with no timing history. Each process warms up for 12 frames and measures 60. The wall time for `Graph.record` includes planning and joining the workers. The timer includes submission of frame parts. It excludes the final frame commit and the wait for GPU completion. Active threads have recorded a job, including the caller if it recorded one. The count alone cannot show how long they ran simultaneously.

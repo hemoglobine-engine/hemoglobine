@@ -4,9 +4,21 @@ pub struct ScriptConfig { pub text: str, pub width: u64 = 1600, pub height: u64 
 
 pub struct ScriptError { pub message: str }
 
+// What `profile NAME` of a script writes beside its timing text.
+@derive(std.Json) pub struct ScriptVisibility { pub picture_w: u64, pub picture_h: u64, pub scene_w: u64, pub scene_h: u64, pub visibility: flat_renderer.VisibilityCoverage }
+
 pub fn ScriptConfig.from_arguments() -> Option<ScriptConfig> needs { std.sys.Env } {
     let arguments = std.os.args()
-    for i in 1..arguments.len() { if arguments[i - 1] == "--script" { return .Some(ScriptConfig { text: arguments[i].clone() }) } }
+    for i in 1..arguments.len() {
+        if arguments[i - 1] != "--script" { continue }
+        let config = ScriptConfig { text: arguments[i].clone() }
+        if parse_size(std.sys.Env.var("HEMOGLOBINE_PICTURE") ?? "") is .Some(size) {
+            config.width = size.width
+            config.height = size.height
+            config.scale = size.scale
+        }
+        return .Some(config)
+    }
     .None
 }
 
@@ -30,6 +42,8 @@ pub struct Runner {
     priv harness_timing: bool = false
     pub window: Option<frame_loop.Runner> = .None
     pub frame_count: u64 = 0
+    // GPU time of the completed window frame, zero on a look or without a timestamp.
+    pub window_gpu_seconds: f64 = 0.0
     script_run: Option<ScriptRun> = .None
     harness_run: Option<HarnessRun> = .None
     script_error: Option<str> = .None
@@ -94,6 +108,7 @@ pub fn App.run_frames_with_workers(mut app: App, mut runner: Runner, reserved: u
 }
 
 pub fn App.next_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    runner.window_gpu_seconds = 0.0
     if app.link.is_on { return app.next_harness_frame(mut runner) }
     if runner.script_run.take() is .Some(taken) {
         let script_run = move taken
@@ -170,13 +185,17 @@ fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner, mut runne
     if window.suspended { app.skips_elapsed_time = true }
     let .Some(turn) = next else { return .None }
     app.has_shown_lost_input = app.lost_input
+    runner.window_gpu_seconds = turn.gpu_time
     let _ = app.renderer.dynamic_resolution.add_frame_time(turn.gpu_time)
     let _ = app.fps_counter.add_frame(turn.total_time)
     if runner.harness_timing {
         app.profiler.add_ns("Queue wait and pass readback", window.queue_wait_ns)
         app.profiler.add_ns("Next drawable", window.drawable_wait_ns)
     }
-    let sample = debug.WindowSample { cpu_serial: window.frame_index, gpu_serial: window.gpu_serial, skipped_drawables: window.skipped_drawables }
+    let sample = debug.WindowSample {
+        cpu_serial: window.frame_index, gpu_serial: window.gpu_serial, skipped_drawables: window.skipped_drawables
+        newest_gpu_busy: window.newest_gpu_busy, start_ns: if app.profiler.is_enabled() { std.perf.now_ns() } else { 0 }
+    }
     app.profiler.begin_frame(turn.total_time, turn.elapsed.to_f64() * 1.0e-9, turn.gpu_time, window.pass_times, if app.profiler.keeps_history() { app.renderer.gpu.allocated_bytes() } else { 0 }, .Some(sample))
     app.reload_shaders(turn.total_time)
     app.log_drawing_problems()
@@ -304,7 +323,11 @@ pub fn App.end_frame(mut app: App, mut runner: Runner, move context: FrameContex
         }
         let before_submit = if app.profiler.is_enabled() { std.perf.now_ns() } else { 0 }
         window.end_frame(move frame)
-        if app.profiler.is_enabled() { app.profiler.add_ns("Frame submit", std.perf.now_ns() - before_submit) }
+        if app.profiler.is_enabled() {
+            let after_submit = std.perf.now_ns()
+            app.profiler.add_ns("Frame submit", after_submit - before_submit)
+            app.profiler.note_submit(before_submit, after_submit)
+        }
         runner.set_window(move window)
         app.send_window_requests(mut runner)
         return
@@ -345,9 +368,12 @@ priv fn App.follow_profile_order(mut app: App, mut script_run: ScriptRun, order:
     let path = "${script_run.config.picture_folder}/$order.txt"
     let report = app.profiler.report()
     app.profiler.set_enabled(false)
+    let depth = app.renderer.depth_texture()
+    let seen = ScriptVisibility { picture_w: script_run.target.w, picture_h: script_run.target.h, scene_w: depth.w, scene_h: depth.h, visibility: app.renderer.visibility_coverage() }
     try {
         std.sys.Fs.make_dir_all(script_run.config.picture_folder)?
         std.sys.Fs.write(path, std.bytes.of_str(report))?
+        std.sys.Fs.write("${script_run.config.picture_folder}/$order.visibility.json", std.bytes.of_str(std.json.encode(seen)))?
     } catch { std.sys.IoError { kind, .. } => { return .Some("$path: ${kind.message()}") } }
     .None
 }

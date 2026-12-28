@@ -4,6 +4,7 @@
 #include "flat_renderer_ambient.slang"
 #include "flat_renderer_lamps.slang"
 #include "flat_renderer_mist.slang"
+#include "flat_renderer_scatter.slang"
 #include "flat_renderer_sun.slang"
 
 [ForceInline] ReflectedLight reflected_light(SurfacePoint surface, float3 to_eye, Open sky, float2 local = float2(1), float probe_coverage = 0, bool is_quick = false) {
@@ -15,7 +16,7 @@
     return sum;
 }
 
-[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0, float2 local = float2(1), float3 bounced = float3(0), float probe_coverage = 0, bool is_quick = false) {
+[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0, float2 local = float2(1), float3 bounced = float3(0), float probe_coverage = 0, bool is_quick = false, bool is_skin = false) {
     ReflectedLight sum = reflected_light(surface, direction_to_eye(surface.position), sky, local, probe_coverage, is_quick);
     sum.diffuse += bounced * local.x;
     // Thin leaves scatter sunlight from the back. Query the lit side of the
@@ -25,5 +26,7 @@
         float open = sunlight(surface.position, -surface.normal, view_depth(surface.position), is_quick) * light_under_clouds(surface.position);
         sum.diffuse += sky_colors.sun.rgb * (transmission * back * open);
     }
+    // A person has no thickness of its own, so only a shadow map gives the path.
+    if (is_skin) sum.diffuse += scattered_light(surface.position, surface.normal, skin_extinction(), -1);
     return misted(surface.position, float4(diffuse_color(surface) * sum.diffuse + sum.shine + surface.color * surface.glow * settings.glow_strength, 1));
 }

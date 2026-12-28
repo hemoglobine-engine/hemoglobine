@@ -392,43 +392,64 @@ fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: Rigid
     let body = bodies.slots[index].body
     let way = bodies.way_of(index)
     let travel = way.to.position.sub(way.from.position)
-    let remaining = body.inner_radius * 0.5 - travel.length()
+    let distance = travel.length()
+    let remaining = body.inner_radius * 0.5 - distance
     let swing_squared = body.world_swing_squared()
     let turns = swing_squared > config.allowed_overlap * config.allowed_overlap
-    if !turns && travel.length() <= 1.0e-7 { return 1.0 }
-    if !bodies.slots[index].sweep_all && remaining >= 0.0 && (!turns || swing_squared <= remaining * remaining) { return 1.0 }
-    let start = BodyPart { position: body.previous_position, rotation: body.previous_rotation, ..body.as_part() }
-    let part_count = bodies.shapes.part_count(body.shape)
-    let box = bodies.way_box(index)
-    let (min, max) = (box.min, box.max)
-    let fraction: f32 = 1.0
-    bodies.collect_solids(solids, min, max)
-    for k in 0..bodies.nearby_solids.len() {
-        let solid = solids.solid(bodies.nearby_solids[k])
-        if (solid.layers() & body.filter.mask) == 0 || solid.highest_top() < min.y || solid.shape.bottom > max.y { continue }
-        for i in 0..part_count {
-            if turns {
-                let part = bodies.shapes.moving_part(body, way, i)
-                fraction = scratch.turn_at_solid(bodies.shapes, part, solid_convex(solid), config, fraction, starts_step)
-            } else {
-                scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i))
-                scratch.second.set_convex(solid_convex(solid))
-                fraction = std.f32.min(fraction, free_solid_way(mut scratch.second, scratch.first, travel, config.allowed_overlap, config.seam_height, mut scratch.sweeps, starts_step))
+    if !turns && distance <= 1.0e-7 { return 1.0 }
+    let fast = bodies.slots[index].sweep_all || remaining < 0.0 || turns && swing_squared > remaining * remaining
+
+    // After impact the solver can slow the centre below the fast threshold
+    // while a rocking face still travels through a crest. Recheck a retained
+    // grid contact if a point can move beyond the solver's contact distance.
+    let recheck_grid = false
+    let clearance = config.contact_distance - distance
+    if starts_step && (body.filter.mask & interfaces.GROUND_LAYER) != 0 && (clearance < 0.0 || turns && swing_squared > clearance * clearance) {
+        let next = bodies.contact_heads[index].to_u64()
+        while next < bodies.last_contacts.len() {
+            let previous = bodies.last_contacts[next]
+            if previous.is_kept && previous.target == .Ground {
+                recheck_grid = config.ground_cells.is_some() || ground.collision_sampling() is .Grid { .. }
+                break
             }
+            next = previous.next.to_u64()
         }
     }
-    if solids.shapes() is .Some(shapes) {
-        bodies.collect_shapes(shapes, min, max)
-        for k in 0..bodies.nearby_shapes.len() {
-            let still = shapes.get(bodies.nearby_shapes[k])
-            if (still.layers & body.filter.mask) == 0 { continue }
+    if !fast && !recheck_grid { return 1.0 }
+    let part_count = bodies.shapes.part_count(body.shape)
+    let fraction: f32 = 1.0
+    if fast {
+        let start = BodyPart { position: body.previous_position, rotation: body.previous_rotation, ..body.as_part() }
+        let box = bodies.way_box(index)
+        let (min, max) = (box.min, box.max)
+        bodies.collect_solids(solids, min, max)
+        for k in 0..bodies.nearby_solids.len() {
+            let solid = solids.solid(bodies.nearby_solids[k])
+            if (solid.layers() & body.filter.mask) == 0 || solid.highest_top() < min.y || solid.shape.bottom > max.y { continue }
             for i in 0..part_count {
                 if turns {
                     let part = bodies.shapes.moving_part(body, way, i)
-                    fraction = scratch.turn_at_shape(bodies.shapes, part, shapes, still, config, fraction, starts_step)
+                    fraction = scratch.turn_at_solid(bodies.shapes, part, solid_convex(solid), config, fraction, starts_step)
                 } else {
-                    scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i).seen_from(still))
-                    fraction = std.f32.min(fraction, scratch.free_shape_way(shapes, still, still.rotation.conjugate().mul_vec3(travel), config, starts_step))
+                    scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i))
+                    scratch.second.set_convex(solid_convex(solid))
+                    fraction = std.f32.min(fraction, free_solid_way(mut scratch.second, scratch.first, travel, config.allowed_overlap, config.seam_height, mut scratch.sweeps, starts_step))
+                }
+            }
+        }
+        if solids.shapes() is .Some(shapes) {
+            bodies.collect_shapes(shapes, min, max)
+            for k in 0..bodies.nearby_shapes.len() {
+                let still = shapes.get(bodies.nearby_shapes[k])
+                if (still.layers & body.filter.mask) == 0 { continue }
+                for i in 0..part_count {
+                    if turns {
+                        let part = bodies.shapes.moving_part(body, way, i)
+                        fraction = scratch.turn_at_shape(bodies.shapes, part, shapes, still, config, fraction, starts_step)
+                    } else {
+                        scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i).seen_from(still))
+                        fraction = std.f32.min(fraction, scratch.free_shape_way(shapes, still, still.rotation.conjugate().mul_vec3(travel), config, starts_step))
+                    }
                 }
             }
         }
@@ -436,9 +457,10 @@ fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: Rigid
     if (body.filter.mask & interfaces.GROUND_LAYER) != 0 {
         for i in 0..part_count {
             let part = bodies.shapes.moving_part(body, way, i)
-            fraction = bodies.shapes.free_ground_way(ground, part, config, fraction, mut scratch.sweeps, starts_step)
+            if fast { fraction = bodies.shapes.free_ground_way(ground, part, config, fraction, mut scratch.sweeps, starts_step) }
             if config.cells_for(ground, mut scratch.sweeps) is .Some(cells) {
-                fraction = scratch.sweep_ground_cells(ground, cells, bodies.shapes, part, turns, config.allowed_overlap, fraction, mut bodies.ground_heights, starts_step)
+                // As on a later slice, allow settling only up to allowed_overlap.
+                fraction = scratch.sweep_ground_cells(ground, cells, bodies.shapes, part, turns, config.allowed_overlap, fraction, mut bodies.ground_heights, starts_step && !recheck_grid)
             }
         }
     }

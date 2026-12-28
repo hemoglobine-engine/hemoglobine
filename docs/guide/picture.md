@@ -95,7 +95,7 @@ level_models.clear(mut app.renderer.instances)
 
 - An instance from `add` stays until `clear`, and its handle is valid that long. `begin` and `end` do not touch it.
 - `clear` removes everything of the set. Use one set for each level, and the next level can use the same models.
-- `samples/outpost` shows its buildings and workers this way, `samples/crates` its loose things, and `samples/starter` its coins.
+- `samples/outpost` shows its buildings and workers this way. `samples/crates` uses it for loose objects.
 
 ## Shapes without a file
 
@@ -307,7 +307,6 @@ app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position, 
 - On a slope, `ground_normal` tilts it.
 - It lies on what is within 15 cm above and below `ground_position`, so it does not darken the figure in the air.
 - These shadows do not count for the limit of 256 decals.
-- `samples/starter` has one below the ball.
 
 ## Particles, lines and your own drawing in the scene
 
@@ -361,15 +360,17 @@ Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable t
 
 Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays against visible opaque depth. Their hits read the mip levels of this frame’s light. The profiler separates `reflection levels` and `reflections`. A hit fades at the screen boundary, distance limit and roughness limit. The remaining reflection comes from the room containing the receiver, then from the sky. Without a room capture the sky is still available.
 
-Use `--reflections` in Room at Scene, High or Highest. The sample takes its first snapshot after positioning the models and lights. It refreshes after a door settles or the geometry, surface appearance, texture detail, lamps, clock, quality or installed shaders change. Rewriting the same transform and playing the idle pose do not restart a capture. It waits for two matching observations and skips pending harness views, sleep transitions and shader reloads. It leaves the player and the player’s shadow out of the cubes. If the initial capture fails, the error propagates to the caller. A failed refresh keeps the last successful maps and logs a warning. Another observed state change permits a retry.
+Use `--reflections` in Room at Scene, High or Highest. The sample takes its first snapshot after positioning the models and lights. It refreshes after a door settles or the geometry, surface appearance, texture detail, lamps, clock, quality or installed shaders change. Rewriting the same transform and playing the idle pose do not restart a capture. It waits for two matching lighting observations and skips pending harness views, sleep transitions and shader reloads. It leaves the player and the player’s shadow out of the cubes. If the initial capture fails, the error propagates to the caller. A failed refresh keeps the last successful maps and logs a warning. Another observed state change permits a retry. It also refreshes after a light change from the harness command `set_rendering`, which the editor's Light panel sends. A game reads that change with `app.shown_sky`, `app.shown_settings` and `app.rendering_revision`. In a window Room draws at most one face between game frames and filters after the last face. The first face fixes the model poses for the whole set. A moving object can change every frame. The next refresh picks up its latest pose, so the reflection follows one refresh behind. A change of lighting or loss of the captured resources discards the unfinished set. `--reflection-burst` draws the whole set in one frame gap, as a single picture does.
 
-When the harness reads Room values, `reflection_refreshes` counts successful captures starting with the initial set. `reflection_faces` gives the number of faces in a full set. `reflection_last_ns` measures wall time for the latest attempt, including the waits and filtering. Check `reflection_failed` before using a duration. The displayed value follows the attempt by one frame.
+Use `--reflection-budget P` in a Room window to trade refresh frequency for game work. The default target is 4 percent, adjustable from 1 to 100. After one face the next submission waits until that share of the regular frames covers the capture work so far. Each side uses the larger of accumulated CPU time and GPU time. Idle frames earn no credit. The target is approximate because a face and the final filter each run as a whole, and the filter publishes as soon as it completes. Lower values take longer to follow movement but preserve all six faces, their resolution and their filtering. Room normally shades reflections on the visible mesh of the brass vase. A depth test keeps the existing light on the background and on objects that cover the vase. The default uses local probes and the sky, with no screen rays or screen mip generation. Faces reuse the current sky and bounced light, keeping independent sun shadows at the Low preset’s shadow resolution. For screen-space hits, `--reflection-steps N` adds 1 to 128 steps per ray within the rectangle. Zero skips tracing. Use `--reflection-full` for the full window and independently lit captures. This selects 48 steps unless overridden.
+
+When the harness reads Room values, `reflection_refreshes` counts successful captures starting with the initial set. `reflection_faces` gives the number of faces in a full set. `reflection_last_ns` sums CPU time in the submission calls for the latest spread attempt. For a burst it includes waiting for the GPU. Check `reflection_failed` before using a duration. The displayed value follows the attempt by one frame. `reflection_steps` counts the submissions, `reflection_step_max_ns` measures the longest submission call and `reflection_interval_max_ns` covers the longest frame interval during a refresh. `reflection_deferred_frames` counts game frames that continued while a submission was pending. `reflection_restarts` counts discarded sets. Compare `reflection_models`, `reflection_running_models` and `reflection_installed_models` at `reflection_frame` to follow the observed, captured and displayed revisions. `tools/reflection_refresh.py OUT` measures both ways in a window and writes `result.txt` into the folder. Only a person starts it. On macOS with `cjpeg` installed, set `REFLECTION_PICTURES=1` to repeat the changes for pictures after measurement. Append `--material` to the command for a separate run that disables screen tracing, switches the table to blue and back with B, then moves it with L. Look in `OUT/material` for the brass vase pictures and `counters.json`. Use `--cost` instead to compare the default with a lower refresh budget and 48 screen steps. `reflection_pixels` gives the number of pixels in the resolve rectangle. Compare `reflection_last_ns` and `reflection_gpu_ns` against `reflection_game_cpu_ns` and `reflection_game_gpu_ns` during the same refresh. The GPU counter uses completed window frames and stays zero without GPU timestamps. `reflection_budget_frames` counts the gaps left for regular game work.
 
 With the harness attached, `reflection_profile` describes the most recent successful attempt and clears on failure. Each entry in `faces` identifies the room and cube face, both numbered from zero. `encode_ns` measures CPU time from camera setup through submission. `gpu_ns` covers that face's GPU work including the copy and, on face five, mip generation. `filter_gpu_ns` covers the final shared filtering pass. A missing time means no usable timestamp. CPU and GPU work can overlap.
 
 Each face has its own visibility submission `serial`. Only compare a valid `visibility` record with that serial. `direct_views` holds up to 192 lists. `direct_views_omitted` counts additional lists. These captures are separate from the displayed frame. Never count their submissions as presentations.
 
-In a custom scene call `renderer.capture_room_probes(rooms, sky)?` between frames. Each `environment_light.RoomBox` has world-space corners `low` and `high`, a capture `eye` strictly inside and a `blend` distance in metres. The helper renders six 128-pixel-square faces per room. All faces use the same dynamic lamps. The next game frame keeps any pending lamps. The first face finishes before the remaining faces use the two-frame queue. Filtering and publication finish before the call returns, so a refresh can stall the caller. Keep at most two other renderer submissions in flight. If using the harness, defer the call while `runner.has_pending_look()` is true. The helper includes visible models in their current poses and excludes custom draws in open passes. The game decides when a changed scene needs a new snapshot.
+In a custom scene call `renderer.capture_room_probes(rooms, sky)?` between frames. Each `environment_light.RoomBox` has world-space corners `low` and `high`, a capture `eye` strictly inside and a `blend` distance in metres. The helper renders six 128-pixel-square faces per room. All faces use the same dynamic lamps. The next game frame keeps any pending lamps. The first face finishes before the remaining faces use the two-frame queue. Filtering and publication finish before the call returns, so a refresh can stall the caller. To spread the work, make a `flat_renderer.RoomCaptureRun` with `RoomCaptureRun.new(rooms)?` and call `renderer.step_room_capture(mut run, sky)?` once between two frames until it returns true. A call polls the previous submission and may draw a face, submit the filter or publish the finished set. The optional last argument `budget_ns` is a cumulative allowance from the start of the run. Without it each free gap can submit work. Set `renderer.reflection_receiver` to an opaque instance handle to restrict the resolve to its visible triangles. The projected box limits the draw and gives an upper bound on shaded pixels. An invisible or offscreen receiver skips the pass. Leave the handle empty for full-screen reflections. Pass true as the third argument to `RoomCaptureRun.new` only when each step follows a normal frame with the same sky and bounce field. Each face renews the shadows and resets the history. Keep lighting, sky and settings fixed and retain the models and their images. Call `run.free()` on success, failure or cancellation. Early cancellation can wait for outstanding work. Keep at most two other renderer submissions in flight. With the harness, call `app.defer_looks(run.busy())` before the next frame and skip capture while `runner.has_pending_look()` or `app.look_waiting()` is true. The helper copies model poses on the first face and excludes custom draws in open passes. The game decides when a changed scene needs a new snapshot.
 
 A game with existing maps can call `renderer.set_room_probes(frame, probes)?` before preparing the frame. Supply up to eight `environment_light.RoomProbe` values, each with a box and a linear RGBA16F cube with a full mip chain. The engine filters all levels once. An empty list releases the room maps.
 
@@ -404,6 +405,54 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - `soft_distance` fades the billboard where it meets an opaque surface. Particles share the depth copy with refractive water. Without water they need no extra color copy.
 - The GPU orders all visible particles in the pool from back to front, then draws them indirectly. They take light from the sun, clustered lamps, the environment and any active diffuse probe grid. Other transparent draws retain their position in the scene pass.
 - Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
+- `turbulence` is the speed in metres per second of a curl-noise air flow, and `eddy_size` the size of one swirl in metres. `particles.set_wind(wind)` sets the air velocity for the whole pool. A mote follows the air only through its `drag`.
+- A burst with `turbulence` 0 in a pool without wind moves as before.
+- Set `ribbon` on a burst for tapered, glowing strips that follow the velocity. `particles.restart(seed)` clears the pool and restarts its random sequence.
+
+### Fire
+
+`fire_view` draws a flame from its diameter and height in metres. `samples/flooded_ruin` uses it for its torches.
+
+```blood
+// Add these entries to the app's shader lists alongside those for water.
+shader_files: ["gpu_particles", "fire_view"]
+shader_headers: [effects_view.gpu_particle_header(), fire_view.shader_header()]
+
+// Once, with the particle pool.
+let fires = fire_view.Fires.new(app.renderer.gpu, app.shaders)?
+
+// Each frame, after setting the view. Keep the flames in the same order.
+let seconds = app.renderer.view.time
+fires.begin(wind, seconds)
+let index = fires.add(fire_view.Flame { base, diameter, height, seed }, style)
+let state = fires.light(index)
+lamp.position = lamp_base.add(state.offset)
+lamp.color = lamp_color.scale(state.factor)
+app.renderer.lights.add_dynamic(lamp)
+fires.emit(mut particles, dt)
+app.renderer.simulate_particles(mut particles, dt)
+lake_waves.update(frame, mut app.renderer, wave_wind)
+lake.request_mirror(mut app.renderer)
+fires.request(mut app.renderer)
+let surfaces = app.begin_surface_pass(frame, scene)
+let scene_pass = app.light_surfaces(frame, move surfaces)
+fires.draw_shimmer(scene_pass.pass, app.renderer)
+lake.draw_waves(lake_waves, scene_pass.pass, app.renderer, wave_wind, 0.0)
+fires.draw_flames(scene_pass.pass, app.renderer)
+app.draw_particles(scene_pass)
+```
+
+- Diameter and height in still air give the heat release rate in kilowatts through Heskestad’s flame height equation.
+- McCaffrey’s gas speeds give the rise speed and drag. The lifetime is the time a mote takes to rise the height of the flame.
+- The puff rate is 1.5 / √D in hertz for diameter D in metres (Cetegen and Ahmed).
+- The tilt is `wind / rise speed`, the sideways travel per metre of rise.
+- `Fires.light` gives the strength factor and position offset for the game’s lamp.
+- Call `draw_shimmer` first in the scene pass. Its opaque image hides transparent objects behind the column.
+- `GpuBurst.shape` defaults to `.Round`. Fire uses `.Ribbon` for tapered, luminous wisps and `.Smoke` for clouds lit by the sky. Both use the same motion and depth tests as round motes.
+- `draw_flames` integrates light through the moving gas up to the first opaque surface. Call it before drawing the GPU pool so smoke, glowing wisps and sparks can pass over the flame.
+- The lake mirror and room probes show no flame volumes or motes.
+- `Flame.intensity` scales the flame, smoke, embers and shimmer together. A game can use `fire.Fires.intensity` for this value.
+- Run `samples/flooded_ruin` with `--measure --fire` to save the pictures that `tools/fire_pictures.py` checks.
 
 ## Models from Blender or from a model pack
 
@@ -420,7 +469,7 @@ The model file takes over these parts of the glTF file:
 | Normals and tangents | One tangent frame per vertex. With UVs, the importer keeps usable tangents or generates them using [a variant of MikkTSpace](../../tools/tangents.py). Without UVs it stores a fallback tangent |
 | Base colour, metal and roughness, normal map with its scale, occlusion with its strength, emission, each with its factor and its texture, PNG or JPEG | `Model.materials` |
 | `alphaMode` with its cutoff, `doubleSided` | `Material.alpha_mode`, `alpha_cutoff` and `is_double_sided` |
-| `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_specular` and `KHR_materials_volume` | Emission, transmission, index of refraction, specular strength and colour, thickness and attenuation |
+| `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_volume` and `KHR_materials_diffuse_transmission` | Emission, transmission, index of refraction, specular strength and colour, thickness, attenuation and diffuse transmission |
 | `KHR_texture_transform`, texture coordinates and wrapping | Each material can use up to two UV sets and two distinct pairs of `wrapS` and `wrapT` across all its maps. The importer rejects a third set or pair |
 | The names of the top nodes | The parts, 128 at most |
 
@@ -455,6 +504,16 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | `attenuationDistance`, `attenuationColor` | `attenuation_distance`, `attenuation_color` | The distance in metres at which white light reaches the attenuation colour. Omit the distance in glTF or use zero in a shared material to disable absorption |
 
 Imported maps resolve beside the model under `textures/`. Shared maps resolve from the project root. Keep the model and its textures together under `assets/` and the shared file under `materials/` for [automatic packaging](start.md#package-a-game-from-the-editor). A shared material reads the first UV set with repeat wrapping. Its map paths do not carry the source sampler or separate transforms.
+
+### Light through skin and wax
+
+A model material with `KHR_materials_volume` (`thicknessFactor` above zero) and `KHR_materials_diffuse_transmission` (`diffuseTransmissionFactor` above zero) lets the sun and the lamps shine through its body. The share that arrives after a path of `x` metres is `attenuationColor ^ (x / attenuationDistance)`. The shadow map of the light gives the path. Where no shadow map holds the body, the path is the thickness times the mean scale of the instance. The light is multiplied by the base colour, by one minus the metal factor and by the transmission factor. It ignores the normal map, the metal map and the colours of the vertices. With a thickness of zero the material stays a thin leaf and takes sunlight alone.
+
+The skin of a person takes the same light with the measured coefficients of skin (Jensen and others 2001, "Skin1"). A person has no thickness of its own, so only a light with a shadow map shines through, and only where the map is fine enough for the part. An ear lights up near the camera first.
+
+The light from behind is added to the reflected light, which keeps its full strength. Blended materials and glass take no such light. The sky, bounced light and reflections do not shine through a body.
+
+`RenderSettings.subsurface` scales this light from 0 to 1. `app.renderer.subsurface = false` and `HEMOGLOBINE_SUBSURFACE=0` in the environment turn it off.
 
 ### Preparing a model for a shared material
 

@@ -33,6 +33,101 @@ priv fn Scratch.touches_shape(mut scratch: Scratch, shapes: ShapeStore, place: B
     }
 }
 
+priv fn RigidBodies.world_inside<G: interfaces.Terrain, S: Solids>(
+    mut bodies: RigidBodies, ground: G, solids: S, own: VisitParts, target: SensorTarget, cells: Option<ContactGrid>, time: f32, mut scratch: Scratch
+) -> (bool, bool) {
+    let inside = false
+    let uncertain = false
+    for k in 0..own.count {
+        let (member, filter) = bodies.visit_member(own, k)
+        if filter.layers == 0 { continue }
+        let place = scratch.visit_pose(own.index, member, time)
+        match target {
+            .Solid(id) => {
+                let solid = solids.solid(id)
+                if (filter.mask & solid.layers()) == 0 { continue }
+                inside = scratch.touches_solid(bodies.shapes, place, solid_convex(solid))
+            }
+            .Shape(id) => {
+                let .Some(scene) = solids.shapes() else { return (false, false) }
+                let still = scene.get(id)
+                if (filter.mask & still.layers) == 0 { continue }
+                inside = scratch.touches_shape(bodies.shapes, place, scene, still)
+            }
+            .Ground => {
+                if (filter.mask & interfaces.GROUND_LAYER) == 0 { continue }
+                let before = scratch.sweeps.ground_contact_fallbacks
+                inside = scratch.touches_ground(ground, cells, bodies.shapes, place, mut bodies.ground_heights)
+                // A positive support sample confirms contact. A negative
+                // fallback cannot prove a gap. Check the other members too.
+                if !inside && scratch.sweeps.ground_contact_fallbacks != before { uncertain = true }
+            }
+            .Sensor { .. } => return (false, false)
+        }
+        if inside { break }
+    }
+    (inside, uncertain)
+}
+
+// Both endpoints are clear. Sweep each eligible member and retain the
+// earliest confirmed overlap in the requested direction, in slice time.
+priv fn RigidBodies.world_touch_between<G: interfaces.Terrain, S: Solids>(
+    mut bodies: RigidBodies, ground: G, solids: S, own: VisitParts, target: SensorTarget, cells: Option<ContactGrid>,
+    start: f32, end: f32, backward: bool, mut scratch: Scratch
+) -> Option<f32> {
+    let found: Option<f32> = .None
+    let config = Config { allowed_overlap: 0.0, seam_height: 0.0 }
+    for k in 0..own.count {
+        let (member, filter) = bodies.visit_member(own, k)
+        if filter.layers == 0 { continue }
+        let leg = scratch.visit_leg(own.index, member, start, end)
+        if backward { leg = leg.reversed_leg() }
+        let share = match target {
+            .Ground => {
+                if (filter.mask & interfaces.GROUND_LAYER) == 0 { continue }
+                let time = bodies.shapes.free_ground_way(ground, leg, bodies.config, 1.0, mut scratch.sweeps, true, .Touch)
+                if cells is .Some(grid) {
+                    time = scratch.sweep_ground_cells(ground, grid, bodies.shapes, leg, leg.turn > 0.0, 0.0, time, mut bodies.ground_heights)
+                }
+                time
+            }
+            .Solid(id) => {
+                let solid = solids.solid(id)
+                if (filter.mask & solid.layers()) == 0 { continue }
+                scratch.turn_at_solid(bodies.shapes, leg, solid_convex(solid), config, 1.0)
+            }
+            .Shape(id) => {
+                let .Some(scene) = solids.shapes() else { return .None }
+                let still = scene.get(id)
+                if (filter.mask & still.layers) == 0 { continue }
+                scratch.turn_at_shape(bodies.shapes, leg, scene, still, config, 1.0)
+            }
+            .Sensor { .. } => return .None
+        }
+        if share >= 1.0 { continue }
+        for sample in inside_samples(share) {
+            let place = leg.at(sample)
+            let inside = match target {
+                .Ground => scratch.touches_ground(ground, cells, bodies.shapes, place, mut bodies.ground_heights)
+                .Solid(id) => scratch.touches_solid(bodies.shapes, place, solid_convex(solids.solid(id)))
+                .Shape(id) => {
+                    let .Some(scene) = solids.shapes() else { return .None }
+                    scratch.touches_shape(bodies.shapes, place, scene, scene.get(id))
+                }
+                .Sensor { .. } => return .None
+            }
+            if !inside { continue }
+            let time = if backward { end - (end - start) * sample } else { start + (end - start) * sample }
+            if found is .Some(best) {
+                if backward { found = .Some(std.f32.max(time, best)) }
+                else { found = .Some(std.f32.min(time, best)) }
+            } else { found = .Some(time) }
+            break
+        }
+    }
+    found
+}
+
 // Only current targets reach here, so a removed target is never dereferenced.
 // A grid or a mesh may have a valley between two contacts even on a straight path.
 fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
@@ -64,6 +159,9 @@ fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
     let legs = samples.clone()
     for k in 1..legs.count { samples.add((legs.times[k - 1] + legs.times[k]) * 0.5) }
     for time in visit_samples() { samples.add(time) }
+    // Match the confirmed-time cap in TargetVisits.world_times.
+    let budget: u64 = 24
+    let clear_at: Option<f32> = .None
     let next: u64 = 0
     for sample in 0..samples.count {
         let time = samples.times[sample]
@@ -71,42 +169,40 @@ fn RigidBodies.world_reentries<G: interfaces.Terrain, S: Solids>(
         // mapping the leg back onto the slice. Keep its original result.
         if next < confirmed.count && confirmed.times[next] == time {
             gaps.observe(true)
+            clear_at = .None
             next += 1
             continue
         }
-        let inside = false
-        let uncertain = false
-        for k in 0..own.count {
-            let (member, filter) = bodies.visit_member(own, k)
-            if filter.layers == 0 { continue }
-            let place = scratch.visit_pose(own.index, member, time)
-            match target {
-                .Solid(id) => {
-                    let solid = solids.solid(id)
-                    if (filter.mask & solid.layers()) == 0 { continue }
-                    inside = scratch.touches_solid(bodies.shapes, place, solid_convex(solid))
-                }
-                .Shape(id) => {
-                    let .Some(scene) = solids.shapes() else { return 0 }
-                    let still = scene.get(id)
-                    if (filter.mask & still.layers) == 0 { continue }
-                    inside = scratch.touches_shape(bodies.shapes, place, scene, still)
-                }
-                .Ground => {
-                    if (filter.mask & interfaces.GROUND_LAYER) == 0 { continue }
-                    let before = scratch.sweeps.ground_contact_fallbacks
-                    inside = scratch.touches_ground(ground, cells, bodies.shapes, place, mut bodies.ground_heights)
-                    // A positive support sample confirms contact. A negative
-                    // fallback cannot prove a gap. Check the other members too.
-                    if !inside && scratch.sweeps.ground_contact_fallbacks != before { uncertain = true }
-                }
-                .Sensor { .. } => return 0
-            }
-            if inside { break }
-        }
+        let (inside, uncertain) = bodies.world_inside(ground, solids, own, target, cells, time, mut scratch)
         if !inside && uncertain {
             scratch.sweeps.sensor_limits += 1
+            clear_at = .None
             continue
+        }
+        if inside {
+            clear_at = .None
+        } else {
+            if clear_at is .Some(from) {
+                if budget == 0 {
+                    scratch.sweeps.sensor_limits += 1
+                } else {
+                    budget -= 1
+                    if bodies.world_touch_between(ground, solids, own, target, cells, from, time, false, mut scratch) is .Some(first) {
+                        let last = bodies.world_touch_between(ground, solids, own, target, cells, from, time, true, mut scratch) ?? first
+                        gaps.observe(true)
+                        if last > first {
+                            for fraction in visit_samples() {
+                                if fraction == 0.0 || fraction == 1.0 { continue }
+                                let at = first + (last - first) * fraction
+                                let (touching, unsure) = bodies.world_inside(ground, solids, own, target, cells, at, mut scratch)
+                                if !unsure { gaps.observe(touching) }
+                            }
+                            gaps.observe(true)
+                        }
+                    }
+                }
+            }
+            clear_at = .Some(time)
         }
         gaps.observe(inside)
     }

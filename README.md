@@ -39,7 +39,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
 
 ```zsh
 samples/hello/run.sh                                  # shows it
-tools/editor.sh                                       # "New project" makes a game of your own from samples/starter
+tools/editor.sh                                       # "New project" starts with an empty level and a movable player
 ```
 
 [`docs/new_game.md`](docs/new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
@@ -83,8 +83,6 @@ The [picture guide](docs/guide/picture.md#graphics-quality) lists graphics setti
 
 ## Samples
 
-`samples/starter` is the game that a new game starts from: a ball that rolls, jumps and collects coins. It has the splash screen of the engine, a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
-
 `samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. It combines simple models with [brass, parquet and glass](samples/room/assets/MATERIALS.md). The poster is a decal. The door uses [recorded effects](samples/room/assets/sounds/SOURCES.md). Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
@@ -109,7 +107,7 @@ samples/hills/run.sh
 
 `samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the loading screen of `brand`. It uses `brand`, `roads`, `traffic`, `minimap` and `ground_view`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
 
-`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`.
+`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`. `--measure --fire` writes the pictures of one torch that `tools/fire_pictures.py` checks. Its torches burn with `fire_view`.
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
@@ -120,8 +118,6 @@ samples/hills/run.sh
 `samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all.
 
 `samples/driving` is a small hilly place with a road, a ramp and a van with six loose crates in its open back. You get in with E, drive with W A S D, slide with the handbrake on Space, and jump over the ramp. R makes the road wet and N makes it night. It uses `vehicles`, `rigid_bodies` and `static_world`. `samples/driving/run.sh` starts it. With `--script "key E; wait 2"` it opens no window and prints where the van is and how many crates it still carries.
-
-`samples/level_editor` is a small yard with gems, a guard and an exit. The yard comes from `level.json`. F1 opens the level editor in the running game, and Cmd+S saves the file. It uses `levels`, `level_editor` and `level_editor_view`. `samples/level_editor/run.sh` starts it.
 
 `samples/outpost` is a small settlement on a grid. You place houses, workshops and rows of walls. The workers carry the goods and build them. Keys 1 to 4 pick a building, R turns it, a click or a drag places it, and X demolishes the building under the mouse. It uses `jobs`, `grid_placement`, `pathfinding` and `time_of_day.Calendar`. Its rules are in `outpost.blood`. `samples/outpost/run.sh` starts it.
 

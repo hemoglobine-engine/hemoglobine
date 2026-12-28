@@ -1,0 +1,118 @@
+namespace fire_view
+
+// Invert the continuous flame height L = 0.235 Q^(2/5) - 1.02 D, with Q in kW.
+const HESKESTAD_HEAT: f32 = 0.235 // Heskestad (1983), quoted in De la Cruz-Ávila et al. (2020), Table 6, eq. 18, arxiv.org/abs/2008.12209
+const HESKESTAD_DIAMETER: f32 = 1.02 // Heskestad (1983), same equation
+
+// McCaffrey, Purely Buoyant Diffusion Flames, NBSIR 79-1910 (1979).
+const FLAME_SPEED: f32 = 6.84 // McCaffrey Table 1, p. 27, flame V / sqrt(z)
+const INTERMITTENT_SPEED: f32 = 1.93 // McCaffrey Table 1, intermittent V / Q^(1/5)
+const FLAME_RISE: f32 = 797.0 // McCaffrey Table 1, flame temperature rise in K
+const INTERMITTENT_RISE: f32 = 62.9 // McCaffrey Table 1, intermittent rise times z / Q^(2/5)
+const PLUME_RISE: f32 = 21.6 // McCaffrey Table 1, plume rise times z^(5/3) / Q^(2/3)
+const FLAME_END: f32 = 0.0793 // McCaffrey Table 1, flame to intermittent intersection
+const PLUME_START: f32 = 0.198 // McCaffrey Table 1, intermittent to plume intersection
+const PLUME_SPREAD: f32 = 0.195 // McCaffrey §3.2, p. 13, mean plume slope at 1/e of centre speed
+const PRESSURE_SWING: f32 = 0.35 // McCaffrey §3.4, p. 20, RMS pressure divided by mean pressure
+const PUFF: f32 = 1.5 // Cetegen and Ahmed, f = 1.5 / sqrt(D), Xia and Zhang (2018), p. 10, arxiv.org/abs/1803.10400
+const GRAVITY: f32 = 9.81 // docs/animation-compendium/core/laws.md, Units and scale
+const AMBIENT: f32 = 293.15 // K, modules/sound/mixer/air.blood:9
+const AIR_REFRACTIVITY: f32 = 0.000293 // en.wikipedia.org/wiki/List_of_refractive_indices, gases at 0 °C and 1 atm, air at 589.29 nm
+const AIR_REFRACTIVITY_AT: f32 = 273.15 // K at 0 °C, modules/sound/mixer/air.blood:8
+
+// One burning place. `base` is the middle of the fuel surface. `diameter` and `height` are those of the flame in still air, in metres.
+@derive(Copy) pub struct Flame { pub base: math.Vec3, pub diameter: f32, pub height: f32, pub intensity: f32 = 1.0, pub seed: u32 = 0 }
+
+@derive(Copy) pub struct FlameStyle {
+    pub color: math.Vec3                                                       // linear, from the game
+    pub smoke_color: math.Vec3 = math.Vec3 { x: 0.714, y: 0.753, z: 0.800 }  // 0xb6c0cc, apps/game_editor/panels/particles.blood:189
+    // Live motes of a full flame.
+    pub flame_motes: f32 = 96.0 // no source
+    pub flame_opacity: f32 = 0.5     // no source
+    pub flame_glow: f32 = 1.0        // the largest glow of a model surface, shaders/flat_renderer_surface.slang:33
+    // Motes per second.
+    pub smoke_rate: f32 = 12.0 // no source
+    pub smoke_seconds: f32 = 3.0     // no source
+    pub smoke_opacity: f32 = 0.25    // modules/app/rules_game/emitters.blood:91
+    // Motes per second.
+    pub ember_rate: f32 = 6.0 // no source
+    pub ember_seconds: f32 = 1.5     // no source
+    // Metres.
+    pub ember_radius: f32 = 0.01 // no source
+    pub ember_glow: f32 = 4.0        // no source
+    pub ember_bounce: f32 = 0.3      // docs/guide/picture.md:390
+    pub turbulence: f32 = 0.175      // share of the rise speed: PRESSURE_SWING / 2, because the velocity follows the square root of the pressure
+    pub eddy_share: f32 = 0.5        // eddy size / diameter. no source
+    pub light_swing: f32 = 0.152     // 0.079 + 0.073, samples/flooded_ruin/ruin.blood:28 at revision 4120176d
+    pub shimmer: f32 = 1.0           // 1 is the computed angle
+    // Metres.
+    pub shimmer_eddy: f32 = 0.01 // no source
+    // The column ends where the temperature rise falls to this share of that of the flame.
+    pub shimmer_floor: f32 = 0.1 // no source
+}
+
+@derive(Copy) pub struct Plume {
+    pub heat: f32                // Q, kW
+    pub rise_speed: f32          // v, m/s
+    pub lift: f32                // A, m/s²
+    pub drag: f32                // k, 1/s
+    pub lifetime: f32            // tau, s
+    pub puff_rate: f32           // omega, rad/s
+    pub puff_depth: f32          // 0 to 1
+    pub puff_phase: f32          // rad
+    pub smoke_drag: f32          // 1/s
+    pub flame_rise: f32          // K
+    pub intermittent_rise: f32   // K m / kW^0.4
+    pub plume_rise: f32          // K (m / kW^0.4)^(5/3)
+    pub column_height: f32       // m
+    pub column_half_width: f32   // m
+}
+
+@derive(Copy) pub struct LightState { pub offset: math.Vec3, pub factor: f32 }
+
+pub fn Flame.plume(flame: Flame, style: FlameStyle) -> Plume {
+    let heat = std.f32.pow((flame.height + HESKESTAD_DIAMETER * flame.diameter) / HESKESTAD_HEAT, 2.5)
+    let rise_speed = INTERMITTENT_SPEED * std.f32.pow(heat, 0.2)
+    // V = FLAME_SPEED * sqrt(z) gives V² = 2 * lift * z. Drag sets the terminal speed.
+    let lift = FLAME_SPEED * FLAME_SPEED * 0.5
+    let drag = lift / rise_speed
+    // Bisect the integrated height from rest over the interval in fire plan S3.
+    let low: f32 = 0.0
+    let high: f32 = 10.0
+    for _ in 0..40 {
+        let t = (low + high) * 0.5
+        let risen = rise_speed * (t - (1.0 - std.f32.exp(-drag * t)) / drag)
+        if risen < flame.height { low = t } else { high = t }
+    }
+    let lifetime = (low + high) * 0.5
+    let puff_rate = std.f32.TAU * PUFF / std.f32.sqrt(flame.diameter)
+    // Integrating one lifetime of emission reduces its amplitude by wave / half.
+    let half = puff_rate * lifetime * 0.5
+    let wave = std.f32.abs(std.f32.sin(half))
+    let puff_depth = if style.light_swing <= 0.0 { 0.0 } else if wave < 0.001 { 1.0 } else { std.f32.min(1.0, style.light_swing * half / wave) } // S3, step 7
+    // modules/foundation/rand/hashed_random.blood:23, scaled by the size of the u32 range.
+    let puff_phase = std.f32.TAU * (flame.seed.wrapping_mul(0x9E3779B9).to_f32() / 4294967296.0)
+    // McCaffrey p. 1, V proportional to z^(-1/3) gives dV/dt = -V² / (3 z).
+    let smoke_drag = rise_speed / (3.0 * PLUME_START * std.f32.pow(heat, 0.4))
+    let flame_rise = FLAME_RISE
+    let intermittent_rise = INTERMITTENT_RISE
+    let plume_rise = PLUME_RISE
+    let column_height = std.f32.pow(plume_rise / (style.shimmer_floor * flame_rise), 0.6) * std.f32.pow(heat, 0.4)
+    let column_half_width = flame.diameter * 0.5 + PLUME_SPREAD * column_height
+    Plume {
+        heat, rise_speed, lift, drag, lifetime, puff_rate, puff_depth, puff_phase, smoke_drag
+        flame_rise, intermittent_rise, plume_rise, column_height, column_half_width
+    }
+}
+
+pub fn Plume.lean(plume: Plume, wind: math.Vec3, height: f32) -> math.Vec3 {
+    math.Vec3.new(wind.x, 0.0, wind.z).scale(height / plume.rise_speed)
+}
+
+// The lamp follows the mean height and the number of live flame motes.
+pub fn Plume.light(plume: Plume, flame: Flame, wind: math.Vec3, seconds: f32) -> LightState {
+    let a = plume.puff_rate * seconds + plume.puff_phase
+    let b = plume.puff_rate * plume.lifetime
+    let factor = flame.intensity * (1.0 + plume.puff_depth * (std.f32.sin(a) - std.f32.sin(a - b)) / b)
+    LightState { offset: plume.lean(wind, flame.height * 0.5), factor }
+}
