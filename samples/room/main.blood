@@ -333,6 +333,10 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
             app.publish("reflection_interval_max_ns", captures.interval_max_ns)
             app.publish("reflection_restarts", captures.restarts)
             app.publish("reflection_capturing", captures.run.is_some())
+            app.publish("reflection_frame", run.frame_count)
+            app.publish("reflection_models", captures.latest_models)
+            app.publish("reflection_running_models", if captures.running is .Some(key) { key.models } else { 0 })
+            app.publish("reflection_installed_models", if captures.installed is .Some(key) { key.models } else { 0 })
             app.publish("reflection_spread", spread)
             app.publish("frame_interval_ns", captures.frame_interval_ns)
             app.publish("reflection_quality", quality_name(app.renderer.quality()))
@@ -347,6 +351,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
             break
         }
     }
+    captures.drop_run()
     app.finish_saves(save_worker)
 }
 
@@ -362,9 +367,16 @@ priv fn room_sky(day: time_of_day.Day) -> skylight.Sky {
     models: u64, lamps: u64, rendering: u64
 }
 
+// Moving instances belong to the next cube. Lighting still belongs to all faces.
+priv fn RoomSnapshot.same_light(a: RoomSnapshot, b: RoomSnapshot) -> bool {
+    let adjusted = RoomSnapshot { models: b.models, ..a }
+    adjusted == b
+}
+
 priv fn RoomCaptures.snapshot(mut captures: RoomCaptures, app: application.App, game: Game) -> RoomSnapshot {
     let day = game.day
     let models = captures.models.observe(app.renderer.model_draws, app.renderer.instances, .Some(game.figure), .Some(game.ida))
+    captures.latest_models = models
     let lamps = captures.lamps.observe(app.renderer.lights)
     RoomSnapshot {
         door: game.is_door_open, lamp: game.is_lamp_on, year: day.year, month: day.month, date: day.day_of_month
@@ -376,6 +388,7 @@ struct RoomCaptures {
     rooms: Vec<environment_light.RoomBox> = []
     models: model_renderer.ReflectedModels = model_renderer.ReflectedModels.new()
     lamps: lighting.ReflectedLamps = lighting.ReflectedLamps.new()
+    latest_models: u64 = 0
     completed: u64 = 0
     last_ns: u64 = 0
     last_failed: bool = false
@@ -499,6 +512,11 @@ priv fn RoomCaptures.step(mut captures: RoomCaptures, mut app: application.App, 
     let sky = app.shown_sky(room_sky(game.day))
     let settings = app.shown_settings(flat_renderer.RenderSettings {})
     let done = captures.step_run(mut app.renderer, game, mut run, sky, settings) catch { platform.GpuError { message } => {
+        if !run.models_available(app.renderer) {
+            captures.run = .Some(move run)
+            captures.drop_run()
+            return
+        }
         run.free()
         captures.running = .None
         captures.failed = .Some(key)
@@ -551,8 +569,8 @@ priv fn RoomCaptures.start(mut app: application.App, mut session: Session) -> Ro
 // Run only after the game frame has been committed. Keep the last good cube
 // through a door swing or sleep, and coalesce consecutive changes. The two
 // simulation poses must agree because the displayed door is interpolated.
-// With `spread` a refresh draws one face in each call. A change before the last face drops the run,
-// and the settled scene starts a new one. Without it the whole set is drawn in this call, for a single picture.
+// Spread draws the first pose to completion. While it draws, newer poses
+// coalesce into the next refresh. Burst still waits for a settled scene.
 priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.App, session: Session, spread: bool)
         needs { platform.Rt, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if captures.rooms.is_empty() { return }
@@ -563,12 +581,14 @@ priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.Ap
         captures.drop_run()
         return
     }
-    if captures.run.is_some() && captures.running != .Some(key) { captures.drop_run() }
+    if captures.running is .Some(start) && !start.same_light(key) { captures.drop_run() }
     if captures.run.is_none() {
         if captures.failed == .Some(key) { return }
         captures.failed = .None
         if captures.installed == .Some(key) { captures.pending = .None; return }
-        if captures.pending != .Some(key) { captures.pending = .Some(key); return }
+        let stable = spread && (captures.installed is .Some(last) && last.same_light(key) ||
+            captures.pending is .Some(previous) && previous.same_light(key))
+        if !stable && captures.pending != .Some(key) { captures.pending = .Some(key); return }
         captures.pending = .None
         if !spread {
             let sky = app.shown_sky(room_sky(session.game.day))
@@ -591,5 +611,5 @@ priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.Ap
         captures.run = .Some(move run)
         captures.running = .Some(key)
     }
-    captures.step(mut app, session.game, key)
+    if captures.running is .Some(start) { captures.step(mut app, session.game, start) }
 }
