@@ -827,7 +827,7 @@ def gpu_group(name: str) -> str:
     return "OTHER"
 
 
-def classify(scene: str, count: int, stats: dict) -> tuple[str, str]:
+def classify(scene: str, count: int | None, stats: dict) -> tuple[str, str]:
     plans = Path("/Users/alex/Documents/projects/hemoglobine/plans")
     classes, owners = [], []
 
@@ -854,6 +854,8 @@ def classify(scene: str, count: int, stats: dict) -> tuple[str, str]:
         files = ["08-rendering-threads-158.md"] if rendering else []
         add("CPU", kinds["CPU"], *files)
     if not classes:
+        if count is None:
+            return "undetermined", "no presentation count"
         if count >= REQUIRED_FRAMES:
             return f"NONE ({count})", "none"
         return f"UNEXPLAINED ({count})", "no owner plan"
@@ -871,7 +873,7 @@ def row_timings(samples: list[dict]) -> dict:
     return {name: timings([sample.get(name, 0) for sample in samples]) for name in names}
 
 
-def diagnosis(scene: str, folder: Path, count: int) -> dict:
+def diagnosis(scene: str, folder: Path, count: int | None) -> dict:
     intervals, gpu, cpu_rows, pass_rows = [], [], [], []
     sizes = {key: set() for key in ("scene_w", "scene_h", "drawable_w", "drawable_h")}
     pool, hz = set(), set()
@@ -966,6 +968,13 @@ def table_row(*cells) -> str:
 def acceptance_row(scene: str, folder: Path, result: dict, loaded: bool) -> str:
     render = read(folder / "profile-after.json")["frames"][-1]["render"]
     attempt = read(folder / "attempt.json")
+    if result["status"] != "valid":
+        return table_row(
+            scene.title(), " ".join(SCENES[scene]["flags"]), "unavailable", REQUIRED_FRAMES,
+            "under load, not an acceptance", "—", "—", "—", "—", "—", "—",
+            pixels(render, "drawable"), pixels(render, "scene"), pixels(render, "display"),
+            render["refresh_hz"], render["pool_width"], "—", f"{attempt['cold_launch_seconds']:.2f}",
+            attempt["attempt"], "—")
     verdict = "PASS" if result["passed"] else "FAIL"
     if loaded:
         verdict = "under load, not an acceptance"
@@ -992,6 +1001,7 @@ def report() -> int:
     root = evidence()
     selected = {}
     missing = False
+    incomplete = []
     for scene in SCENES:
         for name in PASSES:
             records = attempts(scene, name)
@@ -1003,7 +1013,23 @@ def report() -> int:
                 statuses = ", ".join(f"{n} {a['status']}" for n, _, a in records)
                 print(f"MISSING  {scene} {name}: {statuses or 'no attempts'}")
                 missing = True
-    if missing:
+                # Plan 07 under load: keep the failed gate and the data separate.
+                # Show the first completed route only if no valid attempt exists.
+                for n, folder, result in records:
+                    attempt = read(folder / "attempt.json")
+                    if result["status"] != "invalid" or not attempt.get("measured_under_load"):
+                        continue
+                    if not (folder / "run-answer.json").exists():
+                        continue
+                    if name == "diagnostic" and not result.get("frames"):
+                        continue
+                    if name == "acceptance" and not (folder / "profile-after.json").exists():
+                        continue
+                    selected[scene, name] = folder, result
+                    incomplete.append(f"- {scene.title()} {name} {n} was invalid. "
+                                      + ", ".join(result["problems"]) + ".")
+                    break
+    if len(selected) != len(SCENES) * len(PASSES):
         return 2
 
     machine = (selected["room", "acceptance"][0] / "machine.txt").read_text().splitlines()
@@ -1021,7 +1047,7 @@ def report() -> int:
                       "Repeat acceptance on an idle machine.")
         reached += int(result["passed"])
         accepted.append(acceptance_row(scene, folder, result, loaded))
-        stats = diagnosis(scene, diag, result["count"])
+        stats = diagnosis(scene, diag, result.get("count") if result["status"] == "valid" else None)
         write(diag / "analysis.json", dict(analysis, diagnosis=stats))
         diagnosed.append(diagnosis_row(scene, stats))
         rows.append(f"""### {scene.title()}
@@ -1035,11 +1061,17 @@ def report() -> int:
             rows.append(table_row("Pass", name, *map(ms, times)))
         rows.append("")
 
+    if missing:
+        notice += ("\n\n**Incomplete session.** No invalid trace contributes a presentation count. "
+                   "The diagnosis uses the first valid history set per scene, or the first completed "
+                   "route if none was valid. Those histories are provisional. Stalls coincide with "
+                   "activity in a sampled interval. The sample alone cannot establish a cause.\n\n"
+                   + "\n".join(incomplete))
     numbers = [
         ("TRACE_LEAD_SECONDS", TRACE_LEAD_SECONDS, "time for xctrace to start, at least WARMUP_SECONDS"),
         ("TRACE_LIMIT_SECONDS", TRACE_LIMIT_SECONDS, "TRACE_LEAD_SECONDS + WINDOW_SECONDS + 10"),
         ("ROUTE_SECONDS", ROUTE_SECONDS, "longer than TRACE_LIMIT_SECONDS - TRACE_LEAD_SECONDS"),
-        ("START_TIMEOUT_SECONDS", START_TIMEOUT_SECONDS, "wait for the session file"),
+        ("START_TIMEOUT_SECONDS", START_TIMEOUT_SECONDS, "wait for the session file and extra trace save time under load"),
         ("FULL_DISPLAY_TRIES", FULL_DISPLAY_TRIES, "wait for the full-screen transition"),
         ("ANSWER_TIMEOUT_SECONDS", ANSWER_TIMEOUT_SECONDS, "wait for one harness answer"),
         ("MAX_INVALID_ATTEMPTS", MAX_INVALID_ATTEMPTS, "bound on repeated invalid attempts"),
@@ -1082,6 +1114,8 @@ Measured with `tools/frame_rate_capture.py` under the [measurement protocol](che
     document = "\n".join(lines) + "\n"
     (root / "results.md").write_text(document)
     print(document, end="")
+    if missing:
+        return 2
     success = reached == len(SCENES)
     print(f"{'PASS' if success else 'FAIL'}  {reached} of {len(SCENES)} scenes reached {REQUIRED_FRAMES} frames")
     return int(not success)
