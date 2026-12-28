@@ -1,11 +1,16 @@
 // camera.metal holds the same for the shaders in Metal: change both.
 [ForceInline] float4 to_clip(float3 position) { return view.clip[0] * position.x + view.clip[1] * position.y + view.clip[2] * position.z + view.clip[3]; }
 
+[ForceInline] float camera_distance(float depth) {
+    return view.ortho_span > 0 ? view.near_distance + (1 - depth) * view.ortho_span : view.near_distance / depth;
+}
+
 [ForceInline] float3 point_at(float2 pixel, float depth) {
-    float distance = view.near_distance / depth;
+    float distance = camera_distance(depth);
+    float scale = view.ortho_span > 0 ? 1 : distance;
     pixel -= view.jitter;
     float2 ndc = float2(pixel.x * view.size.z * 2 - 1, 1 - pixel.y * view.size.w * 2);
-    return view.eye.xyz + view.right.xyz * (ndc.x * distance / view.projection_scale.x) + view.up.xyz * (ndc.y * distance / view.projection_scale.y) - view.back.xyz * distance;
+    return view.eye.xyz + view.right.xyz * (ndc.x * scale / view.projection_scale.x) + view.up.xyz * (ndc.y * scale / view.projection_scale.y) - view.back.xyz * distance;
 }
 
 // Where a point stands in the picture, for `screen_motion`. The jitter is no movement of the point, so it is taken out.
@@ -20,7 +25,7 @@
 }
 
 [ForceInline] float view_depth(float3 position) { return dot(view.eye.xyz - position, view.back.xyz); }
-[ForceInline] float pixels_per_meter_at(float distance) { return view.pixels_per_meter_at_1m / max(distance, 1e-4); }
+[ForceInline] float pixels_per_meter_at(float distance) { return view.ortho_span > 0 ? view.pixels_per_meter_at_1m : view.pixels_per_meter_at_1m / max(distance, 1e-4); }
 
 #include "color_space.slang"
 

@@ -17,6 +17,7 @@ LineFragment line_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_V
     float depth = at_end ? line.end_depth : line.start_depth;
     LineFragment out;
     out.position = float4((pixel.x * view.size.z * 2 - 1) * depth, (1 - pixel.y * view.size.w * 2) * depth, line_depth(view.near_distance, depth), depth);
+    if (view.ortho_span > 0) out.position = float4(out.position.xy / depth, 1 - (depth - view.near_distance) / view.ortho_span, 1);
     out.index = instance_id;
     return out;
 }

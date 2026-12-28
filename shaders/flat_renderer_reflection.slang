@@ -9,6 +9,7 @@ struct ArrivingLight { float3 direction, color; };
 struct ReflectedLight { float3 diffuse, shine; };
 
 [ForceInline] float3 direction_to_eye(float3 position) {
+    if (view.ortho_span > 0) return view.back.xyz;
     float3 ray = position - view.eye.xyz;
     return -ray / length(ray);
 }
