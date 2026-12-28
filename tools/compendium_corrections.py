@@ -136,8 +136,13 @@ def worst(table):
 
 def measure(args, folder, files):
     # docs/compendium.md, "Dwar production checks": native playback, every quarter interval and the hand skin.
-    command = [sys.executable, "-B", str(clips.ROOT / "tools/compendium.py"), "--studio", str(args.studio.resolve()),
-               "--production", "--skin", "--jobs", str(args.jobs), "--out", str(folder)]
+    if clips.ASSETS == clips.ROOT / "assets":
+        checker = [str(clips.ROOT / "tools/compendium.py"), "--production", "--skin"]
+    else:
+        # Use the same project table for the checks as for Studio playback.
+        checker = [str(clips.ROOT / "tools/project_animations.py"), str(clips.ASSETS.parent), "measure"]
+    command = [sys.executable, "-B", *checker, "--studio", str(args.studio.resolve()),
+               "--jobs", str(args.jobs), "--out", str(folder)]
     if args.runner:
         command.extend(["--runner", str(args.runner.resolve())])
     result = subprocess.run(command + [str(file) for file in files], cwd=clips.ROOT,
@@ -168,7 +173,7 @@ def gate(args):
         result = subprocess.run([*prefix, str(args.studio.resolve()), "build", *chosen, "--out", str(build)],
                                 cwd=clips.ROOT / "samples/studio", stdout=log, stderr=subprocess.STDOUT)
         if result.returncode == 0:
-            result = subprocess.run([str(args.tool.resolve()), "apply", str(build), *chosen, "--corrections", str(args.corrections.resolve())],
+            result = subprocess.run([str(args.tool.resolve()), "apply", str(build), *chosen, "--assets", str(clips.ASSETS), "--corrections", str(args.corrections.resolve())],
                                     cwd=clips.ROOT, stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
         print("the build or the correction returned", result.returncode, "see", out / "build.log")

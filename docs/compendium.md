@@ -770,6 +770,23 @@ The unchanged GATE-06 uses only the feet to infer unsupported flight. Keep all s
 
 USE-9 directs the eyes to the road. The two wheel and two handlebar warnings in GATE-39 ask for a look at a grasp point. The measured road direction was within 0.00002 degrees in the car and 0.00005 degrees on the bike. Retain these four warnings alongside the five reload warnings. The remaining ordinary-walk comparisons flag swing knees in the crouch and limp, the limp duty factor, and pelvis excursion in limp and directional walks.
 
+## Project animation libraries
+
+The game owns its clips and the files used to build them. Engine archives and the initial checkout of the engine in a new project omit `assets/animation` and `assets/clip_corrections`. A full source checkout still has the development library. Before switching a project that used that library to an engine archive, keep its existing sources, built pairs, skeletons, bodies, clothing, props, gestures and any files named by the requests in the project. Keep the same relative paths so the source records stay valid. Check them before changing the pinned engine version.
+
+Open the project folder with `tools/editor.sh PROJECT`. The Animation tab uses the project's own assets, including when the project unpacks its engine in `out/engine`. A human animation kit needs the rig, body, clothes, props, gestures, arm poses and style under `assets`. To create a clip in that kit, enter a new name in Pose and press **Add a keyframed clip**. Edit its keys on the timeline. The editor saves the source under `assets/animation/clips`. Use the correction controls below for existing measured human clips.
+
+Run these commands from the engine folder with the game folder as PROJECT. The check reads files only. The build and gate require a single name and a new output folder. Build the data tool and studio first.
+
+```sh
+python3 -B tools/project_animations.py PROJECT check
+python3 -B tools/project_animations.py PROJECT list
+python3 -B tools/project_animations.py PROJECT build NAME --out FOLDER
+python3 -B tools/project_animations.py PROJECT gate NAME --out OTHER_FOLDER
+```
+
+The build keeps the correction file unchanged. For a corrected clip, use the gate output and install its matching pair from `OTHER_FOLDER/build` into the project's `assets/animation/built` after the comparison passes. Run the project check again. The commands without a project in the next section describe work on a checkout that already has its own library.
+
 ## Corrections to measured clips
 
 A measured clip has no keyframes. A person corrects it with offsets on single joint axes. The file `assets/clip_corrections/NAME.json` holds them. The studio does not read it. The data tool of `tools/correct_clips` adds the offsets to a rebuilt clip.
