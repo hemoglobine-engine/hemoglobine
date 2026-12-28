@@ -8,20 +8,21 @@
 // Alpha stores the independent grazing strength of KHR_materials_specular.
 struct SurfaceOutput { float4 normal : SV_Target0; float4 tint : SV_Target1; float4 material : SV_Target2; float2 motion : SV_Target3; float4 optics : SV_Target4; };
 
-static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STANDS_STILL = 4;
+// `SURFACE_TAKES_EDGE_BANDS` says that the instance of a model takes the worn band along hard edges and the grime band in joints, see flat_renderer_edges.slang.
+static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STANDS_STILL = 4, SURFACE_TAKES_EDGE_BANDS = 8;
 
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
 
 // `tint` has the same alpha as the vertices of a model.
-[ForceInline] SurfaceOutput moving_surface_output(float3 normal, float4 tint, float2 motion) { return { float4(normal, 0), tint, float4(0, 0, 0, SURFACE_HAS_MOTION / 255.0), motion, float4(0) }; }
+[ForceInline] SurfaceOutput moving_surface_output(float3 normal, float4 tint, float2 motion, bool has_edge_bands = false) { return { float4(normal, 0), tint, float4(0, 0, 0, (SURFACE_HAS_MOTION | (has_edge_bands ? SURFACE_TAKES_EDGE_BANDS : 0u)) / 255.0), motion, float4(0) }; }
 
 // For a surface with a real material. `color` is linear. The alpha of the tint gets the shine that comes nearest, for a shader that knows only the first two targets.
 static const float REFLECTANCE_OF_GLASS = 0.04;
 static const float4 DEFAULT_OPTICS = float4(REFLECTANCE_OF_GLASS, REFLECTANCE_OF_GLASS, REFLECTANCE_OF_GLASS, 1);
 
-[ForceInline] SurfaceOutput material_surface_output(float3 normal, float3 color, float occlusion, float roughness, float metallic, float2 motion, float4 optics = DEFAULT_OPTICS, float through_leaf = 0) {
-    return { float4(normal, through_leaf), float4(to_srgb(color), (1 - saturate(roughness)) * 127 / 255), float4(occlusion, roughness, metallic, (SURFACE_HAS_MOTION | SURFACE_HAS_MATERIAL) / 255.0), motion, float4(sqrt(saturate(optics.rgb)), optics.a) };
+[ForceInline] SurfaceOutput material_surface_output(float3 normal, float3 color, float occlusion, float roughness, float metallic, float2 motion, float4 optics = DEFAULT_OPTICS, float through_leaf = 0, bool has_edge_bands = false) {
+    return { float4(normal, through_leaf), float4(to_srgb(color), (1 - saturate(roughness)) * 127 / 255), float4(occlusion, roughness, metallic, (SURFACE_HAS_MOTION | SURFACE_HAS_MATERIAL | (has_edge_bands ? SURFACE_TAKES_EDGE_BANDS : 0u)) / 255.0), motion, float4(sqrt(saturate(optics.rgb)), optics.a) };
 }
 
 // A legacy pixel uses the old shine and glow encoding and ignores optics.
