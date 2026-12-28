@@ -95,7 +95,7 @@ level_models.clear(mut app.renderer.instances)
 
 - An instance from `add` stays until `clear`, and its handle is valid that long. `begin` and `end` do not touch it.
 - `clear` removes everything of the set. Use one set for each level, and the next level can use the same models.
-- `samples/outpost` shows its buildings and workers this way, `samples/crates` its loose things, and `samples/starter` its coins.
+- `samples/outpost` shows its buildings and workers this way. `samples/crates` uses it for loose objects.
 
 ## Shapes without a file
 
@@ -307,7 +307,6 @@ app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position, 
 - On a slope, `ground_normal` tilts it.
 - It lies on what is within 15 cm above and below `ground_position`, so it does not darken the figure in the air.
 - These shadows do not count for the limit of 256 decals.
-- `samples/starter` has one below the ball.
 
 ## Particles, lines and your own drawing in the scene
 

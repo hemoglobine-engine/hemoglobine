@@ -34,7 +34,7 @@ splash.draw(mut app.canvas)
 - `finished()` is true after the fade. Start the music of the menu then.
 - `end()` ends the splash with no exit, for a run that a script plays.
 - `update(dt, true)` holds the black after the letters are gone. `is_logo_gone()` tells when that point is reached. A game that still loads can wait there, or let the black fade to its loading screen.
-- `samples/starter` shows the shortest use.
+- `modules/app/rules_game/rules_game.blood` shows how a rules project starts the splash screen.
 
 ## The loading screen
 
