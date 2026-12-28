@@ -1,0 +1,90 @@
+namespace rig_clips
+
+// The channel names keep a pose tied to the right axes if a rig changes.
+// Values use the units of armature, metres for the root and radians for turns.
+@derive(std.Json) pub struct JointKey { pub frame: u64, pub values: Vec<f32> }
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct JointSource {
+    pub name: str
+    pub skeleton: str
+    pub rate: f32 = clip_editor.FRAMES_PER_SECOND
+    pub channels: Vec<str>
+    pub joint_keys: Vec<JointKey>
+}
+
+pub fn JointSource.new(rig: armature.Skeleton, name: str) -> JointSource {
+    let angles = rig.rest_angles()
+    rig.clamp(mut angles)
+    JointSource {
+        name: name.clone(), skeleton: rig.name.clone(), channels: [rig.dof_name(i) for i in 0..rig.dofs.len()]
+        joint_keys: [JointKey { frame: 0, values: angles.clone() }, JointKey { frame: clip_editor.FRAMES_PER_SECOND.to_u64(), values: move angles }]
+    }
+}
+
+pub fn JointSource.read(text: str, rig: armature.Skeleton, name: str) -> JointSource fails { data_tables.DataError } {
+    let source: JointSource = std.json.decode_bytes(std.bytes.of_str(text)) catch { _ => fail data_tables.make_error("Cannot read the joint keys of $name") }
+    if name != source.name || source.skeleton != rig.name || source.channels.len() != rig.dofs.len() { fail data_tables.make_error("$name does not match ${rig.name}") }
+    for i in 0..rig.dofs.len() {
+        if source.channels[i] != rig.dof_name(i) { fail data_tables.make_error("$name needs ${source.channels[i]} at channel $i") }
+    }
+    if source.rate <= 0.0 || source.joint_keys.len() < 2 || source.joint_keys[0].frame != 0 { fail data_tables.make_error("$name needs a positive rate and two keys starting at frame zero") }
+    for i in 0..source.joint_keys.len() {
+        let key: view JointKey = source.joint_keys[i]
+        if key.values.len() != rig.dofs.len() || (i > 0 && key.frame <= source.joint_keys[i - 1].frame) { fail data_tables.make_error("Invalid pose or time at key ${i + 1} of $name") }
+    }
+    source
+}
+
+pub fn JointSource.last(source: JointSource) -> u64 { source.joint_keys[source.joint_keys.len() - 1].frame }
+
+pub fn JointSource.sample(source: JointSource, frame: f32) -> Vec<f32> {
+    let keys: view Vec<JointKey> = source.joint_keys
+    for i in 1..keys.len() {
+        if frame > keys[i].frame.to_f32() { continue }
+        let a: view JointKey = keys[i - 1]
+        let b: view JointKey = keys[i]
+        let share = authoring.minimum_jerk((frame - a.frame.to_f32()) / (b.frame - a.frame).to_f32())
+        return [std.f32.lerp(a.values[k], b.values[k], share) for k in 0..a.values.len()]
+    }
+    keys[keys.len() - 1].values.clone()
+}
+
+pub fn JointSource.key_at(mut source: JointSource, frame: u64) -> u64 {
+    let at = source.joint_keys.find_index({ key => key.frame >= frame }) ?? source.joint_keys.len()
+    if at < source.joint_keys.len() && source.joint_keys[at].frame == frame { return at }
+    let values = source.sample(frame.to_f32())
+    source.joint_keys.insert(at, JointKey { frame, values: move values }) catch { std.NotFound { .. } => return 0 }
+    at
+}
+
+pub fn JointSource.build(source: JointSource, rig: armature.Skeleton) -> animation.Clip fails { data_tables.DataError } {
+    // Reject a corrupt key time before allocating the dense playback file.
+    if source.last() >= std.u32.MAX.to_u64() / (rig.dofs.len() + 3) / 4 { fail data_tables.make_error("The clip is too large") }
+    let count = source.last() + 1
+    let clip = animation.Clip {
+        name: source.name.clone(), skeleton: rig.name.clone(), loops: false, step: 1.0 / source.rate, count, width: rig.dofs.len()
+        roots: Vec.filled(count, animation.Root {}), angles: Vec.with_capacity(count * rig.dofs.len()), events: [], contacts: [], held: []
+    }
+    for frame in 0..count {
+        let angles = source.sample(frame.to_f32())
+        rig.clamp(mut angles)
+        for angle in angles { clip.angles.push(angle) }
+    }
+    clip
+}
+
+// The standard source record includes the project's style and gestures when it has them.
+pub fn JointSource.publish(source: JointSource, assets: str, rig: armature.Skeleton, output: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let name = source.name.clone()
+    let body = rig.name.clone()
+    let folder = clip_editor.animation_folder(assets, body)
+    let bytes = source.build(rig)?.encode()
+    let record = if std.sys.Fs.exists("$folder/style.json")? && std.sys.Fs.exists("$assets/gestures.json")? {
+        clip_editor.source_record(assets, body, name, bytes, false)?
+    } else {
+        let relative = clip_editor.animation_folder("", body)
+        let files = ["${relative[1..]}/clips/$name.json", "skeletons/$body.json"]
+        clip_editor.record_for(assets, files, bytes, false)?
+    }
+    saved_files.save("$output/$name.clip", bytes)?
+    saved_files.save("$output/$name.sources", std.bytes.of_str(record))?
+}

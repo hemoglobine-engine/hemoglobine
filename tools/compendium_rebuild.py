@@ -67,6 +67,8 @@ def main():
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--since", type=Path, help="Reuse verified pairs built with the same Studio and source tree")
+    parser.add_argument("--corrections-tool", type=Path, default=clips.ROOT / "out/tools/correct_clips",
+                        help="Built data tool of tools/correct_clips, which adds the corrections of measured clips")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -111,6 +113,18 @@ def main():
             if result.returncode:
                 failed = True
                 print(creature, "build returned", result.returncode, flush=True)
+            corrections = clips.ASSETS / "clip_corrections"
+            if creature != clips.HUMAN:
+                corrections /= creature
+            corrected = [name for name in names if (corrections / f"{name}.json").is_file()]
+            if corrected:
+                # A dry run: the audit compares and records nothing in a correction.
+                with (folder/"corrections.log").open("w") as log:
+                    result = subprocess.run([args.corrections_tool.resolve(), "apply", folder, *corrected, "--dry", "--creature", creature],
+                                            cwd=clips.ROOT, stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    failed = True
+                    print(creature, "corrections returned", result.returncode, flush=True)
             for name in names:
                 files = [name + ext for ext in (".clip", ".sources")]
                 changed = [f for f in files if not (folder/f).is_file() or

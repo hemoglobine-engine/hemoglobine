@@ -769,3 +769,59 @@ The unchanged GATE-06 uses only the feet to infer unsupported flight. Keep all s
 | Swim and tread water | Three UPPER-6 cycles at 31 breaths per minute gave 708 samples per clip. The mouth stayed 87.20 and 102.00 mm above the water. UPPER-16 projected support margins were 192.62 and 69.34 mm. |
 
 USE-9 directs the eyes to the road. The two wheel and two handlebar warnings in GATE-39 ask for a look at a grasp point. The measured road direction was within 0.00002 degrees in the car and 0.00005 degrees on the bike. Retain these four warnings alongside the five reload warnings. The remaining ordinary-walk comparisons flag swing knees in the crouch and limp, the limp duty factor, and pelvis excursion in limp and directional walks.
+
+## Project animation libraries
+
+The game owns its clips and the files used to build them. Engine archives and the initial checkout of the engine in a new project omit `assets/animation` and `assets/clip_corrections`. A full source checkout still has the development library. Before switching a project that used that library to an engine archive, keep its existing sources, built pairs, skeletons, bodies, clothing, props, gestures and any files named by the requests in the project. Keep the same relative paths so the source records stay valid. Check them before changing the pinned engine version.
+
+Open the project folder with `tools/editor.sh PROJECT`. The Animation tab uses the project's own assets, including when the project unpacks its engine in `out/engine`. A human animation kit needs the rig, body, clothes, props, gestures, arm poses and style under `assets`. To create a clip in that kit, enter a new name in Pose and press **Add a keyframed clip**. Edit its keys on the timeline. The editor saves the source under `assets/animation/clips`. Use the correction controls below for existing measured clips.
+
+The **Body** picker discovers project skeletons by name under `assets/skeletons`. A skeleton with no clips can start with its first key. The preview uses the matching body mesh when available, then the collision capsules or the bones. A body with no human authoring kit uses the joint editor. Choose a frame, filter for an axis and move its slider. Each edit sets a key. The frame controls let you add, delete and move between keys or extend the clip. The root translations use metres and the joint controls use degrees. Joint keys store the rig and channel order so that an incompatible skeleton cannot silently redirect an edit.
+
+Each additional body uses `assets/animation/BODY/clips/NAME.json` for new joint keys and `assets/clip_corrections/BODY/NAME.json` for edits to measured motion. Names can repeat across bodies. **Save playback clip** samples just the selected joint keys and writes a playback file and an open record to that body’s built folder. The project still controls which actions play it. Use the project command below to rebuild joint keys. Studio alone reads its original authoring format.
+
+Run these commands from the engine folder with the game folder as PROJECT. The check reads files only. The build and gate require a single name and a new output folder. Build the data tool and studio first.
+
+```sh
+python3 -B tools/project_animations.py PROJECT check
+python3 -B tools/project_animations.py PROJECT list
+python3 -B tools/project_animations.py PROJECT build NAME --out FOLDER
+python3 -B tools/project_animations.py PROJECT gate NAME --out OTHER_FOLDER
+python3 -B tools/project_animations.py PROJECT build NAME --creature BODY --out BODY_FOLDER
+```
+
+For a measured clip of another body, the build writes the candidate pair under BODY_FOLDER and the updated correction under `BODY_FOLDER/corrections`. Review the candidate with the appropriate chapter 12 checks. After approval install the pair in `assets/animation/BODY/built` and the matching correction in `assets/clip_corrections/BODY`. The human gate handles human clips only.
+
+The build keeps the project correction file unchanged. For a corrected clip, use the gate output and install its matching pair from `OTHER_FOLDER/build` into the project's `assets/animation/built` after the comparison passes. Run the project check again. The commands without a project in the next section describe work on a checkout that already has its own library.
+
+## Corrections to measured clips
+
+A measured clip has no keyframes. A person corrects it with offsets on single joint axes. The file `assets/clip_corrections/NAME.json` holds them. The studio does not read it. The data tool of `tools/correct_clips` adds the offsets to a rebuilt clip.
+
+```json
+{
+  "clip": "NAME",
+  "sources_sha256": "the digest of the sources that the correction was made for",
+  "edits": [
+    {"channel": "head.side", "degrees": 2.0, "from_frame": 30, "full_from_frame": 60, "full_to_frame": 90, "to_frame": 120}
+  ],
+  "built_sha256": "the SHA-256 of the clip file that holds built_edits",
+  "built_edits": []
+}
+```
+
+- `channel` is a joint axis: the name of a bone, a dot, and `flex`, `side` or `twist`. The pelvis has no correction, because the legs are solved after it (FEET-2).
+- `degrees` is the offset at full weight. It is a number of the person, and nobody else writes one.
+- The four frames count the stored poses of the clip from 0. The offset rises from `from_frame` to `full_from_frame` and falls from `full_to_frame` to `to_frame`, each with the smoothstep of TIME-11. Only frame 0 can start without a rise, and only the last frame can end without a fall. In a loop the first and the last frame have the same weight (TIME-6).
+- Only the human has corrections.
+
+1. Open the tab **Animation** and choose the clip. In the panel Pose, type a joint axis and press **Add a correction on this joint axis**. Move the sliders. The body shows the change at once, and the editor saves the file.
+2. Build the data tool once: `blood build correct_clips.main -o out/tools/correct_clips`.
+3. Run the gate command with a new folder: `python3 -B tools/compendium_corrections.py --gate --out FOLDER NAME`. It builds the clip with the studio, adds the correction, plays the clip with and without it through both checkers, and fails when a gate is worse with the correction.
+4. Copy `NAME.clip` and `NAME.sources` from `FOLDER/build` to `assets/animation/built`.
+
+`tools/modules.py` refuses a correction that the built clip does not hold. So a rebuild that was copied without step 3 cannot pass. The rebuild audit adds the corrections itself before it compares.
+
+A correction belongs to the sources that it was made for. When the request, a table, a prop or the skeleton of the clip changes, the correction is stale. The data tool stops at it, `tools/modules.py` refuses it, and the panel Pose says so. There a person presses **Keep this correction on the new sources** or **Remove this correction**. A change of solver code is not a change of the sources. The rebuild audit reports it as a difference of the clip.
+
+An agent writes the file with an empty `sources_sha256`, an empty `built_sha256` and an empty list `built_edits`, and runs `python3 -B tools/compendium_corrections.py --stamp NAME`. Without options the command lists every correction as current, waiting, stale or invalid.

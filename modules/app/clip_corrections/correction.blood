@@ -1,0 +1,157 @@
+namespace clip_corrections
+
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct CorrectionEdit {
+    pub channel: str
+    pub degrees: f32
+    pub from_frame: u64
+    pub full_from_frame: u64
+    pub full_to_frame: u64
+    pub to_frame: u64
+}
+
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct Correction {
+    pub clip: str
+    pub sources_sha256: str = ""
+    pub edits: Vec<CorrectionEdit> = []
+    pub built_sha256: str = ""
+    pub built_edits: Vec<CorrectionEdit> = []
+}
+
+pub const FOLDER: str = "clip_corrections"
+priv const HEX_DIGITS: str = "0123456789abcdef"
+priv const PELVIS_ERROR: str = "FEET-2: the pelvis is placed before the legs are solved, so no correction moves it"
+
+pub fn file_of(folder: str, name: str) -> str { "$folder/$name.json" }
+
+// Two hexadecimal digits per byte, as in clip_editor/source_record.blood.
+pub fn hex_sha256(bytes: [u8]) -> str {
+    let out = ""
+    for byte in std.crypto.sha256(bytes) {
+        for digit in [byte / 16, byte % 16] { out.push(HEX_DIGITS[digit.to_u64()..digit.to_u64() + 1]) }
+    }
+    out
+}
+
+pub fn folder_of(assets: str, body: str) -> str {
+    if body == clip_editor.HUMAN { "$assets/$FOLDER" } else { "$assets/$FOLDER/$body" }
+}
+
+// The first word of clip_editor.record_for, in the order of the request's sources.
+pub fn sources_digest(assets: str, name: str, body: str = clip_editor.HUMAN) -> str needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let files = clip_editor.CompendiumSource.load(assets, body, name)?.files
+    let all = std.bytes.Bytes.new()
+    for file in files {
+        all.push_str(file)
+        all.push_bytes(std.crypto.sha256(std.sys.Fs.read("$assets/$file")?))
+    }
+    hex_sha256(all.view_of())
+}
+
+pub fn Correction.read(folder: str, name: str) -> Option<Correction> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let path = file_of(folder, name)
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail data_tables.make_error("$name.json is not a text file")
+        _ => ?
+    }
+    .Some(Correction.decode(text, name)?)
+}
+
+pub fn Correction.decode(text: str, name: str) -> Correction fails { data_tables.DataError } {
+    let correction: Correction = std.json.decode_bytes(std.bytes.of_str(text)) catch {
+        std.json.Bad { field, .. } => fail data_tables.make_error("the correction of $name has an error: ${field ?? "it is not valid JSON"}")
+    }
+    if correction.clip != name { fail data_tables.make_error("the correction of $name names the clip ${correction.clip}") }
+    correction
+}
+
+pub fn Correction.encode(correction: Correction) -> str { "${std.json.encode(correction)}\n" }
+
+pub fn CorrectionEdit.weight(edit: CorrectionEdit, frame: u64) -> f32 {
+    if frame >= edit.full_from_frame && frame <= edit.full_to_frame { return 1.0 }
+    let x = if frame < edit.full_from_frame {
+        if frame <= edit.from_frame { return 0.0 }
+        (frame - edit.from_frame).to_f32() / (edit.full_from_frame - edit.from_frame).to_f32()
+    } else {
+        if frame >= edit.to_frame { return 0.0 }
+        (edit.to_frame - frame).to_f32() / (edit.to_frame - edit.full_to_frame).to_f32()
+    }
+    // TIME-11: smoothstep starts and ends at rest.
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn check_width(rig: armature.Skeleton, clip: animation.Clip) fails { data_tables.DataError } {
+    if clip.width != rig.dofs.len() {
+        fail data_tables.make_error("${clip.name}: the clip has ${clip.width} channels and the skeleton has ${rig.dofs.len()}")
+    }
+}
+
+pub fn check_edits(edits: [CorrectionEdit], rig: armature.Skeleton, clip: animation.Clip) fails { data_tables.DataError } {
+    check_width(rig, clip)?
+    let last = clip.count - 1
+    for i in 0..edits.len {
+        let edit: view CorrectionEdit = edits[i]
+        let prefix = "${clip.name}, edit ${i + 1}: "
+        let k = rig.dof(edit.channel) catch { data_tables.DataError { message } => fail data_tables.make_error("$prefix$message") }
+        if rig.dofs[k.to_u64()].bone == 0 { fail data_tables.make_error("$prefix$PELVIS_ERROR") }
+        let a = edit.from_frame
+        let b = edit.full_from_frame
+        let c = edit.full_to_frame
+        let d = edit.to_frame
+        if a > b || b > c || c > d || d > last {
+            fail data_tables.make_error("${prefix}its frames must rise and end at or before frame $last")
+        }
+        if a == b && a != 0 { fail data_tables.make_error("${prefix}TIME-4: an offset that starts without a rise must start at frame 0") }
+        if c == d && d != last { fail data_tables.make_error("${prefix}TIME-4: an offset that ends without a fall must end at frame $last") }
+        if clip.loops && (b == 0) != (c == last) {
+            fail data_tables.make_error("${prefix}TIME-6: in a loop the first and the last frame need the same weight")
+        }
+    }
+}
+
+pub fn add_edits(edits: [CorrectionEdit], rig: armature.Skeleton, mut clip: animation.Clip, sign: f32) fails { data_tables.DataError } {
+    check_width(rig, clip)?
+    for edit in edits {
+        let k = rig.dof(edit.channel)?.to_u64()
+        // A degree is pi / 180 radians.
+        let offset = sign * edit.degrees * (std.f32.PI / 180.0)
+        for i in 0..clip.count { clip.angles[i * clip.width + k] += offset * edit.weight(i) }
+    }
+}
+
+pub fn Correction.applied(correction: Correction, rig: armature.Skeleton, clip: animation.Clip) -> animation.Clip fails { data_tables.DataError } {
+    if correction.clip != clip.name { fail data_tables.make_error("${clip.name}: the correction is for ${correction.clip}") }
+    check_edits(correction.edits, rig, clip)?
+    let out = clip.clone()
+    add_edits(correction.edits, rig, mut out, 1.0)?
+    out
+}
+
+pub fn limit_faults(rig: armature.Skeleton, clip: animation.Clip) -> Vec<str> {
+    let faults: Vec<str> = []
+    // The limits of compendium_limits in samples/studio/idle_check.blood.
+    for d in 3..clip.width {
+        let joint = rig.dofs[d]
+        if joint.bone == 0 { continue }
+        let worst: f32 = 0.0
+        for i in 0..clip.count {
+            let value = clip.angles[i * clip.width + d]
+            worst = std.f32.max(worst, std.f32.max(value - joint.hi, joint.lo - value))
+        }
+        if worst > 1.0e-4 { // same numerical tolerance as Body.troubles
+            faults.push("OUT OF RANGE ${rig.dof_name(d)} by $worst radians")
+        }
+    }
+    for bone in rig.bones {
+        if bone.parent == armature.NONE { continue }
+        let peak: f32 = 0.0
+        for i in 0..clip.count {
+            let values = clip.angles[i * clip.width..(i + 1) * clip.width]
+            peak = std.f32.max(peak, rig.swing_share(values, bone))
+        }
+        if peak > 1.0 + 1.0e-6 {
+            faults.push("OUT OF RANGE ${bone.name} reaches ${peak * 100.0} percent of its swing cone")
+        }
+    }
+    faults
+}

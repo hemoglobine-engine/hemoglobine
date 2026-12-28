@@ -4,6 +4,8 @@ namespace game_editor
 struct BodyPicture {
     engine: str
     assets: str
+    body: str
+    generation: u64
     width: u64
     height: u64
     scale: f32
@@ -18,7 +20,7 @@ struct BodyPicture {
 }
 
 // What the worker has drawn. The window puts its marks over the picture with the camera and the places of this picture.
-struct DrawnBody { surface: u32 = 0, width: u64, height: u64, scale: f32, cam: camera.Camera, points: Vec<(clip_editor.BodyControl, math.Vec3)>, eye: math.Vec3, problem: str = "" }
+struct DrawnBody { generation: u64, surface: u32 = 0, width: u64, height: u64, scale: f32, cam: camera.Camera, points: Vec<(clip_editor.BodyControl, math.Vec3)>, eye: math.Vec3, problem: str = "" }
 
 fn DrawnBody.view(drawn: DrawnBody) -> camera.View {
     let view = camera.View.new()
@@ -40,8 +42,16 @@ priv const SUN_DIRECTION: math.Vec3 = math.Vec3 { x: 0.75, y: 1.15, z: -0.8 }
 
 priv struct PropBody { name: str, instance: model_renderer.InstanceHandle }
 
-// The body, the clothes and the props of one folder of assets, ready to draw.
-priv struct BodyScene { assets: str, renderer: flat_renderer.Renderer, bare: u64, clothed: u64, character: character_mesh.Character, props: Vec<PropBody> }
+priv struct Part { bone: u64, place: armature.Transform, handle: model_renderer.InstanceHandle }
+
+priv struct BodyModel { name: str, bare: u64, clothed: u64, character: character_mesh.Character }
+
+// Each project shares one renderer and one floor across all its bodies.
+priv struct BodyScene {
+    assets: str, body: str, renderer: flat_renderer.Renderer
+    models: Vec<BodyModel> = [], current: Option<u64> = .None
+    parts: Vec<Part> = [], props: Vec<PropBody> = []
+}
 
 struct BodyStudio { priv scenes: Vec<BodyScene> = [], priv surfaces: Vec<platform.SharedTexture> = [], priv next: u64 = 0 }
 
@@ -50,18 +60,6 @@ priv fn BodyScene.open(engine: str, assets: str) -> BodyScene needs { platform.R
     let shaders = flat_renderer.load_shaders(["$engine/shaders"], [])?
     shaders.precompile(gpu, flat_renderer.SHADER_FILES)?
     let renderer = flat_renderer.Renderer.new(move gpu, shaders)?
-    let rig = armature.Skeleton.load("$assets/skeletons/${clip_editor.HUMAN}.json")?
-    let mesh = character_mesh.BodyMesh.load("$assets/bodies/human.mesh", rig)?
-    let features = character_mesh.Features.load("$assets/bodies/human.features.json", rig)?
-    let wardrobe = character_mesh.garments("$assets/clothes/clothes.json", rig, mesh)?
-    // The first garment for each place on the body.
-    let worn: Vec<u64> = []
-    for i in 0..wardrobe.len() { if !worn.any({ garment => wardrobe[garment].slot == wardrobe[i].slot }) { worn.push(i) } }
-    let naked = character_mesh.Character.new(rig, mesh, features, character_mesh.Shape {}, wardrobe, [])?
-    let character = character_mesh.Character.new(rig, mesh, features, character_mesh.Shape {}, wardrobe, worn)?
-    let bare = renderer.character_draws.add(renderer.gpu, naked)
-    let clothed = renderer.character_draws.add(renderer.gpu, character)
-    renderer.characters.push(character_renderer.CharacterInstance { model: clothed, matrices: [] })
     let box = renderer.shapes.box
     let _ = renderer.instances.add(model_renderer.ModelInstance { model: box, position: math.Vec3.new(0.0, -0.05, 0.0), axis_scale: math.Vec3.new(FLOOR_SIZE, 0.1, FLOOR_SIZE), tint: model_renderer.Tint.from_hex(FLOOR_COLOR), casts_shadow: false })
     let length = LINES_FROM_CENTER.to_f32() * 2.0
@@ -69,9 +67,66 @@ priv fn BodyScene.open(engine: str, assets: str) -> BodyScene needs { platform.R
         let (place, size) = if is_across { (math.Vec3.new(0.0, 0.0, i.to_f32()), math.Vec3.new(length, LINE_HEIGHT, LINE_WIDTH)) } else { (math.Vec3.new(i.to_f32(), 0.0, 0.0), math.Vec3.new(LINE_WIDTH, LINE_HEIGHT, length)) }
         let _ = renderer.instances.add(model_renderer.ModelInstance { model: box, position: place, axis_scale: size, tint: model_renderer.Tint.from_hex(LINE_COLOR), casts_shadow: false })
     } }
-    let scene = BodyScene { assets: "$assets", renderer: move renderer, bare, clothed, character: move character, props: [] }
-    scene.load_props(engine)?
+    let scene = BodyScene { assets: "$assets", body: "", renderer: move renderer }
+    if std.sys.Fs.exists("$assets/props")? { scene.load_props(engine)? }
     scene
+}
+
+priv fn BodyScene.select(mut scene: BodyScene, body: str) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    if scene.body == body { return }
+    scene.body = ""
+    scene.renderer.characters.clear()
+    for part in scene.parts { scene.renderer.instances.remove(part.handle) }
+    scene.parts.clear()
+    scene.current = scene.models.find_index({ model => model.name == body })
+    if scene.current.is_none() { scene.add_body(body)? }
+    if scene.current is .Some(i) { scene.renderer.characters.push(character_renderer.CharacterInstance { model: scene.models[i].clothed, matrices: [] }) }
+    scene.body = "$body"
+}
+
+priv fn BodyScene.add_body(mut scene: BodyScene, body: str) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    let assets = scene.assets.clone()
+    let rig = armature.Skeleton.load("$assets/skeletons/$body.json")?
+    let model = if body == clip_editor.HUMAN && std.sys.Fs.exists("$assets/bodies/human.mesh")? { "human" } else { "$body" }
+    let base = "$assets/bodies/$model"
+    if std.sys.Fs.exists("$base.mesh")? {
+        let mesh = character_mesh.BodyMesh.load("$base.mesh", rig)?
+        let features = if std.sys.Fs.exists("$base.features.json")? { character_mesh.Features.load("$base.features.json", rig)? } else { character_mesh.Features.of(character_mesh.FeaturesData { features: [] }, rig, model)? }
+        let shape: character_mesh.Shape = if std.sys.Fs.exists("$base.shape.json")? { data_tables.load("$base.shape.json")? } else { character_mesh.Shape {} }
+        let wardrobe = if body == clip_editor.HUMAN && std.sys.Fs.exists("$assets/clothes/clothes.json")? { character_mesh.garments("$assets/clothes/clothes.json", rig, mesh)? } else { [] }
+        let worn: Vec<u64> = []
+        for i in 0..wardrobe.len() { if !worn.any({ garment => wardrobe[garment].slot == wardrobe[i].slot }) { worn.push(i) } }
+        let character = character_mesh.Character.new(rig, mesh, features, shape, wardrobe, worn)?
+        let clothed = scene.renderer.character_draws.add(scene.renderer.gpu, character)
+        let bare = if worn.is_empty() { clothed } else { scene.renderer.character_draws.add(scene.renderer.gpu, character_mesh.Character.new(rig, mesh, features, shape, wardrobe, [])?) }
+        scene.current = .Some(scene.models.len())
+        scene.models.push(BodyModel { name: "$body", bare, clothed, character: move character })
+    } else { scene.show_skeleton(rig) }
+}
+
+priv fn BodyScene.part(mut scene: BodyScene, bone: u64, model: model_renderer.ModelHandle, position: math.Vec3, rotation: math.Quat, size: math.Vec3) {
+    let handle = scene.renderer.instances.add(model_renderer.ModelInstance { model, position, rotation, axis_scale: size, is_moving: true, tint: model_renderer.Tint.from_hex(0xd6ac77) })
+    scene.parts.push(Part { bone, place: armature.Transform { p: position, q: rotation }, handle })
+}
+
+priv fn BodyScene.segment(mut scene: BodyScene, bone: u64, start: math.Vec3, end: math.Vec3, a: f32, b: f32) {
+    let shapes = scene.renderer.shapes
+    let axis = end.sub(start)
+    if a > 0.0 { scene.part(bone, shapes.sphere, start, math.Quat.IDENTITY, math.Vec3.splat(a * 2.0)) }
+    if b > 0.0 { scene.part(bone, shapes.sphere, end, math.Quat.IDENTITY, math.Vec3.splat(b * 2.0)) }
+    if axis.length() > 0.0 {
+        scene.part(bone, shapes.cylinder, start.lerp(end, 0.5), math.Quat.from_rotation_arc(math.Vec3.Y, axis.normalize_or_zero()), math.Vec3.new(a + b, axis.length(), a + b))
+    }
+}
+
+priv fn BodyScene.show_skeleton(mut scene: BodyScene, rig: armature.Skeleton) {
+    for part in rig.capsules {
+        if part.ra + part.rb > 0.0 { scene.segment(part.bone.to_u64(), part.a, part.b, part.ra, part.rb) }
+    }
+    if !scene.parts.is_empty() { return }
+    // Thin bones for rigs without a surface or collision capsules. No source.
+    let radius = rig.height * 0.012
+    for i in 0..rig.bones.len() { scene.segment(i, math.Vec3.ZERO, rig.bones[i].end, radius, radius) }
 }
 
 // A prop without a model stays out of the picture. The clip plays without it.
@@ -91,9 +146,20 @@ priv fn BodyScene.load_props(mut scene: BodyScene, engine: str) needs { platform
 }
 
 priv fn BodyScene.set(mut scene: BodyScene, picture: BodyPicture) {
-    scene.renderer.characters[0].model = if picture.is_bare { scene.bare } else { scene.clothed }
-    scene.renderer.characters[0].hidden_parts = if picture.is_first_person { scene.character.head } else { 0 }
-    scene.character.matrices(picture.pose, mut scene.renderer.characters[0].matrices)
+    if scene.current is .Some(index) {
+        let model: view BodyModel = scene.models[index]
+        let character: view character_mesh.Character = model.character
+        scene.renderer.characters[0].model = if picture.is_bare { model.bare } else { model.clothed }
+        scene.renderer.characters[0].hidden_parts = if picture.is_first_person { character.head } else { 0 }
+        character.matrices(picture.pose, mut scene.renderer.characters[0].matrices)
+    }
+    for part in scene.parts {
+        let at = picture.pose.global[part.bone].mul(part.place)
+        scene.renderer.instances.update(part.handle) { mut instance =>
+            instance.position = at.p
+            instance.rotation = at.q
+        }
+    }
     for prop in scene.props {
         let place: Option<armature.Transform> = .None
         for held in picture.props { if held.0 == prop.name { place = .Some(held.1) } }
@@ -125,6 +191,7 @@ priv fn BodyStudio.fit(mut studio: BodyStudio, scene: u64, width: u64, height: u
 
 priv fn BodyStudio.render(mut studio: BodyStudio, picture: BodyPicture) -> u32 needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
     let at = studio.find_scene(picture.engine, picture.assets)?
+    studio.scenes[at].select(picture.body)?
     studio.fit(at, picture.width, picture.height)?
     studio.next = (studio.next + 1) % SURFACES
     studio.scenes[at].set(picture)
@@ -148,8 +215,8 @@ fn BodyStudio.draw(mut studio: BodyStudio, move picture: BodyPicture) -> DrawnBo
             0
         }
     }
-    let BodyPicture { width, height, scale, cam, points, eye, .. } = move picture
-    DrawnBody { surface, width, height, scale, cam, points: move points, eye, problem: move problem }
+    let BodyPicture { generation, width, height, scale, cam, points, eye, .. } = move picture
+    DrawnBody { generation, surface, width, height, scale, cam, points: move points, eye, problem: move problem }
 }
 
 fn BodyStudio.free(move studio: BodyStudio) needs { platform.Rt } {

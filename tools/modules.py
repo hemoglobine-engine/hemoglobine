@@ -7,13 +7,14 @@
 It refuses a module without a row, a use that the row does not name, a name in the row that the code does not use,
 and a use of a module that stands lower. The three tables count as one, in the order of the file.
 It also refuses an example with `module.name` when the module has no such public name, and a module that does not lie
-in the group folder that the table of the folders names, and a built clip that does not fit to its record. It names the clips that are open, older than their sources or not built.
+in the group folder that the table of the folders names, and a built clip that does not fit to its record. It names the clips that are open, older than their sources or not built. It refuses a correction of a measured clip that is stale or that the built clip does not hold.
 """
 import pathlib
 import re
 import sys
 
 import built_clips
+import compendium_corrections
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROW = re.compile(r"^\| `(\w+)` \|[^|]*\|([^|]*)\|$", re.M)
@@ -33,7 +34,7 @@ for path in sorted(ROOT.glob("modules/*/*/**/*.blood")):
     texts.setdefault(path.relative_to(ROOT).parts[2], []).append((path, QUIET.sub("", path.read_text())))
 public = {name: {word for _, text in files for word in PUBLIC.findall(text)} for name, files in texts.items()}
 
-wrong = built_clips.faults()
+wrong = built_clips.faults() + compendium_corrections.faults()
 found = {(path.relative_to(ROOT).parts[1], name) for name, files in texts.items() for path, _ in files}
 for group, name in found - folders:
     wrong.append(f"modules/{group}/{name}: the table of the folders in docs/modules.md does not name it there")
