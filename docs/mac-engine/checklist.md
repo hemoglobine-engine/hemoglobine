@@ -95,7 +95,7 @@ Specular, refraction, thickness and attenuation now have import and rendering pa
 - [x] **M2 · Preserve map data.** Carry factors, channel selection, color space, UV set, wrap mode, tangents and mip chains through import and reimport. Provide clear diagnostics for unsupported layouts and missing attributes. Show that an old asset can be reimported without losing its assignments. [Decoded assignments · 3ace1438](evidence.html#out-offline-b20upuro-material-decoded-log)
 - [ ] **M3 · Finish shading.** Use the optical inputs for opaque highlights and glass reflection, refraction and absorption. Check normal orientation, grazing angles, texture seams, cutouts and transparent sorting against fixed reference views. Share the result with L1 and L3.
 - [ ] **M4 · Keep edits consistent.** Follow one shared material and one per-model override through preview, save, external texture edit, retry, scene refresh and export. Keep unsaved drafts and the previous working resource through a failed reload.
-- [ ] **M5 · Accept material parity.** Compare the same metal, wood, masked leaves and glass under matched lighting in the preview, reopened scene and packaged app. Verify saved values and texture bindings agree. Check the legacy untextured path and an unsupported input diagnostic.
+- [ ] **M5 · Accept material parity.** Compare the same metal, wood, masked leaves and glass under matched lighting in the preview, reopened scene and packaged app. Verify saved values and texture bindings agree. Check the legacy untextured path and an unsupported input diagnostic. [Card method and session for metal, wood and glass · 54d2ef90](materials.md)
 
 ## 6 · Lighting
 
