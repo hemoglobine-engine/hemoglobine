@@ -320,13 +320,15 @@ For a repeatable measurement without a game, see the [CPU solver profile](../eng
 For a scripted Crates or Driving replay, set `HEMOGLOBINE_PHYSICS_TRACE='{"first":59,"count":4}'` to capture fixed steps 59 through 62. Steps begin at one. With no setting there is no trace. Use an identical script long enough to reach the final step in every run. Keep this separate from the solver timing run below. The records can be large.
 
 1. Start with `BLOOD_THREADS=1`, then repeat with it unset. Use the same scene options, inputs, fixed step, assets and starting state. For Driving set `HEMOGLOBINE_RIGID_VAN=1`. In Crates use `--yard` for the motor workload. Capture standard error separately for each run.
-2. Repeat with `HEMOGLOBINE_PHYSICS_TRACE='{"first":59,"count":4,"restore_before":61}'`. Just before step 61, the game saves and rebuilds its rigid bodies in memory with the same solver configuration. This keeps the surrounding game, net, fracture and vehicle controller live. File decoding and full game restoration require separate evidence.
+2. Repeat with `HEMOGLOBINE_PHYSICS_TRACE='{"first":59,"count":4,"restore_before":61}'`. Just before step 61, the game saves and rebuilds its rigid bodies in memory with the same solver configuration. This keeps the surrounding game, net, fracture and vehicle controller live. File decoding and full game restoration require separate evidence. Add `"through_text":true` to send the saved state through its JSON text before the rebuild.
 3. Require success and a `physics_config ` header identifying the sample, mode, task pool width and trace settings. A pool width does not establish that multiple workers ran. A malformed setting, out-of-window restore, simultaneous yard profiling or a script ending too early fails the capture.
 4. Compare the JSON records prefixed with `physics `. Verify the exact number and order of `rigid.step` values before comparing the fields, including array order. Keep the headers separate from this comparison. Compare the worker configurations and each restored run against its uninterrupted counterpart.
 
 `rigid.state` includes body and joint generations, sleep state, moving targets, impulses, current contacts and sensor occupancy. Each row also records the fixed step duration, sweep counters, ordered contact and sensor events, broken joints and only the hits added in that step. A gap in the records cannot establish matching behavior.
 
 Crates adds wall cells, remaining bond strength and all net positions, velocities and pins. Driving adds chassis and axle associations, steering, occupant, vehicle save data and live motion fields. In the air the vehicle save uses its last grounded pose. Use the rigid chassis slot for the actual pose and the separate live `wheel_distance` for wheel travel. Unexercised events still need a capture that produces them.
+
+`tools/physics_parity.py` records and compares these runs for six scripted scenarios. See [Physics parity across workers](../engine-checkpoints.md#physics-parity-across-workers).
 
 ### Capturing the mixed Crates yard
 
