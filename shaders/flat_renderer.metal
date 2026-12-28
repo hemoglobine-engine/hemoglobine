@@ -456,6 +456,12 @@ static inline float3 film_fit(float3 light) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
+static inline float4 display_pixel(float3 c, uint2 pixel, float2 position, constant RenderSettings& settings) {
+    c = to_srgb(settings.film_curve == 1 ? film_fit(c) : fits(c));
+    if (settings.color_levels != 0) return float4(display_levels(c, pixel, settings), 1);
+    return float4(c + (hash21(position) - 0.5) / 255, 1);
+}
+
 fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SETTINGS_ARGS, OUTPUT_ARGS,
                         texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]], texture2d<float> exposure [[texture(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
@@ -467,8 +473,13 @@ fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SE
     }
     float3 c = settings.color_levels != 0 || all(out.xy == v.size.xy) ? light.read(pixel).rgb : grown(light, uv);
     if (settings.halo_strength != 0) c = mix(c, halos.sample(s, uv).rgb, settings.halo_strength);
-    c = c * settings.exposure * exposure.read(uint2(0)).r;
-    c = to_srgb(settings.film_curve == 1 ? film_fit(c) : fits(c));
-    if (settings.color_levels != 0) return float4(display_levels(c, pixel, settings), 1);
-    return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
+    return display_pixel(c * settings.exposure * exposure.read(uint2(0)).r, pixel, in.at.xy, settings);
+}
+
+struct TileDisplay { float4 color [[color(1)]]; };
+
+// Fetch the half-float result after the ordinary lake blend. This path
+// only runs at native size with fixed exposure and no halo sampling.
+fragment TileDisplay tile_show_fs(Full in [[stage_in]], SETTINGS_ARGS, float4 light [[color(0)]]) {
+    return TileDisplay{display_pixel(light.rgb * settings.exposure, uint2(in.at.xy), in.at.xy, settings)};
 }

@@ -35,6 +35,7 @@ pub struct Renderer {
     priv glow_pipeline: platform.Pipeline
     priv halo_pipeline: platform.Pipeline
     priv output_pipeline: platform.Pipeline
+    priv tile_output_pipeline: platform.Pipeline
     priv transparent_pipeline: platform.Pipeline
     priv textured_transparent_pipeline: platform.Pipeline
     priv forward_pipeline: platform.Pipeline
@@ -110,6 +111,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let static_point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "static_point_surface_fs", color_formats: [.Rgba16F] })?
     let glow_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "lamp_quad_vs", fragment_function: "lamp_quad_fs", color_formats: [.Rgba16F], blend: .PremultipliedAlpha })?
     let spread = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "halo_fs", color_formats: [.Rgba16F] })?
+    let tile_output_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "tile_show_fs", color_formats: [.Rgba16F, .Bgra8] })?
     let shown = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "show_fs", color_formats: [.Bgra8] })?
     let transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let textured_transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_transparent_vs", fragment_function: "textured_transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
@@ -134,7 +136,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let planar = Planar.new(gpu, library)?
     Renderer {
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, sun_shadows: shades,
-        dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
+        dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown, tile_output_pipeline,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, outlines, scene_depth_state, targets
         shapes, auto_exposure, model_pictures, planar, forward_pipeline, textured_forward_pipeline, point_pipeline, static_point_pipeline, bounded_point_pipeline, sun_bounds_pipeline, glow_pipeline
     }
@@ -442,6 +444,34 @@ priv fn Renderer.draw_planar(renderer: Renderer, frame: platform.Frame, prepared
     pass.set_vertex_data(CLIP_SLOT, [1.0, -plane.height, renderer.point_mode(prepared), 0.0])
     renderer.model_draws.draw_forward(pass, plane.view, plane.list, renderer.forward_pipeline, renderer.textured_forward_pipeline, .Some(plane.height))
     pass.end()
+}
+
+// Resolve a final planar draw only when there are no later HDR or
+// mip-chain reads. Depth stays separate for all neighboring samples.
+pub fn Renderer.can_resolve_planar(renderer: Renderer, prepared: PreparedFrame, to: platform.TextureRef) -> bool {
+    renderer.uses_direct_planar_pass() && !renderer.auto_exposure.is_enabled && prepared.settings.halo_strength == 0.0
+        && to.format == .Bgra8 && to.w == renderer.targets.light.w && to.h == renderer.targets.light.h
+}
+
+pub fn Renderer.begin_planar_output(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame, to: platform.TextureRef) -> platform.RenderPass needs { platform.Rt } {
+    assert renderer.can_resolve_planar(prepared, to)
+    renderer.draw_planar(frame, prepared)
+    let hdr = platform.ColorTarget { texture: renderer.targets.light.as_ref(), store: .Discard }
+    let display = platform.ColorTarget { texture: to, clear_color: .Some(platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+    let pass = frame.begin_pass([hdr, display], .None, .None, "planar output")
+    renderer.bind_lighting(pass, prepared)
+    pass
+}
+
+pub fn Renderer.end_planar_output(mut renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame, to: platform.TextureRef, move pass: platform.RenderPass) needs { platform.Rt } {
+    assert pass.color_count == 2 && renderer.can_resolve_planar(prepared, to)
+    pass.set_pipeline(renderer.tile_output_pipeline)
+    pass.set_fragment_value(SETTINGS_SLOT, prepared.settings)
+    pass.draw(.Triangles, 0, 3, 1, 0)
+    pass.end()
+    renderer.model_pictures.draw_requested(renderer.gpu, frame, mut renderer.model_draws)
+    renderer.auto_exposure.store_identity(frame)
+    if prepared.lists.outlined is .Some(list) { renderer.outlines.draw(renderer.gpu, frame, renderer.model_draws, renderer.view, list, renderer.targets.depth.as_ref(), to) }
 }
 
 // The caller ends the pass. Include opaque emission in the water copy.

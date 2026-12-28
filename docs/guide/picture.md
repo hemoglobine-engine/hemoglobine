@@ -323,12 +323,16 @@ When a single horizontal lake is the only draw after lighting, the lake can read
 ```blood
 lake.request_final_reflection(reflections, mut app.renderer, height, rain)
 let surfaces = app.begin_surface_pass(frame, scene)
-let pass = app.light_surfaces(frame, move surfaces)
+let pass = app.light_surfaces(frame, move surfaces, .Some(target))
 lake.draw_reflected(reflections, pass.pass, app.renderer, wind, rain)
 app.finish_scene(frame, target, move pass)
 ```
 
 Use the same lake, height and optical settings throughout. Finish or present immediately after drawing the lake. The direct pass has no depth attachment. It reads the original depth as a texture and tests it in the lake shader. In this mode `renderer.uses_direct_planar_pass()` returns true and `renderer.refraction_view()` returns `.None`.
+
+The optional final argument to `light_surfaces` identifies the output texture. Pass the same `platform.TextureRef` to `finish_scene`, or use `context.target` with `present_scene`. This lets Metal apply the display curve and dithering immediately after the lake blend. Both draws run in one pass. The renderer discards the intermediate HDR attachment after reading its final value. The reflected camera and the depth reads in lighting are unchanged.
+
+This shortcut requires direct planar water, a BGRA8 destination matching the render dimensions, disabled automatic exposure and zero `halo_strength`. Local lamp halos still work. If a condition fails or you omit the destination, the display conversion runs in its usual separate pass.
 
 The renderer uses the usual copies if another consumer requests refraction, the lake has mixed heights, rain is active, the requested plane is unavailable, or the frame has transparent models, glass or a separate emission draw. For multiple water draws or extra scene geometry, keep the ordinary request and its depth attachment.
 
