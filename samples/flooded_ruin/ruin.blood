@@ -5,6 +5,12 @@ priv const FLAME: str = "Flame"
 priv const RENDER_SCALE: f32 = 0.5
 // A breeze along the canal.
 priv const WIND: math.Vec2 = math.Vec2 { x: 0.35, y: 0.55 }
+// The speed of the full wind of the waves, in metres per second.
+priv const FULL_WIND_SPEED: f32 = 1.4
+// The colour of the middle of the model flame, samples/flooded_ruin/ruin_models.py:598.
+priv const FLAME_COLOR: math.Vec3 = math.Vec3 { x: 1.0, y: 0.42, z: 0.045 }
+// Twice the 846 live motes of six torches, as the next power of two: 6 * (96 + 12 * 3.0 + 6 * 1.5) = 846.
+priv const MOTE_CAPACITY: u64 = 2048
 
 fn sky() -> skylight.Sky {
     skylight.Sky {
@@ -24,12 +30,18 @@ fn render_settings(light: levels.LevelLight) -> flat_renderer.RenderSettings {
     }
 }
 
-// Two waves that never meet at the same beat, with another start for each fire.
-priv fn flicker(at: math.Vec3, seconds: f32) -> f32 { 1.0 + 0.079 * std.f32.sin(10.5 * seconds + at.z * 3.59) + 0.073 * std.f32.sin(16.6 * seconds + at.x * 8.82) }
+@derive(Copy) struct Flame { handle: model_renderer.InstanceHandle, position: math.Vec3, diameter: f32, height: f32, seed: u32 }
 
-@derive(Copy) struct Flame { handle: model_renderer.InstanceHandle, position: math.Vec3, scale: math.Vec3 }
-
-struct Ruin { lake: water_view.Lake, waves: water_view.Waves, instances: model_renderer.InstanceSet, flames: Vec<Flame> = [] }
+struct Ruin {
+    lake: water_view.Lake
+    waves: water_view.Waves
+    instances: model_renderer.InstanceSet
+    flames: Vec<Flame> = []
+    fires: fire_view.Fires
+    motes: effects_view.GpuParticles
+    wind: math.Vec3
+    style: fire_view.FlameStyle
+}
 
 fn Ruin.new(mut app: application.App) -> Ruin needs { platform.Rt } fails { platform.GpuError } {
     app.renderer.auto_exposure.is_enabled = false
@@ -40,7 +52,15 @@ fn Ruin.new(mut app: application.App) -> Ruin needs { platform.Rt } fails { plat
     }
     let area = water_view.LakeArea { min: math.Vec2.new(-80.0, -75.0), max: math.Vec2.new(80.0, 45.0), spacing: 2.0 }
     let style = water_view.LakeStyle { shallow_color: math.Vec3.new(0.10, 0.31, 0.25), deep_color: math.Vec3.new(0.17, 0.41, 0.34), clear_depth: 1.0, absorption: math.Vec3.new(1.90, 0.95, 1.20), mirror_distance: 100.0 }
-    Ruin { lake: water_view.Lake.new(app.renderer.gpu, app.shaders, Land {}, area, style)?, waves: water_view.Waves.new(app.renderer.gpu, app.shaders, water.WaveStyle { tile_meters: 6.0, strength: 1.0, full_wind_speed: 1.4 })?, instances: model_renderer.InstanceSet.new() }
+    Ruin {
+        lake: water_view.Lake.new(app.renderer.gpu, app.shaders, Land {}, area, style)?
+        waves: water_view.Waves.new(app.renderer.gpu, app.shaders, water.WaveStyle { tile_meters: 6.0, strength: 1.0, full_wind_speed: FULL_WIND_SPEED })?
+        instances: model_renderer.InstanceSet.new()
+        fires: fire_view.Fires.new(app.renderer.gpu, app.shaders)?
+        motes: effects_view.GpuParticles.new(app.renderer.gpu, app.shaders, MOTE_CAPACITY)?
+        wind: math.Vec3.new(WIND.x * FULL_WIND_SPEED, 0.0, WIND.y * FULL_WIND_SPEED)
+        style: fire_view.FlameStyle { color: FLAME_COLOR }
+    }
 }
 
 // Shows the pieces as the level has them now.
@@ -50,37 +70,75 @@ fn Ruin.show(mut ruin: Ruin, mut app: application.App, editor: level_editor.Edit
     for object in editor.level.objects {
         if editor.is_hidden(object.id) { continue }
         let is_flame = object.kind == FLAME
-        let model = kinds.models[kinds.find(editor.level, object.kind)?]
-        // The light of a fire stands in its flame.
-        let handle = ruin.instances.add(mut app.renderer.instances, model_renderer.ModelInstance { model, position: object.position, rotation: object.orientation(), axis_scale: object.scale, casts_shadow: !is_flame, is_moving: is_flame })
+        let index = kinds.find(editor.level, object.kind)?
+        let model = kinds.models[index]
+        // The model flame gives the size and stays hidden. Motes draw the fire.
+        let handle = ruin.instances.add(mut app.renderer.instances, model_renderer.ModelInstance { model, position: object.position, rotation: object.orientation(), axis_scale: object.scale, casts_shadow: !is_flame, is_moving: is_flame, is_visible: !is_flame })
         app.label(handle, "${editor.item_name(object.id)} ${object.id.number}")
-        if is_flame { ruin.flames.push(Flame { handle, position: object.position, scale: object.scale }) }
+        if is_flame {
+            let bounds = kinds.bounds[index]
+            ruin.flames.push(Flame {
+                handle, position: object.position
+                diameter: std.f32.max(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z) * std.f32.max(object.scale.x, object.scale.z)
+                height: bounds.max.y * object.scale.y, seed: object.id.number.to_u32()
+            })
+        }
     }
 }
 
-priv fn light_lamps(level: levels.Level<str, std.json.Value>, mut lights: lighting.Lights, seconds: f32) {
+fn Ruin.nearest_flame(ruin: Ruin, at: math.Vec3) -> Option<u64> {
+    if ruin.flames.is_empty() { return .None }
+    let nearest: u64 = 0
+    let distance = ruin.flames[0].position.distance(at)
+    for i in 1..ruin.flames.len() {
+        let gap = ruin.flames[i].position.distance(at)
+        if gap < distance {
+            nearest = i
+            distance = gap
+        }
+    }
+    .Some(nearest)
+}
+
+priv fn light_lamps(level: levels.Level<str, std.json.Value>, ruin: Ruin, mut lights: lighting.Lights) {
     for group in level.groups {
         let .Some(.Lamp(lamp)) = group.fixture else { continue }
         let (red, green, blue) = model_renderer.Tint.from_hex(levels.fixture_color(lamp.color)).channels()
-        let strength = if lamp.flicker { lamp.strength * flicker(group.position, seconds) } else { lamp.strength }
+        let position = group.position
+        let strength = lamp.strength
+        if lamp.flicker {
+            if ruin.nearest_flame(group.position) is .Some(k) {
+                let flame = ruin.flames[k]
+                if flame.position.distance(group.position) <= flame.height + flame.diameter {
+                    let state = ruin.fires.light(k)
+                    position = group.position.add(state.offset)
+                    strength *= state.factor
+                }
+            }
+        }
         lights.add_dynamic(lighting.Light {
-            position: group.position, direction: math.Vec3.Y, range: lamp.reach, cone_angle: 0.0, color: math.Vec3.new(red, green, blue).scale(strength), is_omnidirectional: true, is_fire: !lamp.shadow
+            position, direction: math.Vec3.Y, range: lamp.reach, cone_angle: 0.0, color: math.Vec3.new(red, green, blue).scale(strength), is_omnidirectional: true, is_fire: !lamp.shadow
         })
     }
 }
 
 // The view must stand before this, and nothing else may be open in the frame.
-fn Ruin.draw(ruin: Ruin, mut app: application.App, frame: platform.Frame, level: levels.Level<str, std.json.Value>) -> application.ScenePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
+fn Ruin.draw(mut ruin: Ruin, mut app: application.App, frame: platform.Frame, level: levels.Level<str, std.json.Value>, dt: f32) -> application.ScenePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     let seconds = app.renderer.view.time
-    light_lamps(level, mut app.renderer.lights, seconds)
+    ruin.fires.begin(ruin.wind, seconds)
     for flame in ruin.flames {
-        let height = flicker(flame.position, seconds * 0.7)
-        app.renderer.instances.update(flame.handle) { mut instance => instance.axis_scale = flame.scale.mul(math.Vec3.new(1.0, height * height, 1.0)) }
+        let _ = ruin.fires.add(fire_view.Flame { base: flame.position, diameter: flame.diameter, height: flame.height, seed: flame.seed }, ruin.style)
     }
+    light_lamps(level, ruin, mut app.renderer.lights)
+    ruin.fires.emit(mut ruin.motes, dt)
+    app.renderer.simulate_particles(mut ruin.motes, dt)
     ruin.waves.update(frame, mut app.renderer, WIND)
     ruin.lake.request_mirror(mut app.renderer)
+    ruin.fires.request(mut app.renderer)
     let surfaces = app.begin_surface_pass(frame, application.Scene { focus_point: FOCUS, sky: sky(), render_settings: render_settings(level.light) })
     let pass = app.light_surfaces(frame, move surfaces)
+    ruin.fires.draw_shimmer(pass.pass, app.renderer)
     ruin.lake.draw_waves(ruin.waves, pass.pass, app.renderer, WIND, 0.0)
+    app.draw_particles(pass)
     pass
 }
