@@ -404,6 +404,50 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - `soft_distance` fades the billboard where it meets an opaque surface. Particles share the depth copy with refractive water. Without water they need no extra color copy.
 - The GPU orders all visible particles in the pool from back to front, then draws them indirectly. They take light from the sun, clustered lamps, the environment and any active diffuse probe grid. Other transparent draws retain their position in the scene pass.
 - Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
+- `turbulence` is the speed in metres per second of a curl-noise air flow, and `eddy_size` the size of one swirl in metres. `particles.set_wind(wind)` sets the air velocity for the whole pool. A mote follows the air only through its `drag`.
+- A burst with `turbulence` 0 in a pool without wind moves as before.
+
+### Fire
+
+`fire_view` draws a flame from its diameter and height in metres. `samples/flooded_ruin` uses it for its torches.
+
+```blood
+// Add these entries to the app's shader lists alongside those for water.
+shader_files: ["gpu_particles", "fire_view"]
+shader_headers: [effects_view.gpu_particle_header(), fire_view.shader_header()]
+
+// Once, with the particle pool.
+let fires = fire_view.Fires.new(app.renderer.gpu, app.shaders)?
+
+// Each frame, after setting the view. Keep the flames in the same order.
+let seconds = app.renderer.view.time
+fires.begin(wind, seconds)
+let index = fires.add(fire_view.Flame { base, diameter, height, seed }, style)
+let state = fires.light(index)
+lamp.position = lamp_base.add(state.offset)
+lamp.color = lamp_color.scale(state.factor)
+app.renderer.lights.add_dynamic(lamp)
+fires.emit(mut particles, dt)
+app.renderer.simulate_particles(mut particles, dt)
+waves.update(frame, mut app.renderer, wave_wind)
+lake.request_mirror(mut app.renderer)
+fires.request(mut app.renderer)
+let surfaces = app.begin_surface_pass(frame, scene)
+let scene_pass = app.light_surfaces(frame, move surfaces)
+fires.draw_shimmer(scene_pass.pass, app.renderer)
+lake.draw_waves(waves, scene_pass.pass, app.renderer, wave_wind, 0.0)
+app.draw_particles(scene_pass)
+```
+
+- Diameter and height in still air give the heat release rate in kilowatts through Heskestad’s flame height equation.
+- McCaffrey’s gas speeds give the rise speed and drag. The lifetime is the time a mote takes to rise the height of the flame.
+- The puff rate is 1.5 / √D in hertz for diameter D in metres (Cetegen and Ahmed).
+- The tilt is `wind / rise speed`, the sideways travel per metre of rise.
+- `Fires.light` gives the strength factor and position offset for the game’s lamp.
+- Call `draw_shimmer` first in the scene pass. Its opaque image hides transparent objects behind the column.
+- The lake mirror and room probes show no motes.
+- `Flame.intensity` scales the flame, smoke, embers and shimmer together. A game can use `fire.Fires.intensity` for this value.
+- Run `samples/flooded_ruin` with `--measure --fire` to save the pictures that `tools/fire_pictures.py` checks.
 
 ## Models from Blender or from a model pack
 
