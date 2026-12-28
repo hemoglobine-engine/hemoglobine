@@ -191,3 +191,144 @@ fn Course.new() -> Course {
     course.add_ridge("ridge_narrow_lee_grid", .Gridded, 3, NARROW_CREST_X, true)
     move course
 }
+
+// Window steps and target poses follow plan 11 S2. Only the two free balls
+// have a launch velocity. The other flight visitors follow prescribed poses.
+priv fn CourseCase.act(mut trial: CourseCase, mut bodies: rigid_bodies.RigidBodies, w: u64, seconds: f32) {
+    let origin = trial.origin
+    if trial.kind == .Ridge {
+        if w == 0 {
+            let x = if trial.lee { LEE_TRAVEL } else { 0.0 }
+            let velocity = math.Vec3.new(x / seconds, -DROP_TRAVEL / seconds, 0.0)
+            trial.visitor = .Some(bodies.add(rigid_bodies.BodyConfig {
+                shape: .Box { width: BOX_SIZE, height: BOX_SIZE, depth: BOX_SIZE }
+                position: origin, mass: BOX_MASS, velocity
+            }))
+        }
+        if w == 18 && trial.visitor is .Some(box) && bodies.contains(box) { bodies.remove(box) }
+        return
+    }
+    if trial.sensor is .Some(sensor) {
+        if trial.kind == .GroundTwice && w == 0 {
+            bodies.move_solid(sensor, course_pose(math.Vec3.new(GROUND_SENSOR_END, GROUND_SENSOR_Y, origin.z)))
+        }
+        if (trial.kind == .Turn || trial.kind == .TurnGap) && w < 4 {
+            let rotation = math.Quat.from_rotation_y(QUARTER_TURN * (w + 1).to_f32())
+            bodies.move_solid(sensor, rigid_bodies.Pose { position: origin, rotation })
+        }
+    }
+    let .Some(visitor) = trial.visitor else { return }
+    let finish = course_pose(origin, PASS_START + PASS_TRAVEL)
+    if trial.kind == .Pass || trial.kind == .Carried {
+        if w == 0 {
+            bodies.set_velocity(visitor, math.Vec3.X.scale(PASS_TRAVEL / seconds), math.Vec3.ZERO)
+            if trial.plate is .Some(plate) { bodies.move_solid(plate, course_pose(origin, PLATE_END)) }
+        }
+        if w == 18 { bodies.set_velocity(visitor, math.Vec3.ZERO, math.Vec3.ZERO) }
+    } else if trial.kind == .Shuttle && w < 6 {
+        bodies.move_solid(visitor, if w % 2 == 0 { finish } else { course_pose(origin, PASS_START) })
+    } else if trial.kind == .Dwell {
+        if w == 0 { bodies.move_solid(visitor, course_pose(origin)) }
+        if w == 4 { bodies.move_solid(visitor, finish) }
+    } else if trial.kind == .GapWide && w == 0 {
+        bodies.move_solid(visitor, finish)
+    } else if trial.kind == .GapBrief && w == 0 {
+        bodies.move_solid(visitor, course_pose(origin, GAP_BRIEF_START + PASS_TRAVEL))
+    } else if trial.kind == .Teleport {
+        if w == 0 { bodies.move_solid(visitor, course_pose(origin)) }
+        if w == 2 {
+            bodies.set_pose(visitor, finish)
+            bodies.move_solid(visitor, course_pose(origin))
+        }
+        if w == 4 { bodies.move_solid(visitor, course_pose(origin, PASS_START)) }
+    }
+}
+
+priv fn CourseCase.collect(mut trial: CourseCase, bodies: rigid_bodies.RigidBodies, hits: [rigid_bodies.Hit], w: u64) {
+    for event in bodies.sensor_events() {
+        if trial.sensor == .Some(event.sensor) && trial.visitor == .Some(event.visitor) {
+            trial.events.push((w, event.kind))
+        } else { trial.stray += 1 }
+    }
+    for event in bodies.sensor_target_events() {
+        if trial.kind == .GroundTwice && trial.sensor == .Some(event.sensor) && event.target == .Ground {
+            trial.events.push((w, event.kind))
+        } else { trial.stray += 1 }
+    }
+    let stats = bodies.sweep_stats()
+    trial.sensor_limits += stats.sensor_limits
+    trial.path_limits += stats.path_limits
+    trial.ground_limits += stats.ground_limits
+    trial.search_limits += stats.axis_limits + stats.root_limits + stats.advance_limits + stats.impact_limits + stats.chord_limits
+
+    let .Some(visitor) = trial.visitor else { return }
+    if trial.kind == .Ridge && bodies.contains(visitor) {
+        for side in [-PROBE_SIDE, 0.0, PROBE_SIDE] {
+            let start = math.Vec3.new(trial.crest_x, DEPTH_RAY_START, trial.origin.z + side)
+            if interfaces.WorldQueries.find_ray_hit(bodies, start, math.Vec3.Y, DEPTH_RAY_REACH, interfaces.ALL_LAYERS) is .Some(hit) {
+                trial.deepest = std.f32.max(trial.deepest, RIDGE_HEIGHT - hit.point.y)
+            }
+        }
+        for hit in hits {
+            if hit.body == visitor && hit.target == .Ground { trial.ground_hits += 1 }
+        }
+    }
+    // Metres to millimetres, plan 11 S2.
+    if w == 0 && trial.kind == .Pass { trial.scene_mm = (bodies.get(visitor).position.x - (trial.origin.x + PASS_START)) * 1000.0 }
+    if w == 0 && trial.kind == .Carried { trial.scene_mm = (bodies.get(visitor).position.x - trial.origin.x) * 1000.0 }
+}
+
+priv fn step_world(world: CourseWorld, mut bodies: rigid_bodies.RigidBodies, land: static_world.StaticWorld<Ridges>, mut cases: Vec<CourseCase>, mut hits: Vec<rigid_bodies.Hit>, step: u64, seconds: f32) {
+    let active: Option<u64> = .None
+    let w: u64 = 0
+    for i in 0..cases.len() {
+        if cases[i].world != world { continue }
+        let start = COURSE_FIRST_STEP + COURSE_WINDOW * cases[i].slot
+        if step >= start && step < start + COURSE_WINDOW {
+            active = .Some(i)
+            w = step - start
+            cases[i].act(mut bodies, w, seconds)
+            break
+        }
+    }
+    hits.clear()
+    bodies.step(land.ground, land, seconds, mut hits)
+    if active is .Some(i) { cases[i].collect(bodies, hits, w) }
+}
+
+fn Course.step(mut course: Course, seconds: f32) {
+    course.step_count += 1
+    step_world(.Flight, mut course.flight, course.land, mut course.cases, mut course.hits, course.step_count, seconds)
+    step_world(.Sampled, mut course.sampled, course.land, mut course.cases, mut course.hits, course.step_count, seconds)
+    step_world(.Gridded, mut course.gridded, course.land, mut course.cases, mut course.hits, course.step_count, seconds)
+}
+
+priv fn CourseCase.event_list(trial: CourseCase) -> str {
+    if trial.events.is_empty() { return "none" }
+    let list: Vec<str> = []
+    for (w, kind) in trial.events {
+        let mark = if kind == .Begin { "B" } else { "E" }
+        list.push("$w$mark")
+    }
+    std.text.join(list, ",")
+}
+
+fn Course.report(course: Course) -> Vec<str> {
+    let lines: Vec<str> = []
+    for trial in course.cases {
+        let limits = "${trial.sensor_limits},${trial.path_limits},${trial.ground_limits},${trial.search_limits}"
+        if trial.kind == .Ridge {
+            // Metres to millimetres, as for the scene measurements.
+            let depth = (trial.deepest * 1000.0).round().to_i64()
+            lines.push("Crates course ${trial.name} deepest_mm=$depth ground_hits=${trial.ground_hits} limits=$limits")
+        } else {
+            let scene = trial.scene_mm.round().to_i64()
+            let extra = if trial.kind == .Pass { " moved_mm=$scene" } else if trial.kind == .Carried { " end_mm=$scene" } else { "" }
+            lines.push("Crates course ${trial.name} events=${trial.event_list()} stray=${trial.stray}$extra limits=$limits")
+        }
+    }
+    // The last of the nine flight lanes ends on the last step of its window (S1).
+    let complete = course.step_count >= COURSE_FIRST_STEP + COURSE_WINDOW * 9 - 1
+    lines.push("Crates course steps=${course.step_count} cases=${course.cases.len()} complete=$complete")
+    move lines
+}
