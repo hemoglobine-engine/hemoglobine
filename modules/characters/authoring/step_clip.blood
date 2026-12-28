@@ -9,6 +9,7 @@ priv const PATH_TURNS: u64 = 3
 priv const EDGE: u64 = 2
 priv const LEG_EASE: u64 = 6
 priv const SMOOTHING: u64 = 5
+priv const PLANS: u64 = 4
 priv const HEIGHT_EASE: f64 = 2.0e-6
 priv const BALLISTIC: f64 = 100.0
 priv const LOOSE: f64 = 0.01
@@ -227,14 +228,16 @@ priv fn StepPath.fault(path: StepPath, lowest: f32) -> Option<str> {
     .None
 }
 
-priv struct Steps { plan: StepPlan, path: StepPath }
+priv struct Steps { plan: StepPlan, path: StepPath, count: u64 }
 
-priv fn Stepper.find_steps(stepper: Stepper, rig: armature.Skeleton, name: str, standing: [f32]) -> Steps fails { data_tables.DataError } {
+priv struct Stepped { problems: Vec<ik.Problem>, frames: Vec<Vec<f32>>, crowded: f32 }
+
+priv fn Stepper.find_steps(stepper: Stepper, rig: armature.Skeleton, name: str, standing: [f32], least: u64) -> Steps fails { data_tables.DataError } {
     let clip: view animation.Clip = stepper.cycle.clip
     let lowest = standing[1]
     for f in 0..clip.count { lowest = std.f32.min(lowest, clip.angles[f * clip.width + 1]) }
     let why = ""
-    for count in 2..MOST_STEPS + 1 {
+    for count in least..MOST_STEPS + 1 {
         let plan = stepper.lay_out(count)
         if !stepper.keeps_joints(plan) {
             why = "a foot would turn farther than the hip lets it"
@@ -245,7 +248,7 @@ priv fn Stepper.find_steps(stepper: Stepper, rig: armature.Skeleton, name: str, 
             why = fault.clone()
             continue
         }
-        return Steps { plan: move plan, path: move path }
+        return Steps { plan: move plan, path: move path, count }
     }
     fail data_tables.make_error("$name: no plan with up to $MOST_STEPS steps holds, $why")
 }
@@ -305,7 +308,7 @@ priv fn StepPath.problem(path: StepPath, kit: Kit, plan: StepPlan, look: f32, ch
     reference[2] = hips.z
     let prior: Vec<f32> = Vec.filled(rig.dofs.len(), BODY_PRIOR)
     for foot in 0..2 { if leg_of(rig, foot) is .Some(leg) { for d in 0..prior.len() { if rig.under(rig.dofs[d].bone, leg.root) { prior[d] = LEG_PRIOR } } } }
-    let out = ik.Problem { reference: move reference, prior: move prior, balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0, support: [p for p in path.supports[f]], center_at: plan.pressure(rig, path.times[f]), exact: true, passing: .Some(math.Quat.from_rotation_y(path.roots[f].yaw).mul_vec3(math.Vec3.X)) }
+    let out = ik.Problem { reference: move reference, prior: move prior, balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0, support: [p for p in path.supports[f]], center_at: plan.pressure(rig, path.times[f]), exact: true, passing: .Some(ik.Passing { right: math.Quat.from_rotation_y(path.roots[f].yaw).mul_vec3(math.Vec3.X) }) }
     if path.is_fixed(f) {
         out.centering = 0.0
         return out
@@ -319,23 +322,13 @@ priv fn StepPath.problem(path: StepPath, kit: Kit, plan: StepPlan, look: f32, ch
     out
 }
 
-pub fn StepMotion.compile(motion: StepMotion, kit: Kit) -> Compiled fails { data_tables.DataError } {
+// Poses each frame of a plan on its own. `crowded` tells how deep one leg goes into the other at most.
+priv fn Steps.stepped(steps: Steps, kit: Kit, gait: GaitSource, chest: u32, arms: [bool], mut solver: ik.Solver) -> Stepped fails { data_tables.DataError } {
     let rig: view armature.Skeleton = kit.rig
-    let source: view StepSource = motion.source
-    let cycle = StrideCycle.new(kit, motion.gait)?
-    let gait = cycle.gait.clone()
-    let stood = Plan.new(kit, ClipSource { name: source.name.clone(), posture: gait.posture.clone(), keys: [Key { time: 0.0 }] })?
-    let standing = [x for x in stood.keys[0].angles]
-    let pose = rig.rest_pose()
-    rig.apply(standing, mut pose)
-    let stepper = Stepper.new(kit, source, move cycle, stood.keys[0].feet, rig.center_of_mass(pose).y)?
-    let steps = stepper.find_steps(rig, source.name, standing)?
     let path: view StepPath = steps.path
-    let chest = rig.sites[rig.site("chest")?.to_u64()].bone
-    let arms = arm_dofs(rig)
-    let body = ik.body_dofs(rig)
-    let solver = ik.Solver.new(rig, [body[d] && !arms[d] for d in 0..body.len()])
     let total = path.times.len()
+    let pose = rig.rest_pose()
+    let crowded: f32 = 0.0
     let problems: Vec<ik.Problem> = []
     let frames: Vec<Vec<f32>> = []
     let now = path.rows[0].clone()
@@ -348,16 +341,62 @@ pub fn StepMotion.compile(motion: StepMotion, kit: Kit) -> Compiled fails { data
             let _ = solver.solve(rig, whole, mut now, mut pose, if f == EDGE + 1 { 160 } else { 40 })
             for d in 0..now.len() { if arms[d] { now[d] = problem.reference[d] } }
         }
+        rig.apply(now, mut pose)
+        crowded = std.f32.max(crowded, legs_overlap(rig, solver, pose))
         frames.push([x for x in now])
         problems.push(move problem)
     }
     path.let_legs_swing(rig, mut frames)
     path.smooth(mut frames)
+    Stepped { problems: move problems, frames: move frames, crowded }
+}
+
+priv fn legs_overlap(rig: armature.Skeleton, solver: ik.Solver, pose: armature.Pose) -> f32 {
+    let out: f32 = 0.0
+    if leg_of(rig, 0) is .Some(one) { if leg_of(rig, 1) is .Some(two) { for pair in solver.pairs {
+        let (a, b) = (rig.capsules[pair.0.to_u64()], rig.capsules[pair.1.to_u64()])
+        if !(rig.under(a.bone, one.root) && rig.under(b.bone, two.root) || rig.under(a.bone, two.root) && rig.under(b.bone, one.root)) { continue }
+        out = std.f32.max(out, ik.touch(a, b, pose).depth)
+    } } }
+    out
+}
+
+pub fn StepMotion.compile(motion: StepMotion, kit: Kit) -> Compiled fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let source: view StepSource = motion.source
+    let cycle = StrideCycle.new(kit, motion.gait)?
+    let gait = cycle.gait.clone()
+    let stood = Plan.new(kit, ClipSource { name: source.name.clone(), posture: gait.posture.clone(), keys: [Key { time: 0.0 }] })?
+    let standing = [x for x in stood.keys[0].angles]
+    let pose = rig.rest_pose()
+    rig.apply(standing, mut pose)
+    let stepper = Stepper.new(kit, source, move cycle, stood.keys[0].feet, rig.center_of_mass(pose).y)?
+    let chest = rig.sites[rig.site("chest")?.to_u64()].bone
+    let arms = arm_dofs(rig)
+    let body = ik.body_dofs(rig)
+    let solver = ik.Solver.new(rig, [body[d] && !arms[d] for d in 0..body.len()])
+    let steps = stepper.find_steps(rig, source.name, standing, 2)?
+    let made = steps.stepped(kit, gait, chest, arms, mut solver)?
+    let tried = steps.count
+    for _ in 1..PLANS {
+        if made.crowded < ik.SOLVED { break }
+        let more = stepper.find_steps(rig, source.name, standing, tried + 1) catch { _ => break }
+        tried = more.count
+        let next = more.stepped(kit, gait, chest, arms, mut solver)?
+        if next.crowded >= made.crowded { continue }
+        steps = move more
+        made = move next
+    }
+    let path: view StepPath = steps.path
+    let total = path.times.len()
+    let problems = [p.clone() for p in made.problems]
+    let frames = [f.clone() for f in made.frames]
     for f in 0..total {
         problems[f].reference = [x for x in frames[f]]
         problems[f].prior = Vec.filled(rig.dofs.len(), 1.0)
         problems[f].locked = if path.is_fixed(f) { Vec.filled(rig.dofs.len(), true) } else { [x for x in arms] }
     }
+    add_sweeps(rig, frames, false, mut problems)
     let trajectory = ik.Trajectory { problems: move problems, step: path.step, smooth: gait.smoothness(), least_load: gait.least_load, travel: 80.0, leads: true, path: [p for p in path.path] }
     let result = trajectory.solve(mut solver, rig, mut frames, gait.rounds)
     let own = [frames[EDGE + f].clone() for f in 0..total - EDGE * 2]
