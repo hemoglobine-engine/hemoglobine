@@ -8,7 +8,8 @@ static inline float4 textured_tint(texture2d<float> model_texture, float2 uv, fl
     // Fade from the closest texel to the usual anisotropic filter over half a mip.
     float filtered = saturate(1.0f + 2.0f * log2(max(width, 0.0001f)));
     constexpr sampler nearest(filter::nearest, address::repeat);
-    color = mix(model_texture.sample(nearest, uv, level(0.0f)).rgb, color, filtered);
+    // The nearest sample contributes only inside the magnification transition.
+    if (filtered < 1) color = mix(model_texture.sample(nearest, uv, level(0.0f)).rgb, color, filtered);
 #endif
     return float4(to_srgb(to_linear(tint.rgb) * color), tint.a);
 }

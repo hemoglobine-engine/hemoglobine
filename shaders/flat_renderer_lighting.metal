@@ -135,6 +135,21 @@ static inline float point_open(constant LightList& lamps, constant LightData& la
                  + map.sample_compare(tap, uv - opposite, z) + map.sample_compare(tap, uv + opposite, z));
 }
 
+static inline void add_point_light(thread float3& light, constant LightList& lamps, constant LightData& lamp,
+                                   depth2d<float> lamp_map, float3 p, float3 n, bool full_faces) {
+    float3 r = p - lamp.position_range.xyz;
+    float squared = dot(r, r), range = lamp.position_range.w;
+    if (range <= 0 || squared >= range * range || dot(n, r) >= 0) return;
+    float on = saturate(dot(n, -r) * rsqrt(squared + 0.0001));
+    float fade = 1 - squared / (range * range);
+    if (lamp.first_shadow_cell >= 0) {
+        float offset = 0.006 + 0.004 * sqrt(squared) + 0.016 * sqrt(1 - on * on);
+        on *= point_open(lamps, lamp, lamp_map, r + n * offset, full_faces);
+    }
+    float3 c = lamp.color.rgb * lamps.night * (fade * fade);
+    light += c * (on / (squared + 0.22));
+}
+
 static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunShadowMaps sun_maps,
                                constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false, bool static_points = false) {
     float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
@@ -169,21 +184,21 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
         // Subtract before scaling, matching the CPU even far from the origin.
         uint cell = uint(clamp(dot(lamps.axis.xyz, p - lamps.axis.w), 0.0, 63.0));
         uint mask = lamps.masks[cell];
+        // Constant indices let Metal schedule independent point-shadow reads
+        // together. Bound the unrolled code and keep the sparse loop for
+        // the rest of the list, in the original accumulation order.
+        if (static_points) {
+            constexpr uint batch = 8;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < batch; ++i) {
+                if (mask & (1u << i)) add_point_light(light, lamps, lamps.all[i], lamp_map, p, n, true);
+            }
+            mask &= ~((1u << batch) - 1u);
+        }
         while (mask) {
             uint i = ctz(mask);
             mask &= mask - 1;
-            constant LightData& lamp = lamps.all[i];
-            float3 r = p - lamp.position_range.xyz;
-            float squared = dot(r, r), range = lamp.position_range.w;
-            if (range <= 0 || squared >= range * range || dot(n, r) >= 0) continue;
-            float on = saturate(dot(n, -r) * rsqrt(squared + 0.0001));
-            float fade = 1 - squared / (range * range);
-            if (lamp.first_shadow_cell >= 0) {
-                float offset = 0.006 + 0.004 * sqrt(squared) + 0.016 * sqrt(1 - on * on);
-                on *= point_open(lamps, lamp, lamp_map, r + n * offset, static_points);
-            }
-            float3 c = lamp.color.rgb * lamps.night * (fade * fade);
-            light += c * (on / (squared + 0.22));
+            add_point_light(light, lamps, lamps.all[i], lamp_map, p, n, static_points);
         }
     } else for (int i = 0; i < int(lamps.count); i++) {
         constant LightData& lamp = lamps.all[i];

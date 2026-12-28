@@ -253,11 +253,20 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
 
 static inline float4 with_instance_light(float4 color, float4 light) { return color * (1 - light.a) + light; }
 
+// A constant choice inside each arm keeps the static point filter
+// independent of the general material and moving-shadow paths.
+static inline float3 forward_light(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings,
+                                   constant SunShadowData& sun, SunShadowMaps maps, constant LightList& lamps,
+                                   depth2d<float> lamp_map, SurfacePoint surface, Open sky, float mode) {
+    if (mode > 1) return lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, 1.0, true, true);
+    return lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, 1.0, mode > 0);
+}
+
 fragment float4 transparent_fs(TransparentVIn in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
     float3 n = normalize(in.n);
     if (in.mirror_flags.x > 0 && dot(n, in.p - v.eye.xyz) > 0) n = -n;
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    float4 lit = float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky, 1.0, in.mirror_flags.y > 0), 1);
+    float4 lit = float4(forward_light(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky, in.mirror_flags.y), 1);
     return fogged(with_instance_light(lit, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
 }
 
@@ -288,7 +297,7 @@ fragment float4 textured_transparent_fs(TexturedTransparentVertexIn in [[stage_i
     if (in.mirror_flags.x > 0 && dot(normal, in.position - view.eye.xyz) > 0) normal = -normal;
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
     SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, float4(in.color, in.material)));
-    float4 lit = float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky, 1.0, in.mirror_flags.y > 0), 1);
+    float4 lit = float4(forward_light(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky, in.mirror_flags.y), 1);
     return fogged(with_instance_light(lit, instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash)), fog, fog_levels, in.position) * in.opacity;
 }
 
