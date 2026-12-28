@@ -328,6 +328,8 @@ For a scripted Crates or Driving replay, set `HEMOGLOBINE_PHYSICS_TRACE='{"first
 
 Crates adds wall cells, remaining bond strength and all net positions, velocities and pins. Driving adds chassis and axle associations, steering, occupant, vehicle save data and live motion fields. In the air the vehicle save uses its last grounded pose. Use the rigid chassis slot for the actual pose and the separate live `wheel_distance` for wheel travel. Unexercised events still need a capture that produces them.
 
+`tools/physics_parity.py` records and compares these runs for six scripted scenarios. See [Physics parity across workers](../engine-checkpoints.md#physics-parity-across-workers).
+
 ### Capturing the mixed Crates yard
 
 This optional capture launches Crates. From the engine root, build once and run the same scripted yard twice with matching graphics settings. The comparison measures rigid bodies only. Use a separate frame capture at display scale for the Mac frame-rate target.
