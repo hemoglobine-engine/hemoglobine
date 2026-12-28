@@ -37,3 +37,13 @@ This capture checks streaming correctness. It cannot certify physics or frame ra
 The workspace and five sample checks passed. Forest, Mountains, Hills, Driving and Crates built in release mode for arm64. Three existing lint advisories remain. No unit tests, game runs, editor runs or performance measurements were made. Packaging evidence belongs to the [earlier full batch](README.md#what-passed-offline) at `3ace1438`.
 
 [Interactive checklist](checklist.html) · [All 45 criteria](checklist.md)
+
+## Occlusion pairs
+
+Codex runs the capture in the plan 05 worktree. Set `OCCLUSION_UNDER_LOAD=1` on a shared machine to record GPU times without judging performance.
+
+```zsh
+python3 -I tools/occlusion_pairs.py capture out/occlusion/L1
+```
+
+Results follow after the session.
