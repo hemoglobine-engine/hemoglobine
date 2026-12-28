@@ -1,0 +1,105 @@
+namespace clip_editor
+
+// A draft shows the key poses without the solver. `Solve` gives what the game plays. `LoadBuilt` reads that from its file, and solves the clip when the file was made from other sources.
+pub enum JobKind { Draft, Solve, LoadBuilt(str) }
+
+// Work on one clip. It needs nothing from the window, so any thread can do it.
+pub struct Job {
+    pub name: str
+    pub revision: u64
+    // A job of an older batch than `ClipEditor.batch` has nothing to say any more.
+    pub batch: u64
+    pub kind: JobKind
+    // The person works on this clip, so it goes before the long list, and it gets the plan that a drag on the body needs.
+    pub is_chosen: bool = false
+    priv motion: Option<MotionSource>
+    priv kit: authoring.Kit
+    priv assets: str
+}
+
+pub struct Issue { pub time: f32, pub text: str }
+
+pub struct JobResult {
+    name: str
+    revision: u64
+    batch: u64
+    is_draft: bool
+    plan: Option<authoring.Plan> = .None
+    clip: Option<animation.Clip> = .None
+    // The bytes for the folder of the built clips. Only a solved clip has them.
+    solved_file: Vec<u8> = []
+    issues: Vec<Issue> = []
+    error: str = ""
+}
+
+pub fn Job.run(job: Job) -> JobResult needs { std.sys.Fs } {
+    let result = JobResult { name: job.name.clone(), revision: job.revision, batch: job.batch, is_draft: job.kind is JobKind.Draft }
+    job.fill_result(mut result) catch { data_tables.DataError { message } => { result.error = message.clone() } }
+    result
+}
+
+priv fn Job.fill_result(job: Job, mut result: JobResult) needs { std.sys.Fs } fails { data_tables.DataError } {
+    if job.kind is JobKind.LoadBuilt(path) {
+        let is_solved = has_solved_record(job.assets, HUMAN, job.name, path) catch { _ => false }
+        if is_solved || job.motion.is_none() {
+            result.clip = .Some(load_built_clip(path)?)
+            if job.is_chosen { if job.motion is .Some(.Keyframes(source)) { result.plan = .Some(authoring.Plan.new(job.kit, source)?) } }
+            if !is_solved { result.issues.push(Issue { time: 0.0, text: NO_SOLVED_RECORD }) }
+            return
+        }
+    }
+    let .Some(motion) = job.motion else { fail data_tables.make_error("${job.name} has no source to solve") }
+    if job.kind is JobKind.Draft {
+        if motion is .Keyframes(source) {
+            let plan = authoring.Plan.new(job.kit, source)?
+            result.clip = .Some(create_draft_clip(job.kit, source, plan)?)
+            result.plan = .Some(move plan)
+        }
+        return
+    }
+    let authoring.Compiled { plan, clip, open, problems, .. } = motion.compile(job.kit)?
+    let file = clip.encode()
+    // The window shows the clip as the game reads it.
+    let written = animation.Clip.decode(file) catch { animation.BadClip { what } => fail data_tables.make_error("${job.name}: $what") }
+    let report = animation_check.check(job.kit.rig, written, problems, open, motion is .Gait(_))
+    result.issues = [Issue { time: hold.time, text: hold.text.clone() } for hold in report.open]
+    if report.verdict == .Solved { result.solved_file = move file } else if result.issues.len() == 0 { result.issues.push(Issue { time: 0.0, text: report.verdict.name() }) }
+    result.plan = .Some(move plan)
+    result.clip = .Some(move written)
+}
+
+pub fn load_built_clip(path: str) -> animation.Clip needs { std.sys.Fs } fails { data_tables.DataError } { animation.Clip.load(path) catch { _ => fail data_tables.make_error("cannot read $path") } }
+
+priv fn create_draft_clip(kit: authoring.Kit, source: authoring.ClipSource, plan: authoring.Plan) -> animation.Clip fails { data_tables.DataError } {
+    let frame_seconds = 1.0 / source.rate
+    let frame_count = std.num.max(std.f32.round(plan.length / frame_seconds).to_u64(), 1) + 1
+    let frames = plan.timeline(kit, source.loops, frame_seconds, frame_count)
+    let angle_count = kit.rig.dofs.len()
+    let clip = animation.Clip {
+        name: source.name.clone(), skeleton: kit.rig.name.clone(), loops: source.loops, step: frame_seconds, width: angle_count, count: frame_count, angles: Vec.with_capacity(angle_count * frame_count)
+        roots: [animation.Root {} for _ in 0..frame_count], events: source.events.clone(), contacts: [], held: []
+    }
+    for frame in mut frames {
+        kit.rig.clamp(mut frame)
+        for angle in frame { clip.angles.push(angle) }
+    }
+    for foot in 0..kit.rig.feet.len() {
+        let contact_start: Option<f32> = .None
+        for frame in 0..=frame_count {
+            let time = std.num.min(frame, frame_count - 1).to_f32() * frame_seconds
+            let is_planted = frame < frame_count && plan.foot_at(kit, foot, time).planted
+            if is_planted && contact_start.is_none() { contact_start = .Some(time) }
+            if is_planted { continue }
+            if contact_start is .Some(start) { clip.contacts.push(animation.Contact { foot: foot.to_u32(), from: start, to: time }) }
+            contact_start = .None
+        }
+    }
+    for held in plan.held {
+        let (position, rotation) = (held.pose.held.p, held.pose.held.q)
+        clip.held.push(animation.Held {
+            prop: kit.props[held.prop].name.clone(), hand: held.hand.to_u32(), from: std.f32.max(held.from, 0.0), to: std.f32.min(held.to, plan.length)
+            at: [position.x, position.y, position.z], turn: [rotation.x, rotation.y, rotation.z, rotation.w]
+        })
+    }
+    clip
+}

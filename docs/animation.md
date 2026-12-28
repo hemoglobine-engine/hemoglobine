@@ -6,12 +6,12 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 ## Decisions
 
-1. **One solver for all.** The build, the studio and the game use the same code in Blood. So the studio shows exactly what the game plays.
-2. **Sources are JSON.** A key of a bone in a `.bd` file is the thing that goes wrong, and a `.bd` file cannot see a prop. The studio must also write its corrections back into the source. A `.bdc` clip can still be converted.
+1. **One solver for all.** The build, the editor and the game use the same code in Blood. So the editor shows exactly what the game plays.
+2. **Sources are JSON.** A key of a bone in a `.bd` file is the thing that goes wrong, and a `.bd` file cannot see a prop. The editor must also write its corrections back into the source. A `.bdc` clip can still be converted.
 3. **Bone names of the Unreal mannequin**: `pelvis`, `spine_01` to `spine_05`, `clavicle_l`, `upperarm_l`, `lowerarm_l`, `hand_l`, `index_01_l`, `thigh_l`, `calf_l`, `foot_l`, `ball_l`, and twist bones. Clips from other tools fit without a table.
 4. **Joint limits in one form.** Each joint has three axes: flex, side and twist. Each axis has a lowest and a highest angle. A hinge has only flex. The solver works directly with these angles, so a pose outside the limits cannot come out.
 5. **The clip is solved as one piece**, not frame by frame. First the path of the centre of mass is solved for the whole clip at once (`ik/mass_path.blood`), and the hips follow from it. The point of support lies inside the feet, the hands and the knees that carry the body, and as near as it can to the place where the keys put the mass. So the body leans into a push before the push comes, and the weight shifts before a foot leaves the ground. A gait uses the same solve as a loop. Then the solver moves the legs under these hips and the arms to their goals, and keeps the motion smooth over all frames at the same time. An arm that throws has mass, so the build measures the point of support again with all limbs in it and solves the path again, four times at most (`balance.blood`). A round is worse when the body leans further out of its support or the hands and the feet miss their goals by more. The build then goes back to the best round and moves the hips half as far. The hips move only between keys that name them. They stay on their path in a flight, on a seat and while only the hands carry the body.
-6. **Style is data.** Delay from the trunk to the fingers, ease, overshoot, the spread of a bend over the spine and the lead of the head are numbers in `style.json`. The studio learns them from the clips that a person has corrected, and each other clip gets them at the next build.
+6. **Style is data.** Delay from the trunk to the fingers, ease, overshoot, the spread of a bend over the spine and the lead of the head are numbers in `style.json`. `samples/studio/run.sh learn` learns them from the clips that a person has corrected, and each other clip gets them at the next build.
 
 ## Modules
 
@@ -26,7 +26,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 | `character_mesh` | Body, proportions and features, skin weights, clothes, hidden skin |
 | `character_renderer` | Draws characters, for the eye and for shadows |
 
-`samples/animation` shows it in the first and in the third person. `samples/studio` is the tool.
+`samples/animation` shows it in the first and in the third person. The tab Animation of the editor plays and corrects the clips, and `samples/studio` is the tool of the command line that builds, checks and measures them.
 
 ## Legacy goal editor
 
@@ -121,13 +121,19 @@ A gait also makes the motions that repeat without a step. `swings` moves a joint
 
 ## Correct an animation by hand
 
-`samples/studio/run.sh live NAME --front` opens the window. `/` shows or hides the shortcuts.
+Open the tab **Animation** at the left of the editor (`tools/editor.sh`). The stage shows the body instead of the game, the panel Pose stands at the right and the panel Clip below. A project with its own `assets/animation/clips` and `assets/skeletons/humanoid.json` shows its own clips, and each other project those of the engine.
 
-1. Drag a blue control: a hand, an elbow, a foot, the hips or the look target. Drag a keyframe on the timeline.
-2. A draft shows at once. The solved clip follows after some seconds.
-3. Press A when the clip is good. The studio approves it as soon as it is solved. The clip becomes an example, and it keeps the style of that moment for ever.
+Only a clip from keyframes can change here. The build takes a clip from [the animation compendium](#the-animation-compendium) if there is a request for it, even beside a file with keyframes of the same name. The editor shows such a clip, but it offers no handles and no keyframes, so old keyframes cannot get into the game. All human clips of the engine come from the compendium today. A new file in `assets/animation/clips` without a request of the same name can change by hand.
+
+1. Choose a clip in the list. Pull a blue handle on the body: a hand, an elbow, a foot, the hips or the look target. Or drag a keyframe in the panel Clip, or a value in the panel Pose. A pull between two keyframes makes a new one. ⌘Z takes a step back.
+2. A draft shows at once. The solved clip follows after some seconds. The editor saves the source by itself, and writes the solved clip into `assets/animation/built`, so the game plays it at its next start. A clip that the body cannot meet stays out of the game, and the panel Pose says why.
+3. Press **Approve this clip** when it is good. The editor approves it as soon as it is solved. The clip becomes an example, and it keeps the style of that moment for ever.
 4. Run `samples/studio/run.sh learn`. It compares the first version of each approved clip with the approved one. It changes the numbers of `style.json` that explain the difference: delays, ease, stiffness of each group, the relaxed posture.
 5. Run `samples/studio/run.sh build`. All other clips now have the new style.
+
+A click on the body or on a row of the list gives the keyboard to the clip: Space plays and stops, ← and → go one frame, ↑ and ↓ choose another clip, `,` and `.` go to the next keyframe, K inserts one and Backspace deletes it, B takes the clothes off, H hides the handles, and 1 to 5 choose the view. A drag beside the handles turns the camera, with Shift it moves it, and the wheel goes nearer.
+
+A source, a prop, a style or a built clip that another program changes shows at once while the tab is open. An agent corrects a clip in its source file or builds it again, and shows it in the editor with the action `animation`.
 
 `learn` tests itself. It learns from all approved clips but one, and measures that one. It writes nothing if this does not help, or if a clip becomes impossible with the new style. `learn --dry` only tells the change.
 
@@ -312,7 +318,7 @@ The game gives the places on its own bodies and guns. The gun points along -Z.
 ## Known limits
 
 - The first person shows no arms in a walk or a run with empty hands.
-- The studio cannot change a gait with the mouse. It shows only the human live.
+- The editor cannot change a gait with the mouse. It shows only the human.
 - The clips have no motion of the face.
 - The dog has no run, no sit and no jump. The sample shows it only as a picture.
 - No clip has two people who touch each other, such as one who drags the other.

@@ -1,0 +1,115 @@
+namespace game_editor
+
+// The clips of a folder of assets, read away from the window.
+struct ClipFolder { assets: str, batch: u64 }
+struct LoadedClips { assets: str, clips: Vec<clip_editor.ClipEditor>, watcher: file_watch.FileWatcher, problem: str = "" }
+
+// Reads clips, solves them and draws the body, so that the window never waits. What a person changes has threads of its own beside the long list.
+struct AnimationWorker {
+    folders: std.sync.Channel<ClipFolder>
+    loaded: std.sync.Channel<LoadedClips>
+    drafts: std.sync.Channel<clip_editor.Job>
+    solves: std.sync.Channel<clip_editor.Job>
+    background: std.sync.Channel<clip_editor.Job>
+    results: std.sync.Channel<clip_editor.JobResult>
+    pictures: std.sync.Channel<BodyPicture>
+    drawn: std.sync.Channel<DrawnBody>
+    // Jobs of an older batch have nothing to say any more.
+    newest_batch: std.sync.Atomic<u64>
+    is_stopped: std.sync.Atomic<u64>
+}
+
+priv const UNBOUNDED: u64 = 0
+
+fn AnimationWorker.new() -> AnimationWorker {
+    AnimationWorker {
+        folders: std.sync.Channel.new<ClipFolder>(UNBOUNDED), loaded: std.sync.Channel.new<LoadedClips>(UNBOUNDED)
+        drafts: std.sync.Channel.new<clip_editor.Job>(UNBOUNDED), solves: std.sync.Channel.new<clip_editor.Job>(UNBOUNDED), background: std.sync.Channel.new<clip_editor.Job>(UNBOUNDED)
+        results: std.sync.Channel.new<clip_editor.JobResult>(UNBOUNDED), pictures: std.sync.Channel.new<BodyPicture>(1), drawn: std.sync.Channel.new<DrawnBody>(1)
+        newest_batch: std.sync.Atomic.new(0u64), is_stopped: std.sync.Atomic.new(0u64)
+    }
+}
+
+fn AnimationWorker.stop(worker: AnimationWorker) {
+    worker.is_stopped.store(1, .Release)
+    worker.folders.close()
+    worker.loaded.close()
+    worker.drafts.close()
+    worker.solves.close()
+    worker.background.close()
+    worker.results.close()
+    worker.pictures.close()
+    worker.drawn.close()
+}
+
+fn AnimationWorker.release(move worker: AnimationWorker) {
+    let AnimationWorker { folders, loaded, drafts, solves, background, results, pictures, drawn, .. } = move worker
+    std.sync.Channel.release(move folders)
+    std.sync.Channel.release(move loaded)
+    std.sync.Channel.release(move drafts)
+    std.sync.Channel.release(move solves)
+    std.sync.Channel.release(move background)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move drawn)
+}
+
+fn AnimationWorker.send(worker: AnimationWorker, move job: clip_editor.Job) {
+    match job.kind {
+        .Draft => { let _ = worker.drafts.send(move job) }
+        .Solve => { let _ = worker.solves.send(move job) }
+        .LoadBuilt(_) => { let _ = if job.is_chosen { worker.solves.send(move job) } else { worker.background.send(move job) } }
+    }
+}
+
+fn AnimationWorker.run_folders(worker: AnimationWorker) needs { std.sys.Fs } {
+    loop {
+        let folder = try { worker.folders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let _ = worker.loaded.send(folder.load())
+    }
+}
+
+priv fn ClipFolder.load(folder: ClipFolder) -> LoadedClips needs { std.sys.Fs } {
+    let loaded = LoadedClips { assets: folder.assets.clone(), clips: [], watcher: file_watch.FileWatcher.new() }
+    try {
+        for inner in ["animation/clips", "animation", "props", "skeletons"] { if std.sys.Fs.exists("${folder.assets}/$inner")? { loaded.watcher.add_folder("${folder.assets}/$inner", ".json")? } }
+        if std.sys.Fs.exists("${folder.assets}/animation/built")? { loaded.watcher.add_folder("${folder.assets}/animation/built", ".clip")? }
+        loaded.clips.push(clip_editor.ClipEditor.load(folder.assets, folder.batch)?)
+    } catch {
+        data_tables.DataError { message } => { loaded.problem = message.clone() }
+        std.sys.IoError { path, .. } => { loaded.problem = "Could not read $path" }
+    }
+    loaded
+}
+
+// While the mouse moves, only the newest state of a clip counts.
+fn AnimationWorker.run_newest(worker: AnimationWorker, jobs: std.sync.Channel<clip_editor.Job>) needs { std.sys.Fs } {
+    let waiting: Vec<clip_editor.Job> = []
+    loop {
+        if waiting.len() == 0 { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }) }
+        while jobs.try_recv() is .Ok(job) {
+            if waiting.find_index({ older => older.name == job.name }) is .Some(i) { waiting[i] = move job } else { waiting.push(move job) }
+        }
+        if worker.is_stopped.load(.Acquire) != 0 { return }
+        let job = waiting.pop() catch { _ => continue }
+        let _ = worker.results.send(job.run())
+    }
+}
+
+fn AnimationWorker.run_background(worker: AnimationWorker) needs { std.sys.Fs } {
+    loop {
+        let job = try { worker.background.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if worker.is_stopped.load(.Acquire) != 0 { return }
+        if job.batch < worker.newest_batch.load(.Acquire) { continue }
+        let _ = worker.results.send(job.run())
+    }
+}
+
+fn AnimationWorker.run_pictures(worker: AnimationWorker) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let studio = BodyStudio {}
+    loop {
+        let picture = try { worker.pictures.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let _ = worker.drawn.send(studio.draw(move picture))
+    }
+    studio.free()
+}

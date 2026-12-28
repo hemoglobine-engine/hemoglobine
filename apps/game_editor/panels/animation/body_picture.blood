@@ -1,0 +1,158 @@
+namespace game_editor
+
+// One picture of the body, with everything that the worker needs for it.
+struct BodyPicture {
+    engine: str
+    assets: str
+    width: u64
+    height: u64
+    scale: f32
+    cam: camera.Camera
+    focus: math.Vec3
+    pose: armature.Pose
+    props: Vec<(str, armature.Transform)>
+    points: Vec<(clip_editor.BodyControl, math.Vec3)>
+    eye: math.Vec3
+    is_bare: bool
+    is_first_person: bool
+}
+
+// What the worker has drawn. The window puts its marks over the picture with the camera and the places of this picture.
+struct DrawnBody { surface: u32 = 0, width: u64, height: u64, scale: f32, cam: camera.Camera, points: Vec<(clip_editor.BodyControl, math.Vec3)>, eye: math.Vec3, problem: str = "" }
+
+fn DrawnBody.view(drawn: DrawnBody) -> camera.View {
+    let view = camera.View.new()
+    view.set(drawn.cam, math.Vec3.Y, 0.0, (drawn.width.to_f32() / drawn.scale).to_u64(), (drawn.height.to_f32() / drawn.scale).to_u64(), 1.0, 0.0)
+    view
+}
+
+priv const SURFACES: u64 = 3
+priv const PROP_GROUP: str = "props"
+// The floor shows one line for each meter. Its size and its colours are choices for the eye. No source.
+priv const FLOOR_SIZE: f32 = 80.0
+priv const FLOOR_COLOR: u32 = 0x6f7276
+priv const LINE_COLOR: u32 = 0x9ea2a8
+priv const LINES_FROM_CENTER: i64 = 12
+priv const LINE_WIDTH: f32 = 0.012
+priv const LINE_HEIGHT: f32 = 0.002
+// The sun of the studio stands high at one side, so that each limb has a light and a dark side. No source.
+priv const SUN_DIRECTION: math.Vec3 = math.Vec3 { x: 0.75, y: 1.15, z: -0.8 }
+
+priv struct PropBody { name: str, instance: model_renderer.InstanceHandle }
+
+// The body, the clothes and the props of one folder of assets, ready to draw.
+priv struct BodyScene { assets: str, renderer: flat_renderer.Renderer, bare: u64, clothed: u64, character: character_mesh.Character, props: Vec<PropBody> }
+
+struct BodyStudio { priv scenes: Vec<BodyScene> = [], priv surfaces: Vec<platform.SharedTexture> = [], priv next: u64 = 0 }
+
+priv fn BodyScene.open(engine: str, assets: str) -> BodyScene needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let gpu = platform.Gpu.open()?
+    let shaders = flat_renderer.load_shaders(["$engine/shaders"], [])?
+    shaders.precompile(gpu, flat_renderer.SHADER_FILES)?
+    let renderer = flat_renderer.Renderer.new(move gpu, shaders)?
+    let rig = armature.Skeleton.load("$assets/skeletons/${clip_editor.HUMAN}.json")?
+    let mesh = character_mesh.BodyMesh.load("$assets/bodies/human.mesh", rig)?
+    let features = character_mesh.Features.load("$assets/bodies/human.features.json", rig)?
+    let wardrobe = character_mesh.garments("$assets/clothes/clothes.json", rig, mesh)?
+    // The first garment for each place on the body.
+    let worn: Vec<u64> = []
+    for i in 0..wardrobe.len() { if !worn.any({ garment => wardrobe[garment].slot == wardrobe[i].slot }) { worn.push(i) } }
+    let naked = character_mesh.Character.new(rig, mesh, features, character_mesh.Shape {}, wardrobe, [])?
+    let character = character_mesh.Character.new(rig, mesh, features, character_mesh.Shape {}, wardrobe, worn)?
+    let bare = renderer.character_draws.add(renderer.gpu, naked)
+    let clothed = renderer.character_draws.add(renderer.gpu, character)
+    renderer.characters.push(character_renderer.CharacterInstance { model: clothed, matrices: [] })
+    let box = renderer.shapes.box
+    let _ = renderer.instances.add(model_renderer.ModelInstance { model: box, position: math.Vec3.new(0.0, -0.05, 0.0), axis_scale: math.Vec3.new(FLOOR_SIZE, 0.1, FLOOR_SIZE), tint: model_renderer.Tint.from_hex(FLOOR_COLOR), casts_shadow: false })
+    let length = LINES_FROM_CENTER.to_f32() * 2.0
+    for i in -LINES_FROM_CENTER..=LINES_FROM_CENTER { for is_across in [false, true] {
+        let (place, size) = if is_across { (math.Vec3.new(0.0, 0.0, i.to_f32()), math.Vec3.new(length, LINE_HEIGHT, LINE_WIDTH)) } else { (math.Vec3.new(i.to_f32(), 0.0, 0.0), math.Vec3.new(LINE_WIDTH, LINE_HEIGHT, length)) }
+        let _ = renderer.instances.add(model_renderer.ModelInstance { model: box, position: place, axis_scale: size, tint: model_renderer.Tint.from_hex(LINE_COLOR), casts_shadow: false })
+    } }
+    let scene = BodyScene { assets: "$assets", renderer: move renderer, bare, clothed, character: move character, props: [] }
+    scene.load_props(engine)?
+    scene
+}
+
+// A prop without a model stays out of the picture. The clip plays without it.
+priv fn BodyScene.load_props(mut scene: BodyScene, engine: str) needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    let loaded: Vec<models.Model> = []
+    for entry in std.sys.Fs.list("${scene.assets}/props")? {
+        if !entry.name.ends_with(".json") { continue }
+        let name = "${entry.name[0..entry.name.len() - ".json".len()]}"
+        for folder in ["${scene.assets}/models", "$engine/samples/animation/assets/models"] { if std.sys.Fs.exists("$folder/$name.body")? {
+            loaded.push(model_renderer.load_model(folder, name)?)
+            scene.props.push(PropBody { name: move name, instance: scene.renderer.instances.add(model_renderer.ModelInstance { model: scene.renderer.shapes.box, position: math.Vec3.ZERO, is_visible: false, casts_shadow: false }) })
+            break
+        } }
+    }
+    let handles = scene.renderer.load_models(PROP_GROUP, move loaded)?
+    for i in 0..handles.len() { scene.renderer.instances.update(scene.props[i].instance) { mut instance => instance.model = handles[i] } }
+}
+
+priv fn BodyScene.set(mut scene: BodyScene, picture: BodyPicture) {
+    scene.renderer.characters[0].model = if picture.is_bare { scene.bare } else { scene.clothed }
+    scene.renderer.characters[0].hidden_parts = if picture.is_first_person { scene.character.head } else { 0 }
+    scene.character.matrices(picture.pose, mut scene.renderer.characters[0].matrices)
+    for prop in scene.props {
+        let place: Option<armature.Transform> = .None
+        for held in picture.props { if held.0 == prop.name { place = .Some(held.1) } }
+        scene.renderer.instances.update(prop.instance) { mut instance =>
+            instance.is_visible = place.is_some()
+            // An invisible model still throws its shadow.
+            instance.casts_shadow = place.is_some()
+            instance.is_moving = true
+            if place is .Some(at) {
+                instance.position = at.p
+                instance.rotation = at.q
+            }
+        }
+    }
+}
+
+priv fn BodyStudio.find_scene(mut studio: BodyStudio, engine: str, assets: str) -> u64 needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    if studio.scenes.find_index({ scene => scene.assets == assets }) is .Some(i) { return i }
+    studio.scenes.push(BodyScene.open(engine, assets)?)
+    studio.scenes.len() - 1
+}
+
+// The window reads one texture while the next one is drawn, as in a game without a window.
+priv fn BodyStudio.fit(mut studio: BodyStudio, scene: u64, width: u64, height: u64) needs { platform.Rt } fails { platform.GpuError } {
+    if studio.surfaces.len() > 0 && studio.surfaces[0].texture.w == width && studio.surfaces[0].texture.h == height { return }
+    for shared in std.mem.take(mut studio.surfaces) { shared.free() }
+    for _ in 0..SURFACES { studio.surfaces.push(studio.scenes[scene].renderer.gpu.create_shared_texture(width, height) ?? fail platform.GpuError { message: "Cannot create a picture of $width by $height pixels" }) }
+}
+
+priv fn BodyStudio.render(mut studio: BodyStudio, picture: BodyPicture) -> u32 needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let at = studio.find_scene(picture.engine, picture.assets)?
+    studio.fit(at, picture.width, picture.height)?
+    studio.next = (studio.next + 1) % SURFACES
+    studio.scenes[at].set(picture)
+    let sky = skylight.Sky { sun_direction: SUN_DIRECTION.normalize_or_zero(), ..skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 15.0, latitude: 47.0 }) }
+    let frame = studio.scenes[at].renderer.gpu.begin_frame()
+    studio.scenes[at].renderer.set_view(picture.cam, picture.width, picture.height, picture.scale, 0.0)
+    studio.scenes[at].renderer.draw(frame, sky, flat_renderer.RenderSettings { exposure: 0.85, fill_light: 0.08, mist_density: 0.0 }, picture.focus, studio.surfaces[studio.next].texture.as_ref())
+    let _ = frame.commit_async().wait()
+    studio.surfaces[studio.next].surface_id
+}
+
+fn BodyStudio.draw(mut studio: BodyStudio, move picture: BodyPicture) -> DrawnBody needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let problem = ""
+    let surface = studio.render(picture) catch {
+        std.sys.IoError { path, .. } => {
+            problem = "Could not read $path"
+            0
+        }
+        platform.GpuError { message } | data_tables.DataError { message } => {
+            problem = message.clone()
+            0
+        }
+    }
+    let BodyPicture { width, height, scale, cam, points, eye, .. } = move picture
+    DrawnBody { surface, width, height, scale, cam, points: move points, eye, problem: move problem }
+}
+
+fn BodyStudio.free(move studio: BodyStudio) needs { platform.Rt } {
+    let BodyStudio { surfaces, .. } = move studio
+    for shared in move surfaces { shared.free() }
+}
