@@ -21,6 +21,12 @@ CardVertex canopy_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_V
     TreeData tree = card_trees[card_ids[instance_id]];
     float3 root = tree.foot.xyz;
     float height = tree.foot.w * card_heights[uint(tree.variant)];
+    // The trees end at canopy.bark.w, along x and z like the chunk range on the CPU.
+    // No source for 0.75. It is the share of the side cards below.
+    if (canopy.bark.w > 0) {
+        float2 away = abs(root.xz - view.eye.xz);
+        height *= 1 - smoothstep(0.75, 1.0, max(away.x, away.y) / canopy.bark.w);
+    }
     float seed = hash21(root.xz);
     uint card = vertex_id / 6, corner = vertex_id % 6;
     float x = corner == 0 || corner == 3 || corner == 5 ? -1 : 1;
