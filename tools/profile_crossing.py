@@ -43,6 +43,7 @@ RATIO_LIMIT = 0.80  # docs/mac-engine/checklist.md, 20% saving
 POLL_SECONDS = 0.1  # plan 08 S7, session polling
 TERMINATE_SECONDS = 5  # plan 08 S7, shutdown
 RECEIVE_BYTES = 1 << 16  # tools/reflection_refresh.py, Game.ask
+LINE_BYTES = 16_000_000  # modules/app/harness/server.blood, MAX_LINE_BYTES
 DIRECTIONS = (("W", "S"), ("S", "W"), ("A", "D"), ("D", "A"))  # plan 08 S7, route search
 MODES = ("one", "adaptive")  # tools/profile_workers.py, alternating pairs
 RUN_COUNT = PAIR_COUNT * len(MODES)
@@ -108,21 +109,56 @@ def plan_command(args):
     return 0
 
 
+def connect(path):
+    link = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        link.settimeout(ANSWER_LIMIT_SECONDS)
+        link.connect(path)
+        # LocalConnection.flush retries short writes once per game loop.
+        # Leave room for a complete history when the OS permits it.
+        size = LINE_BYTES
+        while size > link.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF):
+            try:
+                link.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+                break
+            except OSError:
+                size //= 2
+        return link
+    except BaseException:
+        link.close()
+        raise
+
+
 class Harness:
     """A single reader matches delayed play and overlapping histories by id."""
 
-    def __init__(self, link, started):
-        self.link = link
+    def __init__(self, path, started):
+        self.path = path
+        self.link = connect(path)
         self.started = started
         self.serial = 0
         self.pending = {}
-        self.buffer = bytearray()
+        self.buffers = {self.link: bytearray()}
+        self.histories = {}
+
+    def close(self):
+        for link in self.buffers:
+            link.close()
 
     def send(self, command, arguments, duration=0):
         self.serial += 1
         line = json.dumps(dict(id=self.serial, command=command, arguments=arguments))
         self.pending[self.serial] = command, time.monotonic() + duration + ANSWER_LIMIT_SECONDS
-        self.link.sendall((line + "\n").encode())
+        link = self.link
+        if command == "profile":
+            # Server.receive flushes each client independently. A partly sent
+            # history must not block play, values or another history.
+            link = next((s for s in self.buffers if s != self.link and s not in self.histories.values()), None)
+            if link is None:
+                link = connect(self.path)
+                self.buffers[link] = bytearray()
+            self.histories[self.serial] = link
+        link.sendall((line + "\n").encode())
         return self.serial
 
     def receive(self, until=None):
@@ -132,21 +168,26 @@ class Harness:
             command, deadline = self.pending[ticket]
             now = time.monotonic()
             if now >= deadline:
-                raise RuntimeError(f"{command} {ticket} timed out")
-            end = self.buffer.find(b"\n")
-            if end < 0:
+                partial = len(self.buffers[self.histories.get(ticket, self.link)])
+                raise RuntimeError(f"{command} {ticket} timed out with {partial} bytes of a reply")
+            buffer = next((data for data in self.buffers.values() if b"\n" in data), None)
+            if buffer is None:
                 stop = deadline if until is None else min(deadline, until)
-                if not select.select([self.link], [], [], max(0, stop - now))[0]:
+                ready = select.select(list(self.buffers), [], [], max(0, stop - now))[0]
+                if not ready:
                     if until is not None and until < deadline:
                         return None
                     continue
-                chunk = self.link.recv(RECEIVE_BYTES)
-                if not chunk:
-                    raise RuntimeError(f"socket closed during {command}")
-                self.buffer.extend(chunk)
+                for link in ready:
+                    chunk = link.recv(RECEIVE_BYTES)
+                    if not chunk:
+                        raise RuntimeError(f"socket closed during {command}")
+                    self.buffers[link].extend(chunk)
                 continue
-            message = json.loads(self.buffer[:end])
-            del self.buffer[:end + 1]
+            end = buffer.index(b"\n")
+            message = json.loads(buffer[:end])
+            del buffer[:end + 1]
+            self.histories.pop(message.get("id"), None)
             if "event" in message:
                 continue
             if message["id"] not in self.pending:  # abandoned on shutdown
@@ -166,13 +207,18 @@ class Harness:
         values = self.ask("values", VALUES)
         return {"t": time.monotonic() - self.started, "values": values}
 
-    def walk(self, key, seconds, profile=False):
+    def walk(self, key, seconds, profile=False, pictures=None):
         print(f"  walk {key} {seconds}s", flush=True)
         if profile:
             self.send("profile", PROFILE)
         start = time.monotonic()
         self.send("play", {"script": f"keys {key} {seconds}"}, seconds)
         samples, frames = [], {}
+        photos = []
+        # L1 action 5. Sample the walk at departure, midway and on approach.
+        # Use the existing guard at either end. The profiler marks these
+        # intervals had_look so they never enter the worker comparison.
+        shots = [GUARD_SECONDS, seconds / 2, seconds - GUARD_SECONDS] if pictures else []
         smallest = None
         walking = True
         next_sample = start + SAMPLE_SECONDS
@@ -188,10 +234,18 @@ class Harness:
                 if now >= next_sample:
                     self.send("values", VALUES)
                     next_sample += SAMPLE_SECONDS
+                if shots and now - start >= shots[0]:
+                    self.send("look", {"with_interface": True})
+                    shots.pop(0)
                 continue
             command, result = reply
             if command == "play":
                 walking = False
+            elif command == "look":
+                try:
+                    photos.append(read_surface(result))
+                finally:
+                    self.send("release", {"surface": result["surface"]})
             elif command == "values":
                 origin = self.started if profile else start
                 samples.append({"t": time.monotonic() - origin, "values": result})
@@ -210,6 +264,8 @@ class Harness:
         numbers = sorted(frames)
         if profile and (not numbers or len(numbers) != numbers[-1] - numbers[0] + 1):
             raise RuntimeError(f"{key} missing frames or gap in frame numbers")
+        for index, photo in enumerate(photos):
+            write_picture(pictures[0], f"{pictures[1]}-{key}-{index}", photo)
         return {"samples": samples, "frames": [frames[n] for n in numbers]}
 
     def stand(self):
@@ -258,7 +314,7 @@ def start_program(args, name, run):
     run.update(program=str(args.program), arguments=ARGUMENTS, environment=added,
                removed_environment=removed, preflight=None, exit_status=None)
     log = args.folder / "logs" / f"{name}.log"
-    with log.open("w") as output, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
+    with log.open("w") as output:
         started = time.monotonic()
         process = subprocess.Popen([str(args.program), *ARGUMENTS], cwd=WORKING_FOLDER,
                                    env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -272,9 +328,8 @@ def start_program(args, name, run):
                 if time.monotonic() - started >= SESSION_LIMIT_SECONDS:
                     raise RuntimeError(f"session timed out, see {log}")
                 time.sleep(POLL_SECONDS)
-            link.settimeout(ANSWER_LIMIT_SECONDS)
-            link.connect(read(info)["socket"])
-            game = Harness(link, started)
+            game = Harness(read(info)["socket"], started)
+            run["receive_bytes"] = game.link.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
             game.ask("introduce", {"name": "profile_crossing"})
             game.ask("speed", {"factor": 1})
             time.sleep(WARM_UP_SECONDS)
@@ -295,6 +350,8 @@ def start_program(args, name, run):
             except ERRORS as error:
                 run["invalid"].append(f"quit: {error}")
             finally:
+                if game is not None:
+                    game.close()
                 run["exit_status"] = stop_program(process)
                 if run["exit_status"]:
                     run["invalid"].append(f"exit status {run['exit_status']}")
@@ -390,9 +447,16 @@ def valid_frame(frame):
 
 def picture(game, folder, name):
     """L1 visual evidence from Forest's own player camera, outside profile intervals."""
+    answer = game.ask("look", {"with_interface": True})
+    try:
+        photo = read_surface(answer)
+    finally:
+        game.ask("release", {"surface": answer["surface"]})
+    write_picture(folder, name, photo)
+
+
+def read_surface(answer):
     import ctypes as c
-    import struct
-    import zlib
 
     # Read the harness BGRA surface as in tools/reflection_refresh.py, picture().
     framework = "/System/Library/Frameworks"
@@ -400,28 +464,30 @@ def picture(game, folder, name):
     cf = c.CDLL(f"{framework}/CoreFoundation.framework/CoreFoundation")
     io.IOSurfaceLookup.restype = io.IOSurfaceGetBaseAddress.restype = c.c_void_p
     io.IOSurfaceGetBytesPerRow.restype = c.c_size_t
-    answer = game.ask("look", {"with_interface": True})
     number = answer["surface"]
+    surface = c.c_void_p(io.IOSurfaceLookup(c.c_uint32(number)))
+    if not surface:
+        raise RuntimeError("No player camera surface")
     try:
-        surface = c.c_void_p(io.IOSurfaceLookup(c.c_uint32(number)))
-        if not surface:
-            raise RuntimeError("No player camera surface")
+        read_only = 1  # kIOSurfaceLockReadOnly
+        if io.IOSurfaceLock(surface, read_only, None):
+            raise RuntimeError("Cannot lock player camera surface")
         try:
-            read_only = 1  # kIOSurfaceLockReadOnly
-            if io.IOSurfaceLock(surface, read_only, None):
-                raise RuntimeError("Cannot lock player camera surface")
-            try:
-                base, stride = io.IOSurfaceGetBaseAddress(surface), io.IOSurfaceGetBytesPerRow(surface)
-                w, h = answer["width"], answer["height"]
-                if not base or stride < 4 * w:
-                    raise RuntimeError("Invalid BGRA surface")
-                bgra = b"".join(c.string_at(base + row * stride, 4 * w) for row in range(h))
-            finally:
-                io.IOSurfaceUnlock(surface, read_only, None)
+            base, stride = io.IOSurfaceGetBaseAddress(surface), io.IOSurfaceGetBytesPerRow(surface)
+            w, h = answer["width"], answer["height"]
+            if not base or stride < 4 * w:
+                raise RuntimeError("Invalid BGRA surface")
+            return w, h, b"".join(c.string_at(base + row * stride, 4 * w) for row in range(h))
         finally:
-            cf.CFRelease(surface)
+            io.IOSurfaceUnlock(surface, read_only, None)
     finally:
-        game.ask("release", {"surface": number})
+        cf.CFRelease(surface)
+
+
+def write_picture(folder, name, photo):
+    import struct
+    import zlib
+    w, h, bgra = photo
 
     # PNG specification, truecolour (type 2), 8 bits per channel, filter None.
     def chunk(kind, data):
@@ -446,7 +512,8 @@ def run_crossing(args, route, pair, mode, name):
             if pictures:
                 picture(game, args.folder / "pictures", name + "-start")
             for direction, waypoint in (("forward", "w1"), ("reverse", "w2")):
-                walk = game.walk(route[direction + "_key"], route[direction + "_seconds"], profile=True)
+                walk = game.walk(route[direction + "_key"], route[direction + "_seconds"], profile=True,
+                                 pictures=(args.folder / "pictures", name) if pictures else None)
                 run[direction] = walk
                 for frame in walk["frames"]:
                     render = frame.get("render")

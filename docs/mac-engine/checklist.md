@@ -52,7 +52,7 @@ In Room, confirm the active quality after loading saved settings. The `speed` co
 
 Large views already share culling, sorting, uploads and command recording. The open question is where a frame waits in a real game.
 
-- [ ] **T1 · Record a real baseline.** Capture Forest, Mountains, Room and a small Starter scene with one worker and adaptive scheduling. Separate cull, sort, merge, upload, encode, submit, simulation, GPU and wait time. Save per-worker activity and reference images.
+- [ ] **T1 · Record a real baseline.** Capture Forest, Mountains, Room and a small Starter scene with one worker and adaptive scheduling. Separate cull, sort, merge, upload, encode, submit, simulation, GPU and wait time. Save per-worker activity and reference images. [Forest worker pairs · d85d110c](render-threads.md)
 - [ ] **T2 · Balance work across views.** Cover main, shadow and reflection views. Split the expensive ranges seen in T1, keep transparent order stable and verify that small views can stay serial without paying for idle jobs.
 - [ ] **T3 · Close upload and recording gaps.** Trace changed rows through all in-flight frame slots, worker arenas and ordered Metal submission. Resolve overlapping writes, stale rows, premature reuse and avoidable synchronization. Verify a stationary scene stops rewriting unchanged rows.
 - [ ] **T4 · Tune the adaptive policy on the integrated build.** With S4, G3, P4 and final lighting active, adjust cutoffs and work distribution from the measured costs. Show which work stays serial and why. Prevent loading from starving frame work.
