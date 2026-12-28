@@ -64,6 +64,7 @@ These files must compile without an edit. So every public call that they use kee
 | Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
 | The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
+| Light through a body | `flat_renderer_scatter.slang` | `scattered_light`, `sun_path`, `lamp_path`, `skin_extinction`, `is_person_skin` |
 | What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
@@ -76,7 +77,7 @@ These files must compile without an edit. So every public call that they use kee
 A model of version 3 of `docs/model_format.md` has real materials. Its surface goes into the same targets as the others, with the flag `SURFACE_HAS_MATERIAL` in the alpha of the material target. With the flag a surface follows "Physically Based Rendering in Filament", and without it nothing has changed. The calls are in `modules/rendering/model_renderer/materials.blood` and `material_draws.blood`.
 
 - Each draw binds its material directly, and there is no argument buffer. A worker binds only the textures of what it draws, no encoder has to name the textures of a whole group with `useResource`, and Vulkan can do the same.
-- A material draw binds up to six maps for solid surfaces, one for masked shadows or outlines, two for emission, seven for blending and nine for glass. Each draw uses at most two material samplers. Consecutive ranges reuse unchanged bindings.
+- A material draw binds up to six maps for solid surfaces, one for masked shadows or outlines, three for emission and for light through a body, seven for blending and nine for glass. Each draw uses at most two material samplers. Consecutive ranges reuse unchanged bindings.
 - The light of a material needs no target. The ranges that have some are drawn a second time in the scene pass, where the light of the instances is added too. It counts as a share of `glow_strength`, like the glow of a model without materials.
 - Alpha mode `Mask` cuts out in the surface, in all shadow maps and in the outline. `Blend` and glass throw no shadow, like the panes of the older models.
 - What is blended goes from back to front by model, and not by range. A surface with two sides draws its back first.
@@ -92,7 +93,7 @@ A surface with a real material mirrors the sky and the ground. `modules/renderin
 - `sky_without_sun` in `flat_renderer_sky.slang` is the only place where the light from the surroundings gets the sky from. Who gives the sky a new input also adds it to the inputs in `Renderer.plan_surroundings`. Without that the light stays as it was when the sky changes.
 - One sky takes five frames: the six faces of 256 texels with the light on matt surfaces, then the rougher levels. The last result is on the screen until the next one is complete. The first result comes in one frame, and so does that of `Renderer.draw`. With clouds the sky changes in each frame, so one result follows the other. A sky that stands still costs nothing, and neither does a game without a real material.
 - The 24 directions of `skylight` still say how much of the sky a place sees. That share darkens the light on matt surfaces and, after Lagarde and de Rousiers, what is mirrored. A mirror in a room shows the sky dimmed, but not the walls.
-- The alpha of the normal target is the fraction of sunlight transmitted by a leaf. Opaque surfaces and the character renderer write zero. Decals only change the tint.
+- The alpha of the normal target is the fraction of sunlight transmitted by a leaf. Opaque surfaces and the character renderer write zero. A material with a thickness writes zero too, and its second draw adds the light through its body. Decals only change the tint.
 - The sky keeps each still depth tile with the projection that produced it. A stationary view reuses all tiles. A moving focus recenters up to three per frame. A jump or a change in a still caster refreshes all directions. Moving models and characters draw over a fresh copy of the cached atlas, so their old shadows disappear on the next frame. Both the sky light and precipitation read that combined depth.
 - The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
 
