@@ -1,0 +1,155 @@
+namespace snake
+
+@derive(Copy, Eq) pub enum Phase { Title, Playing, Paused, Over }
+
+pub struct Sounds { pub eat: audio.Cue, pub turn: audio.Cue, pub crash: audio.Cue, pub start: audio.Cue }
+
+pub struct Game {
+    commands: Commands
+    sounds: Sounds
+    pub rules: Rules
+    pub phase: Phase = .Title
+    phase_time: f32 = 0.0
+    // The part of the current step that has passed, and all steps so far.
+    fraction: f32 = 1.0
+    step_count: u64 = 0
+    line: BodyLine = BodyLine {}
+    meals: Vec<f32> = []
+    burnt: f32 = 0.0
+    shake: camera.Shake
+    sparks: Sparks
+    level: model_renderer.InstanceSet
+    things: model_renderer.InstanceSet
+    pub best: u64 = 0
+    is_muted: bool = false
+    best_file: Option<str>
+}
+
+priv const COLS: i32 = 21
+priv const ROWS: i32 = 13
+priv const RESTART_DELAY: f32 = 0.7
+priv const MEAL_SPEED: f32 = 11.0
+priv const TITLE_STEP_SECONDS: f32 = 0.16
+priv const BURN_SECONDS: f32 = 1.6
+
+pub fn Sounds.new(mut setup: audio.Setup) -> Sounds {
+    Sounds {
+        eat: audio.Cue { sound_effect: setup.add_sound(audio.PrototypeSound.sound_effect(.Pickup)) }, turn: audio.Cue { sound_effect: setup.add_sound(audio.PrototypeSound.sound_effect(.Click)), volume_db: -16.0 }
+        crash: audio.Cue { sound_effect: setup.add_sound(audio.PrototypeSound.sound_effect(.Fail)) }, start: audio.Cue { sound_effect: setup.add_sound(audio.PrototypeSound.sound_effect(.Success)), volume_db: -6.0 }
+    }
+}
+
+pub fn Game.new(mut app: application.App, move sounds: Sounds, move best_file: Option<str>) -> Game needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    // The light of the game is its own: black is black, and the exposure does not follow the picture.
+    app.renderer.auto_exposure.is_enabled = false
+    let best = if best_file is .Some(path) { read_best(path) } else { 0 }
+    let game = Game {
+        commands: Commands.new(), sounds: move sounds, rules: Rules.new(COLS, ROWS, app.random.next_u32().to_u64()), shake: camera.Shake.new(), sparks: Sparks.new(app.renderer.gpu, app.shaders)?
+        level: model_renderer.InstanceSet.new(), things: model_renderer.InstanceSet.new(), best, best_file: move best_file
+    }
+    game.build_level(mut app)
+    game
+}
+
+priv fn read_best(path: str) -> u64 needs { std.sys.Fs } { try { std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => 0 } }
+
+pub fn Game.update(mut game: Game, mut app: application.App, frame: platform.Frame) -> application.ScenePass needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    game.commands.update(app)
+    game.phase_time += app.frame_time.seconds
+    game.take_commands(mut app)
+    app.set_paused(game.phase == .Paused)
+    for _ in 0..app.steps.count { game.advance(mut app, app.steps.seconds) }
+    game.shake.update(app.frame_time.seconds)
+    game.line.update(game.rules, game.fraction, game.step_count.to_f32() + game.fraction)
+    publish(mut app, "score", game.rules.score)
+    publish(mut app, "best", game.best)
+    publish(mut app, "length", game.rules.body.len())
+    publish(mut app, "phase", game.phase.name())
+    game.draw(mut app, frame)
+}
+
+pub fn Phase.name(phase: Phase) -> str { match phase { .Title => "title", .Playing => "playing", .Paused => "paused", .Over => "over" } }
+
+priv fn Game.take_commands(mut game: Game, mut app: application.App) needs { platform.Rt } {
+    let turns = game.commands.turns()
+    if game.commands.actions.is_pressed(.Mute) {
+        game.is_muted = !game.is_muted
+        app.set_volume(if game.is_muted { 0.0 } else { 1.0 })
+    }
+    let starts = game.commands.actions.is_pressed(.Start)
+    let pauses = game.commands.actions.is_pressed(.Pause)
+    match game.phase {
+        .Title => { if starts || turns.len() > 0 { game.start(mut app) } }
+        .Over => { if game.phase_time > RESTART_DELAY && (starts || turns.len() > 0) { game.start(mut app) } }
+        .Paused => { if starts || pauses || turns.len() > 0 { game.set_phase(.Playing) } }
+        .Playing => { if pauses || app.has_lost_input() { game.set_phase(.Paused) } }
+    }
+    if game.phase != .Playing { return }
+    for direction in turns {
+        game.rules.turn(direction)
+        app.play_sound(game.sounds.turn)
+    }
+}
+
+priv fn Game.set_phase(mut game: Game, phase: Phase) {
+    game.phase = phase
+    game.phase_time = 0.0
+}
+
+priv fn Game.reset(mut game: Game, mut app: application.App) {
+    game.rules = Rules.new(COLS, ROWS, app.random.next_u32().to_u64())
+    game.meals.clear()
+    game.fraction = 0.0
+    game.step_count = 0
+    game.burnt = 0.0
+}
+
+priv fn Game.start(mut game: Game, mut app: application.App) needs { platform.Rt } {
+    game.reset(mut app)
+    game.set_phase(.Playing)
+    app.play_sound(game.sounds.start)
+}
+
+priv fn Game.advance(mut game: Game, mut app: application.App, seconds: f32) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    game.sparks.particles.step(seconds)
+    for i in 0..game.meals.len() { game.meals[i] += MEAL_SPEED * seconds }
+    let length = game.line.length
+    game.meals.retain({ meal => meal < length })
+    if game.phase == .Over {
+        game.burnt = std.f32.min(game.burnt + seconds / BURN_SECONDS, 1.0)
+        return
+    }
+    game.fraction += seconds / if game.phase == .Title { TITLE_STEP_SECONDS } else { game.rules.step_seconds() }
+    if game.fraction < 1.0 { return }
+    game.fraction -= 1.0
+    if game.phase == .Title { game.rules.steer_alone() }
+    let result = game.rules.step()
+    if result == .Crashed {
+        if game.phase == .Title { game.reset(mut app) } else { game.end(mut app, false) }
+        return
+    }
+    game.step_count += 1
+    if result == .Moved { return }
+    let place = game.rules.cell_center(game.rules.body[0])
+    game.meals.push(0.2)
+    game.sparks.burst(math.Vec3.new(place.x, 0.5, place.y))
+    if game.phase != .Playing { return }
+    app.play_sound(game.sounds.eat)
+    if result == .Filled { game.end(mut app, true) }
+}
+
+priv fn Game.end(mut game: Game, mut app: application.App, has_won: bool) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // The step did not happen, so the head stays in front of what it hit.
+    game.fraction = 1.0
+    game.set_phase(.Over)
+    app.play_sound(if has_won { game.sounds.start } else { game.sounds.crash })
+    app.rumble(0.8, 0.3)
+    game.shake.add(1.2)
+    for i in 0..game.rules.body.len() {
+        let at = game.rules.cell_center(game.rules.body[i])
+        if i % 2 == 0 { game.sparks.burst(math.Vec3.new(at.x, 0.4, at.y)) }
+    }
+    if game.rules.score <= game.best { return }
+    game.best = game.rules.score
+    if game.best_file is .Some(path) { try { std.sys.Fs.write(path, std.bytes.of_str("${game.best}"))? } catch { std.sys.IoError { kind, .. } => app.log.write(.Warning, "$path: ${kind.message()}") } }
+}
