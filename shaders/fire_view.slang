@@ -127,6 +127,12 @@ FlameFragment flame_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV
     float2 side = float2(-bend.y, bend.x);
     float4 radii = 0.34 - 0.45 * height + wave * 0.58 * float4(sin(phase), -sin(phase), cos(phase), -cos(phase));
     float4 tips = radii - float4(length(q - bend), length(q + bend), length(q - side), length(q + side));
+    // Air entrained behind each rising puff pinches its connection to
+    // the fuel. Advect the waist with the gas. The eddies stagger the tear
+    // across the column so the side tongues can stay attached.
+    float wake = pulse.x - pulse.y * height - 1.1 + 0.35 * drift.x + 0.32 * billow.y + dot(q, bend) + 0.3 * fray.x; // no source
+    float neck = smoothstep(0.8, 0.99, cos(wake)) * smoothstep(0.42, 0.73, height); // no source
+    gas -= pulse.z * 2.2 * neck; // no source
     gas = max(gas, max(max(tips.x, tips.y), max(tips.z, tips.w)));
     return gas + twist * (0.14 * (billow.x - billow.y) + 0.105 * (fray.x - fray.y));
 }
@@ -160,25 +166,29 @@ float4 flame_fs(FlameFragment in) : SV_Target {
     int samples = int(clamp(ceil(projected * 0.5), 8, 24)); // no source
     float step_m = (end - start) / samples;
     float step_r = step_m / in.slope.w;
-    float column = 0, hot = 0;
+    float column = 0, hot = 0, mixed = 0;
     [loop] for (int i = 0; i < samples; ++i) {
         float3 p = o + d * (start + (i + 0.5) * step_m);
         float inside = burning_gas(p, in.flow, in.pulse);
         float density = saturate(inside * 12) * saturate((PLUME_HEIGHT - p.y) * 4); // no source
         column += step_r * density;
+        mixed += step_r * density * smoothstep(0.25, 0.9, p.y); // no source
         hot += step_r * density * saturate(inside) * saturate(1 - p.y);
     }
     if (column <= 0) discard;
     // Beer-Lambert coverage. The game supplies the radiance colour. More
     // incandescent gas along the ray drives the colour towards white.
     float alpha = 1 - exp(-column * in.color.a);
-    float heat = saturate(hot * 1.25 + column * 0.4); // no source
+    // Thin sheets at the fuel-air boundary can still be incandescent.
+    // Along a thick chord this contribution is hidden by the core.
+    float sheet = saturate(mixed * 3) * saturate(1 - column); // no source
+    float heat = saturate(hot * 1.25 + column * 0.4 + sheet * 0.38); // no source
     float intensity = max(1.0, max(in.color.r, max(in.color.g, in.color.b)));
     float3 tint = max(in.color.rgb, 0) / intensity;
     float3 fringe = tint * tint * tint;
-    float3 core = lerp(tint, sqrt(tint), smoothstep(0.08, 0.48, tint)); // no source
+    float3 core = sqrt(tint);
     float3 radiance = lerp(fringe, tint, saturate(heat * 2)); // no source
-    radiance = lerp(radiance, core, heat * heat) * (1 + 3 * heat * heat); // no source
+    radiance = lerp(radiance, core, heat * heat) * (1 + 4 * heat * heat); // no source
     float3 world = view.eye.xyz + ray * ((start + end) * 0.5);
     return fogged(float4(misted(world, float4(radiance * intensity * alpha * settings.glow_strength, alpha)), alpha), world);
 }
