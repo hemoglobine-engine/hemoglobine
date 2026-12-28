@@ -4,6 +4,10 @@ namespace flat_renderer
 priv const LEAST_NEW_SHARE: f32 = 0.1
 // The same number is in shaders/flat_renderer_antialiasing.slang.
 priv const DRAWN_OVER_TILE: u64 = 4
+// The colour of a pixel, the mean and the deviation around it, and its way. `LightSamples` in shaders/flat_renderer_antialiasing.slang says more.
+priv const LIGHT_SAMPLE_TEXTURES: u64 = 4
+// From so many pixels of the picture for each pixel of the light on, the samples get a pass of their own. Measured on an Apple card, two passes take 1.2 times as long as one with equal sizes, 0.8 times with twice the pixels and 0.5 times with four times the pixels.
+priv const LEAST_GROWTH_FOR_SAMPLES: f32 = 1.5
 
 // Joins each frame with the frames before it. So edges get smooth, and a picture with fewer pixels than the window gets sharp. shaders/flat_renderer_antialiasing.slang says how.
 // It needs frames that follow each other, so a single picture goes without it.
@@ -11,6 +15,8 @@ pub struct Antialiasing {
     pub is_enabled: bool = true
     priv pipeline: platform.Pipeline
     priv drawn_over_pipeline: platform.Pipeline
+    priv samples_pipeline: platform.Pipeline
+    priv joining_pipeline: platform.Pipeline
     // The finished picture of this frame and that of the last one, in the size of the window. There are none before the first frame that needs them.
     priv pictures: Vec<platform.Texture> = []
     priv current: u64 = 0
@@ -18,6 +24,8 @@ pub struct Antialiasing {
     priv light_below: Option<platform.Texture> = .None
     // One pixel for each tile of the light. It says if anything is drawn over the light there.
     priv drawn_over: Option<platform.Texture> = .None
+    // What many pixels of the picture need from the same pixel of the light, in the size of the light. There are none while the picture is hardly larger than the light.
+    priv light_samples: Vec<platform.Texture> = []
     priv frame_number: u64 = 0
     // How many frames in a row the picture holds.
     priv joined_frames: u64 = 0
@@ -30,7 +38,9 @@ pub struct Antialiasing {
 fn Antialiasing.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Antialiasing needs { platform.Rt } fails { platform.GpuError } {
     let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "antialiasing_fs", color_formats: [SCENE_COLOR_FORMAT] })?
     let drawn_over_pipeline = fullscreen_pipeline(gpu, library, "drawn_over_fs", [.R32F])?
-    Antialiasing { pipeline, drawn_over_pipeline, steady_view: camera.View.new() }
+    let samples_pipeline = fullscreen_pipeline(gpu, library, "light_samples_fs", [SCENE_COLOR_FORMAT, SCENE_COLOR_FORMAT, SCENE_COLOR_FORMAT, SCENE_COLOR_FORMAT])?
+    let joining_pipeline = fullscreen_pipeline(gpu, library, "antialiasing_of_samples_fs", [SCENE_COLOR_FORMAT])?
+    Antialiasing { pipeline, drawn_over_pipeline, samples_pipeline, joining_pipeline, steady_view: camera.View.new() }
 }
 
 // The next frame starts from nothing. Call it when the camera jumps to another place. `AutoExposure.reset` does the same.
@@ -46,6 +56,7 @@ fn Antialiasing.begin_frame(mut antialiasing: Antialiasing, mut view: camera.Vie
         antialiasing.reset()
         antialiasing.free_pictures()
         if antialiasing.drawn_over.take() is .Some(tiles) { tiles.free() }
+        antialiasing.free_samples()
         if !keep_background && antialiasing.light_below.take() is .Some(light) { light.free() }
     }
     if !antialiasing.is_enabled || !follows_last_frame {
@@ -98,8 +109,17 @@ fn Antialiasing.begin_picture(mut antialiasing: Antialiasing, gpu: platform.Gpu,
     antialiasing.joined_frames += 1
 }
 
-// Call it once for each frame that is joined, after the size of the light is known.
-fn Antialiasing.resize_tiles(mut antialiasing: Antialiasing, gpu: platform.Gpu, light: platform.Texture) needs { platform.Rt } {
+priv fn Antialiasing.free_samples(mut antialiasing: Antialiasing) needs { platform.Rt } { for texture in std.mem.take(mut antialiasing.light_samples) { texture.free() } }
+
+fn needs_samples(light_width: u64, light_height: u64, width: u64, height: u64) -> bool { (width * height).to_f32() >= LEAST_GROWTH_FOR_SAMPLES * (light_width * light_height).to_f32() }
+
+// Call it once for each frame that is joined, after `begin_picture` and after the size of the light is known.
+fn Antialiasing.resize_samples(mut antialiasing: Antialiasing, gpu: platform.Gpu, light: platform.Texture) needs { platform.Rt } {
+    let has_same_size = antialiasing.light_samples.len() > 0 && antialiasing.light_samples[0].w == light.w && antialiasing.light_samples[0].h == light.h
+    if !needs_samples(light.w, light.h, antialiasing.pictures[0].w, antialiasing.pictures[0].h) { antialiasing.free_samples() } else if !has_same_size {
+        antialiasing.free_samples()
+        for _ in 0..LIGHT_SAMPLE_TEXTURES { antialiasing.light_samples.push(gpu.create_texture(SCENE_COLOR_FORMAT, light.w, light.h, true, false, .Private)) }
+    }
     let (width, height) = (tiles_along(light.w, DRAWN_OVER_TILE), tiles_along(light.h, DRAWN_OVER_TILE))
     if antialiasing.drawn_over is .Some(tiles) && tiles.w == width && tiles.h == height { return }
     if std.mem.replace(mut antialiasing.drawn_over, .Some(gpu.create_texture(.R32F, width, height, true, false, .Private))) is .Some(previous) { previous.free() }
@@ -119,17 +139,45 @@ fn Antialiasing.picture(antialiasing: Antialiasing) -> platform.TextureRef { ant
 
 fn Antialiasing.last_picture(antialiasing: Antialiasing) -> platform.TextureRef { antialiasing.pictures[1 - antialiasing.current].as_ref() }
 
-fn Antialiasing.draw(antialiasing: Antialiasing, frame: platform.Frame, view: camera.View, targets: RenderTargets) needs { platform.Rt } {
-    let picture = antialiasing.picture()
-    // The order is that of the slots in shaders/flat_renderer_antialiasing.slang.
-    let from = [targets.depth.as_ref(), targets.light.as_ref(), targets.motion.as_ref(), antialiasing.last_picture(), targets.material.as_ref(), antialiasing.light_below() ?? targets.light.as_ref(), antialiasing.drawn_over() ?? targets.light.as_ref()]
-    let pass = shader_library.begin_fullscreen_pass(frame, antialiasing.pipeline, picture, from, "antialiasing")
-    pass.set_fragment_data(0, view.constants)
-    pass.set_fragment_data(OUTPUT_SLOT, [picture.w.to_f32(), picture.h.to_f32(), 1.0 / picture.w.to_f32(), 1.0 / picture.h.to_f32()])
+// `resize_samples` must come first. There are none when one pass does everything.
+fn Antialiasing.light_sample_ids(antialiasing: Antialiasing) -> Option<(platform.ResourceId, platform.ResourceId, platform.ResourceId, platform.ResourceId)> {
+    let made: view Vec<platform.Texture> = antialiasing.light_samples
+    if made.is_empty() { return .None }
+    .Some((made[0].as_ref().resource_id(), made[1].as_ref().resource_id(), made[2].as_ref().resource_id(), made[3].as_ref().resource_id()))
+}
+
+priv fn Antialiasing.history_data(antialiasing: Antialiasing) -> HistoryData {
     // The first frames all count the same (the same survey, section 3.3).
-    pass.set_fragment_value(HISTORY_SLOT, HistoryData {
+    HistoryData {
         eye_change: platform.float4_from(antialiasing.eye_change, 0.0), new_share: std.f32.max(1.0 / antialiasing.joined_frames.to_f32(), LEAST_NEW_SHARE)
         has_history: if antialiasing.joined_frames > 1 { 1.0 } else { 0.0 }, reserved: platform.float2(0.0, 0.0)
-    })
+    }
+}
+
+priv fn sample_target(texture: platform.Texture) -> platform.ColorTarget { platform.ColorTarget { texture: texture.as_ref(), clear_color: .Some(NOTHING) } }
+
+// It comes after `find_drawn_over`. The order of the textures is that of the slots in shaders/flat_renderer_antialiasing.slang.
+fn Antialiasing.find_samples(antialiasing: Antialiasing, frame: platform.Frame, view: camera.View, targets: RenderTargets) needs { platform.Rt } {
+    let light = targets.light.as_ref()
+    let made: view Vec<platform.Texture> = antialiasing.light_samples
+    let pass = frame.begin_pass([sample_target(made[0]), sample_target(made[1]), sample_target(made[2]), sample_target(made[3])], .None, .None, "light samples")
+    pass.set_pipeline(antialiasing.samples_pipeline)
+    let from = [targets.depth.as_ref(), light, targets.motion.as_ref(), light, targets.material.as_ref(), antialiasing.light_below() ?? light, antialiasing.drawn_over() ?? light]
+    for i in 0..from.len() { pass.set_fragment_texture(i, from[i]) }
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_value(HISTORY_SLOT, antialiasing.history_data())
+    shader_library.draw_fullscreen(move pass)
+}
+
+fn Antialiasing.draw(antialiasing: Antialiasing, frame: platform.Frame, view: camera.View, targets: RenderTargets) needs { platform.Rt } {
+    let picture = antialiasing.picture()
+    let light = targets.light.as_ref()
+    // The order is that of the slots in shaders/flat_renderer_antialiasing.slang.
+    let from = [targets.depth.as_ref(), light, targets.motion.as_ref(), antialiasing.last_picture(), targets.material.as_ref(), antialiasing.light_below() ?? light, antialiasing.drawn_over() ?? light]
+    let pass = shader_library.begin_fullscreen_pass(frame, if antialiasing.light_samples.is_empty() { antialiasing.pipeline } else { antialiasing.joining_pipeline }, picture, from, "antialiasing")
+    for i in 0..antialiasing.light_samples.len() { pass.set_fragment_texture(from.len() + i, antialiasing.light_samples[i].as_ref()) }
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_data(OUTPUT_SLOT, [picture.w.to_f32(), picture.h.to_f32(), 1.0 / picture.w.to_f32(), 1.0 / picture.h.to_f32()])
+    pass.set_fragment_value(HISTORY_SLOT, antialiasing.history_data())
     shader_library.draw_fullscreen(move pass)
 }

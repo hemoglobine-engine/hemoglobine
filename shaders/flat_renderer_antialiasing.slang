@@ -17,6 +17,11 @@
 [[vk::binding(5, 1)]] Texture2D<float4> light_below : register(t5);
 // Has 0 where nothing is drawn over the light of a whole tile and of the pixels right around it. That is so for most of the picture, and there nobody has to read `light_below`.
 [[vk::binding(6, 1)]] Texture2D<float4> drawn_over_tiles : register(t6);
+// What `light_samples_fs` finds for each pixel of the light, in the order of `LightSamples`.
+[[vk::binding(7, 1)]] Texture2D<float4> sample_parts : register(t7);
+[[vk::binding(8, 1)]] Texture2D<float4> sample_means : register(t8);
+[[vk::binding(9, 1)]] Texture2D<float4> sample_deviations : register(t9);
+[[vk::binding(10, 1)]] Texture2D<float4> sample_ways : register(t10);
 // The same number is in modules/rendering/flat_renderer/antialiasing.blood.
 static const int DRAWN_OVER_TILE = 4;
 // The places of the four texels that a gather gives, from the corner between them.
@@ -52,43 +57,48 @@ static const float DEPTH_SEPARATION = 1.37e-5;
 // Brings the light into the range from 0 to 1 (AMD, "FidelityFX Super Resolution 2", ffx_fsr2_common.h, `Tonemap`).
 [ForceInline] float3 bounded(float3 light) { return light / (1 + max(light.r, max(light.g, light.b))); }
 
-// `color` is for a pixel of the picture, and `soft_color` for one of the light, for a pixel that has no history. `confidence` is 1 when a sample lies in the middle of the pixel.
-// `soft_light` is as `soft_color`, but a bright sample counts as much as a dark one. `drawn_over` says how much of the pixel is something that was drawn over the light.
-// `nearest` is the place of the nearest surface around the pixel.
-struct NewSamples { float3 color, soft_color, soft_light, mean, deviation; float confidence, drawn_over, depth, nearest_depth; uint2 nearest; };
+// What is the same for all pixels of the picture that lie in one pixel of the light. With half the width and height that is four of them, so it has a pass of its own then.
+// `part` is the light of the pixel as `compressed` gives it, and its alpha says how much was drawn over it.
+// `mean` and `deviation` are those of the nine pixels around it. The alpha of the mean holds the flags, and that of the deviation is the largest change through what was drawn over the light.
+// `way` is how far the nearest surface has moved on the screen, and then its nearest and its farthest distance in the last frame. For a person those are the distance of a person who stands still and that of one whom the camera follows.
+struct LightSamples { float4 part : SV_Target0; float4 mean : SV_Target1; float4 deviation : SV_Target2; float4 way : SV_Target3; };
 
-// `pixel` counts in the pixels of the light, without the jitter.
-[ForceInline] NewSamples samples_around(float2 pixel) {
-    int2 middle = int2(floor(pixel + view.jitter)), last = int2(view.size.xy) - 1;
-    float2 growth = output_size.xy * view.size.zw;
-    // How far the nine samples lie from the pixel, and what each of them counts: the weight is the product of one for its row and one for its column.
-    small3 across = small3(-1, 0, 1) + small(float(middle.x) + 0.5 - view.jitter.x - pixel.x), down = small3(-1, 0, 1) + small(float(middle.y) + 0.5 - view.jitter.y - pixel.y);
-    small falloff = small(-SAMPLE_FALLOFF);
-    small3 soft_columns = exp2(falloff * across * across), soft_rows = exp2(falloff * down * down);
-    small3 columns = exp2(small(-SAMPLE_FALLOFF * growth.x * growth.x) * across * across), rows = exp2(small(-SAMPLE_FALLOFF * growth.y * growth.y) * down * down);
-    small3 color = 0, soft_color = 0, sum = 0;
+static const uint SAMPLES_SHOW_PERSON = 1, SAMPLES_HAVE_EFFECTS = 2;
+
+// And what belongs to one pixel of the picture. `color` is for this pixel, and `soft_color` is as wide as a pixel of the light, for a pixel that has no history. Its alpha says how much was drawn over the light. `soft_light` is as `soft_color`, but a bright sample counts as much as a dark one.
+struct SamplesAround { LightSamples shared; float3 color; float4 soft_color; float3 soft_light; float middle_depth; };
+
+// `away` is how far the middle one of the nine pixels lies from the pixel of the picture. What each of them counts is the product of a number for its row and one for its column.
+[ForceInline] SamplesAround samples_around(int2 middle, float2 away, float2 falloff) {
+    int2 last = int2(view.size.xy) - 1;
+    small3 across = small3(-1, 0, 1) + small(away.x), down = small3(-1, 0, 1) + small(away.y);
+    small3 columns = exp2(small(-falloff.x) * across * across), rows = exp2(small(-falloff.y) * down * down);
+    small3 soft_columns = exp2(small(-SAMPLE_FALLOFF) * across * across), soft_rows = exp2(small(-SAMPLE_FALLOFF) * down * down);
+    small3 sum = 0, own = 0, color = 0, soft_color = 0;
+    small weights = 0, soft_weights = 0;
     float3 squares = 0, soft_light = 0;
-    small weights = 0, soft_weights = 0, confidence = 0;
-    float covered = 0, changed = 0, middle_depth = 0, nearest_depth = -1;
+    float covered = 0, soft_covered = 0, changed = 0, middle_depth = 0, nearest_depth = -1;
     uint2 nearest = 0;
-    bool has_effects = drawn_over_tiles[uint2(clamp(middle, int2(0), last)) / DRAWN_OVER_TILE].r > 0;
+    bool has_effects = drawn_over_tiles[uint2(middle) / DRAWN_OVER_TILE].r > 0;
     [ForceUnroll] for (int y = -1; y <= 1; y++) [ForceUnroll] for (int x = -1; x <= 1; x++) {
-        int2 place = middle + int2(x, y);
-        uint2 inside = uint2(clamp(place, int2(0), last));
+        uint2 inside = uint2(clamp(middle + int2(x, y), int2(0), last));
         float4 lit = new_light[inside];
         small3 light = small3(clamp(lit.rgb, 0.0, FARTHEST)), part = compressed(light);
-        small weight = columns[x + 1] * rows[y + 1], soft_weight = soft_columns[x + 1] * soft_rows[y + 1];
-        color += part * weight;
-        soft_color += part * soft_weight;
-        soft_light += float3(light) * float(soft_weight);
-        weights += weight;
-        soft_weights += soft_weight;
-        confidence = max(confidence, weight);
+        bool is_middle = x == 0 && y == 0;
+        if (is_middle) own = part;
         sum += part;
         squares += float3(part) * float3(part);
+        small weight = columns[x + 1] * rows[y + 1], soft_weight = soft_columns[x + 1] * soft_rows[y + 1];
+        color += part * weight;
+        weights += weight;
+        soft_color += part * soft_weight;
+        soft_light += float3(light) * float(soft_weight);
+        soft_weights += soft_weight;
         if (!has_effects) continue;
         float4 below = light_below[inside];
-        covered += saturate((lit.a - below.a) / max(1 - below.a, 1e-3)) * soft_weight;
+        float cover = saturate((lit.a - below.a) / max(1 - below.a, 1e-3));
+        if (is_middle) covered = cover;
+        soft_covered += cover * soft_weight;
         float3 change = abs(bounded(light) - bounded(clamp(below.rgb, 0.0, FARTHEST)));
         changed = max(changed, max(change.r, max(change.g, change.b)));
     }
@@ -105,11 +115,49 @@ struct NewSamples { float3 color, soft_color, soft_light, mean, deviation; float
         }
     }
     float3 mean = float3(sum) / 9;
-    // The alpha, and the difference between the light with and without the effects, both as FidelityFX Super Resolution 2 takes them (README.md, "Reactive mask", and ffx_fsr2_autogen_reactive_pass.hlsl).
-    // The difference is the largest around the pixel, so a spark that is thinner than a pixel keeps its light. The alpha is that of the pixel itself, so an edge in front of a lake stays smooth.
-    float drawn_over = min(max(changed, covered / soft_weights), MOST_DRAWN_OVER);
-    return { float3(color) / max(float(weights), 1e-6), soft_color / soft_weights, soft_light / soft_weights, mean, sqrt(max(squares / 9 - mean * mean, 0.0)), confidence, drawn_over, middle_depth, nearest_depth, nearest };
+    float2 seen = (float2(nearest) + 0.5 - view.jitter) * view.size.zw, at = float2(seen.x * 2 - 1, 1 - seen.y * 2);
+    bool is_sky = nearest_depth <= 0;
+    float distance = distance_of(nearest_depth);
+    float3 before = place_in_last_view(at, distance, is_sky, history.eye_change.xyz);
+    uint flags = uint(round(surface_material[nearest].a * 255));
+    bool is_person = !is_sky && (flags & (SURFACE_HAS_MOTION | SURFACE_STANDS_STILL)) == 0;
+    float2 moved = (flags & SURFACE_HAS_MOTION) != 0 ? surface_motion[nearest] : screen_motion(float3(at, 1), before);
+    // A thing that moves with the camera keeps its distance, and one that stands still has that of `before`.
+    float2 distances = is_sky ? float2(FARTHEST) : is_person ? float2(before.z, distance) : float2(min(before.z, distance), max(before.z, distance));
+    uint shown = (is_person ? SAMPLES_SHOW_PERSON : 0) | (has_effects ? SAMPLES_HAVE_EFFECTS : 0);
+    LightSamples shared = { float4(float3(own), covered), float4(mean, float(shown)), float4(sqrt(max(squares / 9 - mean * mean, 0.0)), changed), float4(moved, clamp(distances, 0.0, FARTHEST)) };
+    return { shared, float3(color) / max(float(weights), 1e-6), float4(float3(soft_color), soft_covered) / float(soft_weights), soft_light / float(soft_weights), middle_depth };
 }
+
+[shader("fragment")]
+LightSamples light_samples_fs(Full in) { return samples_around(int2(in.at.xy), float2(0), float2(0)).shared; }
+
+// The three pixels of the light along one side that lie around a pixel of the picture, and what each counts. Two that lie side by side have the same sign, so one linear read takes both.
+struct SideWeights { float first, second, first_share, second_share; };
+
+// `away` is how far the middle one of the three lies from the pixel of the picture, and `at` is the place of its middle.
+[ForceInline] SideWeights side_weights(float away, float at, float falloff) {
+    float3 shares = exp2(-falloff * (float3(-1, 0, 1) + away) * (float3(-1, 0, 1) + away));
+    float both = shares.x + shares.y, all = both + shares.z;
+    return { at - 1 + shares.y / both, at + 1, both / all, shares.z / all };
+}
+
+// All nine pixels around `at` in four reads.
+[ForceInline] float4 nine_samples(float2 away, float2 at, float2 falloff) {
+    SideWeights across = side_weights(away.x, at.x, falloff.x), down = side_weights(away.y, at.y, falloff.y);
+    float2 texel = view.size.zw;
+    return (sample_linear(sample_parts, float2(across.first, down.first) * texel) * across.first_share + sample_linear(sample_parts, float2(across.second, down.first) * texel) * across.second_share) * down.first_share
+         + (sample_linear(sample_parts, float2(across.first, down.second) * texel) * across.first_share + sample_linear(sample_parts, float2(across.second, down.second) * texel) * across.second_share) * down.second_share;
+}
+
+// The nearest four pixels in one read. From twice the width and height on, each of the other five counts less than a thousandth of these.
+[ForceInline] float4 four_samples(float2 away, float2 at, float2 falloff) {
+    float2 side = select(away > 0, float2(-1), float2(1)), other = away + side, own_share = exp2(-falloff * away * away), other_share = exp2(-falloff * other * other);
+    return sample_linear(sample_parts, (at + side * other_share / (own_share + other_share)) * view.size.zw);
+}
+
+// `color` is for a pixel of the picture. `confidence` is 1 when a sample lies in the middle of the pixel.
+struct NewSamples { float3 color, mean, deviation; float confidence; };
 
 [ForceInline] float last_distance_at(float2 pixel) { return last_picture[uint2(clamp(pixel, 0.0, output_size.xy - 1))].a; }
 
@@ -145,8 +193,18 @@ struct OldSample { float3 color; float misfit, trust; };
     return old;
 }
 
-// `parts` is what the frames give together. Where something is drawn over the light, the new light counts as it is, because `compressed` makes a thin bright thing much darker. The alpha is the distance, for the next frame.
-[ForceInline] float4 finished(NewSamples samples, float3 parts) { return float4(lerp(expanded(parts), samples.soft_light, samples.drawn_over), distance_of(samples.depth)); }
+// The light of the new frame around a pixel of the picture, where a bright sample counts as much as a dark one.
+[ForceInline] float3 soft_light(float2 away, int2 middle, int2 last) {
+    float3 sum = 0;
+    float weights = 0;
+    [ForceUnroll] for (int y = -1; y <= 1; y++) [ForceUnroll] for (int x = -1; x <= 1; x++) {
+        float2 offset = float2(x, y) + away;
+        float weight = exp2(-SAMPLE_FALLOFF * dot(offset, offset));
+        sum += clamp(new_light[uint2(clamp(middle + int2(x, y), int2(0), last))].rgb, 0.0, FARTHEST) * weight;
+        weights += weight;
+    }
+    return sum / weights;
+}
 
 // One pixel for each tile of the light. The tile has a border of one pixel, so the nine pixels around any of its own are in it.
 [shader("fragment")]
@@ -163,33 +221,61 @@ float4 drawn_over_fs(Full in) : SV_Target {
     return any(difference != 0) ? 1 : 0;
 }
 
-[shader("fragment")]
-float4 antialiasing_fs(Full in) : SV_Target {
-    float2 place = in.at.xy * output_size.zw;
-    NewSamples samples = samples_around(place * view.size.xy);
-    if (history.has_history < 0.5) return finished(samples, samples.soft_color);
+// `has_own_pass` says that `light_samples_fs` has run. It is a constant for each call.
+[ForceInline] float4 joined(Full in, bool has_own_pass) {
+    // `light_place` counts in the pixels of the light, with the jitter.
+    float2 place = in.at.xy * output_size.zw, light_place = place * view.size.xy + view.jitter, growth = output_size.xy * view.size.zw;
+    int2 middle = int2(floor(light_place)), last = int2(view.size.xy) - 1;
+    uint2 inside = uint2(clamp(middle, int2(0), last));
+    float2 at = float2(middle) + 0.5, away = at - light_place, falloff = SAMPLE_FALLOFF * growth * growth;
+    SamplesAround around;
+    if (has_own_pass) {
+        around.shared = { float4(0), sample_means[inside], sample_deviations[inside], sample_ways[inside] };
+        around.color = all(growth >= 2) ? four_samples(away, at, falloff).rgb : nine_samples(away, at, falloff).rgb;
+        around.soft_color = 0;
+        around.soft_light = 0;
+        around.middle_depth = surface_depth[inside];
+    } else around = samples_around(middle, away, falloff);
+    float4 way = around.shared.way;
+    uint shown = uint(around.shared.mean.a + 0.5);
+    bool is_person = (shown & SAMPLES_SHOW_PERSON) != 0;
+    NewSamples samples = { around.color, around.shared.mean.rgb, around.shared.deviation.rgb, exp2(-dot(falloff, away * away)) };
 
-    float2 seen = (float2(samples.nearest) + 0.5 - view.jitter) * view.size.zw, corner = float2(seen.x * 2 - 1, 1 - seen.y * 2);
-    bool is_sky = samples.nearest_depth <= 0;
-    float distance = distance_of(samples.nearest_depth);
-    float3 before = place_in_last_view(corner, distance, is_sky, history.eye_change.xyz);
-    uint flags = uint(round(surface_material[samples.nearest].a * 255));
-    bool is_person = !is_sky && (flags & (SURFACE_HAS_MOTION | SURFACE_STANDS_STILL)) == 0;
-    float2 last_place = place - ((flags & SURFACE_HAS_MOTION) != 0 ? surface_motion[samples.nearest] : screen_motion(float3(corner, 1), before));
-    OldSample old;
-    if (is_person) {
-        old = old_sample(samples, last_place, before.z, before.z, true);
-        // The camera follows the person. The better one of the two is the one whose distance and colour are nearer to the new ones.
-        OldSample followed = old_sample(samples, place, distance, distance, true);
-        if (followed.trust / (1 + followed.misfit) > old.trust / (1 + old.misfit)) old = followed;
-    } else {
-        // A thing that moves with the camera keeps its distance, and one that stands still has that of `before`.
-        old = old_sample(samples, last_place, is_sky ? FARTHEST : min(before.z, distance), is_sky ? FARTHEST : max(before.z, distance), false);
+    float3 parts = samples.color;
+    float trust = 0;
+    if (history.has_history >= 0.5) {
+        float2 last_place = place - way.xy;
+        OldSample old = old_sample(samples, last_place, way.z, is_person ? way.z : way.w, is_person);
+        if (is_person) {
+            // The camera follows the person. The better one of the two is the one whose distance and colour are nearer to the new ones.
+            OldSample followed = old_sample(samples, place, way.w, way.w, true);
+            if (followed.trust / (1 + followed.misfit) > old.trust / (1 + old.misfit)) old = followed;
+        }
+        // The old colour moves towards the mean of the new ones until it is near enough (Karis 2014, with the box of Salvi 2016).
+        float3 kept = samples.mean + (old.color - samples.mean) / max(old.misfit / (is_person ? ALLOWED_WITHOUT_MOTION : ALLOWED_DEVIATIONS), 1.0);
+        // The survey, section 5.1.
+        float share = is_person ? max(history.new_share, NEW_SHARE_WITHOUT_MOTION) : history.new_share * samples.confidence;
+        parts = lerp(kept, samples.color, share);
+        trust = old.trust;
     }
-
-    // The old colour moves towards the mean of the new ones until it is near enough (Karis 2014, with the box of Salvi 2016).
-    float3 kept = samples.mean + (old.color - samples.mean) / max(old.misfit / (is_person ? ALLOWED_WITHOUT_MOTION : ALLOWED_DEVIATIONS), 1.0);
-    // The survey, section 5.1.
-    float share = is_person ? max(history.new_share, NEW_SHARE_WITHOUT_MOTION) : history.new_share * samples.confidence;
-    return finished(samples, lerp(samples.soft_color, lerp(kept, samples.color, share), old.trust));
+    bool has_effects = (shown & SAMPLES_HAVE_EFFECTS) != 0;
+    float covered = 0;
+    if (trust < 1 || has_effects) {
+        float4 soft = has_own_pass ? nine_samples(away, at, float2(SAMPLE_FALLOFF)) : around.soft_color;
+        parts = lerp(soft.rgb, parts, trust);
+        covered = soft.a;
+    }
+    float3 light = expanded(parts);
+    // The alpha, and the difference between the light with and without the effects, both as FidelityFX Super Resolution 2 takes them (README.md, "Reactive mask", and ffx_fsr2_autogen_reactive_pass.hlsl).
+    // The difference is the largest around the pixel, so a spark that is thinner than a pixel keeps its light. The alpha is that of the pixel itself, so an edge in front of a lake stays smooth.
+    // There the new light counts as it is, because `compressed` makes a thin bright thing much darker.
+    if (has_effects) light = lerp(light, has_own_pass ? soft_light(away, middle, last) : around.soft_light, min(max(around.shared.deviation.a, covered), MOST_DRAWN_OVER));
+    // The alpha is the distance, for the next frame.
+    return float4(light, distance_of(around.middle_depth));
 }
+
+[shader("fragment")]
+float4 antialiasing_fs(Full in) : SV_Target { return joined(in, false); }
+
+[shader("fragment")]
+float4 antialiasing_of_samples_fs(Full in) : SV_Target { return joined(in, true); }

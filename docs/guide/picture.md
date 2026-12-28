@@ -245,7 +245,7 @@ let render_settings = flat_renderer.RenderSettings {
 ```
 
 - `halo_strength` is the share of the light that spreads around bright places. 0 turns it off.
-- `bloom` takes the place of the halo. It spreads the light of bright places over a larger part of the picture, and a small light that moves does not flicker. `strength` is the share of the light: `bloom: .Some(flat_renderer.Bloom {})` gives the usual 0.04.
+- `bloom` takes the place of the halo. It spreads the light of bright places over a larger part of the picture, and a small light that moves does not flicker. `strength` is the share of the light: `bloom: .Some(flat_renderer.Bloom {})` gives the usual 0.04. It works in half of the size of the light, so a game that draws fewer pixels than the window has pays less for it.
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
@@ -345,6 +345,8 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 ### Volumetric fog
 
 `RenderSettings.mist_density` is the thin mist of the whole scene. It takes the colour of the sky behind it. Below trees, in a cave or in a deep valley the mist gets less light than that: `mist_color` sets its light then.
+
+`RenderSettings.lamp_glow` lets the air around a lamp shine, as around a torch in a damp vault. 0, the ready value, turns it off, and 1 is a strong glow. The mist dims it with the distance, and what stands in front of the lamp hides it. A lamp with a cone has no glow. Each lamp costs only the pixels around it.
 
 Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. Both samples can combine fog with `--materials` and `--waves`. Add `--trees` in Mountains or `--particles` in Forest.
 

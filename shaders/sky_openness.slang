@@ -18,10 +18,10 @@
     SkyDirection sky_direction = skylight.directions[i];
     float4 point = float4(position, 1);
     float3 map_position = float3(dot(sky_direction.x_row, point), dot(sky_direction.y_row, point), dot(sky_direction.depth_row, point));
-    float2 border_distance = min(map_position.xy, 1 - map_position.xy), cells = skylight.atlas_cells;
+    float2 border_distance = min(map_position.xy, 1 - map_position.xy);
     float border_fade = smoothstep(0.0, 0.08, min(border_distance.x, border_distance.y));
     if (border_fade <= 0) return 1;
-    return lerp(1.0, sample_sky_depth(sky_map, (float2(i % int(cells.x), i / int(cells.x)) + map_position.xy) / cells, map_position.z), border_fade);
+    return lerp(1.0, sample_sky_depth(sky_map, (float2(i % SKY_COLUMNS, i / SKY_COLUMNS) + map_position.xy) / float2(SKY_COLUMNS, SKY_DIRECTIONS / SKY_COLUMNS), map_position.z), border_fade);
 }
 
 // How much of the sky a point sees around one direction. No source for the width: 24 parts lie about 30 degrees from each other.

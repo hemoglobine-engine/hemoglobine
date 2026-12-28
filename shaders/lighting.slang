@@ -20,6 +20,17 @@ static const float2 GRID[16] = {
     return share;
 }
 
+// The mean of the grid around `uv`. `has_moving` is a constant for each call: a graphics card would otherwise read both maps for each point, although most tiles have nothing that moves.
+[ForceInline] float lamp_shares(ShadowTile tile, float2 uv, float step, int page, float reference_depth, float uv_texel, float tile_size, bool has_moving) {
+    float visibility = 0;
+    // Most points lie in the full light or in the full shadow. There the first six say it all: a straight edge that crosses the grid parts its corners, and something thin meets the middle.
+    [ForceUnroll] for (int i = 0; i < 6; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
+    if (visibility <= 0) return 0;
+    if (visibility >= 6) return 1;
+    [ForceUnroll] for (int i = 6; i < 16; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
+    return visibility / 16;
+}
+
 // `Light.tile_axes` in modules/rendering/lighting/lamp_shadows.blood has the same order of the faces.
 [ForceInline] float lamp_open(LightData light, float3 position) {
     float3 from_light = position - light.shadow_position.xyz, magnitude = abs(from_light);
@@ -40,15 +51,11 @@ static const float2 GRID[16] = {
     float2 uv = float2(dot(from_light, tile.right.xyz), dot(from_light, tile.down.xyz)) / distance + 0.5;
     if (any(uv <= 0) || any(uv >= 1)) return 1;
     float uv_texel = light.shadow_texel, texel = 2 * distance * light.shadow_tan_half * uv_texel, reference_depth = LIGHT_SHADOW_NEAR / max(distance - 0.03 - 1.5 * texel, LIGHT_SHADOW_NEAR);
-    float step = max(uv_texel, 0.018 / (distance * light.shadow_tan_half)), tile_size = 1 / (uv_texel * LIGHT_PAGE_SIZE), visibility = 0;
+    float step = max(uv_texel, 0.018 / (distance * light.shadow_tan_half)), tile_size = 1 / (uv_texel * LIGHT_PAGE_SIZE), visibility;
     int page = int(tile.forward.w);
-    bool has_moving = tile.forward.w > float(page);
-    // Most points lie in the full light or in the full shadow. There the first six say it all: a straight edge that crosses the grid parts its corners, and something thin meets the middle.
-    [ForceUnroll] for (int i = 0; i < 6; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
-    if (visibility <= 0) return 1 - light.shadow_position.w;
-    if (visibility >= 6) return 1;
-    [ForceUnroll] for (int i = 6; i < 16; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
-    return lerp(1, visibility / 16, light.shadow_position.w);
+    [branch] if (tile.forward.w > float(page)) visibility = lamp_shares(tile, uv, step, page, reference_depth, uv_texel, tile_size, true);
+    else visibility = lamp_shares(tile, uv, step, page, reference_depth, uv_texel, tile_size, false);
+    return lerp(1, visibility, light.shadow_position.w);
 }
 
 [ForceInline] float lamp_attenuation(LightData light, float3 from_light, float distance) {

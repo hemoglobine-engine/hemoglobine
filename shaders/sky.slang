@@ -24,6 +24,20 @@ struct Open { float3 light; float all; };
     uint width, height;
     sky_light.GetDimensions(width, height);
     uint2 last_texel = uint2(width, height) - 1;
+    // How far each of the four texels around the pixel lies from the plane of the surface. It needs only the parts of `point_at` along the normal.
+    float2 across = float2(dot(view.right.xyz, normal), dot(view.up.xyz, normal)) / view.projection_scale;
+    float back = dot(view.back.xyz, normal), plane = dot(position - view.eye.xyz, normal);
+    float4 offsets;
+    [ForceUnroll] for (int k = 0; k < 4; k++) {
+        uint2 full_texel = min(2 * min(uint2(half_cell) + uint2(k & 1, k >> 1), last_texel), uint2(view.size.xy) - 1);
+        float2 seen = (float2(full_texel) + 0.5 - view.jitter) * view.size.zw * float2(2, -2) + float2(-1, 1);
+        offsets[k] = view.near_distance / max(depth[full_texel], 1e-20) * (dot(seen, across) - back) - plane;
+    }
+    // Most pixels lie on a flat part, and there one linear read gives the same.
+    if (all(abs(offsets) < 0.002 * distance)) {
+        float4 even = sample_linear(sky_light, (half_position + 0.5) / float2(width, height));
+        return { even.rgb, even.a };
+    }
     float4 light_sum = 0;
     float weight_sum = 0;
     for (int i = 0; i < 4; i++) {

@@ -11,6 +11,7 @@
 #include "instance_effects.slang"
 #include "flat_renderer_outlines.slang"
 #include "flat_renderer_materials.slang"
+#include "flat_renderer_lamp_glow.slang"
 #include "flat_renderer_surroundings.slang"
 #include "flat_renderer_reflections.slang"
 

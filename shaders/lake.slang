@@ -98,7 +98,7 @@ LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
 
 // No source for these three: the points along a ray, how deep things go behind what the picture shows, and how bright something is that hides the sky from the water, as a share of the light of the sky.
 static const uint MIRROR_STEPS = 24;
-static const float MIRROR_THICKNESS = 0.6, HIDDEN_LIGHT = 0.06;
+static const float MIRROR_THICKNESS = 4.0, HIDDEN_LIGHT = 0.06;
 
 // The picture itself shows most of what still water mirrors. A ray that leaves the picture asks the depth maps of the sky if something stands above the water there, such as the vault over a canal.
 [ForceInline] float3 mirrored_scene(float3 position, float3 way) {

@@ -99,6 +99,16 @@ struct Blockers { float distance_sum; float count; bool is_everywhere; };
     return light_sum / weight_sum;
 }
 
+// The question if anything moves in the cascade comes once here and not for each of the many samples: a graphics card would otherwise read both maps each time, although most cascades have nothing that moves.
+[ForceInline] float cascade_light(ShadowPoint point, float pixel_size) {
+    [branch] if (point.has_moving) {
+        point.has_moving = true;
+        return soft_shadow(point, pixel_size);
+    }
+    point.has_moving = false;
+    return soft_shadow(point, pixel_size);
+}
+
 // The share of the sun that reaches a point, from 0 to 1. `depth` is its distance from the camera.
 [ForceInline] float sunlight(float3 position, float3 normal, float depth) {
     if (view.shadow_strength <= 0) return 1;
@@ -110,7 +120,7 @@ struct Blockers { float distance_sum; float count; bool is_everywhere; };
         if (any(point.place.xy <= 0) || any(point.place.xy >= 1)) continue;
         // Behind the last cascade everything is lit.
         float share = 1 - smoothstep(sun.blend_starts[i], sun.far_distances[i], depth);
-        light += rest * share * soft_shadow(point, pixel_size);
+        light += rest * share * cascade_light(point, pixel_size);
         rest *= 1 - share;
         if (rest <= 0) break;
     }
