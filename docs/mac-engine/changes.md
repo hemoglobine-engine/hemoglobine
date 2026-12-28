@@ -71,3 +71,45 @@ S11 changed `RigidBodies.stop_at_world`. Before the repair the report read `Crat
 The narrow grid drop stayed at 0 mm. Its ground hits rose from 3 to 4 and its search limit count rose from 0 to 12. The wide grid drop reached a search limit 15 times and `turn_gap` once. The last field combines five search counters.
 
 P1 and P2 stay open: turns beyond a half rotation, repeated body impacts, layer masks, removal and reuse of a `BodyHandle` have no capture.
+
+## Hot reload capture · 4c21a48a
+
+In live session L1, action 6 ran `python3 -I tools/hot_reload_check.py run --out out/hot-reload-21/run` on a project from `templates/new_game` with the former Starter coin layout staged for the capture, with all waits measured under load.
+
+```text
+4c21a48a
+PASS R01 Rejected Slang, scene intact R=0 ERROR skylight.slang #2 wait=4.291
+PASS R02 Corrected Slang R=1 wait=3.685
+PASS R03 Repeated Slang R=1 wait=3.186
+PASS R04 Rapid bad and good Slang, then identical bytes R=2 R=2 wait=7.470
+PASS R05 New include, then changed include R=3 R=4 wait=7.526
+PASS R06 Shared include in clouds and atmosphere tables, then identical bytes R=10 R=10 wait=7.930
+PASS R07 Rejected Metal, scene intact R=10 ERROR character_renderer.metal #11 wait=3.156
+PASS R08 Corrected Metal R=11 wait=3.758
+PASS R09 Restored shaders, then identical bytes R=18 R=18 wait=7.414
+PASS R10 Delete Coin 8 without saving LV=(8, True, True) wait=0.034
+PASS R11 Invalid kind F=0 NOTE=kinds.json SC=unchanged LV=(8, True, True) wait=0.597
+PASS R12 Corrected kind and restored color F=1 LV=(8, True, True) F=2 LV=(8, True, True) wait=1.149
+PASS R13 Invalid number F=2 NOTE=numbers.json SC=unchanged LV=(8, True, True) wait=0.675
+PASS R14 Corrected number and restored speed F=3 LV=(8, True, True) F=4 LV=(8, True, True) wait=1.157
+PASS R15 Truncated model F=4 NOTE=barrel_03_2k.body SC=unchanged LV=(8, True, True) wait=0.672
+PASS R16 Restored model F=5 LV=(8, True, True) wait=0.221
+PASS R17 Truncated texture F=5 NOTE=barrel_03_diff_2k_e6cd11f1.dds SC=unchanged LV=(8, True, True) wait=0.657
+PASS R18 Restored texture F=6 LV=(8, True, True) wait=0.573
+PASS R19 Conflicting level edit LV=(8, True, True) wait=0.697
+PASS R20 Restore level, undo delete LV=(8, True, True) after=(9, False, False) wait=0.899
+PASS R21 Invalid level without a draft F=8 NOTE=level.json SC=unchanged wait=0.905
+PASS R22 Corrected level F=9 X=-4.0 wait=0.652
+PASS R23 Restored level F=10 X=-4.243 wait=0.786
+PASS R24 Panel drafts after shaders and data wait=0.000
+PASS R25 Material notice and unchanged fields wait=1.047
+PASS R26 Material restored, notice cleared, fields unchanged wait=1.013
+SKIP R27 no word of the person for assets/animation
+SKIP R28 no word of the person for assets/animation
+SKIP R29 no word of the person for assets/animation
+PASS R30 Normal shutdown during shader edits wait=8.016
+PASS R31 Restored all files wait=0.041
+RESULT pass=28 fail=0 skip=3
+```
+
+Q1 — Yes (answered by Codex). In the recorded pictures the ball, coins and ground stayed visible, shadows moved, and I saw no black or frozen frame. Coin 8 disappeared with the deliberate deletion and returned on undo.
