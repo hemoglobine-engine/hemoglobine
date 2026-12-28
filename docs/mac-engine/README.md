@@ -4,7 +4,7 @@
 
 ## Full offline checkpoint · 3ace1438
 
-[Interactive checklist](checklist.html) · [All 45 criteria](checklist.md) · [Capture settings](capture.md) · [Earlier checkpoints](../engine-checkpoints.md)
+[Interactive checklist](checklist.html) · [All 45 criteria](checklist.md) · [Capture settings](capture.md) · [Earlier checkpoints](../engine-checkpoints.md) · [Frame rate on M5](frame-rate.md)
 
 **Offline verification passed. All nine live checks are open.** Of 36 work items, 11 are checked offline, 20 need live observations and any fixes they reveal, 3 have known coverage gaps and 2 await tuning. No games or editors were launched. The frame rate, image quality, physics parity, hardware ray use and launch on a clean Mac remain unmeasured. Windows is outside this plan.
 
