@@ -774,7 +774,11 @@ USE-9 directs the eyes to the road. The two wheel and two handlebar warnings in 
 
 The game owns its clips and the files used to build them. Engine archives and the initial checkout of the engine in a new project omit `assets/animation` and `assets/clip_corrections`. A full source checkout still has the development library. Before switching a project that used that library to an engine archive, keep its existing sources, built pairs, skeletons, bodies, clothing, props, gestures and any files named by the requests in the project. Keep the same relative paths so the source records stay valid. Check them before changing the pinned engine version.
 
-Open the project folder with `tools/editor.sh PROJECT`. The Animation tab uses the project's own assets, including when the project unpacks its engine in `out/engine`. A human animation kit needs the rig, body, clothes, props, gestures, arm poses and style under `assets`. To create a clip in that kit, enter a new name in Pose and press **Add a keyframed clip**. Edit its keys on the timeline. The editor saves the source under `assets/animation/clips`. Use the correction controls below for existing measured human clips.
+Open the project folder with `tools/editor.sh PROJECT`. The Animation tab uses the project's own assets, including when the project unpacks its engine in `out/engine`. A human animation kit needs the rig, body, clothes, props, gestures, arm poses and style under `assets`. To create a clip in that kit, enter a new name in Pose and press **Add a keyframed clip**. Edit its keys on the timeline. The editor saves the source under `assets/animation/clips`. Use the correction controls below for existing measured clips.
+
+The **Body** picker discovers project skeletons by name under `assets/skeletons`. A skeleton with no clips can start with its first key. The preview uses the matching body mesh when available, then the collision capsules or the bones. A body with no human authoring kit uses the joint editor. Choose a frame, filter for an axis and move its slider. Each edit sets a key. The frame controls let you add, delete and move between keys or extend the clip. The root translations use metres and the joint controls use degrees. Joint keys store the rig and channel order so that an incompatible skeleton cannot silently redirect an edit.
+
+Each additional body uses `assets/animation/BODY/clips/NAME.json` for new joint keys and `assets/clip_corrections/BODY/NAME.json` for edits to measured motion. Names can repeat across bodies. **Save playback clip** samples just the selected joint keys and writes a playback file and an open record to that body’s built folder. The project still controls which actions play it. Use the project command below to rebuild joint keys. Studio alone reads its original authoring format.
 
 Run these commands from the engine folder with the game folder as PROJECT. The check reads files only. The build and gate require a single name and a new output folder. Build the data tool and studio first.
 
@@ -783,9 +787,12 @@ python3 -B tools/project_animations.py PROJECT check
 python3 -B tools/project_animations.py PROJECT list
 python3 -B tools/project_animations.py PROJECT build NAME --out FOLDER
 python3 -B tools/project_animations.py PROJECT gate NAME --out OTHER_FOLDER
+python3 -B tools/project_animations.py PROJECT build NAME --creature BODY --out BODY_FOLDER
 ```
 
-The build keeps the correction file unchanged. For a corrected clip, use the gate output and install its matching pair from `OTHER_FOLDER/build` into the project's `assets/animation/built` after the comparison passes. Run the project check again. The commands without a project in the next section describe work on a checkout that already has its own library.
+For a measured clip of another body, the build writes the candidate pair under BODY_FOLDER and the updated correction under `BODY_FOLDER/corrections`. Review the candidate with the appropriate chapter 12 checks. After approval install the pair in `assets/animation/BODY/built` and the matching correction in `assets/clip_corrections/BODY`. The human gate handles human clips only.
+
+The build keeps the project correction file unchanged. For a corrected clip, use the gate output and install its matching pair from `OTHER_FOLDER/build` into the project's `assets/animation/built` after the comparison passes. Run the project check again. The commands without a project in the next section describe work on a checkout that already has its own library.
 
 ## Corrections to measured clips
 

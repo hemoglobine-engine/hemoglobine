@@ -37,5 +37,6 @@ if ! "$BLOOD" build game_editor.main -o "$program" >&2; then
 fi
 if $only_build; then exit 0; fi
 if $makes_app; then exec "$program" --root "$engine" --make-app; fi
+export HEMOGLOBINE_EDITOR_ENGINE="$engine"
 cd "$root"
 exec "$program" --root "$root" ${options[@]+"${options[@]}"}

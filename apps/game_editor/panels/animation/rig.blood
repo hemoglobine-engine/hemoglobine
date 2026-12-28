@@ -1,0 +1,153 @@
+namespace game_editor
+
+fn AnimationPanel.add_joint_clip(mut panel: AnimationPanel) needs { std.sys.Fs } {
+    if panel.project == "" || !panel.flush_clips() { return }
+    let name = panel.new_clip_name.trim()
+    if name == "" || name != workbench.package_name(name) {
+        panel.rigs[0].message = "Use lowercase letters, digits and underscores, starting with a letter."
+        return
+    }
+    try {
+        if std.sys.Fs.exists(clip_corrections.file_of(clip_corrections.folder_of(panel.assets, panel.body), name))? {
+            panel.rigs[0].message = "There is already a correction for $name."
+            return
+        }
+        panel.rigs[0].add(name)?
+        panel.new_clip_name = ""
+        panel.search = ""
+    } catch {
+        std.sys.IoError { path, kind, .. } => { panel.rigs[0].message = "$path: ${kind.message()}" }
+        data_tables.DataError { message } => { panel.rigs[0].message = message.clone() }
+    }
+}
+
+fn AnimationPanel.change_rig(mut panel: AnimationPanel, move msg: AnimationMsg) needs { std.sys.Fs } {
+    if panel.rigs[0].names.is_empty() { return }
+    let time = panel.rigs[0].time
+    let frame = panel.rigs[0].frame()
+    let rate = panel.rigs[0].rate()
+    match move msg {
+        .Choose(index) => { if panel.flush_clips() { panel.rigs[0].choose(index) } }
+        .NextClip(forward) => {
+            let names = panel.shown_rig_clips()
+            let .Some(i) = names.find_index({ index => index == panel.rigs[0].selected }) else { return }
+            if !panel.flush_clips() { return }
+            if forward && i + 1 < names.len() { panel.rigs[0].choose(names[i + 1]) }
+            if !forward && i > 0 { panel.rigs[0].choose(names[i - 1]) }
+        }
+        .Play => { panel.rigs[0].playing = !panel.rigs[0].playing }
+        .Speed(factor) => { panel.rigs[0].speed = factor }
+        .Frames(count) => panel.rigs[0].seek((frame.to_f32() + count) / rate)
+        .Time(seconds) => panel.rigs[0].seek(seconds)
+        .InsertKey => panel.rigs[0].change(.Insert)
+        .DeleteKey => panel.rigs[0].change(.Delete)
+        .Joint(change) => panel.rigs[0].change(change)
+        .NextKey(forward) => {
+            let .Some(source) = panel.rigs[0].source else { return }
+            let next = time
+            for key in source.joint_keys {
+                if forward && key.frame > frame {
+                    next = key.frame.to_f32() / rate
+                    break
+                }
+                if !forward && key.frame < frame { next = key.frame.to_f32() / rate }
+            }
+            panel.rigs[0].seek(next)
+        }
+        .GiveToGame => panel.rigs[0].publish()
+        correction => panel.correct(move correction, panel.rigs[0].rig, panel.now)
+    }
+}
+
+fn AnimationPanel.shown_rig_clips(panel: AnimationPanel) -> Vec<u64> {
+    let wanted = std.text.lower(panel.search.trim())
+    [i for i in 0..panel.rigs[0].names.len() if wanted == "" || std.text.lower(panel.rigs[0].names[i]).contains(wanted)]
+}
+
+// Fit to the whole skeleton, including a long body whose height is small.
+fn AnimationPanel.fit_body(mut panel: AnimationPanel) {
+    let rig: view armature.Skeleton = panel.rigs[0].rig
+    let extent = rig.height
+    let low = rig.bones[0].rest.y
+    let high = low
+    for bone in rig.bones {
+        for point in [bone.rest, bone.rest.add(bone.end)] {
+            low = std.f32.min(low, point.y)
+            high = std.f32.max(high, point.y)
+        }
+    }
+    panel.focus_height = (high + low) * 0.5 - rig.bones[0].rest.y
+    let center = rig.bones[0].rest.add(math.Vec3.Y.scale(panel.focus_height))
+    for bone in rig.bones {
+        extent = std.f32.max(extent, bone.rest.sub(center).length() * 2.0)
+        extent = std.f32.max(extent, bone.rest.add(bone.end).sub(center).length() * 2.0)
+    }
+    // As in the studio, allow three body lengths from the centre. No source.
+    panel.view.distance = std.f32.max(0.6, extent * 3.0)
+    if rig.dofs.len() > 3 { panel.axis = 3 }
+}
+
+fn Editor.update_rig(mut editor: Editor, worker: AnimationWorker) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now().to_f64() * 1.0e-9
+    let notice = editor.panels.animation.advance_rig(now)
+    let changed = notice != ""
+    if changed { editor.say(notice) }
+    if editor.moves_body() && !editor.panels.animation.is_drawing {
+        let stage = editor.stage_area()
+        let scale = std.f32.max(editor.window.scale, 1.0)
+        editor.panels.animation.rigs[0].update_pose()
+        let panel: view AnimationPanel = editor.panels.animation
+        let library: view rig_clips.Library = panel.rigs[0]
+        let pose = library.pose.clone()
+        // Bodies swimming around their origin need room below it. Offset only the preview.
+        if library.rig.feet.is_empty() && !library.rig.capsules.is_empty() {
+            for place in mut pose.global { place.p.y += library.rig.height }
+            pose.root.y += library.rig.height
+        }
+        let target = pose.global[0].p.add(math.Vec3.Y.scale(panel.focus_height))
+        let eye = library.rig.site_at(pose, library.rig.eye)
+        let picture = BodyPicture {
+            engine: worker.engine.clone(), assets: panel.assets.clone(), body: panel.body.clone(), generation: panel.batch
+            width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, focus: target
+            cam: panel.view.camera(target, eye), pose: move pose, props: [], eye: eye.p, points: [], is_bare: true, is_first_person: panel.view.view == .Eye
+        }
+        editor.panels.animation.still_frames += 1
+        editor.panels.animation.is_drawing = worker.pictures.try_send(move picture).is_ok()
+    }
+    changed
+}
+
+priv fn AnimationPanel.advance_rig(mut panel: AnimationPanel, now: f64) -> str needs { std.sys.Fs } {
+    panel.now = now
+    panel.rigs[0].advance(now)
+    let name = if panel.rigs[0].measured { panel.rigs[0].name() } else { "" }
+    if panel.desk.name != name {
+        panel.channel = ""
+        panel.desk.open(panel.assets, name, panel.body)
+        panel.still_frames = 0
+    }
+    let _ = panel.rigs[0].save(false)
+    panel.desk.save(panel.assets, panel.rigs[0].rig, now, false)
+    if !panel.watcher.take_changed_files(now).is_empty() {
+        panel.desk.reopen(panel.assets)
+        panel.still_frames = 0
+    }
+    if panel.desk.take_shown(panel.rigs[0].rig) is .Some(clip) {
+        panel.rigs[0].clip = .Some(move clip)
+        panel.still_frames = 0
+    }
+    if panel.desk.message != "" { return std.mem.take(mut panel.desk.message) }
+    std.mem.take(mut panel.rigs[0].message)
+}
+
+fn AnimationPanel.rig_state(panel: AnimationPanel) -> AnimationState {
+    let library: view rig_clips.Library = panel.rigs[0]
+    let count = if library.source is .Some(source) { source.joint_keys.len() } else { 0 }
+    let key = if library.source is .Some(source) { if source.joint_keys.find_index({ key => key.frame == library.frame() }) is .Some(i) { i + 1 } else { 0 } } else { 0 }
+    AnimationState {
+        preview_ready: panel.drawn.is_some(), body: panel.body.clone(), bodies: panel.bodies.clone(), clip: library.name(), clips: library.names.len(), status: if count > 0 { "Joint keys" } else { "Playback" }
+        seconds: library.time, duration: library.duration(), is_playing: library.playing, keyframes: count, chosen_keyframe: key, waits_for_game: false
+        to_check: 0, issues: [], error: library.problem.clone(), problem: panel.problem.clone(), correction: panel.desk.state().word()
+        correction_edits: if panel.desk.correction is .Some(current) { current.edits.len() } else { 0 }
+    }
+}

@@ -1,6 +1,8 @@
 """Use the engine's animation tools on one project's assets. Never build a library implicitly."""
 import argparse
+import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -17,11 +19,12 @@ def main():
     parser.add_argument("--studio", type=Path, default=clips.ROOT / "samples/studio/out/studio")
     parser.add_argument("--tool", type=Path, default=clips.ROOT / "out/tools/correct_clips")
     parser.add_argument("--runner", type=Path)
+    parser.add_argument("--creature", help="Body name, default humanoid. List and check cover every body by default.")
     parser.add_argument("--jobs", type=int, default=2)  # Same two jobs as the compendium production checks.
     args = parser.parse_intermixed_args()
     project = args.project.resolve()
     animation = project / "assets/animation"
-    if not animation.is_dir():
+    if not animation.is_dir() and not (project / "assets/skeletons").is_dir():
         parser.error(f"missing {animation}")
     if args.action in ("check", "list"):
         if args.name:
@@ -40,7 +43,15 @@ def main():
     clips.ASSETS = project / "assets"
     import compendium_corrections as corrections
 
+    body = args.creature or clips.HUMAN
+    if args.creature and (body.startswith((".", "-")) or "/" in body or "\\" in body or
+                          not (clips.ASSETS / "skeletons" / f"{body}.json").is_file()):
+        parser.error("give the name of a project skeleton")
     args.corrections = clips.ASSETS / "clip_corrections"
+    if body != clips.HUMAN:
+        args.corrections /= body
+        if args.action in ("gate", "measure"):
+            parser.error("the human motion gates do not apply to this body. Use build and the body’s chapter 12 checks")
     if args.action == "check":
         # built_clips prints paths relative to the owner of the assets.
         clips.ROOT = project
@@ -51,9 +62,9 @@ def main():
             print("ok: project clips and corrections")
         return int(bool(faults))
     if args.action == "list":
-        return corrections.listing(args.corrections)
+        return corrections.listing(args.corrections, args.creature)
     if args.action == "stamp":
-        return corrections.stamp(args.name, args.corrections)
+        return corrections.stamp(args.name, args.corrections, body)
 
     # Studio resolves its data at STUDIO/../../assets. Both levels already exist in a project.
     os.environ["STUDIO"] = str(animation)
@@ -61,14 +72,31 @@ def main():
     if args.action == "gate":
         return corrections.gate(args)
     if args.action == "build":
+        source = clips.folder_of(body) / "clips" / f"{args.name}.json"
+        if source.is_file() and args.name not in clips.compendium_names(body) and "joint_keys" in json.loads(source.read_bytes()):
+            return subprocess.run([str(args.tool.resolve()), "keys", str(args.out.resolve()), args.name, "--assets",
+                                   str(clips.ASSETS), "--creature", body]).returncode
         prefix = [str(args.runner.resolve())] if args.runner else []
-        result = subprocess.run([*prefix, str(args.studio.resolve()), "build", args.name, "--out", str(args.out.resolve())],
+        result = subprocess.run([*prefix, str(args.studio.resolve()), "build", args.name, "--creature", body, "--out", str(args.out.resolve())],
                                 cwd=clips.ROOT / "samples/studio")
         if result.returncode:
             return result.returncode
         if (args.corrections / (args.name + ".json")).is_file():
-            return subprocess.run([str(args.tool.resolve()), "apply", str(args.out.resolve()), args.name, "--assets",
-                                   str(clips.ASSETS), "--dry"]).returncode
+            apply = [str(args.tool.resolve()), "apply", str(args.out.resolve()), args.name, "--assets",
+                     str(clips.ASSETS), "--creature", body]
+            if body == clips.HUMAN:
+                return subprocess.run([*apply, "--dry"]).returncode
+            # Keep the evidence beside the candidate until the reviewer accepts all three files.
+            staged = args.out.resolve() / "corrections"
+            staged.mkdir()
+            shutil.copyfile(args.corrections / f"{args.name}.json", staged / f"{args.name}.json")
+            result = subprocess.run([*apply, "--corrections", str(staged)])
+            if result.returncode:
+                return result.returncode
+            if not (args.out / f"{args.name}.sources").read_text().endswith(" solved\n"):
+                print("The candidate has unresolved limits. Review the reported joints.", file=sys.stderr)
+                return 1
+            print(f"Check {body}/{args.name} against chapter 12 before installing the pair and staged correction.")
         return 0
 
     import compendium

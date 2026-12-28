@@ -1,4 +1,4 @@
-"""List, stamp and gate the corrections of measured human clips. tools/modules.py refuses a stale or unheld one."""
+"""List, stamp and gate the corrections of measured clips. tools/modules.py refuses a stale or unheld one."""
 import argparse
 import csv
 import hashlib
@@ -26,15 +26,15 @@ def names(folder=CORRECTIONS):
 
 
 # Must match sources_digest in modules/app/clip_corrections/correction.blood.
-def sources_digest(name):
+def sources_digest(name, body=clips.HUMAN):
     whole = hashlib.sha256()
-    for file in clips.source_files(clips.HUMAN, name):
+    for file in clips.source_files(body, name):
         whole.update(file.encode() + hashlib.sha256((clips.ASSETS / file).read_bytes()).digest())
     return whole.hexdigest()
 
 
-def built_sha256(name):
-    path = clips.folder_of(clips.HUMAN) / "built" / f"{name}.clip"
+def built_sha256(name, body=clips.HUMAN):
+    path = clips.folder_of(body) / "built" / f"{name}.clip"
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
 
 
@@ -53,8 +53,8 @@ def edits_fault(edits, key):
 
 
 # None for a correction that is current and held, else what is wrong with it.
-def fault(name, folder=CORRECTIONS):
-    if name not in clips.compendium_names():
+def fault(name, folder=CORRECTIONS, body=clips.HUMAN):
+    if name not in clips.compendium_names(body):
         return f"there is no measured clip {name}"
     try:
         data = json.loads((folder / f"{name}.json").read_text())
@@ -71,46 +71,67 @@ def fault(name, folder=CORRECTIONS):
     if data["sources_sha256"] == "":
         return f"it has no stamp. Run python3 -B tools/compendium_corrections.py --stamp {name}"
     try:
-        current = sources_digest(name)
+        current = sources_digest(name, body)
     except (OSError, ValueError) as error:
         return f"its sources do not read: {error}"
     if data["sources_sha256"] != current:
         return STALE
-    if data["built_sha256"] != built_sha256(name) or data["built_edits"] != data["edits"]:
+    if data["built_sha256"] != built_sha256(name, body) or data["built_edits"] != data["edits"]:
         return UNHELD
     if not data["edits"]:
         return "it holds no edits. Remove it in the tab Animation of the editor"
     return None
 
 
+def entries(folder, body=None):
+    if body:
+        return [(body, folder, name) for name in names(folder)]
+    found = [(clips.HUMAN, folder, name) for name in names(folder)]
+    for child in sorted(folder.glob("*")):
+        if child.is_dir():
+            found.extend((child.name, child, name) for name in names(child))
+    return found
+
+
+def guidance(body, name, wrong):
+    if body != clips.HUMAN and wrong == UNHELD:
+        return (f"the built clip does not hold it. Build {name} with --creature {body}, then review "
+                f"the candidate pair and its matching correction before installation")
+    return wrong
+
+
 def faults():
-    found = [(name, fault(name)) for name in names()]
-    return [f"assets/clip_corrections/{name}.json: {wrong}" for name, wrong in found if wrong]
+    errors = []
+    for body, folder, name in entries(CORRECTIONS):
+        wrong = fault(name, folder, body)
+        if wrong:
+            errors.append(f"{folder.relative_to(clips.ASSETS.parent)}/{name}.json: {guidance(body, name, wrong)}")
+    return errors
 
 
-def listing(folder):
-    found = names(folder)
+def listing(folder, body=None):
+    found = entries(folder, body)
     if not found:
         print("no corrections")
         return 0
     bad = 0
-    for name in found:
-        wrong = fault(name, folder)
+    for body, path, name in found:
+        wrong = fault(name, path, body)
         bad += wrong is not None
-        print(name, "current" if wrong is None else "stale" if wrong == STALE else "waiting" if wrong == UNHELD else "invalid", wrong or "")
+        print(name if body == clips.HUMAN else f"{body}/{name}", "current" if wrong is None else "stale" if wrong == STALE else "waiting" if wrong == UNHELD else "invalid", guidance(body, name, wrong) or "")
     return int(bool(bad))
 
 
-def stamp(name, folder):
+def stamp(name, folder, body=clips.HUMAN):
     path = folder / f"{name}.json"
-    if name not in clips.compendium_names() or not path.is_file():
+    if name not in clips.compendium_names(body) or not path.is_file():
         print(f"{name}: there is no correction of a measured clip with this name")
         return 1
     data = json.loads(path.read_text())
     if not isinstance(data, dict) or set(data) != KEYS:
         print(f"{name}: it needs exactly the keys {', '.join(sorted(KEYS))}")
         return 1
-    current = sources_digest(name)
+    current = sources_digest(name, body)
     if data["sources_sha256"] not in ("", current):
         print(f"{name}: only a person keeps a stale correction. Open the tab Animation of the editor, choose {name} and press Keep this correction on the new sources")
         return 1
@@ -118,7 +139,7 @@ def stamp(name, folder):
         if data["built_edits"] != []:
             print(f"{name}: built_edits needs the built_sha256 of the clip that holds them")
             return 1
-        data["built_sha256"] = built_sha256(name)
+        data["built_sha256"] = built_sha256(name, body)
     data["sources_sha256"] = current
     path.write_text(json.dumps(data, indent=2) + "\n")
     print(name, current)
