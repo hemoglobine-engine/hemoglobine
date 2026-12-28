@@ -130,6 +130,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     // Set the shot’s door pose and lamp state before the first capture.
     if picture_path.is_some() { place_player_for_picture(mut app, mut session) }
     let captures = if has_flag("--reflections") { RoomCaptures.start(mut app, mut session)? } else { RoomCaptures {} }
+    defer captures.free()
     let save_worker = application.new_scoped_save_worker(save_files)
     if picture_path is .Some(path) {
         let target = app.renderer.gpu.create_texture(.Bgra8, number_option("--w", 1600.0).to_u64(), number_option("--h", 1000.0).to_u64(), true, false)
@@ -291,6 +292,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
     let spread = spreads_reflections()
     while !app.input.quit_requested {
         poll_reloads(mut app)
+        app.defer_looks(captures.busy())
         let .Some(turn) = app.next_frame(mut run) else { continue }
         app.update_saves(save_worker)
         for event in app.take_save_events() { session.handle_save_event(mut app, event, turn.total_time) }
@@ -329,6 +331,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
             app.publish("reflection_failed", captures.last_failed)
             app.publish("reflection_profile", captures.measurement)
             app.publish("reflection_steps", captures.steps)
+            app.publish("reflection_deferred_frames", captures.deferred_frames)
             app.publish("reflection_step_max_ns", captures.step_max_ns)
             app.publish("reflection_interval_max_ns", captures.interval_max_ns)
             app.publish("reflection_restarts", captures.restarts)
@@ -399,6 +402,7 @@ struct RoomCaptures {
     pending: Option<RoomSnapshot> = .None
     // The newest refresh: the calls that drew, the longest of them, and their sum.
     steps: u64 = 0
+    deferred_frames: u64 = 0
     step_max_ns: u64 = 0
     run_ns: u64 = 0
     // The time between two frames, and the longest one that held drawing of the newest refresh.
@@ -414,6 +418,7 @@ struct RoomCaptures {
 
 priv fn RoomCaptures.begin_attempt(mut captures: RoomCaptures) {
     captures.steps = 0
+    captures.deferred_frames = 0
     captures.step_max_ns = 0
     captures.run_ns = 0
     captures.interval_max_ns = 0
@@ -475,6 +480,20 @@ priv fn RoomCaptures.capture(mut captures: RoomCaptures, mut renderer: flat_rend
     captures.completed += 1
 }
 
+priv fn RoomCaptures.free(move captures: RoomCaptures) needs { platform.Rt } {
+    let RoomCaptures { run, .. } = move captures
+    if move run is .Some(active) { active.free() }
+}
+
+priv fn RoomCaptures.set_run(mut captures: RoomCaptures, move run: flat_renderer.RoomCaptureRun) needs { platform.Rt } {
+    if std.mem.replace(mut captures.run, .Some(move run)) is .Some(previous) { previous.free() }
+}
+
+priv fn RoomCaptures.busy(captures: RoomCaptures) -> bool needs { platform.Rt } {
+    if captures.run is .Some(active) { return active.busy() }
+    false
+}
+
 // The scene changed before the last face. The cubes of the dropped run would mix two scenes, so they go.
 priv fn RoomCaptures.drop_run(mut captures: RoomCaptures) needs { platform.Rt } {
     let .Some(taken) = captures.run.take() else { return }
@@ -500,7 +519,8 @@ priv fn RoomCaptures.step_run(mut captures: RoomCaptures, mut renderer: flat_ren
         instance.is_visible = visible
         instance.casts_shadow = casting
     }
-    captures.note_work(std.perf.now_ns() - start)
+    // Collecting the filter result publishes the maps without another submission.
+    if result is .Ok(false) { captures.note_work(std.perf.now_ns() - start) }
     result?
 }
 
@@ -513,7 +533,7 @@ priv fn RoomCaptures.step(mut captures: RoomCaptures, mut app: application.App, 
     let settings = app.shown_settings(flat_renderer.RenderSettings {})
     let done = captures.step_run(mut app.renderer, game, mut run, sky, settings) catch { platform.GpuError { message } => {
         if !run.models_available(app.renderer) {
-            captures.run = .Some(move run)
+            captures.set_run(move run)
             captures.drop_run()
             return
         }
@@ -527,7 +547,7 @@ priv fn RoomCaptures.step(mut captures: RoomCaptures, mut app: application.App, 
         return
     } }
     if !done {
-        captures.run = .Some(move run)
+        captures.set_run(move run)
         return
     }
     captures.measurement = if captures.measure { .Some(run.take_report()) } else { .None }
@@ -559,7 +579,10 @@ priv fn RoomCaptures.start(mut app: application.App, mut session: Session) -> Ro
         let _ = session.game.update_picture(session.level, mut app.renderer, 1.0, 0.0, side, side)
         let sky = app.shown_sky(room_sky(session.game.day))
         let settings = app.shown_settings(flat_renderer.RenderSettings {})
-        captures.capture(mut app.renderer, session.game, sky, settings)?
+        captures.capture(mut app.renderer, session.game, sky, settings) catch { platform.GpuError { message } => {
+            captures.free()
+            fail platform.GpuError { message: message.clone() }
+        } }
         let key = captures.snapshot(app, session.game)
         captures.installed = .Some(key)
     }
@@ -575,6 +598,11 @@ priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.Ap
         needs { platform.Rt, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if captures.rooms.is_empty() { return }
     let key = captures.snapshot(app, session.game)
+    if captures.busy() {
+        captures.deferred_frames += 1
+        captures.worked = true
+        return
+    }
     let end = if key.door { session.game.open_door_swing() } else { 0.0 }
     if !enabled(key.quality) || app.shaders.reloading() || session.screens.slept_hours.is_some() || session.game.previous.door_swing != end || session.game.current.door_swing != end {
         captures.pending = .None
@@ -608,7 +636,7 @@ priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.Ap
             return
         } }
         captures.begin_attempt()
-        captures.run = .Some(move run)
+        captures.set_run(move run)
         captures.running = .Some(key)
     }
     if captures.running is .Some(start) { captures.step(mut app, session.game, start) }

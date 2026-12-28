@@ -166,7 +166,7 @@ priv fn Renderer.capture_rooms(
     std.mem.replace(mut renderer.reflections.rooms, move filtered).free()
 }
 
-// A capture that draws one face in each call, so that no call takes longer than one face and its wait.
+// A capture with at most one GPU submission in flight beside the two game frames.
 // The game keeps it between its frames. `free` gives its cubes back when the game drops it before the end.
 pub struct RoomCaptureRun {
     priv rooms: Vec<environment_light.RoomBox>
@@ -174,6 +174,9 @@ pub struct RoomCaptureRun {
     priv instances: model_renderer.Instances = model_renderer.Instances.new()
     priv resources: model_renderer.ReflectedModels = model_renderer.ReflectedModels.new()
     priv revision: u64 = 0
+    priv targets: Option<RenderTargets> = .None
+    priv pending: Option<platform.PendingFrame> = .None
+    priv filtered: Option<environment_light.RoomProbes> = .None
     priv next_face: u64 = 0
     priv measure: bool = false
     priv report: RoomCaptureReport = RoomCaptureReport {}
@@ -194,8 +197,17 @@ pub fn RoomCaptureRun.new(rooms: [environment_light.RoomBox], measure: bool = fa
 pub fn RoomCaptureRun.take_report(mut run: RoomCaptureRun) -> RoomCaptureReport { std.mem.replace(mut run.report, RoomCaptureReport {}) }
 
 pub fn RoomCaptureRun.free(move run: RoomCaptureRun) needs { platform.Rt } {
-    let RoomCaptureRun { cubes, .. } = move run
+    let RoomCaptureRun { cubes, targets, pending, filtered, .. } = move run
+    if move pending is .Some(frame) { let _ = frame.wait() }
+    if move filtered is .Some(maps) { maps.free() }
+    if move targets is .Some(buffers) { buffers.free() }
     for cube in move cubes { cube.free() }
+}
+
+// A pending face and a harness look use the same spare upload slot.
+pub fn RoomCaptureRun.busy(run: RoomCaptureRun) -> bool needs { platform.Rt } {
+    if run.pending is .Some(frame) { return !frame.is_completed() }
+    false
 }
 
 // The first face takes a copy of each instance, including its pose. Subsequent
@@ -219,10 +231,32 @@ pub fn Renderer.step_room_capture(
     if renderer.particles.is_some() || renderer.refraction.requested {
         fail platform.GpuError { message: "capture probes outside a frame, before scheduling water or particles" }
     }
+    if run.busy() { return false }
+    if run.pending.take() is .Some(frame) {
+        // is_completed has already observed the fence. Consume its result and release the slot.
+        let done = frame.wait()
+        if run.measure {
+            if run.filtered.is_some() { run.report.filter_gpu_ns = measured_gpu_ns(done) }
+            else {
+                let row = run.next_face - 1
+                run.report.complete_face(mut row, done)
+                for result in move renderer.visibility.finish_capture_counts() {
+                    if run.report.faces.find_index({ entry => entry.serial == result.serial }) is .Some(index) {
+                        run.report.faces[index].visibility = .Some(move result)
+                    }
+                }
+            }
+        }
+        if done.error is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
+    }
     if !run.models_available(renderer) { fail platform.GpuError { message: "room capture resources changed" } }
-    if run.next_face == run.rooms.len() * 6 {
-        renderer.install_room_capture(mut run)?
+    if run.filtered.take() is .Some(maps) {
+        std.mem.replace(mut renderer.reflections.rooms, move maps).free()
         return true
+    }
+    if run.next_face == run.rooms.len() * 6 {
+        renderer.filter_room_capture(mut run)?
+        return false
     }
     if run.next_face == 0 {
         for handle in renderer.instances.handles() {
@@ -248,6 +282,11 @@ pub fn Renderer.step_room_capture(
     renderer.view.set(room_camera(room.eye, face), sky.sun_direction, 1.0, side, side, 1.0, seconds)
     let frame = renderer.gpu.begin_frame()
     renderer.lights.prepare_capture_face(lamps)
+    // Keep the window's full-size attachments alive across the six small draws.
+    let targets = if run.targets.take() is .Some(kept) { move kept } else { RenderTargets.new(renderer.gpu, side, side) }
+    std.mem.swap(mut renderer.targets, mut targets)
+    let opaque = renderer.reflections.opaque.take()
+    let shadows = std.mem.take(mut renderer.near_shadows.frames)
     std.mem.swap(mut renderer.instances, mut run.instances)
     let prepared = renderer.prepare(frame, sky, options, room.eye)
     renderer.draw_opaque(frame, prepared)
@@ -258,45 +297,34 @@ pub fn Renderer.step_room_capture(
     let destination = cube.create_view(platform.TextureRange { first: platform.TexturePlace { slice: face } })
     frame.copy_texture(source, destination)
     if face == 5 { frame.generate_mipmaps(cube) }
-    let pending = frame.commit_async()
+    run.submit(move frame)
     if run.measure { run.report.submitted(renderer, room_index, face, start) }
     source.free()
     destination.free()
-    // The face uses the third upload slot while up to two game frames are in flight. Its end frees all slots.
-    let done = pending.wait()
-    if run.measure {
-        let row = run.next_face
-        run.report.complete_face(mut row, done)
-        for result in move renderer.visibility.finish_capture_counts() {
-            if run.report.faces.find_index({ entry => entry.serial == result.serial }) is .Some(index) {
-                run.report.faces[index].visibility = .Some(move result)
-            }
-        }
-    }
+    std.mem.swap(mut renderer.targets, mut targets)
+    run.targets = .Some(move targets)
+    renderer.reflections.opaque = move opaque
+    for texture in move std.mem.replace(mut renderer.near_shadows.frames, move shadows) { texture.free() }
     renderer.lights.finish_capture(move lamps)
     renderer.view = move saved
     renderer.renew_all_shadows()
     renderer.reset_history()
-    if done.error is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
     run.next_face += 1
     false
 }
 
-// The end of `capture_rooms`, for a run: filter all cubes in one frame, wait, and publish only after success.
-priv fn Renderer.install_room_capture(mut renderer: Renderer, mut run: RoomCaptureRun) needs { platform.Rt } fails { platform.GpuError } {
+priv fn RoomCaptureRun.submit(mut run: RoomCaptureRun, move frame: platform.Frame) needs { platform.Rt } {
+    if std.mem.replace(mut run.pending, .Some(frame.commit_async())) is .Some(previous) { let _ = previous.wait() }
+}
+
+// Hold the filtered maps until their own fence signals success.
+priv fn Renderer.filter_room_capture(mut renderer: Renderer, mut run: RoomCaptureRun) needs { platform.Rt } fails { platform.GpuError } {
     let probes: Vec<environment_light.RoomProbe> = []
     for index in 0..run.rooms.len() {
         probes.push(environment_light.RoomProbe { room: run.rooms[index], cube: run.cubes[index].as_ref(), mirror_x: true })
     }
     let frame = renderer.gpu.begin_frame()
     let result = try { renderer.surroundings.light.filter_rooms(renderer.gpu, frame, probes)? }
-    let done = frame.commit_async().wait()
-    if run.measure { run.report.filter_gpu_ns = measured_gpu_ns(done) }
-    for cube in move std.mem.take(mut run.cubes) { cube.free() }
-    let filtered = result?
-    if done.error is .Some(reason) {
-        filtered.free()
-        fail platform.GpuError { message: reason.clone() }
-    }
-    std.mem.replace(mut renderer.reflections.rooms, move filtered).free()
+    run.submit(move frame)
+    run.filtered = .Some(result?)
 }
