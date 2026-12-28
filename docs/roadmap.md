@@ -120,6 +120,7 @@ Vertex buffers:
 | 2, 3 | Simulated particles and sorted indices | `effects_view` | `gpu_particles` |
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Shimmer columns | `fire_view` | `fire_view` |
+| 2 | Flame volumes | `fire_view` | `fire_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
 | 5 | Wave tiling | `water_view` | `lake` |
@@ -188,7 +189,7 @@ Fragment textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Opaque depth copy for soft particles | `effects_view` | `gpu_particles` |
-| 0, 1 | Opaque light and depth copies behind a shimmer column | `fire_view` | `fire_view` |
+| 0, 1 | Opaque light and depth behind shimmer, depth for flame volumes | `fire_view` | `fire_view` |
 | 0, 1, 2, 4, 5 | Depth, normal, tint, material and optics | `flat_renderer` | `flat_renderer_surface`, for lighting and reflections |
 | 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |

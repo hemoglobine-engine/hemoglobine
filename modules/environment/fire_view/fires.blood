@@ -4,6 +4,9 @@ namespace fire_view
 
 pub struct Fires {
     priv pipeline: platform.Pipeline
+    priv flame_pipeline: platform.Pipeline
+    priv flame_buffers: platform.RingBuffer
+    priv burners: Vec<FlameData> = []
     priv depth_state: platform.DepthState
     priv buffers: platform.RingBuffer
     priv wind: math.Vec3 = math.Vec3.ZERO
@@ -22,6 +25,11 @@ pub fn Fires.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Fires ne
         blend: .PremultipliedAlpha
     }
     Fires {
+        flame_pipeline: gpu.create_pipeline(shaders.library("fire_view")?, platform.PipelineDescriptor {
+            vertex_function: "flame_vs", fragment_function: "flame_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT]
+            depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+        })?
+        flame_buffers: gpu.create_ring_buffer(platform.shader_size<FlameData>())
         pipeline: gpu.create_pipeline(shaders.library("fire_view")?, descriptor)?
         depth_state: gpu.create_depth_state(.GreaterEqual, false)
         buffers: gpu.create_ring_buffer(4096) // Initial bytes as in effects_view/particle_renderer.blood:19.
@@ -75,7 +83,7 @@ pub fn Fires.emit(mut fires: Fires, mut particles: effects_view.GpuParticles, dt
         let v = p.rise_speed
         let gust = s.turbulence * v
         let eddy = s.eddy_share * f.diameter
-        // A mote spans half the flame radius. Its birth box adds the other half.
+        // The ribbon length and birth box each span half the flame radius.
         let spread = f.diameter * 0.25
         let origin = f.base.add(math.Vec3.new(0.0, spread, 0.0))
         let rate = s.flame_motes / p.lifetime * f.intensity * (1.0 + p.puff_depth * std.f32.cos(p.puff_rate * fires.seconds + p.puff_phase))
@@ -88,7 +96,7 @@ pub fn Fires.emit(mut fires: Fires, mut particles: effects_view.GpuParticles, dt
             let _ = particles.emit(effects.GpuBurst {
                 origin, spread, acceleration: math.Vec3.new(0.0, p.lift, 0.0), drag: p.drag
                 lifetime: p.lifetime, radius: spread, bounce: -1.0, soft_distance: spread
-                color: s.color, opacity: s.flame_opacity, glow: s.flame_glow
+                color: s.color, opacity: s.flame_opacity, glow: s.flame_glow, shape: .Ribbon
                 curves: effects.ParticleCurves {
                     // Taper to a point as in samples/flooded_ruin/ruin_models.py:273.
                     size: effects.LifeCurve { start: 1.0, middle: 0.5, end: 0.0 }
@@ -103,7 +111,7 @@ pub fn Fires.emit(mut fires: Fires, mut particles: effects_view.GpuParticles, dt
                 velocity: math.Vec3.new(w.x, v, w.z), drag: p.smoke_drag
                 lifetime: s.smoke_seconds, radius: f.diameter * 0.5, soft_distance: f.diameter * 0.5
                 bounce: 0.0 // no source
-                color: s.smoke_color, opacity: s.smoke_opacity, glow: 0.0
+                color: s.smoke_color, opacity: s.smoke_opacity, glow: 0.0, shape: .Smoke
                 curves: effects.ParticleCurves {
                     size: effects.LifeCurve { start: 1.0, middle: smoke_size(p, s, f.diameter, 0.5), end: smoke_size(p, s, f.diameter, 1.0) }
                     opacity: effects.LifeCurve { start: 0.0, middle: 1.0, end: 0.0 } // no source
@@ -132,7 +140,7 @@ pub fn Fires.emit(mut fires: Fires, mut particles: effects_view.GpuParticles, dt
 
 pub fn Fires.request(fires: Fires, mut renderer: flat_renderer.Renderer) {
     for i in 0..fires.flames.len() {
-        if fires.styles[i].shimmer > 0.0 && fires.flames[i].intensity > 0.0 {
+        if (fires.styles[i].shimmer > 0.0 || fires.styles[i].flame_motes > 0.0) && fires.flames[i].intensity > 0.0 {
             renderer.request_refraction()
             return
         }
@@ -171,8 +179,45 @@ pub fn Fires.draw_shimmer(mut fires: Fires, pass: platform.RenderPass, renderer:
     pass.draw(.TriangleStrip, 0, 4, fires.columns.len(), 0)
 }
 
-pub fn Fires.reset(mut fires: Fires) {
-    for i in 0..fires.carries.len() { fires.carries[i] = Carry {} }
+// Integrate the continuous luminous gas after water, before the drifting
+// ribbons, smoke and embers. Each instance clips its rays to the copied depth.
+pub fn Fires.draw_flames(mut fires: Fires, pass: platform.RenderPass, renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    fires.burners.clear()
+    for i in 0..fires.flames.len() {
+        let f = fires.flames[i]
+        let s = fires.styles[i]
+        if f.intensity <= 0.0 || s.flame_motes <= 0.0 || s.flame_opacity <= 0.0 || s.flame_glow <= 0.0 { continue }
+        let p = fires.plumes[i]
+        let radius = f.diameter * 0.5
+        let eddy = s.eddy_share * f.diameter
+        let slope = p.lean(fires.wind, 1.0).add(math.Vec3.Y)
+        // Estimate the layers along a chord from the square root of the live count. no source
+        let thickness = s.flame_opacity * std.f32.sqrt(s.flame_motes) * fires.light(i).factor
+        fires.burners.push(FlameData {
+            source: platform.float4_from(f.base, f.height)
+            slope: platform.float4_from(slope, radius)
+            color: platform.float4_from(s.color.scale(s.flame_glow), thickness)
+            flow: platform.float4(fires.seconds / p.lifetime, radius / eddy, f.height / eddy, p.puff_phase)
+            pulse: platform.float4(p.puff_rate * fires.seconds + p.puff_phase, p.puff_rate * p.lifetime, p.puff_depth, s.turbulence * p.rise_speed * p.lifetime / radius)
+        })
+    }
+    if fires.burners.is_empty() { return }
+    let .Some(behind) = renderer.refraction_view() else { return }
+    fires.flame_buffers.next_buffer(fires.burners.len() * platform.shader_size<FlameData>()).write_values(0, fires.burners)
+    pass.set_cull_mode(.None)
+    pass.set_depth_state(fires.depth_state)
+    pass.set_pipeline(fires.flame_pipeline)
+    pass.set_vertex_data(camera.VIEW_SLOT, renderer.view.constants)
+    pass.set_vertex_buffer(FLAME_SLOT, fires.flame_buffers.current_buffer(), 0)
+    pass.set_fragment_texture(BEHIND_DEPTH_SLOT, behind.depth)
+    pass.draw(.TriangleStrip, 0, 4, fires.burners.len(), 0)
 }
 
-pub fn Fires.free(move fires: Fires) needs { platform.Rt } { fires.buffers.free() }
+pub fn Fires.reset(mut fires: Fires) {
+    for carry in mut fires.carries { carry = Carry {} }
+}
+
+pub fn Fires.free(move fires: Fires) needs { platform.Rt } {
+    fires.flame_buffers.free()
+    fires.buffers.free()
+}

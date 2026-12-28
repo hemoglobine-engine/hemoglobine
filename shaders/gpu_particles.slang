@@ -61,6 +61,9 @@
     p.size = b.size;
     p.opacity_bounce = b.opacity_bounce;
     p.glow_soft = b.glow_soft;
+    // Soft distance is nonnegative. Preserve its full magnitude and use
+    // its sign bit for smoke, including particles with no depth fade.
+    p.glow_soft.w = asfloat(asuint(abs(b.glow_soft.w)) | (b.jitter.w > 0 ? 0x80000000u : 0u));
     return p;
 }
 
@@ -107,7 +110,7 @@ void particle_simulate_cs(uint3 id : SV_DispatchThreadID) {
             float factor = drag * dt > 0.0001 ? (1 - exp(-drag * dt)) / drag : dt;
             // The drag pulls a mote toward the air. The swirls rise at their own speed, so one turns over in eddy size / speed.
             float3 air = tick.wind.xyz;
-            if (p.tint.w > 0) air += p.tint.w * curl_noise((p.position_age.xyz - float3(0, p.tint.w * view.time, 0)) * p.size.w);
+            if (p.tint.w > 0) air += p.tint.w * curl_noise((p.position_age.xyz - float3(0, p.tint.w * view.time, 0)) * abs(p.size.w));
             p.velocity_life.xyz += (p.acceleration_drag.xyz + drag * (air - old_velocity)) * factor;
             p.position_age.xyz += (old_velocity + p.velocity_life.xyz) * (dt * 0.5);
             float radius = particle_curve(p.size.xyz, p.position_age.w / p.velocity_life.w);
@@ -197,6 +200,8 @@ struct ParticleFragment {
     float3 world : WORLD;
     nointerpolation float4 tint : COLOR;
     nointerpolation float2 glow_soft : GLOW_SOFT;
+    // Signed kind (ribbon +1, smoke -1, round 0), fractional age, random phase.
+    nointerpolation float3 shape : SHAPE;
 };
 
 [shader("vertex")]
@@ -206,10 +211,23 @@ ParticleFragment particle_vs(uint vertex_id : SV_VulkanVertexID, uint instance_i
     float radius = particle_curve(p.size.xyz, t);
     ParticleFragment out;
     out.offset = float2((vertex_id & 1) ? 1 : -1, (vertex_id & 2) ? 1 : -1);
-    out.world = p.position_age.xyz + radius * (out.offset.x * view.right.xyz + out.offset.y * view.up.xyz);
+    float2 offset = radius * out.offset;
+    out.shape = 0;
+    if (p.size.w < 0) {
+        // Align a narrow wisp with its projected velocity. Keep it inside
+        // the simulation's culling radius. Aspect and bend below: no source
+        float2 along = float2(dot(p.velocity_life.xyz, view.right.xyz), dot(p.velocity_life.xyz, view.up.xyz));
+        along = dot(along, along) > 0 ? normalize(along) : float2(0, 1);
+        float2 across = float2(along.y, -along.x);
+        offset = radius * (0.32 * out.offset.x * across + 0.93 * out.offset.y * along);
+        out.shape = float3(1, t, particle_random(draw_order[instance_id].y));
+    } else if ((asuint(p.glow_soft.w) & 0x80000000u) != 0) {
+        out.shape = float3(-1, t, particle_random(draw_order[instance_id].y));
+    }
+    out.world = p.position_age.xyz + offset.x * view.right.xyz + offset.y * view.up.xyz;
     out.position = to_clip(out.world);
     out.tint = float4(p.tint.rgb, particle_curve(p.opacity_bounce.xyz, t));
-    out.glow_soft = float2(particle_curve(p.glow_soft.xyz, t), p.glow_soft.w);
+    out.glow_soft = float2(particle_curve(p.glow_soft.xyz, t), abs(p.glow_soft.w));
     return out;
 }
 
@@ -223,14 +241,44 @@ ParticleFragment particle_vs(uint vertex_id : SV_VulkanVertexID, uint instance_i
 [shader("fragment")]
 float4 particle_fs(ParticleFragment in) : SV_Target {
     float distance2 = dot(in.offset, in.offset);
-    if (distance2 >= 1 || in.tint.a <= 0) discard;
-    float opacity = in.tint.a * (1 - smoothstep(0, 1, distance2));
+    if (in.tint.a <= 0) discard;
+    float opacity = in.tint.a;
+    if (in.shape.x > 0) {
+        // Taper both ends, letting the tip curl back as the wisp ages.
+        // Profile, phase, birth fade and emission weights: no source
+        float u = in.offset.y * 0.5 + 0.5;
+        float bend = in.shape.z * 0.48 * sin(5 * (u - in.shape.y));
+        float width = max(0.5 * (1 - u * u), 1e-6); // no source
+        opacity *= (1 - smoothstep(0, width, abs(in.offset.x - bend))) * smoothstep(0, 0.4, u);
+        opacity *= smoothstep(0, 0.25, in.shape.y) * (1 - u);
+    } else {
+        if (distance2 >= 1) discard;
+        opacity *= 1 - smoothstep(0, 1, distance2);
+    }
     float depth = surface_depth[uint2(in.position.xy)];
     if (depth > 0 && in.glow_soft.y > 0) {
         float gap = view.near_distance / depth - view_depth(in.world);
         opacity *= saturate(gap / in.glow_soft.y);
     }
     if (opacity <= 0) discard;
+    if (in.shape.x > 0) {
+        float3 light = in.tint.rgb * in.tint.rgb * in.glow_soft.x * settings.glow_strength;
+        float4 wisp = float4(light * opacity, opacity * 0.25); // no source
+        return fogged(float4(misted(in.world, wisp), wisp.a), in.world);
+    }
+    if (in.shape.x < 0) {
+        // A cloud has no shiny surface normal. Scatter the upper sky
+        // isotropically and let the optical depth vary inside the eddy.
+        // The two scales, drift, seed shift and soot absorption: no source
+        float2 cell = in.offset * 2 + in.shape.z * 37.2;
+        cell.y -= in.shape.y * 3;
+        float billow = noise2(cell);
+        float fine = noise2(3 * cell + billow);
+        opacity = 1 - exp(-opacity * (billow + fine));
+        float3 sky = open_sky_over(float3(0, 1, 0)).light;
+        float3 smoke = in.tint.rgb * (sky * 0.25 + in.glow_soft.x * settings.glow_strength);
+        return fogged(float4(misted(in.world, float4(smoke * opacity, opacity)), opacity), in.world);
+    }
     float3 normal = view.right.xyz * in.offset.x + view.up.xyz * in.offset.y + view.back.xyz * sqrt(saturate(1 - distance2));
     float3 color = particle_light(in.world, normal, in.tint.rgb, in.glow_soft.x);
     return fogged(float4(color * opacity, opacity), in.world);

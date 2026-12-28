@@ -406,6 +406,7 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
 - `turbulence` is the speed in metres per second of a curl-noise air flow, and `eddy_size` the size of one swirl in metres. `particles.set_wind(wind)` sets the air velocity for the whole pool. A mote follows the air only through its `drag`.
 - A burst with `turbulence` 0 in a pool without wind moves as before.
+- Set `ribbon` on a burst for tapered, glowing strips that follow the velocity. `particles.restart(seed)` clears the pool and restarts its random sequence.
 
 ### Fire
 
@@ -436,6 +437,7 @@ let surfaces = app.begin_surface_pass(frame, scene)
 let scene_pass = app.light_surfaces(frame, move surfaces)
 fires.draw_shimmer(scene_pass.pass, app.renderer)
 lake.draw_waves(lake_waves, scene_pass.pass, app.renderer, wave_wind, 0.0)
+fires.draw_flames(scene_pass.pass, app.renderer)
 app.draw_particles(scene_pass)
 ```
 
@@ -445,7 +447,9 @@ app.draw_particles(scene_pass)
 - The tilt is `wind / rise speed`, the sideways travel per metre of rise.
 - `Fires.light` gives the strength factor and position offset for the game’s lamp.
 - Call `draw_shimmer` first in the scene pass. Its opaque image hides transparent objects behind the column.
-- The lake mirror and room probes show no motes.
+- `GpuBurst.shape` defaults to `.Round`. Fire uses `.Ribbon` for tapered, luminous wisps and `.Smoke` for clouds lit by the sky. Both use the same motion and depth tests as round motes.
+- `draw_flames` integrates light through the moving gas up to the first opaque surface. Call it before drawing the GPU pool so smoke, glowing wisps and sparks can pass over the flame.
+- The lake mirror and room probes show no flame volumes or motes.
 - `Flame.intensity` scales the flame, smoke, embers and shimmer together. A game can use `fire.Fires.intensity` for this value.
 - Run `samples/flooded_ruin` with `--measure --fire` to save the pictures that `tools/fire_pictures.py` checks.
 
