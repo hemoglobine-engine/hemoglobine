@@ -7,6 +7,7 @@ writes what Room measured into the folder OUT. At the end it asks two questions 
 It needs samples/room/out/room. docs/guide/picture.md, section Reflections, says what the numbers mean.
 On macOS with cjpeg, REFLECTION_PICTURES=1 repeats the spread changes for pictures after scoring.
 OUT --material runs the separate probe-only table colour and motion check.
+OUT --cost compares the default reflection budget and a lower setting with screen tracing on.
 """
 import json
 import os
@@ -31,6 +32,8 @@ NAMES = [
     "reflection_faces", "reflection_refreshes", "reflection_last_ns", "reflection_failed", "reflection_profile",
     "reflection_steps", "reflection_step_max_ns", "reflection_interval_max_ns", "reflection_restarts",
     "reflection_capturing", "reflection_spread", "frame_interval_ns", "reflection_quality", "lamp_on", "door_open",
+    "reflection_budget_percent", "reflection_budget_frames", "reflection_game_cpu_ns", "reflection_game_gpu_ns",
+    "reflection_gpu_ns", "reflection_trace_steps",
 ]
 ROWS = ["lamp_off", "lamp_on", "hour_noon", "hour_morning", "door_1", "door_2", "object_move", "object_free", "rendering_hour", "rendering_reset"]
 
@@ -141,6 +144,7 @@ def scenario(game, label, spread, out):
                 "step_max_ns": after.get("reflection_step_max_ns"), "interval_max_ns": after.get("reflection_interval_max_ns"),
                 "restarts": after.get("reflection_restarts"), "face_cost_max_ns": face_cost(profile),
                 "filter_gpu_ns": (profile or {}).get("filter_gpu_ns"),
+                **{key: after[key] for key in NAMES if key.startswith(("reflection_budget", "reflection_game", "reflection_gpu", "reflection_trace"))},
             })
             interval = record["interval_max_ns"]
             record["stale"] = record["reached"] and not record["failed"]
@@ -356,6 +360,36 @@ def material(out):
         (out / "counters.json").write_text(json.dumps(evidence, indent=1))
 
 
+def cost(out):
+    """Compare screen passes separately from the extra submissions for a room change."""
+    out.mkdir(parents=True, exist_ok=True)
+    # No source for the lower setting or the length of the timing sample.
+    for label, options in (("default", []), ("lower", ["--reflection-budget", "5", "--reflection-steps", "24"])):
+        folder = out / label
+        folder.mkdir(exist_ok=True)
+        process = start("spread", folder, options)
+        game = Game(process.pid)
+        try:
+            advance(game, WARM_UP_SECONDS)
+            history = game.ask("profile", {"seconds": 3.0, "history": True})
+            (folder / "profile.json").write_text(json.dumps(measurements(history)))
+            picture(game, folder, "vase", object="brass_vase_01_2k", **{"from": "Front"})
+            state = {}
+            rows = []
+            for row in ("object_move", "object_free"):
+                before = values(game)
+                if not trigger(game, row, before, state):
+                    raise SystemExit(f"Could not exercise {row}")
+                wait_refresh(game, before["reflection_refreshes"])
+                after = values(game)
+                rows.append(measurements(dict(row=row, **after)))
+                if after["reflection_failed"] or after["reflection_refreshes"] <= before["reflection_refreshes"]:
+                    raise SystemExit(f"Room did not publish {row}")
+            (folder / "counters.json").write_text(json.dumps(rows, indent=1))
+        finally:
+            stop(process, game)
+
+
 def session(mode, out):
     process = start(mode, out)
     game = Game(process.pid)
@@ -389,6 +423,9 @@ def ask_person(question):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[2] == "--cost":
+        cost(Path(sys.argv[1]).resolve() / "cost")
+        return 0
     if len(sys.argv) == 3 and sys.argv[2] == "--material":
         material(Path(sys.argv[1]).resolve() / "material")
         return 0
