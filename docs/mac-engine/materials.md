@@ -1,6 +1,6 @@
 # Material parity · 54d2ef90
 
-A card shows one model alone at 128 × 128 pixels with the sky and camera of the Assets thumbnail. Compare the editor preview (P), Room in the checkout (R) and the packaged Room app (E), which uses the same `App.draw_model_card` call as R. The provisional limit is a largest channel difference of 2 out of 255 because `tools/compare_pictures.py:29` counts a pixel only above 2. Alex has yet to confirm this limit.
+A card shows one model alone at 128 × 128 pixels with the sky and camera of the Assets thumbnail. Compare the editor preview (P), Room in the checkout (R) and the packaged Room app (E), which uses the same `App.draw_model_card` call as R. The largest allowed channel difference across programs is 2 out of 255, as confirmed by Alex. Repeats and the before-and-after Scene preview must match exactly.
 
 ## Reference surfaces
 
@@ -26,7 +26,7 @@ A card shows one model alone at 128 × 128 pixels with the sky and camera of the
 - K3. P defaults to Scene. R takes an environment override or Scene. E uses a named preset in `quality.txt` unless overridden (`modules/app/application/app.blood:131-140`). High scales to 0.875 and Scene to 1.0 (`modules/rendering/flat_renderer/quality.blood:27-30`).
 - K4. P and R compile Slang source. E loads linked Metal libraries (`apps/game_editor/panels/assets/pictures.blood:9-11`, `modules/app/application/app.blood:102-105`).
 - K5. P renews shadows at draw entry (`modules/rendering/flat_renderer/renderer.blood:239-240`). R and E start a scene pass and finish with an overlay (`modules/app/application/app.blood:268,395`).
-- K6. The Material panel checks map formats (`apps/game_editor/panels/material.blood:145-160`). The game and prefab preview load the maps without that check (`modules/app/rules_game/picture.blood:66`, `apps/game_editor/panels/assets/pictures.blood:25`).
+- K6. The Material panel, sphere, game and prefab thumbnail now share the map format checks in `modules/app/application/material_maps.blood`. A numeric map stored as sRGB is refused before upload.
 - K7. All paths read the same DDS bytes. Packaging copies the files unchanged (`modules/app/workbench/profile_resources.blood:54`).
 - K8. P shows only base colour for models without materials (`apps/game_editor/panels/assets/pictures.blood:87`, `docs/guide/picture.md:477`). R and E light the instance (`modules/app/application/model_card.blood:20-27`).
 
@@ -133,7 +133,4 @@ The results are in `out/materials-20/results.md`.
 
 ## Open
 
-- Obtain a licensed leaf model with alpha mode MASK.
-- Check shared materials and the Material panel sphere in the reopened level and export in sheet L2.
-- Confirm the channel limit with Alex.
-- Decide whether to share map format checks across the paths (K6).
+- No model in the repository has alpha mode MASK. The three L2 comparisons for leaves remain open. Compare the reopened level with the Material sphere, the exported app and the Assets model thumbnail.
