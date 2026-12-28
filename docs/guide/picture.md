@@ -512,6 +512,12 @@ The model file takes over these parts of the glTF file:
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
+### Smooth surfaces from coarse models
+
+A coarse `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
+
+Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. Models from Forma and skinned bodies take no subdivision.
+
 ### From glTF to a packaged material
 
 The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.

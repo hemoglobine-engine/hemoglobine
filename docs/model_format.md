@@ -45,8 +45,27 @@ Then come sections. Each begins with four letters, and each can be missing. They
 | `SPEC` | 3 | Optional specular map records, in the same order as `MATS` |
 | `VOLM` | 3 | Optional glass thickness and attenuation records, in the same order as `MATS` |
 | `LEAF` | 3 | Optional: a count as `i32`, then for each material, in the same order as `MATS`, an `i32` and an `f32`. The first is 1 when the vertices have colours of their own. The second is the share of the sunlight that a thin leaf lets through, from 0 to 1. With a thickness above zero in VOLM the same number is the share of the light that comes through the body, see docs/guide/picture.md. |
+| `SUBD` | 3 | Optional and last: the coarse mesh of a subdivided model, see below |
 
 In version 3 `TINT` holds what a renderer without materials needs. It comes from the factors of the material, as in version 2. For a material with colours at its vertices (`COLOR_0` in glTF) it holds the base colour times the colour of the vertex, and the material renderer reads the colour of the vertex from there.
+
+## Subdivision surfaces
+
+Settings file, all keys optional:
+
+| Key | Meaning | Default and source |
+|---|---|---|
+| `levels` | Whole number 0 to 4. 0 turns the feature off | 0. The limit 4 has no source |
+| `crease_angle` | Faces that turn more than this many degrees get a crease. It also stops two triangles from joining into a quad | 35, `SHARP` in `tools/levels.py` |
+| `crease` | Sharpness of creases found by angle, 0 to 10 | 10, `SHARPNESS_INFINITE` of OpenSubdiv |
+
+Marks in the model: the vertex attribute `_CREASE`, a `SCALAR` of `FLOAT`. The value at a corner is the sharpness of the edge from this corner to the next corner of its quad or triangle. The larger value of the two faces counts. A model with this attribute uses it in place of the angle rule.
+
+Section `SUBD`, after `LEAF`, little endian: scheme `i32` (1 = Catmull-Clark), levels `i32`, points P `i32`, faces F `i32`, corners C `i32`, creases K `i32`, then P times 3 `f32`, F `i32` with the corner counts, C `i32` point numbers, K rows of two `i32` point numbers and one `f32` sharpness.
+
+An engine from before this section refuses a file that has it.
+
+L1. Very near, the surface shows the facets of the chosen level. L2. Texture coordinates are linear, so a picture shifts slightly on strongly rounded faces. L3. The points lie on the refined mesh, not on the limit surface. L4. Polygons with more than 4 corners arrive as quads and triangles.
 
 ## Materials
 
