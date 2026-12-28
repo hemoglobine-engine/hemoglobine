@@ -20,9 +20,14 @@ static const float2 GRID[16] = {
     return share;
 }
 
-// The mean of the grid around `uv`. `has_moving` is a constant for each call: a graphics card would otherwise read both maps for each point, although most tiles have nothing that moves.
-[ForceInline] float lamp_shares(ShadowTile tile, float2 uv, float step, int page, float reference_depth, float uv_texel, float tile_size, bool has_moving) {
+// The mean of the grid around `uv`. `has_moving` and `is_quick` are constants for each call: a graphics card would otherwise read both maps for each point, although most tiles have nothing that moves.
+[ForceInline] float lamp_shares(ShadowTile tile, float2 uv, float step, int page, float reference_depth, float uv_texel, float tile_size, bool has_moving, bool is_quick) {
     float visibility = 0;
+    // The corners alone, moved in so far that their bilinear filters still meet. No source for the number.
+    if (is_quick) {
+        [ForceUnroll] for (int i = 0; i < 4; i++) visibility += lamp_share(tile, uv + GRID[i] * 0.6 * step, page, reference_depth, uv_texel, tile_size, has_moving);
+        return visibility / 4;
+    }
     // Most points lie in the full light or in the full shadow. There the first six say it all: a straight edge that crosses the grid parts its corners, and something thin meets the middle.
     [ForceUnroll] for (int i = 0; i < 6; i++) visibility += lamp_share(tile, uv + GRID[i] * step, page, reference_depth, uv_texel, tile_size, has_moving);
     if (visibility <= 0) return 0;
@@ -32,7 +37,7 @@ static const float2 GRID[16] = {
 }
 
 // `Light.tile_axes` in modules/rendering/lighting/lamp_shadows.blood has the same order of the faces.
-[ForceInline] float lamp_open(LightData light, float3 position) {
+[ForceInline] float lamp_open(LightData light, float3 position, bool is_quick = false) {
     float3 from_light = position - light.shadow_position.xyz, magnitude = abs(from_light);
     float number = light.first_tile;
     if (light.direction_cone.w == LIGHT_NO_CONE) {
@@ -53,8 +58,8 @@ static const float2 GRID[16] = {
     float uv_texel = light.shadow_texel, texel = 2 * distance * light.shadow_tan_half * uv_texel, reference_depth = LIGHT_SHADOW_NEAR / max(distance - 0.03 - 1.5 * texel, LIGHT_SHADOW_NEAR);
     float step = max(uv_texel, 0.018 / (distance * light.shadow_tan_half)), tile_size = 1 / (uv_texel * LIGHT_PAGE_SIZE), visibility;
     int page = int(tile.forward.w);
-    [branch] if (tile.forward.w > float(page)) visibility = lamp_shares(tile, uv, step, page, reference_depth, uv_texel, tile_size, true);
-    else visibility = lamp_shares(tile, uv, step, page, reference_depth, uv_texel, tile_size, false);
+    [branch] if (tile.forward.w > float(page)) visibility = lamp_shares(tile, uv, step, page, reference_depth, uv_texel, tile_size, true, is_quick);
+    else visibility = lamp_shares(tile, uv, step, page, reference_depth, uv_texel, tile_size, false, is_quick);
     return lerp(1, visibility, light.shadow_position.w);
 }
 

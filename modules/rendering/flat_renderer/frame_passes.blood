@@ -1,7 +1,7 @@
 namespace flat_renderer
 
 // The passes of the engine, in the order in which the graphics card runs them.
-@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, CompactOutdoor, OutdoorSurfaces, Probe, ProbeCopies, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, DiffuseBounce, NearShadows, SurroundingSky, Surroundings, FogLighting, FogIntegration, Lighting, ReflectionLevels, Reflections, Lights, LightBehindGlass, LightCopy, RefractionDepth, ParticleSimulation, ParticleSort, Scene, DrawnOver, LightSamples, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
+@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, CompactOutdoor, OutdoorSurfaces, Probe, ProbeCopies, Mirror, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, DiffuseBounce, NearShadows, SurroundingSky, Surroundings, FogLighting, FogIntegration, Lighting, ReflectionLevels, Reflections, Lights, LightBehindGlass, LightCopy, RefractionDepth, ParticleSimulation, ParticleSort, Scene, DrawnOver, LightSamples, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
 
 // No source for the chunk size. Only jobs writing constants allocate chunks.
 const UPLOAD_CHUNK_BYTES: u64 = 65536
@@ -181,6 +181,12 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
         ], [volume[1].resource_id()])
         graph.add_compute_pass(.FogIntegration, "fog integration", [volume[1].resource_id()], [volume[2].resource_id()])
     }
+    if data.lists.mirrored is .Some(list) {
+        renderer.add_mirror_pass(mut graph, list, [
+            depth, renderer.ambient_sky.visible_depth().resource_id(), sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view
+            renderer.volume_fog.picture().resource_id()
+        ])
+    }
     let lit = renderer.reflections.light_target(targets.light.as_ref())
     graph.add_commands(.Lighting, "lighting", inputs[0..used], [lit.resource_id()])
     if renderer.reflections.opaque.is_some() {
@@ -199,8 +205,12 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     }
     let glow_draws: u64 = if renderer.has_lamp_glow(data.settings) && !renderer.has_light_pass(data) { 1 } else { 0 }
     let scene_draws = renderer.emissive_draw_count(data) + renderer.model_draws.draw_count(lists.transparent)
-    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), renderer.volume_fog.picture().resource_id(), renderer.ambient_sky.visible_depth().resource_id(), depth, depth, depth, depth, depth, depth, depth]
-    let count = reads.len() - 7
+    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), renderer.volume_fog.picture().resource_id(), renderer.ambient_sky.visible_depth().resource_id(), depth, depth, depth, depth, depth, depth, depth, depth]
+    let count = reads.len() - 8
+    if data.lists.mirrored.is_some() && renderer.mirror.color is .Some(mirrored) {
+        reads[count] = mirrored.as_ref().resource_id()
+        count += 1
+    }
     if renderer.refraction.depth is .Some(copy) {
         reads[count] = copy.as_ref().resource_id()
         count += 1
@@ -300,11 +310,12 @@ priv fn Renderer.record_parts(renderer: Renderer, pass: platform.RenderPass, eng
         .Surface => renderer.model_draws.draw_surface_group(pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part }, renderer.visibility.active())
         .VisibleRows => renderer.visibility.draw_remaining(renderer.model_draws, pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part })
         .Probe => { if lists.probed is .Some(probed) { renderer.draw_view(pass, renderer.view, probed.models, probed.characters, first_part, end_part) } }
+        .Mirror => { if lists.mirrored is .Some(list) { renderer.record_mirror(pass, list, first_part, end_part, data, mut upload) } }
         .Lights | .Scene => {
-            renderer.bind_uploaded_lighting(pass, data, mut upload)
+            renderer.bind_uploaded_lighting(pass, renderer.view, data, mut upload)
             pass.set_fragment_texture(LAST_EXPOSURE_SLOT, renderer.auto_exposure.last_exposure())
             if engine_pass is .Lights {
-                if first_part == 0 { renderer.draw_lamp_glow(pass, data) }
+                if first_part == 0 { renderer.draw_lamp_glow(pass, renderer.view, data) }
                 renderer.draw_lights(pass, first_part, end_part, data)
             }
             else { renderer.draw_scene_parts(pass, first_part, end_part, data) }
@@ -324,7 +335,7 @@ fn Renderer.draw_view(renderer: Renderer, pass: platform.RenderPass, view: camer
 priv fn Renderer.draw_scene_parts(renderer: Renderer, pass: platform.RenderPass, first_part: u64, end_part: u64, data: FrameData) needs { platform.Rt } {
     if first_part == 0 {
         renderer.draw_night_sky(pass, data)
-        if !renderer.has_light_pass(data) { renderer.draw_lamp_glow(pass, data) }
+        if !renderer.has_light_pass(data) { renderer.draw_lamp_glow(pass, renderer.view, data) }
     }
     let emissive_draws = renderer.emissive_draw_count(data)
     if first_part < emissive_draws { renderer.draw_lights(pass, first_part, end_part, data) }
@@ -354,8 +365,8 @@ priv fn Renderer.record_commands(renderer: Renderer, frame: platform.Frame, engi
         .Lighting => {
             // The order is that of the slots in shaders/flat_renderer_surface.slang, with the light of the sky from flat_renderer_ambient.slang as number 3.
             let from = [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref(), targets.material.as_ref(), targets.optics.as_ref()]
-            let pass = shader_library.begin_fullscreen_pass(frame, renderer.lighting_pipeline, renderer.reflections.light_target(targets.light.as_ref()), from, "lighting")
-            renderer.bind_uploaded_lighting(pass, data, mut upload)
+            let pass = shader_library.begin_fullscreen_pass(frame, renderer.light_pipelines.of(renderer.light_kind(data.settings)), renderer.reflections.light_target(targets.light.as_ref()), from, "lighting")
+            renderer.bind_uploaded_lighting(pass, renderer.view, data, mut upload)
             renderer.diffuse.bind(pass, targets.normal.as_ref())
             renderer.near_shadows.bind(pass, targets.normal.as_ref())
             shader_library.draw_fullscreen(move pass)

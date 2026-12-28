@@ -40,9 +40,15 @@ struct SurfacePoint { float3 position, normal, color; float occlusion, roughness
 [[vk::binding(4, 1)]] Texture2D<float4> surface_material : register(t4);
 [[vk::binding(5, 1)]] Texture2D<float4> surface_optics : register(t5);
 
+// What the first two targets say. That is all if nothing in the picture has a real material.
+[ForceInline] SurfacePoint read_plain_surface(float2 pixel, float depth) {
+    uint2 place = uint2(pixel);
+    return surface_point(point_at(pixel, depth), surface_normal[place].xyz, surface_tint[place]);
+}
+
 [ForceInline] SurfacePoint read_surface(float2 pixel, float depth) {
     uint2 place = uint2(pixel);
-    SurfacePoint surface = surface_point(point_at(pixel, depth), surface_normal[place].xyz, surface_tint[place]);
+    SurfacePoint surface = read_plain_surface(pixel, depth);
     float4 material = surface_material[place];
     if ((uint(round(material.a * 255)) & SURFACE_HAS_MATERIAL) == 0) return surface;
     surface.occlusion = material.r;

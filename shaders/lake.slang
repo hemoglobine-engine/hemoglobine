@@ -110,9 +110,27 @@ static const float MIRROR_THICKNESS = 4.0, HIDDEN_LIGHT = 0.06;
     return lerp(lerp(HIDDEN_LIGHT * lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6), beyond, sky_seen(sky_depths, position, way)), shown, hit.share);
 }
 
-[shader("fragment")]
-float4 wave_lake_fs(LakeFragment in) : SV_Target {
-    if (in.depth <= 0) discard;
+// Where the mirror shows a point that lies as far below the water as the thing lies above it. The mirror is upside down.
+[ForceInline] float2 place_in_mirror(float3 position) {
+    float3 now = place_now(to_clip(position));
+    return now.xy / max(now.z, 1e-4) * 0.5 + 0.5;
+}
+
+// The mirror holds what a flat surface would show here. Its alpha says how far away that is, so a wave can turn the ray and ask where the turned one ends.
+[ForceInline] float3 mirrored_models(float3 position, float3 way) {
+    float2 here = place_in_mirror(position);
+    float4 flat = sample_linear(mirror_picture, here);
+    float far = flat.a > 0.001 ? 1 / flat.a - 1 : 1000;
+    float3 end = position + way * far;
+    float2 step = place_in_mirror(float3(end.x, 2 * optics.mirror_height - end.y, end.z)) - here;
+    step *= min(1, MIRROR_REACH / max(length(step), 1e-6));
+    float4 shown = sample_linear(mirror_picture, here + step);
+    if (shown.a < 0) shown = flat;
+    return shown.a < 0 ? sky_to(way) : shown.rgb;
+}
+
+// `has_mirror` is a constant for each call.
+[ForceInline] float4 wave_lake(LakeFragment in, bool has_mirror) {
     float3 to_eye = normalize(view.eye.xyz - in.world);
     float2 uv = in.world.xz * optics.absorption.w;
     float4 wave = sample_repeating(wave_map, uv, view.texture_bias);
@@ -130,14 +148,17 @@ float4 wave_lake_fs(LakeFragment in) : SV_Target {
     float3 sun = sky_colors.sun.rgb * open;
     float3 ambient = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
     // Below a roof the water itself gets less light too.
-    if (optics.mirror_distance > 0) ambient *= max(sky_seen(sky_depths, in.world, float3(0, 1, 0)), HIDDEN_LIGHT);
+    if (has_mirror || optics.mirror_distance > 0) ambient *= max(sky_seen(sky_depths, in.world, float3(0, 1, 0)), HIDDEN_LIGHT);
     float3 light = ambient + sun * saturate(view.sun.y);
     // Beer-Lambert attenuation. No source for the artistic foam thresholds or
     // for this shallow-water approximation of focused sunlight at the bed.
     float density = path / max(lake.clear_depth, 1e-3);
     float3 kept = exp(-max(0, optics.absorption.rgb) * density);
     float3 body = to_linear(lerp(lake.deep_color.rgb, lake.shallow_color.rgb, exp(-density))) * light;
-    float3 shine = mirrored_scene(in.world, reflected) * mirror + sun * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float3 around;
+    if (has_mirror) around = mirrored_models(in.world, reflected);
+    else around = mirrored_scene(in.world, reflected);
+    float3 shine = around * mirror + sun * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
     float focus = max(0, 1 / max(0.25, 1 + 0.25 * path * wave.w) - 1);
     background *= 1 + focus * optics.caustics * open * saturate(view.sun.y) * exp(-density);
     float shore = smoothstep(0.0, 0.08, in.depth);
@@ -152,4 +173,16 @@ float4 wave_lake_fs(LakeFragment in) : SV_Target {
     float weight = 1 - dot(transmitted, float3(1.0 / 3));
     float3 surface = fogged(float4(misted(in.world, float4(water, weight)), weight), in.world).rgb;
     return float4((surface + background * transmitted) * shore, shore);
+}
+
+[shader("fragment")]
+float4 wave_lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    return wave_lake(in, false);
+}
+
+[shader("fragment")]
+float4 mirror_lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    return wave_lake(in, true);
 }
