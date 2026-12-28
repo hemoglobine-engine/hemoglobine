@@ -118,7 +118,7 @@ def main():
     if run("check_scenes.main", blood, "build", "check_scenes.main", "--release", "-o", folder / "scenes"):
         run("scenes", folder / "scenes", "samples")
     if run("inspect_levels.main", blood, "build", "inspect_levels.main", "--release", "-o", folder / "levels"):
-        run("level-saves", folder / "levels", "samples/starter/level.json", "samples/level_editor/level.json",
+        run("level-saves", folder / "levels", "templates/new_game/level.json", "samples/flooded_ruin/level.json",
             "samples/hills/cells/near.json", "samples/hills/cells/middle.json", "samples/hills/cells/far.json")
     if run("inspect_models.main", blood, "build", "inspect_models.main", "--release", "-o", folder / "models"):
         run("room-assets", folder / "models", "samples/room/assets/models", "--scene", "samples/room/assets/room.tscn")

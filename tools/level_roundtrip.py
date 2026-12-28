@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Edits, saves and reopens a level in a game without a window and compares the saved files with what play uses. Only a person starts it."""
+"""Check a built rules project. Edit, window and --fixture require a clean, unmodified template level."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -17,7 +18,7 @@ def arguments():
     modes = parser.add_subparsers(dest="mode", required=True)
     for mode in ("edit", "play", "window"):
         sub = modes.add_parser(mode)
-        sub.add_argument("sample", choices=("starter", "level_editor") if mode == "edit" else ("starter",))
+        sub.add_argument("project", type=Path, help="Project folder containing package.blood and out/<package>")
         sub.add_argument("--out", type=Path, required=True)
         if mode == "edit":
             sub.add_argument("--inspect", type=Path)
@@ -26,7 +27,7 @@ def arguments():
             sub.add_argument("--checker", type=Path)
             sub.add_argument("--name")
     args = parser.parse_args()
-    args.name = getattr(args, "name", None) or f"{args.mode}-{args.sample}"
+    args.name = getattr(args, "name", None) or f"{args.mode}-{args.project.resolve().name}"
     if Path(args.name).name != args.name or args.name in (".", ".."):
         parser.error("--name must be a file name")
     return args
@@ -41,18 +42,14 @@ LEVEL_LIMIT = 4096  # game_editor/panels/level.blood:57
 MAX_RUN_SECONDS = 30  # Plan 19 S5, below rules_game.blood's 120 s autosave interval.
 # Plan 19 S5 sets exit codes, fixture coordinates, step counts, row counts and indices.
 # Harness points are [x,z] or [x,y,z] in metres, indexed from zero (docs/harness.md).
-SAMPLES = {  # samples/{starter,level_editor}/run.sh:6
-    "starter": (Path("samples/starter"), Path("samples/starter/out/starter")),
-    "level_editor": (Path("samples/level_editor"), Path("samples/level_editor/out/level_editor_sample")),
-}
-PLACES = {  # A, B, C, D and H, plan 19 S5 edit fixtures.
-    "starter": ([9, 9], [-9, 9], [9, -9], [9, 6], [-9, 0, -3]),
-    "level_editor": ([20, 20], [22, 20], [20, 24], [20, 17], [30, 0, 20]),
-}
+# Plan 19 S5 uses these four crate positions and the prefab origin on the template field.
+PLACES = ([9, 9], [-9, 9], [9, -9], [9, 6], [-9, 0, -3])
 PAIR, STACK = "roundtrip_pair", "roundtrip_stack"
 PREFABS = [f"prefabs/{name}.prefab" for name in (PAIR, STACK)]
 TERRAIN, TIMELINE = "terrain.json", "assets/timeline.json"
-EDITOR = Path("apps/game_editor/out/editor")
+ENGINE = Path(__file__).resolve().parents[1]
+EDITOR = ENGINE / "apps/game_editor/out/editor"
+TEMPLATE = ENGINE / "templates/new_game"
 LAYER = "Roundtrip"
 
 
@@ -96,7 +93,7 @@ def write(path, data):
 
 
 def status(folder):
-    return subprocess.check_output(["git", "status", "--porcelain", "--", folder], text=True).strip()
+    return subprocess.check_output(["git", "-C", folder, "status", "--porcelain", "--", "."], text=True).strip()
 
 
 class Backup:
@@ -105,6 +102,8 @@ class Backup:
         if changes := status(folder):
             raise Setup(f"{folder} is not clean: {changes!r}")
         self.level = folder / "level.json"
+        if self.level.is_symlink() or read(self.level) != read(TEMPLATE / "level.json"):
+            raise Setup("fixture edits require the untouched level of a new project")
         self.fixtures = [folder / name for name in (*PREFABS, TERRAIN, TIMELINE)]
         for path in [*self.fixtures, *folder.glob("level.json.replaced-*")]:
             if path.exists() or path.is_symlink():
@@ -369,31 +368,8 @@ def structure(game, action, name, **more):
     return require(game, "level_structure", dict(action=action, name=name, **more))
 
 
-def selected(level):
-    return sorted(row["id"] for row in level["items"] if row["is_selected"])
-
-
-def custom_selection(report, game, ids):
-    # S5 E14, move one wall half a metre and try deleting the required start point.
-    require(game, "level_select", {"ids": ids})
-    _, items = rows(game)
-    wall = next(row["id"] for row in items if kind(row) == "Wall")
-    require(game, "level_change", {"ids": [wall], "move_by": [0, 0, 0.5]})
-    after_wall = selected(rows(game)[0])
-    require(game, "level_undo")
-    require(game, "level_select", {"ids": ids})
-    point = next(row["id"] for row in items if row["name"] == "PlayerStart")
-    result, text = ask(game, "level_delete", {"ids": [point]})
-    level, items = rows(game)
-    report.compare("E14", [after_wall, result, selected(level), point in by_id(items)],
-                   [sorted(ids), "error", sorted(ids), True], f"wall, delete ({text}), selection, PlayerStart")
-    if level["has_unsaved_changes"]:
-        raise Setup("unsaved changes after E14")
-
-
 def edit(report, folder, program):
-    sample = report.args.sample
-    first, second, third, fourth, instance = PLACES[sample]
+    first, second, third, fourth, instance = PLACES
     level_file = folder / "level.json"
     next_id = read(level_file)["next_id"]
     game = report.start_game(folder, program)
@@ -490,20 +466,10 @@ def edit(report, folder, program):
         report.compare("E12", [code, "stable in" in output], [0, True], f"exit and stability, output={output.strip()!r}")
     else:
         report.skip("E12", "no inspector")
-    if sample == "level_editor":
-        w1 = require(game, "play_world", label="w1")
-        if w1["is_editing"]:
-            raise Setup("Level Editor is editing")
-        check_solids(report, game, w1)
-        custom_selection(report, game, ids)
     accepted = stop_game(game)
     game = report.start_game(folder, program)
     _, r10 = rows(game)
     report.compare("E13", [accepted, same(r10, r9)], [True, True], f"quit accepted, reopened rows equal ({len(r10)} vs {len(r9)})")
-    if sample == "level_editor":
-        w2 = require(game, "play_world", label="w2")
-        report.compare("C3", [same(w2["solids"], w1["solids"]), w2["start"]], [True, w1["start"]],
-                       f"solids equal ({len(w2['solids'])} vs {len(w1['solids'])}), start")
     stop_game(game)
 
 
@@ -512,26 +478,11 @@ def positions(items, ids):
 
 
 def check_model(game, label, center, size=None):
-    # S5 C1/C4 request the first match, testing every axis against goals.SAME_PLACE.
+    # S5 C1 compares the first match on every axis against goals.SAME_PLACE.
     found = require(game, "find", {"name": label, "limit": 1})["objects"]
     actual = found[0] if found else {}
     if not near(actual.get("center"), center) or (size is not None and not near(actual.get("size"), size)):
         return f"{label}: center={actual.get('center')} expected={center}, size={actual.get('size')} expected={size}"
-
-
-def check_solids(report, game, world):
-    problems = []
-    for solid in world["solids"]:
-        # C4, collision.Collider: centre is midway between faces, size twice the half size.
-        x, z = solid["center"]
-        bottom, top = solid["bottom"], solid["top"]
-        size = None
-        if solid["axis"] == [1, 0] and solid["radius"] == 0:
-            w, d = solid["half_size"]
-            size = [2 * w, top - bottom, 2 * d]
-        if issue := check_model(game, solid["label"], [x, (bottom + top) / 2, z], size):
-            problems.append(issue)
-    report.compare("C4", problems, [], f"{len(world['solids'])} solid differences above {SAME_PLACE} m")
 
 
 def center_of(position, size):
@@ -693,7 +644,7 @@ def advance(game, seconds):
 
 
 def start_round(game, seconds):
-    # S5 play step 18 and tools/checkpoint.sh:42. This is simulated round time.
+    # S5 play step 18. This is simulated round time.
     require(game, "play", {"script": "key ENTER"})
     advance(game, seconds)
     values = require(game, "values")
@@ -723,7 +674,7 @@ def play_fixture(report, folder, program):
     wa = require(game, "play_world", {"ground_at": points}, label="wa")
     if hill:
         check_ground(report, wa, terrain, points, heights)
-    a, b, *_ = PLACES["starter"]
+    a, b, *_ = PLACES
     k1, = add(game, a)
     k2, = add(game, b)
     _, items = rows(game)
@@ -823,11 +774,11 @@ def poll_state(editor, matches, seconds):
     return state
 
 
-def window(report, folder):
-    proc = report.spawn([EDITOR, "--root", Path.cwd(), "--headless"])
+def window(report, folder, package):
+    proc = report.spawn([EDITOR, "--root", folder, "--headless"])
     editor = Game(report, proc.pid, proc, editor=True).connect()
     try:
-        for action in (dict(action="open", name="starter"), dict(action="start"), dict(action="show", name="level")):
+        for action in (dict(action="open", name=package), dict(action="start"), dict(action="show", name="level")):
             require(editor, "do", action)
         state = poll_state(editor, lambda s: (s.get("game") or {}).get("state") == "running", WAIT_SECONDS)
         info = state.get("game") or {}
@@ -838,13 +789,13 @@ def window(report, folder):
         stop_game(editor)
         return
     if not info["is_own"] or not info["process"]:
-        raise Setup("editor does not own a running Starter process")
+        raise Setup("editor does not own a running game process")
     game = Game(report, info["process"]).connect()
     if Path(read(game.session)["working_folder"]).resolve() != folder.resolve():
         raise Setup("editor started a different project")
     try:
         # S5 window steps 4-7 use the first three fixtures and the edit mode move.
-        a, b, c = [add(game, place)[0] for place in PLACES["starter"][:3]]
+        a, b, c = [add(game, place)[0] for place in PLACES[:3]]
         require(editor, "do", dict(action="select", name=f"Crate {a}"))
         wait = 10  # no source, window selection polls
         state = poll_state(editor, lambda s: s["level_items"] == [a], wait)
@@ -863,13 +814,13 @@ def window(report, folder):
         stop_game(game, discard=True)
         stop_game(editor)
         # workbench/games.blood Game.launch redirects the child to this file.
-        log = game.session.parent.parent / "logs" / f"starter-{info['number']}-{editor.pid}.txt"
+        log = game.session.parent.parent / "logs" / f"{package}-{info['number']}-{editor.pid}.txt"
         if log.is_file():
             game.log.write_bytes(log.read_bytes())
 
 
-def saves():
-    folder = Path.home() / "Library/Application Support/Starter/saves"
+def saves(title):
+    folder = Path.home() / "Library/Application Support" / title / "saves"
     entries = []
     if folder.exists():
         for path in sorted(folder.iterdir()):
@@ -880,15 +831,27 @@ def saves():
 
 def execute(report):
     args = report.args
-    folder, program = SAMPLES[args.sample]
+    folder = args.project.resolve()
+    if not (folder / "rules.blood").is_file() or not (folder / "workspace.blood").is_file():
+        raise Setup(f"expected a rules project in {folder}")
+    manifest = (folder / "package.blood").read_text()
+    entry = re.search(r'^\s*entry:\s*"(\w+)\.main"', manifest, re.M)
+    if not entry:
+        raise Setup("expected a package with a .main entry")
+    package = entry.group(1)
+    program = folder / "out" / package
     if args.mode == "window" and not EDITOR.is_file():
         raise Setup(f"missing program {EDITOR}")
     fixture = args.mode == "play" and args.fixture
     backup = Backup(folder) if args.mode != "play" or fixture else None
-    before = saves() if fixture else None
+    if fixture:
+        title = re.search(r'GameConfig\s*\{\s*title:\s*"([^"/]+)"', (folder / "main.blood").read_text())
+        if not title:
+            raise Setup("cannot identify the project save folder from GameConfig")
+        before = saves(title.group(1))
     try:
         if args.mode == "window":
-            window(report, folder)
+            window(report, folder, package)
         elif args.mode == "edit":
             edit(report, folder, program)
         elif fixture:
@@ -898,7 +861,7 @@ def execute(report):
     finally:
         report.finish(backup)
         if fixture:
-            after = saves()
+            after = saves(title.group(1))
             report.row("USER", before == after, f"save listing={after!r} expected={before!r}")
 
 

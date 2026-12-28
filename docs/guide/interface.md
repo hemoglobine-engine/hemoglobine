@@ -13,7 +13,7 @@
 - `ActionMap.key_label(action, app.input.last_device)` gives the name of the key for a hint on the screen. `last_device` is the keyboard or the gamepad, whichever the player used last.
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/commands.blood` shows this.
 - `menus.BindingsPage` is a ready page where the player changes the keys. A game with its own look gives rectangles to `menus.BindingEditor` and draws them itself. When the new key belongs to another action, the two actions swap their keys.
-- `ActionMap.save` writes only the bindings that the player changed, and `ActionMap.load` reads them at the start. `ActionMap.reset` gives the default ones back. `samples/starter` shows the page and the file.
+- `ActionMap.save` writes only the bindings that the player changed, and `ActionMap.load` reads them at the start. `ActionMap.reset` gives the default ones back.
 - `app.rumble(strength, seconds)` shakes the gamepad, when the player used it last. The strongest rumble is felt, and a weak one does not end it. A game without `App` calls `Window.rumble`.
 - `app.input.gamepad` is the gamepad in use. `app.input.gamepads` has all of them, each with an `id`. For a second player, `Actions.update_from_gamepad` reads one gamepad, and `app.rumble` takes its `gamepad_id`.
 - A stick has a round dead zone, so a slow walk keeps its direction.

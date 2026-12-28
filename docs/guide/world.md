@@ -20,7 +20,7 @@ screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a l
 screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 ```
 
-- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. `samples/level_editor/kinds.json` shows it. With a `terrain.json` in the same folder, float and sink count from the sculpted height under the object.
+- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. See [the project palette](../../templates/new_game/kinds.json). With a `terrain.json` in the same folder, float and sink count from the sculpted height under the object.
 - `rules.json` beside the level says what must be true in it. `{"rules": [{"rule": "reach", "from": "PlayerStart", "to": "Gem", "within": 0.8}, {"rule": "count", "of": "Gem", "at_least": 1}]}` means that a player walks from the point to each gem, and that there is a gem. `from` and `to` are a kind, a point or an area. `walker` gives the `radius`, `height` and `step_height` of the player, and `"levels": ["level.json"]` in a rule names the levels that it is for.
 - An object has a `position`, which means that a person put it there, or relations, never both. `{"id": 25, "kind": "Crate", "against": "wall 8", "at": "south edge"}` stands at the wall and follows it when the wall moves. The keys are `on`, `against`, `beside`, `between`, `in`, `at`, `gap` and `facing`, and `row`, `ring`, `grid` or `scatter` as `"2 of 5"`. A thing is named by its kind and its number. Beside, between or against something the front takes the quarter turn that is nearest to `facing`. An area that is called `floor` or `north` is meant before the ground or the compass. North is -z, and the front of a thing is +z.
 - `gap` has a name and no length: `touching`, `a walker fits through` or `out of reach`. The `walker` of `rules.json` and the sizes in `kinds.json` give the meters. It goes with `beside`, `between`, a row, a ring, a grid or a scatter. What stands `against` something touches it, so there `gap` is only between the members of a row. A ring around `beside` keeps it from the thing in the middle, and a ring in an area between its members. A `gap` that nothing can keep is refused.
@@ -38,16 +38,15 @@ screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 - The editor shows each key of the data of an object. An `Option` that is `.None` has no key in the list, so give each value a default.
 - Points and paths have no scale. A group scales each object at its own place.
 - Cmd+W and Cmd+Q end the game, also in the editor. Save before.
-- `samples/level_editor` shows all of this. There F1 opens the editor in each build.
 
 ## Which games can edit a level?
 
-The Level panel becomes available after the running game answers `level` with its items. The Object panel then reads their properties with `level_item`. The two games with a root `level.json` share placement, transforms, hierarchy, layers, prefabs, undo, redo, recovery and save commands. Each game decides how a changed level affects play.
+The Level panel becomes available after the running game answers `level` with its items. The Object panel then reads their properties with `level_item`. Games using `level_commands` share placement, transforms, hierarchy, layers, prefabs, undo, redo, recovery and save commands. Each game decides how a changed level affects play.
 
 | Project | Level commands | What works during play |
 |---|---|---|
-| [Starter](../../samples/starter/main.blood) and games created from it | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
-| [Level Editor](../../samples/level_editor/main.blood) | Its custom loop registers all 18 with `.Game`. The extra `level_select` synchronizes selection with its F1 screen. | Level and Object edits update the five shape kinds, walls, exit and guard path. The new start position applies on restart. The sample uses its own sky and draws shapes. Its loop does not apply saved Light settings, fixtures, model materials, terrain, particles or timeline files. |
+| [New projects](start.md#new-project-files) | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
+| [Flooded Ruin](../../samples/flooded_ruin/main.blood) | Its custom frame loop registers the `.Workbench` commands. | Level edits refresh the scene and collision data. The game can refuse changes it cannot display. |
 | [Hills](../../samples/hills/cells.blood) | Open. No level commands. | The optional stream loads three display cells. The editor cannot change or save their contents. |
 | [Room](../../samples/room/main.blood) and [Country Roads](../../samples/country_roads/main.blood) | Open. No level commands. | Room reads a scene file and Country Roads reads a road network. Neither has a Level panel for editing that source. |
 | Forest, Mountains, Outpost, Crates, Driving, Tactics, Short Story, Hello and Widget Gallery | Open. No level commands. | These samples construct their scenes in code or use game-specific data. Project panels such as Assets, Material, Terrain, Particles and Timeline can open independently of support for those files in play. |
@@ -66,13 +65,17 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
 
-Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. The Level Editor sample checks for `PlayerStart`, `Exit` and `Guard` before accepting changes during play. An incomplete F1 draft can stay open while paused. Restore the missing item before saving or returning to play.
+Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. Check any required spawn points and paths before accepting a change.
 
 ### Prove a level round trip
 
-`tools/level_roundtrip.py` is for the person. It starts a game without a window, edits its level through the harness, saves, starts it again and compares. `edit starter` and `edit level_editor` cover selection order, refused edits, layers, prefabs, undo, save and reopen. `play starter --fixture` writes a small `terrain.json` and `assets/timeline.json` into Starter, compares them with the answer of the command `play_world`, and removes them. `window starter` drives an editor without a window. Each row prints PASS or FAIL with the measured values. The run restores every file of the sample and ends the programs that it started.
+From the engine folder, pass the path of a built rules project to `tools/level_roundtrip.py`. It reads the package entry from `package.blood` and looks for the executable in the project’s `out/` folder. Close the game and the editor first.
 
-`play_world` is read-only. A rules game answers with its things, moved things, terrain heights and cues, and with the ground of the rules and of the picture at the places in `ground_at`. Level Editor answers with its solids. With a `terrain.json` beside a level, the level checks measure float and sink against the sculpted height under each object.
+- `play PROJECT --out DIR` compares saved objects, terrain and timeline data with the running game. Pass `--checker PROGRAM` to check the level on disk as well.
+- Use a disposable project with a clean Git status and the unchanged template level for the other modes. `edit PROJECT --out DIR` checks ordered selection, refused edits, layers, prefabs, undo, save and reopen. Pass `--inspect PROGRAM` to compare consecutive saves.
+- `play PROJECT --fixture --out DIR` temporarily adds terrain, crates and a timeline. `window PROJECT --out DIR` checks selection through the headless editor. The driver restores the original level and removes its temporary files.
+
+`play_world` is read-only. It reports objects, movements, terrain heights, timeline cues and the ground used by the rules and renderer at the positions in `ground_at`.
 
 ## Ground and water
 

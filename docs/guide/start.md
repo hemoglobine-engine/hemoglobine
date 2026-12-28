@@ -12,7 +12,7 @@ tools/editor.sh
 
 Only a person makes a game. An agent has no tool for it: it works on the project that the person has open, and `open_folder` of the MCP server follows them there.
 
-The new game has its own Git repository with the engine at its last commit as a submodule in `engine/`, the starter code, a font in `assets/fonts`, a `package.lock` that Blood makes, `.mcp.json` and the skills of the engine. Changes of the engine that are not committed are not in the game, and the editor says so. If the last commit of the engine has no editor and no agent tools yet, no game is made: commit the engine first.
+The new game has its own Git repository with the engine at its last commit as a submodule in `engine/`, the project template files, a font in `assets/fonts`, a `package.lock` that Blood makes, `.mcp.json` and the skills of the engine. Changes of the engine that are not committed are not in the game, and the editor says so. If the last commit of the engine has no editor and no agent tools yet, no game is made: commit the engine first.
 
 Start the game in the editor, or in its folder:
 
@@ -35,9 +35,9 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 }
 ```
 
-### Starter files
+### New project files
 
-A new game copies `samples/starter`. A ball rolls, jumps and collects coins. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
+The editor uses [the project template](../../templates/new_game/) to create an empty level with a `PlayerStart` point. You can move and jump immediately. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
 
 | Project file | What it holds |
 |---|---|
@@ -46,17 +46,17 @@ A new game copies `samples/starter`. A ball rolls, jumps and collects coins. The
 | `numbers.json` | Settings for the rules, such as jump height |
 | `kinds.json` | The field and the palette of shapes and models |
 | `level.json` | The objects and places in the level |
-| `rules.json` | Level checks, including whether the player can reach a coin |
+| `rules.json` | Walker dimensions and any level checks you add |
 
 When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
 
 The Terrain panel creates an optional `terrain.json` beside the level. Drag on the map to sculpt or paint, then choose **Create terrain** or **Save**. The game reloads the grid during editing. Projects without that file keep their flat field. Use `world.ground_at(x, z)` in rules to read the sculpted height at any position. The goal solver uses the same surface for landings and the edge of the field. Existing rules that read `world.ground` still get the flat field height.
 
-Starter samples the ground under its ball at the start and end of each step. It keeps the level’s solid objects, allows small steps up and down, and blocks a rise above the ball’s step height. Older projects can adopt `move_ball` from [Starter](../../samples/starter/rules.blood). Each actor needs its own sample. The check uses the feet at each end of the step and can miss a narrow ridge crossed entirely within one step.
+The project template samples the ground under the player at the start and end of each step. It keeps the level’s solid objects, allows small steps up and down, and blocks a rise above the ball’s step height. Older projects can adopt `move_ball` from [the project template](../../templates/new_game/rules.blood.txt). Each actor needs its own sample. The check uses the feet at each end of the step and can miss a narrow ridge crossed entirely within one step.
 
 ### Add a model or change its material
 
-In Starter and other `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
+In `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
 
 1. Choose **Import…** for a GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
 2. Select the `.body` file and choose **Level kind and material…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
@@ -157,7 +157,7 @@ The destination must be new. By default the packer checks the executable, builds
 
 The executable sits beside `Resources`. At startup that folder becomes the working directory. The game can open `assets` and the engine reads `shaders` and `compiled_shaders`.
 
-For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project samples/starter` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
+For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project /path/to/your/game` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
 
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 
@@ -264,7 +264,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - `stick LEFT 1 0` tilts a stick until the next `stick LEFT`. Up and right are positive. `trigger RIGHT 0.7` does the same for a trigger.
 - An unknown command ends the run, and `stop` fails with an error that names it.
 - A script opens no audio, and `update_saves` waits for the disk.
-- `samples/starter/run.sh --script "key ENTER; wait 1; shot start"` shows this. A script has its own folder for saves, so it does not touch the saves of the player.
+- A script has its own folder for saves, so it does not touch the saves of the player.
 
 ## Tools for development
 
@@ -280,8 +280,8 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 
 | You want | File |
 |---|---|
-| The smallest whole game and its fixed steps | `samples/starter/main.blood`, `samples/starter/rules.blood` |
-| Starter’s window and script loop, menus, settings and save slot | `modules/app/rules_game/rules_game.blood`, `modules/app/rules_game/menu.blood` |
+| New project entry and fixed steps | `templates/new_game/main.blood.txt`, `templates/new_game/rules.blood.txt` |
+| Rules game window and script loop, menus, settings and save slot | `modules/app/rules_game/rules_game.blood`, `modules/app/rules_game/menu.blood` |
 | Things to use, their ranks and the ray of the mouse | `samples/room/interactions.blood` |
 | A level from a Godot scene, with walls and things to use | `samples/room/level.blood` |
 | A person who walks, runs and has a camera | `samples/room/game.blood`, `samples/room/rules.blood` |
