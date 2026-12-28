@@ -156,3 +156,4 @@ RESULT pass=28 fail=0 skip=3
 ```
 
 Q1 — Yes (answered by Codex). In the recorded pictures the ball, coins and ground stayed visible, shadows moved, and I saw no black or frozen frame. Coin 8 disappeared with the deliberate deletion and returned on undo.
+
