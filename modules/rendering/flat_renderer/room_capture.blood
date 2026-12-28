@@ -165,3 +165,258 @@ priv fn Renderer.capture_rooms(
     }
     std.mem.replace(mut renderer.reflections.rooms, move filtered).free()
 }
+
+// A capture with at most one GPU submission in flight beside the two game frames.
+// The game keeps it between its frames. `free` gives its cubes back when the game drops it before the end.
+pub struct RoomCaptureRun {
+    priv rooms: Vec<environment_light.RoomBox>
+    priv cubes: Vec<platform.Texture> = []
+    priv instances: model_renderer.Instances = model_renderer.Instances.new()
+    priv resources: model_renderer.ReflectedModels = model_renderer.ReflectedModels.new()
+    priv revision: u64 = 0
+    priv targets: Option<RenderTargets> = .None
+    priv pending: Option<platform.PendingFrame> = .None
+    priv filtered: Option<environment_light.RoomProbes> = .None
+    priv reuse_lighting: bool = false
+    priv cpu_ns: u64 = 0
+    priv gpu_ns: u64 = 0
+    priv next_face: u64 = 0
+    priv measure: bool = false
+    priv report: RoomCaptureReport = RoomCaptureReport {}
+}
+
+// The same limits as `capture_room_probes`. It draws nothing yet.
+// With reuse_lighting, submit a normal frame with the same sky and bounce field
+// before each face. This mode is for local reflections in a running scene.
+pub fn RoomCaptureRun.new(rooms: [environment_light.RoomBox], measure: bool = false, reuse_lighting: bool = false) -> RoomCaptureRun fails { platform.GpuError } {
+    if rooms.len() > environment_light.MAX_ROOMS { fail platform.GpuError { message: "too many room probes" } }
+    let kept: Vec<environment_light.RoomBox> = []
+    for room in rooms {
+        if !room.valid() { fail platform.GpuError { message: "room probe eye must lie inside its box and blend must be nonnegative" } }
+        kept.push(room)
+    }
+    RoomCaptureRun { rooms: move kept, measure, reuse_lighting }
+}
+
+// What `measure_room_probes` gives for a whole set, after the last call of `step_room_capture`.
+pub fn RoomCaptureRun.take_report(mut run: RoomCaptureRun) -> RoomCaptureReport { std.mem.replace(mut run.report, RoomCaptureReport {}) }
+
+pub fn RoomCaptureRun.free(move run: RoomCaptureRun) needs { platform.Rt } {
+    let RoomCaptureRun { cubes, targets, pending, filtered, .. } = move run
+    if move pending is .Some(frame) { let _ = frame.wait() }
+    if move filtered is .Some(maps) { maps.free() }
+    if move targets is .Some(buffers) { buffers.free() }
+    for cube in move cubes { cube.free() }
+}
+
+// Time spent on the GPU so far, including the final filter after publication.
+pub fn RoomCaptureRun.gpu_ns(run: RoomCaptureRun) -> u64 { run.gpu_ns }
+
+// The caller can count submissions separately from polls and budget deferrals.
+pub fn RoomCaptureRun.submissions(run: RoomCaptureRun) -> u64 {
+    run.next_face + (if run.filtered.is_some() { 1 } else { 0 })
+}
+
+// A pending face and a harness look use the same spare upload slot.
+pub fn RoomCaptureRun.busy(run: RoomCaptureRun) -> bool needs { platform.Rt } {
+    if run.pending is .Some(frame) { return !frame.is_completed() }
+    false
+}
+
+// The first face takes a copy of each instance, including its pose. Subsequent
+// faces read those copies even if a game moves, replaces or removes instances.
+// A model unload or a change of resident images invalidates the copies.
+pub fn RoomCaptureRun.models_available(mut run: RoomCaptureRun, renderer: Renderer) -> bool {
+    if run.next_face == 0 { return true }
+    for handle in run.instances.handles() {
+        if !renderer.model_draws.is_loaded(run.instances.get(handle).model) { return false }
+    }
+    run.resources.observe(renderer.model_draws, run.instances) == run.revision
+}
+
+// One face between two game frames, then one filter for the whole set.
+// True when the new maps are installed. Keep lighting, sky and settings fixed.
+// After an error the installed maps stay, and the caller frees the run.
+pub fn Renderer.step_room_capture(
+    mut renderer: Renderer, mut run: RoomCaptureRun, sky: skylight.Sky,
+    settings: RenderSettings = RenderSettings {}, seconds: f32 = 0.0, budget_ns: u64 = std.u64.MAX
+) -> bool needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    if renderer.particles.is_some() || renderer.refraction.requested {
+        fail platform.GpuError { message: "capture probes outside a frame, before scheduling water or particles" }
+    }
+    if run.busy() { return false }
+    let began = std.perf.now_ns()
+    if run.pending.take() is .Some(frame) {
+        // is_completed has already observed the fence. Consume its result and release the slot.
+        let done = frame.wait()
+        run.gpu_ns += measured_gpu_ns(done) ?? 0
+        if run.measure {
+            if run.filtered.is_some() { run.report.filter_gpu_ns = measured_gpu_ns(done) }
+            else {
+                let row = run.next_face - 1
+                run.report.complete_face(mut row, done)
+                for result in move renderer.visibility.finish_capture_counts() {
+                    if run.report.faces.find_index({ entry => entry.serial == result.serial }) is .Some(index) {
+                        run.report.faces[index].visibility = .Some(move result)
+                    }
+                }
+            }
+        }
+        if done.error is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
+    }
+    if !run.models_available(renderer) { fail platform.GpuError { message: "room capture resources changed" } }
+    if run.filtered.take() is .Some(maps) {
+        std.mem.replace(mut renderer.reflections.rooms, move maps).free()
+        return true
+    }
+    // The first face can start immediately. Charge each following submission
+    // against the cumulative budget supplied by the game. CPU and GPU overlap.
+    // Never delay publication of a completed set to meet the budget.
+    if std.num.max(run.cpu_ns, run.gpu_ns) > budget_ns { return false }
+    if run.next_face == run.rooms.len() * 6 {
+        renderer.filter_room_capture(mut run)?
+        run.cpu_ns += std.perf.now_ns() - began
+        return false
+    }
+    if run.next_face == 0 {
+        for handle in renderer.instances.handles() {
+            let _ = run.instances.add(renderer.instances.get(handle).to_owned())
+        }
+        run.revision = run.resources.observe(renderer.model_draws, run.instances)
+    }
+    let room_index = run.next_face / 6
+    let face = run.next_face % 6
+    let side = environment_light.ROOM_SIDE
+    if face == 0 {
+        run.cubes.push(renderer.gpu.create_texture_with(platform.TextureDescriptor {
+            format: SCENE_COLOR_FORMAT, w: side, h: side, shape: .Cube, levels: platform.full_level_count(side, side)
+        }))
+    }
+    let room = run.rooms[room_index]
+    let saved = std.mem.replace(mut renderer.view, camera.View.new())
+    let options = RenderSettings { reflections: .None, ..settings }
+    let lamps = renderer.lights.begin_capture()
+    if run.measure { renderer.visibility.begin_capture_counts(1) }
+    if run.reuse_lighting {
+        // Keep the window cascades separate. The small faces still cast their
+        // own shadows, including the moving models in the captured pose.
+        let small = if renderer.probe_sun.take() is .Some(previous) { move previous } else { shadows.SunShadows.new(renderer.gpu) }
+        renderer.probe_sun = .Some(std.mem.replace(mut renderer.sun_shadows, move small))
+        renderer.drawing_local_probe = true
+    }
+    renderer.renew_all_shadows()
+    let start = if run.measure { std.perf.now_ns() } else { 0 }
+    renderer.view.set(room_camera(room.eye, face), sky.sun_direction, 1.0, side, side, 1.0, seconds)
+    let frame = renderer.gpu.begin_frame()
+    renderer.lights.prepare_capture_face(lamps)
+    // Keep the window's full-size attachments alive across the six small draws.
+    let targets = if run.targets.take() is .Some(kept) { move kept } else { RenderTargets.new(renderer.gpu, side, side) }
+    std.mem.swap(mut renderer.targets, mut targets)
+    let opaque = renderer.reflections.opaque.take()
+    let shadows = std.mem.take(mut renderer.near_shadows.frames)
+    std.mem.swap(mut renderer.instances, mut run.instances)
+    let prepared = renderer.prepare(frame, sky, options, room.eye)
+    renderer.draw_opaque(frame, prepared)
+    renderer.begin_scene_pass(frame, prepared).end()
+    std.mem.swap(mut renderer.instances, mut run.instances)
+    let source = renderer.targets.light.create_view(platform.TextureRange {})
+    let cube: view platform.Texture = run.cubes[room_index]
+    let destination = cube.create_view(platform.TextureRange { first: platform.TexturePlace { slice: face } })
+    frame.copy_texture(source, destination)
+    if face == 5 { frame.generate_mipmaps(cube) }
+    run.submit(move frame)
+    if run.measure { run.report.submitted(renderer, room_index, face, start) }
+    source.free()
+    destination.free()
+    std.mem.swap(mut renderer.targets, mut targets)
+    run.targets = .Some(move targets)
+    renderer.reflections.opaque = move opaque
+    for texture in move std.mem.replace(mut renderer.near_shadows.frames, move shadows) { texture.free() }
+    renderer.lights.finish_capture(move lamps)
+    renderer.view = move saved
+    renderer.renew_all_shadows()
+    if run.reuse_lighting {
+        if renderer.probe_sun.take() is .Some(window) {
+            renderer.probe_sun = .Some(std.mem.replace(mut renderer.sun_shadows, move window))
+        }
+        renderer.drawing_local_probe = false
+    }
+    renderer.reset_history()
+    run.next_face += 1
+    run.cpu_ns += std.perf.now_ns() - began
+    false
+}
+
+priv fn RoomCaptureRun.submit(mut run: RoomCaptureRun, move frame: platform.Frame) needs { platform.Rt } {
+    if std.mem.replace(mut run.pending, .Some(frame.commit_async())) is .Some(previous) { let _ = previous.wait() }
+}
+
+// Hold the filtered maps until their own fence signals success.
+priv fn Renderer.filter_room_capture(mut renderer: Renderer, mut run: RoomCaptureRun) needs { platform.Rt } fails { platform.GpuError } {
+    let probes: Vec<environment_light.RoomProbe> = []
+    for index in 0..run.rooms.len() {
+        probes.push(environment_light.RoomProbe { room: run.rooms[index], cube: run.cubes[index].as_ref(), mirror_x: true })
+    }
+    let frame = renderer.gpu.begin_frame()
+    let result = try { renderer.surroundings.light.filter_rooms(renderer.gpu, frame, probes)? }
+    run.submit(move frame)
+    run.filtered = .Some(result?)
+}
+
+// Bound the work in screen space. Keep the whole screen as the ray source.
+// A near-plane crossing legitimately returns the full view.
+fn Renderer.receiver_rect(renderer: Renderer, receiver: model_renderer.InstanceHandle) -> Option<[u64; 4]> {
+    if !renderer.instances.contains(receiver) { return .None }
+    let instance = renderer.instances.get(receiver)
+    if !instance.is_visible { return .None }
+    let box = renderer.model_draws.instance_bounds(instance)
+    let view = renderer.view
+    if !view.frustum().intersects_box(box.min, box.max) { return .None }
+    let (low, high) = view.screen_bounds(box.min, box.max)
+    if high.x <= low.x || high.y <= low.y { return .None }
+    let left = (low.x * view.w).to_u64()
+    let top = (low.y * view.h).to_u64()
+    let right = std.f32.ceil(high.x * view.w).to_u64()
+    let bottom = std.f32.ceil(high.y * view.h).to_u64()
+    if right <= left || bottom <= top { return .None }
+    .Some([left, top, right - left, bottom - top])
+}
+
+pub fn Renderer.reflection_pixels(renderer: Renderer) -> u64 {
+    if renderer.reflections.opaque.is_none() { return 0 }
+    if renderer.reflection_rect is .Some(rect) { return rect[2] * rect[3] }
+    renderer.targets.light.w * renderer.targets.light.h
+}
+
+// Depth testing and sampling use separate resources on both backends.
+fn Renderer.prepare_receiver_depth(mut renderer: Renderer) needs { platform.Rt } {
+    let depth = renderer.targets.depth.as_ref()
+    if renderer.receiver_depth is .Some(previous) && previous.w == depth.w && previous.h == depth.h { return }
+    if renderer.receiver_depth.take() is .Some(old) { old.free() }
+    renderer.receiver_depth = .Some(renderer.gpu.create_texture(SCENE_DEPTH_FORMAT, depth.w, depth.h, true, false, .Private))
+}
+
+// Preserve the lit background. The mesh and depth test exclude neighbouring objects.
+// Both views are level zero, even when the source also has screen trace levels.
+fn Renderer.resolve_receiver(renderer: Renderer, frame: platform.Frame, data: FrameData, mut upload: platform.UploadArena, rect: [u64; 4]) needs { platform.Rt } {
+    let .Some(config) = data.settings.reflections else { return }
+    let .Some(source) = renderer.reflections.opaque else { return }
+    let targets = renderer.targets
+    let base = source.create_view(platform.TextureRange {})
+    let output = targets.light.create_view(platform.TextureRange {})
+    frame.copy_texture(base, output)
+    base.free()
+    output.free()
+    let .Some(list) = renderer.receiver_list else { return }
+    let .Some(depth) = renderer.receiver_depth else { return }
+    frame.copy_texture(targets.depth, depth)
+    let pass = frame.begin_pass([platform.ColorTarget { texture: targets.light.as_ref() }], .Some(depth.as_ref()), .None, "reflections", .Discard)
+    pass.set_depth_state(renderer.scene_depth_state)
+    pass.set_scissor(rect[0], rect[1], rect[2], rect[3])
+    let from = [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref(), targets.material.as_ref(), targets.optics.as_ref()]
+    for index in 0..from.len() { pass.set_fragment_texture(index, from[index]) }
+    renderer.bind_uploaded_lighting(pass, renderer.view, data, mut upload)
+    renderer.reflections.bind(pass, config, source.as_ref())
+    renderer.model_draws.draw_shapes(pass, renderer.view, list, renderer.receiver_pipeline)
+    pass.end()
+}
