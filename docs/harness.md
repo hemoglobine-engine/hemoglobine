@@ -131,6 +131,8 @@ The game then writes `~/Library/Caches/hemoglobine/sessions/PROCESS.json` with t
 
 A picture does not go through the socket. The answer of `look` names a shared surface of macOS, and the reader sends `release` with its number when it has read it.
 
+`describe` reports `shaders.revision`, `shaders.is_reloading` and `shaders.is_watching`. A rules game publishes `files_reloaded` and `file_notice`. The editor command `state` lists `drafts` with `panel`, `file`, `detail` and `notice`. After starting Starter from the new project template, a person runs `python3 -I tools/hot_reload_check.py run --out DIR` to apply planted faults.
+
 A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same, but only for a game that the agent started itself. Changes in a game of the editor belong to the person.
 
 A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
