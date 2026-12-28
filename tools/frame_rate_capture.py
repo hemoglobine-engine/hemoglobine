@@ -430,7 +430,16 @@ def acceptance_route(h: Harness, pid: int, folder: Path, attempt: dict) -> None:
                 time.sleep(max(until - time.time(), 0))
             end_route(h, pid, folder, attempt, run_id, play_id)
             try:
-                trace.wait(120)  # Plan 07 §2.9, save timeout
+                try:
+                    trace.wait(120)  # Plan 07 §2.9, save timeout
+                except subprocess.TimeoutExpired:
+                    # Under concurrent builds Instruments can still be writing after the
+                    # recording has stopped. Never extend a live recording or its window.
+                    message = "Reached specified time limit, ending recording"
+                    if not attempt["measured_under_load"] or message not in (
+                            folder / "xctrace.log").read_text(errors="replace"):
+                        raise
+                    trace.wait(START_TIMEOUT_SECONDS)  # no source: extra save grace under load
             except subprocess.TimeoutExpired:
                 stop_trace(trace)
                 problems.append("xctrace did not stop")
