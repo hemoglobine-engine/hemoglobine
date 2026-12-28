@@ -42,7 +42,7 @@ Then come sections. Each begins with four letters, and each can be missing. They
 | `SETS` | 3 | 1 or 2 as `i32`, then for each set of texture coordinates two `f32` for each vertex. A model with no maps can still store the first set for later material assignments |
 | `SPEC` | 3 | Optional specular map records, in the same order as `MATS` |
 | `VOLM` | 3 | Optional glass thickness and attenuation records, in the same order as `MATS` |
-| `LEAF` | 3 | Optional: a count as `i32`, then for each material, in the same order as `MATS`, an `i32` and an `f32`. The first is 1 when the vertices have colours of their own. The second is the share of the sunlight that a thin leaf lets through, from 0 to 1 |
+| `LEAF` | 3 | Optional: a count as `i32`, then for each material, in the same order as `MATS`, an `i32` and an `f32`. The first is 1 when the vertices have colours of their own. The second is the share of the sunlight that a thin leaf lets through, from 0 to 1. With a thickness above zero in VOLM the same number is the share of the light that comes through the body, see docs/guide/picture.md. |
 
 In version 3 `TINT` holds what a renderer without materials needs. It comes from the factors of the material, as in version 2. For a material with colours at its vertices (`COLOR_0` in glTF) it holds the base colour times the colour of the vertex, and the material renderer reads the colour of the vertex from there.
 

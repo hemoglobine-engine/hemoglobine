@@ -467,7 +467,7 @@ The model file takes over these parts of the glTF file:
 | Normals and tangents | One tangent frame per vertex. With UVs, the importer keeps usable tangents or generates them using [a variant of MikkTSpace](../../tools/tangents.py). Without UVs it stores a fallback tangent |
 | Base colour, metal and roughness, normal map with its scale, occlusion with its strength, emission, each with its factor and its texture, PNG or JPEG | `Model.materials` |
 | `alphaMode` with its cutoff, `doubleSided` | `Material.alpha_mode`, `alpha_cutoff` and `is_double_sided` |
-| `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_specular` and `KHR_materials_volume` | Emission, transmission, index of refraction, specular strength and colour, thickness and attenuation |
+| `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_specular`, `KHR_materials_volume` and `KHR_materials_diffuse_transmission` | Emission, transmission, index of refraction, specular strength and colour, thickness, attenuation and diffuse transmission |
 | `KHR_texture_transform`, texture coordinates and wrapping | Each material can use up to two UV sets and two distinct pairs of `wrapS` and `wrapT` across all its maps. The importer rejects a third set or pair |
 | The names of the top nodes | The parts, 128 at most |
 
@@ -502,6 +502,16 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | `attenuationDistance`, `attenuationColor` | `attenuation_distance`, `attenuation_color` | The distance in metres at which white light reaches the attenuation colour. Omit the distance in glTF or use zero in a shared material to disable absorption |
 
 Imported maps resolve beside the model under `textures/`. Shared maps resolve from the project root. Keep the model and its textures together under `assets/` and the shared file under `materials/` for [automatic packaging](start.md#package-a-game-from-the-editor). A shared material reads the first UV set with repeat wrapping. Its map paths do not carry the source sampler or separate transforms.
+
+### Light through skin and wax
+
+A model material with `KHR_materials_volume` (`thicknessFactor` above zero) and `KHR_materials_diffuse_transmission` (`diffuseTransmissionFactor` above zero) lets the sun and the lamps shine through its body. The share that arrives after a path of `x` metres is `attenuationColor ^ (x / attenuationDistance)`. The shadow map of the light gives the path. Where no shadow map holds the body, the path is the thickness times the mean scale of the instance. The light is multiplied by the base colour, by one minus the metal factor and by the transmission factor. It ignores the normal map, the metal map and the colours of the vertices. With a thickness of zero the material stays a thin leaf and takes sunlight alone.
+
+The skin of a person takes the same light with the measured coefficients of skin (Jensen and others 2001, "Skin1"). A person has no thickness of its own, so only a light with a shadow map shines through, and only where the map is fine enough for the part. An ear lights up near the camera first.
+
+The light from behind is added to the reflected light, which keeps its full strength. Blended materials and glass take no such light. The sky, bounced light and reflections do not shine through a body.
+
+`RenderSettings.subsurface` scales this light from 0 to 1. `app.renderer.subsurface = false` and `HEMOGLOBINE_SUBSURFACE=0` in the environment turn it off.
 
 ### Preparing a model for a shared material
 

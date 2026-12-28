@@ -7,7 +7,7 @@
 #include "materials.slang"
 #include "samplers.slang"
 
-struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float4 uv : TEXCOORD; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation float scale : SCALE; };
 
 [shader("vertex")]
 MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -19,6 +19,10 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     // As in `emission_vs`.
     out.at.z *= 1.00002;
     out.uv = corner.uv;
+    out.normal = corner.normal;
+    out.tint = linear_tint(instance);
+    // The mean of the three scales, as the Khronos glTF Sample Renderer takes it for `diffuseTransmissionThickness`.
+    out.scale = (length(float3(instance.x.x, instance.y.x, instance.z.x)) + length(float3(instance.x.y, instance.y.y, instance.z.y)) + length(float3(instance.x.z, instance.y.z, instance.z.z))) / 3;
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
     return out;
@@ -26,10 +30,23 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
 
 [ForceInline] float3 material_light(float4 uv) { return emission_of(uv) * settings.glow_strength; }
 
+// KHR_materials_diffuse_transmission with KHR_materials_volume: the light of the sun and the lamps that comes through a body with a thickness. The thickness is the path where no shadow map gives one.
+// It takes the metal of the material without its map and the normal of the surface without its map, because this draw binds neither.
+[ForceInline] float3 volume_light(MaterialLightVertex in, float3 color, float3 normal) {
+    float share = material_data.thickness_ior.z, thickness = thickness_of(in.uv) * in.scale;
+    if (share <= 0 || thickness <= 0) return float3(0);
+    float4 volume = material_data.attenuation_distance;
+    // The same lower bound as for the tube of a lamp in lighting.slang.
+    float3 extinction = volume.w > 0 ? -log(max(saturate(volume.rgb), 1e-6)) / volume.w : float3(0);
+    return color * (1 - material_data.metallic) * share * scattered_light(in.position, normal, extinction, thickness);
+}
+
 [shader("fragment")]
-float4 material_light_fs(MaterialLightVertex in) : SV_Target {
-    float4 light = fogged(instance_light(in.position, in.emissive + material_light(in.uv), in.flash), in.position);
-    if (is_cut_out(base_color(in.uv, float3(1)).a)) discard;
+float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
+    float4 color = base_color(in.uv, in.tint);
+    float3 normal = normalize(in.normal);
+    float4 light = fogged(instance_light(in.position, in.emissive + material_light(in.uv) + volume_light(in, color.rgb, is_behind ? -normal : normal), in.flash), in.position);
+    if (is_cut_out(color.a)) discard;
     return light;
 }
 
