@@ -384,6 +384,8 @@ The script writes the course report to `samples/crates/out/course/final.log`. In
 
 `limits=` lists the sums of `sensor_limits`, `path_limits`, `ground_limits` and the five search counters over the 20 steps of the case.
 
+With default sampling, `ridge_narrow_drop_sampled` reported `deepest_mm=198` and `ridge_narrow_lee_sampled` reported `deepest_mm=197`.
+
 ## A car to drive
 
 The driving sample carries crates in a van with a chase camera and headlights. By default it uses the road model shown below.

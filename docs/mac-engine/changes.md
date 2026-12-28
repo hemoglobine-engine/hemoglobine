@@ -37,3 +37,37 @@ This capture checks streaming correctness. It cannot certify physics or frame ra
 The workspace and five sample checks passed. Forest, Mountains, Hills, Driving and Crates built in release mode for arm64. Three existing lint advisories remain. No unit tests, game runs, editor runs or performance measurements were made. Packaging evidence belongs to the [earlier full batch](README.md#what-passed-offline) at `3ace1438`.
 
 [Interactive checklist](checklist.html) · [All 45 criteria](checklist.md)
+
+## Sweep course in Crates
+
+Starting revision `7144ee935cb8e9ffb0c8b1f5a6926a8c64a6cb8b`. Codex ran `samples/crates` for Alex with `--course --script "wait 5"` in one scripted release build without a window. Two runs at `62eeeab0` produced the same 19 report lines.
+
+```text
+Crates course pass events=0B,0E stray=0 moved_mm=500 limits=0,0,0,0
+Crates course shuttle events=0B,0E,1B,1E,2B,2E,3B,3E,4B,4E,5B,5E stray=0 limits=0,0,0,0
+Crates course dwell events=0B,4E stray=0 limits=0,0,0,0
+Crates course gap_wide events=0B,0E,0B,0E stray=0 limits=0,0,0,0
+Crates course gap_brief events=0B,0E,0B,0E stray=0 limits=0,0,0,0
+Crates course turn events=0B,0E,2B,2E stray=0 limits=0,0,0,0
+Crates course turn_gap events=0B,0E,0B,0E,2B,2E,2B,2E stray=0 limits=0,0,0,1
+Crates course carried events=0B,0E,0B,0E stray=0 end_mm=-255 limits=0,0,0,0
+Crates course teleport events=0B,2E,2B,4E stray=0 limits=0,0,0,0
+Crates course ridge_wide_drop_sampled deepest_mm=5 ground_hits=3 limits=0,0,0,0
+Crates course ridge_wide_lee_sampled deepest_mm=0 ground_hits=4 limits=0,0,0,0
+Crates course ridge_narrow_drop_sampled deepest_mm=198 ground_hits=1 limits=0,0,0,0
+Crates course ridge_narrow_lee_sampled deepest_mm=197 ground_hits=2 limits=0,0,0,0
+Crates course ground_twice events=0B,0E,0B,0E stray=0 limits=0,0,0,0
+Crates course ridge_wide_drop_grid deepest_mm=0 ground_hits=3 limits=0,0,0,15
+Crates course ridge_wide_lee_grid deepest_mm=0 ground_hits=4 limits=0,0,0,0
+Crates course ridge_narrow_drop_grid deepest_mm=0 ground_hits=4 limits=0,0,0,12
+Crates course ridge_narrow_lee_grid deepest_mm=0 ground_hits=4 limits=0,0,0,0
+Crates course steps=300 cases=18 complete=true
+```
+
+The ground sensor reported `Crates course ground_twice events=0B,0E stray=0 limits=0,0,0,0` before the repair of `world_reentries`.
+
+S11 changed `RigidBodies.stop_at_world`. Before the repair the report read `Crates course ridge_wide_drop_grid deepest_mm=42 ground_hits=4 limits=0,0,0,0`. After the repair it read `Crates course ridge_wide_drop_grid deepest_mm=0 ground_hits=3 limits=0,0,0,15`.
+
+The narrow grid drop stayed at 0 mm. Its ground hits rose from 3 to 4 and its search limit count rose from 0 to 12. The wide grid drop reached a search limit 15 times and `turn_gap` once. The last field combines five search counters.
+
+P1 and P2 stay open: turns beyond a half rotation, repeated body impacts, layer masks, removal and reuse of a `BodyHandle` have no capture.
