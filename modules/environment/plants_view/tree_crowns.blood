@@ -1,0 +1,246 @@
+namespace plants_view
+
+// One shared index stream. The first quad alone draws a distant tree. The
+// remaining indices address the same topology in every normalized crown.
+// No source for the art direction, tessellation, seeds or atlas resolution.
+const CROWN_VIEWS: u64 = 16
+const CROWN_LEVELS: u64 = 9
+const CROWN_TILE: u64 = 144
+const CROWN_COUNT: u64 = 4
+// Each pole has just one image. Pack the 114 views per shape in six rows.
+const CROWN_PROJECTIONS: u64 = CROWN_VIEWS * (CROWN_LEVELS - 2) + 2
+const CROWN_COLUMNS: u64 = 19
+const CROWN_ROWS: u64 = (CROWN_PROJECTIONS + CROWN_COLUMNS - 1) / CROWN_COLUMNS
+const SPRITE_INDICES: u64 = 6
+priv const LIMBS: u64 = 36
+priv const TWIGS: u64 = 4
+const LEAVES_PER_TWIG: u64 = 8
+priv const LEADERS: u64 = 6
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct CrownPoint {
+    // Positive shade for leaves, negative for bark. Coordinates in tree heights.
+    point: simd<f32, 4>
+    // normal.w and uv.zw carry the joint to which the point is attached.
+    normal: simd<f32, 4>
+    uv: simd<f32, 4>
+}
+
+priv struct CrownMesh {
+    points: Vec<CrownPoint> = []
+    indices: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    buds: Vec<CrownPoint> = []
+    leaf_start: u64 = 0
+    leaf_indices: u64 = 0
+}
+
+struct CrownLibrary {
+    points: platform.Buffer
+    indices: platform.Buffer
+    point_count: u64
+    index_count: u64
+    leaf_start: u64
+    leaf_indices: u64
+    materials: TreeMaterials
+    atlas: platform.Texture
+}
+
+fn CrownLibrary.new(gpu: platform.Gpu, bake: platform.Pipeline, depth: platform.DepthState, seed: u32, folder: str) -> CrownLibrary needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    let materials = TreeMaterials.load(gpu, folder)?
+    let meshes = [make_crown(i, seed) for i in 0..CROWN_COUNT]
+    let point_count = meshes[0].points.len()
+    let leaf_start = meshes[0].leaf_start
+    let leaf_indices = meshes[0].leaf_indices
+    let index_count = meshes[0].indices.len() - leaf_indices
+    let stride = point_count * platform.shader_size<CrownPoint>()
+    let points = gpu.create_buffer(CROWN_COUNT * stride)
+    for i in 0..CROWN_COUNT {
+        assert meshes[i].points.len() == point_count && meshes[i].indices.len() == index_count + leaf_indices && meshes[i].leaf_start == leaf_start
+        points.write_values(i * stride, meshes[i].points)
+    }
+    let indices = gpu.create_buffer((index_count + leaf_indices) * 4)
+    indices.write_u32(0, meshes[0].indices)
+    let width = CROWN_TILE * CROWN_COLUMNS
+    let height = CROWN_TILE * CROWN_ROWS * CROWN_COUNT
+    // The last level still has nine texels across each tile. No filtering
+    // across unrelated projections in the tiny levels of a full mip chain.
+    let atlas = gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba8, w: width, h: height, target: true, levels: 5, storage: .Private })
+    let z = gpu.create_texture(.Depth32F, width, height, true, false, .Memoryless)
+    let frame = gpu.begin_frame()
+    let blank = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let pass = frame.begin_pass([platform.ColorTarget { texture: atlas.as_ref(), clear_color: .Some(blank) }], .Some(z.as_ref()), .Some(0.0), "tree projections", .Discard)
+    pass.set_pipeline(bake)
+    pass.set_depth_state(depth)
+    pass.set_cull_mode(.None)
+    materials.bind(pass)
+    for i in 0..CROWN_COUNT {
+        pass.set_vertex_buffer(CROWN_POINTS, points, i * stride)
+        pass.draw_indexed(indices, SPRITE_INDICES, index_count - SPRITE_INDICES, CROWN_PROJECTIONS, 0, i * CROWN_PROJECTIONS)
+    }
+    pass.end()
+    frame.generate_mipmaps(atlas)
+    frame.commit(false)
+    z.free()
+    CrownLibrary { points, indices, point_count, index_count, leaf_start, leaf_indices, materials, atlas }
+}
+
+fn CrownLibrary.free(move library: CrownLibrary) needs { platform.Rt } {
+    library.points.free()
+    library.indices.free()
+    library.materials.free()
+    library.atlas.free()
+}
+
+priv fn CrownMesh.vertex(mut mesh: CrownMesh, p: math.Vec3, n: math.Vec3, u: f32, v: f32, shade: f32, joint: math.Vec3) {
+    // Keep every view inside its transparent gutter, even for extreme seeds.
+    let delta = p.sub(math.Vec3.Y.scale(0.5))
+    let point = if delta.length_sq() > 0.55 * 0.55 { math.Vec3.Y.scale(0.5).add(delta.normalize_or_zero().scale(0.55)) } else { p }
+    mesh.points.push(CrownPoint { point: platform.float4_from(point, shade), normal: platform.float4_from(n, joint.y), uv: platform.float4(u, v, joint.x, joint.z) })
+}
+
+priv fn CrownMesh.quad(mut mesh: CrownMesh, a: u32, b: u32, c: u32, d: u32) {
+    for index in [a, b, c, a, c, d] { mesh.indices.push(index) }
+}
+
+// Tapered wood. The same basis at consecutive trunk rings keeps the bark
+// continuous. Smaller branches intersect their parent inside its radius.
+priv fn CrownMesh.wood(mut mesh: CrownMesh, base: math.Vec3, tip: math.Vec3, r0: f32, r1: f32, sides: u32, trunk: bool) {
+    let axis = tip.sub(base).normalize_or_zero()
+    let a = if trunk { math.Vec3.X } else { axis.cross(math.Vec3.Y).normalize_or_zero() }
+    let b = if trunk { math.Vec3.Z } else { axis.cross(a) }
+    let first = mesh.points.len().to_u32() + 4
+    for i in 0..sides + 1 {
+        let u = i.to_f32() / sides.to_f32()
+        let (s, c) = std.f32.sin_cos(std.f32.TAU * u)
+        let n = a.scale(c).add(b.scale(s))
+        let ridge = if trunk { 1.0 + 0.09 * std.f32.sin(u * std.f32.TAU * 5.0) } else { 1.0 }
+        mesh.vertex(base.add(n.scale(r0 * ridge)), n, u, base.y, -0.93, base)
+        mesh.vertex(tip.add(n.scale(r1 * ridge)), n, u, tip.y, -0.93, tip)
+        if i > 0 {
+            let j = first + (i - 1) * 2
+            mesh.quad(j, j + 1, j + 3, j + 2)
+        }
+    }
+}
+
+// Sprays follow the twig in world space. Tilt each one independently so
+// the crown has volume from the ground and through a vertical flyover.
+priv fn CrownMesh.spray(mut mesh: CrownMesh, base: math.Vec3, tip: math.Vec3, side: math.Vec3, normal: math.Vec3, shade: f32) {
+    let j = mesh.points.len().to_u32() + 4
+    mesh.vertex(base.sub(side), normal, 0.0, 0.0, shade * 0.78, base)
+    mesh.vertex(base.add(side), normal, 1.0, 0.0, shade * 0.78, base)
+    mesh.vertex(tip.add(side), normal, 1.0, 1.0, shade, base)
+    mesh.vertex(tip.sub(side), normal, 0.0, 1.0, shade, base)
+    mesh.quad(j, j + 1, j + 2, j + 3)
+}
+
+priv fn polar(angle: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    math.Vec3.new(c, 0.0, s)
+}
+
+priv fn make_crown(number: u64, seed: u32) -> CrownMesh {
+    let mesh = CrownMesh {}
+    let pine = number % 2 == 1
+    let shape = if pine { CONIFER_SHAPE } else { BROADLEAF_SHAPE }
+    let random = rand.CellRandom.new(seed, number.to_u32(), 0, 0)
+    let radius = shape.trunk_radius / shape.height
+    let lean = polar(random.next() * std.f32.TAU).scale(if pine { 0.018 } else { 0.095 })
+    let turn = polar(random.next() * std.f32.TAU).scale(if pine { 0.006 } else { 0.035 })
+    let joints: Vec<math.Vec3> = [math.Vec3.new(0.0, -0.045, 0.0), math.Vec3.Y.scale(0.032)]
+    let last = if pine { 0.975f32 } else { 0.79 }
+    for i in 0..9 {
+        let t = i.to_f32() / 8.0
+        let h = std.f32.lerp(0.11, last, t)
+        let bend = random.range(-0.016, 0.016) * h
+        let curve = turn.scale(std.f32.sin(h * 10.0) * std.f32.min(h * 4.0, 1.0))
+        joints.push(math.Vec3.Y.scale(h).add(lean.scale(h)).add(polar(i.to_f32()).scale(bend)).add(curve))
+    }
+    let bottom = radius * 1.5
+    for i in 1..joints.len() {
+        let top = radius * (if pine { 1.05 - joints[i].y } else { 1.10 - joints[i].y * 1.27 })
+        mesh.wood(joints[i - 1], joints[i], bottom, top, 12, true)
+        bottom = top
+    }
+    for i in 0..5 {
+        let edge = polar(i.to_f32() * 2.4 + random.range(-0.45, 0.45)).scale(radius * random.range(1.8, 3.45))
+        mesh.wood(joints[1], edge.sub(math.Vec3.Y.scale(0.028)), radius * 0.61, radius * 0.15, 5, false)
+    }
+    let offset = random.next() * std.f32.TAU
+    // Broadleaves carry groups of fine limbs on divergent leaders. A
+    // conifer keeps its central leader and the broken stubs below the skirt.
+    let forks: Vec<math.Vec3> = []
+    let ends: Vec<math.Vec3> = []
+    for i in 0..LEADERS {
+        let t = i.to_f32() / (LEADERS - 1).to_f32()
+        let a = offset + i.to_f32() * 2.4
+        let root = if pine { joints[2].lerp(joints[3], t) } else { joints[4 + i] }
+        let branch = if pine { 0.04f32 } else { (1.0 - 0.6 * t) * random.range(0.115, 0.19) }
+        let height = if pine { -0.013f32 } else { random.range(0.17, 0.28) * (1.0 - t * 0.56) }
+        let elbow = root.add(polar(a).scale(branch * 0.66)).add(math.Vec3.Y.scale(height * 0.36))
+        let tip = root.add(polar(a + random.range(-0.36, 0.36)).scale(branch)).add(math.Vec3.Y.scale(height))
+        let thick = radius * (if pine { 0.19f32 } else { 0.61 - t * 0.33 })
+        mesh.wood(root, elbow, thick, thick * 0.72, 7, false)
+        mesh.wood(elbow, tip, thick * 0.72, thick * 0.22, 5, false)
+        forks.push(elbow)
+        ends.push(tip)
+    }
+    for i in 0..LIMBS {
+        let t = (i.to_f32() + random.range(0.05, 0.95)) / LIMBS.to_f32()
+        let level = 1.0 + t * 7.0
+        let joint = level.to_u64()
+        let leader = i % LEADERS
+        let start = if pine { joints[2 + joint].lerp(joints[3 + joint], level - joint.to_f32()) } else {
+            forks[leader].lerp(ends[leader], t)
+        }
+        let angle = if pine { offset + i.to_f32() * 2.4 + random.range(-0.35, 0.35) } else {
+            offset + leader.to_f32() * 2.4 + random.range(-1.9, 1.9)
+        }
+        let dir = polar(angle)
+        let spread = if pine { 1.0 - t * 0.9 } else { 0.32 + 0.22 * (1.0 - t) }
+        let width = spread * random.range(0.64, 1.08) * shape.crown_radius / shape.height
+        let lift = if pine { random.range(-0.065, 0.012) * spread } else { random.range(0.04, 0.17) * (1.0 - t * 0.32) }
+        let elbow = start.add(dir.scale(width * 0.40)).add(math.Vec3.Y.scale(lift * 0.32))
+        let end = start.add(polar(angle + random.range(-0.22, 0.22)).scale(width * 0.82)).add(math.Vec3.Y.scale(lift))
+        let thick = radius * 0.26 * (1.0 - t * 0.74)
+        mesh.wood(start, elbow, thick, thick * 0.62, 5, false)
+        mesh.wood(elbow, end, thick * 0.62, thick * 0.16, 4, false)
+        for k in 0..TWIGS {
+            let f = (k.to_f32() + 0.5) / TWIGS.to_f32()
+            let sign = if k % 2 == 0 { 1.0f32 } else { -1.0 }
+            let base = start.lerp(elbow, std.f32.min(f * 2.0, 1.0)).lerp(end, std.f32.max(0.0, f * 2.0 - 1.0))
+            let fork = polar(angle + sign * random.range(0.28, 1.32))
+            let size = if pine { 0.096 * (1.0 - t * 0.63) } else { 0.108 - t * 0.026 }
+            let node = base.add(fork.scale(size * 0.38)).add(math.Vec3.Y.scale(random.range(0.0, size * 0.66)))
+            mesh.wood(base, node, thick * 0.38, thick * 0.1, 3, false)
+            // Only store the twig endpoints. The closest draw grows a
+            // different set of folded leaves from each pair for each tree.
+            mesh.buds.push(CrownPoint {
+                point: platform.float4_from(base, size), normal: platform.float4_from(node, f), uv: platform.float4_from(dir, t)
+            })
+            for j in 0..3 {
+                let aim = polar(angle + sign * 0.6 + (j.to_f32() - 1.0) * 1.45 + random.range(-0.5, 0.5))
+                let pitch = if pine { random.range(-0.85, 0.28) } else { random.range(-0.31, 1.4) }
+                let axis = aim.add(math.Vec3.Y.scale(pitch)).normalize_or_zero()
+                let cross = aim.cross(math.Vec3.Y)
+                let twist = random.range(-1.18, 1.18)
+                let side = cross.scale(std.f32.cos(twist)).add(axis.cross(cross).scale(std.f32.sin(twist)))
+                let shade = random.range(0.85, 1.18) * (0.63 + 0.30 * f + 0.17 * t)
+                let span = size * random.range(0.95, 1.52)
+                let normal = dir.scale(0.45).add(aim.scale(0.45)).add(math.Vec3.Y.scale(random.range(0.15, 1.1))).normalize_or_zero()
+                mesh.spray(node, node.add(axis.scale(span)), side.scale(span * (if pine { 0.49 } else { 0.31 })), normal, shade)
+            }
+        }
+    }
+    // Virtual vertex IDs after the last ordinary point address a bud, a
+    // leaf on that twig, and a corner. Four triangles meet at the midrib.
+    mesh.leaf_start = mesh.points.len()
+    let first = mesh.indices.len()
+    for i in 0..mesh.buds.len() * LEAVES_PER_TWIG {
+        let start = 4 + mesh.leaf_start.to_u32() + i.to_u32() * 5
+        for corner in [0u32, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4] { mesh.indices.push(start + corner) }
+    }
+    mesh.leaf_indices = mesh.indices.len() - first
+    mesh.points.append_copy(mesh.buds)
+    move mesh
+}

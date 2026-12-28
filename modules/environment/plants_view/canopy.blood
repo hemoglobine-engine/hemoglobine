@@ -4,23 +4,35 @@ priv const CARD_IDS: u64 = 1
 priv const CARD_TREES: u64 = 2
 priv const CARD_STYLE: u64 = 3
 priv const CARD_HEIGHTS: u64 = 4
+const CROWN_POINTS: u64 = 5
+const SPRAY_TEXTURE: u64 = 6
+priv const CROWN_TEXTURE: u64 = 7
+const NEEDLE_TEXTURE: u64 = 8
+const BARK_TEXTURE: u64 = 9
+const BARK_NORMAL: u64 = 10
+// No source. Individual leaves occupy the inner part of the mesh range.
+const LEAF_REACH: f32 = 0.36
 
 // No source. These are art controls. Leaf and bark colors are sRGB.
 @derive(Copy) pub struct CanopyStyle {
     pub leaf: math.Vec3 = math.Vec3 { x: 0.31, y: 0.45, z: 0.16 }
-    pub bark: math.Vec3 = math.Vec3 { x: 0.30, y: 0.19, z: 0.11 }
+    pub bark: math.Vec3 = math.Vec3 { x: 0.34, y: 0.28, z: 0.21 }
     pub transmission: f32 = 0.38
-    pub impostor_distance: f32 = 90.0
+    pub impostor_distance: f32 = 52.0
+    pub mesh_pixels: f32 = 215.0
+    // Read when the shared library is built.
+    pub seed: u32 = 1
     pub gust_frequency: f32 = 0.1
 }
 
-// right.w is the distance at which the extra cards end. leaf.w is transmission. bark.w is the view distance where the trees end, or 0 for no end.
+// Near limits are in metres and tree heights. leaf.w is transmission.
+// The last eye and wind reconstruct the previous sprite and mesh poses.
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
 struct CanopyData {
     wind: simd<f32, 4>
     last_wind: simd<f32, 4>
-    right: simd<f32, 4>
-    last_right: simd<f32, 4>
+    limits: simd<f32, 4>
+    last_eye: simd<f32, 4>
     leaf: simd<f32, 4>
     bark: simd<f32, 4>
 }
@@ -30,25 +42,34 @@ pub fn canopy_shader_header() -> platform.ShaderHeader {
     let style = "${platform.slang_constants("CanopyData", "canopy", CARD_STYLE)}\n${platform.slang_buffer("float", "card_heights", CARD_HEIGHTS)}"
     // The library puts a file's header before its includes. Put TreeData and
     // the weather helpers in the parent file before these declarations.
-    platform.ShaderHeader { shader: "canopy_data", slang: "${platform.shader_struct<CanopyData>()}\n$trees\n$style\n" }
+    let points = "${platform.shader_struct<CrownPoint>()}\n${platform.slang_buffer("CrownPoint", "crown_points", CROWN_POINTS)}"
+    let maps = "${platform.slang_texture("Texture2D<float4>", "tree_sprays", SPRAY_TEXTURE)}\n${platform.slang_texture("Texture2D<float4>", "tree_atlas", CROWN_TEXTURE)}"
+    let wood = "${platform.slang_texture("Texture2D<float4>", "tree_bark", BARK_TEXTURE)}\n${platform.slang_texture("Texture2D<float4>", "tree_normal", BARK_NORMAL)}\n${platform.slang_texture("Texture2D<float4>", "tree_needles", NEEDLE_TEXTURE)}"
+    let atlas = "static const uint TREE_COLUMNS = ${CROWN_COLUMNS}, TREE_ROWS = ${CROWN_ROWS}, TREE_PROJECTIONS = ${CROWN_PROJECTIONS};"
+    let layout = "$atlas static const float TREE_VIEWS = ${CROWN_VIEWS}, TREE_LEVELS = ${CROWN_LEVELS}, TREE_COUNT = ${CROWN_COUNT}, LEAF_REACH = ${LEAF_REACH}; static const uint LEAVES_PER_TWIG = ${LEAVES_PER_TWIG};"
+    platform.ShaderHeader { shader: "canopy_data", slang: "${platform.shader_struct<CanopyData>()}\n$trees\n$style\n$points\n$maps\n$wood\n$layout\n" }
 }
 
 pub struct Canopy {
     pub style: CanopyStyle
+    priv crowns: CrownLibrary
     priv surface: platform.Pipeline
     priv shadow: platform.Pipeline
     priv depth: platform.DepthState
     priv heights: platform.Buffer
     priv near: u64 = 0
+    priv detailed: u64 = 0
     priv wind: math.Vec2 = math.Vec2.ZERO
     priv previous_wind: math.Vec2 = math.Vec2.ZERO
-    priv right: math.Vec3 = math.Vec3.X
-    priv previous_right: math.Vec3 = math.Vec3.X
+    priv eye: math.Vec3 = math.Vec3.ZERO
+    priv previous_eye: math.Vec3 = math.Vec3.ZERO
+    priv mesh_reach: f32 = 0.0
+    priv height_reach: f32 = 0.0
     priv first: bool = true
     priv detail_switches: bool = true
 }
 
-pub fn Canopy.new(gpu: platform.Gpu, shaders: shader_library.Shaders, trees: TreeRenderer, style: CanopyStyle = CanopyStyle {}) -> Canopy needs { platform.Rt } fails { platform.GpuError } {
+pub fn Canopy.new(gpu: platform.Gpu, shaders: shader_library.Shaders, trees: TreeRenderer, style: CanopyStyle = CanopyStyle {}, materials: str = "assets/terrain") -> Canopy needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
     if trees.heights.is_empty() { fail platform.GpuError { message: "tree cards need a height for each variant" } }
     let library = shaders.library("canopy")?
     let surface = gpu.create_pipeline(library, platform.PipelineDescriptor {
@@ -57,28 +78,61 @@ pub fn Canopy.new(gpu: platform.Gpu, shaders: shader_library.Shaders, trees: Tre
     let shadow = gpu.create_pipeline(library, platform.PipelineDescriptor {
         vertex_function: "canopy_vs", fragment_function: "canopy_shadow_fs", color_formats: [], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
     })?
+    let bake = gpu.create_pipeline(library, platform.PipelineDescriptor {
+        vertex_function: "crown_vs", fragment_function: "crown_fs", color_formats: [.Rgba8], depth_format: .Some(.Depth32F)
+    })?
+    let depth = gpu.create_depth_state(.Greater, true)
+    let crowns = CrownLibrary.new(gpu, bake, depth, style.seed, materials)?
     let heights = gpu.create_buffer(trees.heights.len() * 4)
     heights.write_f32(0, trees.heights)
-    Canopy { style, surface, shadow, depth: gpu.create_depth_state(.Greater, true), heights }
+    Canopy { style, surface, shadow, depth, heights, crowns }
 }
 
 // Use this instead of update_visible. The two poses use the same wind function
 // but each has its own camera-facing axis and wind vector.
 pub fn Canopy.update(mut canopy: Canopy, mut trees: TreeRenderer, gpu: platform.Gpu, view: camera.View, wind: math.Vec2, hidden: (math.Vec2, math.Vec2) -> bool) needs { platform.Rt } {
-    let cut = if canopy.detail_switches { canopy.style.impostor_distance } else { std.f32.INFINITY }
+    // Floor the projection budget at two tree heights for cameras inside
+    // the crown. No source for the artistic transition or reference margin.
+    canopy.mesh_reach = std.f32.max(0.0, canopy.style.impostor_distance)
+    canopy.height_reach = std.f32.max(2.0, view.data.pixels_per_meter_at_1m / std.f32.max(1.0, canopy.style.mesh_pixels))
+    let cut = if canopy.detail_switches { 1.0f32 } else { 1.5 }
     let view_distance = if canopy.detail_switches { trees.bounds.view_distance } else { std.f32.INFINITY }
-    canopy.near = trees.update_cards(gpu, view, hidden, cut, view_distance)
+    let (near, detailed) = trees.update_cards(gpu, view, hidden, cut, view_distance, canopy.mesh_reach, canopy.height_reach)
+    canopy.near = near
+    canopy.detailed = detailed
     canopy.previous_wind = canopy.wind
-    canopy.previous_right = canopy.right
+    canopy.previous_eye = canopy.eye
     canopy.wind = wind
-    let horizontal = math.Vec3.new(view.cam.right.x, 0.0, view.cam.right.z)
-    if horizontal.dot(horizontal) > 0.0 { canopy.right = horizontal.normalize_or_zero() }
-    if canopy.first { canopy.previous_wind = canopy.wind; canopy.previous_right = canopy.right; canopy.first = false }
+    canopy.eye = view.cam.eye
+    if canopy.first { canopy.previous_wind = canopy.wind; canopy.previous_eye = canopy.eye; canopy.first = false }
 }
 
-// False draws every visible tree as a near row and skips the cut at the view distance. Both tapers stay.
-// Its picture equals the normal picture when no detail switch shows. It is for picture comparisons.
+// The reference submits redundant geometry beyond the fade and skips the
+// streaming cut. The same shader must produce the same picture.
 pub fn Canopy.set_detail_switches(mut canopy: Canopy, on: bool) { canopy.detail_switches = on }
+
+// Pre-occlusion camera work, after frustum and distance culling. A mesh
+// row includes its transition quad. Each distant row is only two triangles.
+@derive(Copy, std.Json) pub struct CanopyStats {
+    pub trees_with_blades: u64
+    pub meshes: u64
+    pub sprites_only: u64
+    pub projections: u64
+    pub triangles_per_mesh: u64
+    pub blades_per_tree: u64
+    pub mesh_limit: f32
+    pub height_limit: f32
+}
+
+pub fn Canopy.stats(canopy: Canopy, trees: TreeRenderer) -> CanopyStats {
+    let count = trees.count(.Camera)
+    let near = std.num.min(count, canopy.near)
+    CanopyStats {
+        trees_with_blades: canopy.detailed, meshes: near, sprites_only: count - near, projections: CROWN_COUNT * CROWN_PROJECTIONS
+        triangles_per_mesh: (canopy.crowns.index_count - SPRITE_INDICES) / 3, blades_per_tree: (canopy.crowns.point_count - canopy.crowns.leaf_start) * LEAVES_PER_TWIG
+        mesh_limit: canopy.mesh_reach, height_limit: canopy.height_reach
+    }
+}
 
 priv fn wind_row(wind: math.Vec2, frequency: f32) -> simd<f32, 4> {
     let direction = wind.normalize_or_zero()
@@ -89,10 +143,10 @@ pub fn Canopy.draw(canopy: Canopy, trees: TreeRenderer, pass: platform.RenderPas
     let count = trees.count(kind, cascade)
     if count == 0 { return }
     canopy.bind(trees, pass, view, kind, cascade)
-    let near = if kind == .Shadow { count } else { canopy.near }
-    // Three crossed cards nearby, one camera-facing impostor in the distance.
-    if near > 0 { pass.draw(.Triangles, 0, 18, near, 0) }
-    if near < count { pass.draw(.Triangles, 0, 6, count - near, near) }
+    if kind == .Camera { canopy.draw_leaves(pass) }
+    let near = if kind == .Shadow { 0 } else { canopy.near }
+    if near > canopy.detailed { pass.draw_indexed(canopy.crowns.indices, 0, canopy.crowns.index_count, near - canopy.detailed, 0, canopy.detailed) }
+    if near < count { pass.draw_indexed(canopy.crowns.indices, 0, SPRITE_INDICES, count - near, 0, near) }
 }
 
 // Keep one conservative box per current streaming cluster. Repeat it for
@@ -102,15 +156,17 @@ pub fn Canopy.prepare_cards(
     canopy: Canopy, trees: TreeRenderer, mut list: model_renderer.OutdoorList, gpu: platform.Gpu, frame: platform.Frame, bypass: str
 ) needs { platform.Rt } {
     let count = trees.count(.Camera)
-    if !list.begin(gpu, frame, bypass, count, 0, canopy.near, 18, 6) { return }
-    trees.add_cards(mut list)
+    if !list.begin(gpu, frame, bypass, count, canopy.detailed, canopy.near - canopy.detailed, canopy.crowns.index_count, SPRITE_INDICES) { return }
+    trees.add_cards(mut list, canopy.detailed)
     list.upload(gpu)
 }
 
 pub fn Canopy.draw_cards(canopy: Canopy, trees: TreeRenderer, pass: platform.RenderPass, view: camera.View, list: model_renderer.OutdoorList) needs { platform.Rt } {
     if !list.active() { canopy.draw(trees, pass, view); return }
     canopy.bind(trees, pass, view, .Camera, 0)
-    list.draw_cards(pass, CARD_IDS)
+    canopy.draw_leaves(pass)
+    // Both runs use the indexed command format. Only the index count changes.
+    list.draw_patches(pass, CARD_IDS, canopy.crowns.indices)
 }
 
 priv fn Canopy.bind(canopy: Canopy, trees: TreeRenderer, pass: platform.RenderPass, view: camera.View, kind: TreePass, cascade: u64) needs { platform.Rt } {
@@ -121,16 +177,28 @@ priv fn Canopy.bind(canopy: Canopy, trees: TreeRenderer, pass: platform.RenderPa
     pass.set_cull_mode(.None)
     trees.bind_vertex(pass, kind, CARD_IDS, CARD_TREES, cascade)
     pass.set_vertex_buffer(CARD_HEIGHTS, canopy.heights, 0)
+    pass.set_vertex_buffer(CROWN_POINTS, canopy.crowns.points, 0)
+    canopy.crowns.materials.bind(pass)
+    pass.set_fragment_texture(CROWN_TEXTURE, canopy.crowns.atlas)
     pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
     // The sun reuses its map until the cascade moves. Cast the stable rest pose.
+    // limits.z strides the crown library. last_eye.w starts the twig data.
     pass.set_vertex_value(CARD_STYLE, CanopyData {
         wind: wind_row(if shade { math.Vec2.ZERO } else { canopy.wind }, style.gust_frequency)
         last_wind: wind_row(canopy.previous_wind, style.gust_frequency)
-        right: platform.float4_from(if shade { math.Vec3.X } else { canopy.right }, if shade { 0.0 } else { style.impostor_distance })
-        last_right: platform.float4_from(canopy.previous_right, 0.0)
+        limits: platform.float4(canopy.mesh_reach, canopy.height_reach, canopy.crowns.point_count.to_f32(), if shade { 1.0 } else { 0.0 })
+        last_eye: platform.float4_from(canopy.previous_eye, canopy.crowns.leaf_start.to_f32())
         leaf: platform.float4_from(style.leaf, std.f32.clamp(style.transmission, 0.0, 1.0))
         bark: platform.float4_from(style.bark, if shade { 0.0 } else { trees.bounds.view_distance })
     })
 }
 
-pub fn Canopy.free(move canopy: Canopy) needs { platform.Rt } { canopy.heights.free() }
+priv fn Canopy.draw_leaves(canopy: Canopy, pass: platform.RenderPass) needs { platform.Rt } {
+    // The nearest rows draw directly, as do the closest terrain patches.
+    // One indexed call includes their branches and the extra leaf surfaces.
+    if canopy.detailed > 0 {
+        pass.draw_indexed(canopy.crowns.indices, 0, canopy.crowns.index_count + canopy.crowns.leaf_indices, canopy.detailed)
+    }
+}
+
+pub fn Canopy.free(move canopy: Canopy) needs { platform.Rt } { canopy.heights.free(); canopy.crowns.free() }

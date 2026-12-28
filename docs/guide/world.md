@@ -241,7 +241,7 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 
 ### Paint the ground
 
-Use `--materials` in Forest to draw the existing hills with layered soil, grass, rock and gravel. The trees use wind-driven leaf cards at the original planting positions. The sample builds a half-metre height grid from the same function used for collisions. It caches the grid and tree data under the user folder in packaged builds. Without this option it retains the coloured ground mesh and original tree models.
+Use `--materials` in Forest to draw the existing hills with layered soil, grass, rock and gravel. Both ground styles use the streamed canopy at the original planting positions. The sample builds a half-metre height grid from the same function used for collisions. It caches the grid and tree data under the user folder in packaged builds. Without this option the same terrain uses vertex colors.
 
 `samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
 
@@ -259,19 +259,33 @@ Use `--trees` in `samples/mountains` for 122,880 trees on the same height field.
 
 Add `canopy` to the shader files and include `plants_view.shader_header()`, `weather_view.shader_header()` and `plants_view.canopy_shader_header()`. Give `TreeRenderer.new` one height in metres per variant and bounds large enough for the tallest and widest tree including its sway. Even variants have a rounded crown and odd ones taper.
 
-Call `Canopy.update` once per frame after setting the camera. This prepares the visible list and the wind of two frames. Call `Canopy.draw` in the surface pass. Nearby trees have three masked cards. The side cards taper to zero near `CanopyStyle.impostor_distance`, leaving one camera-facing impostor. Wind bends the cards and writes motion for antialiasing.
+Create the canopy with `plants_view.Canopy.new(gpu, shaders, trees, plants_view.CanopyStyle {}, folder)?`. Give it filesystem access and the folder containing the four [tree materials](../../assets/terrain/SOURCE.md#tree-materials). The default is `assets/terrain`. The GPU needs BC5 and BC7. Keep the canopy alive while the camera moves and the tree pool streams.
 
-Trees shrink to nothing between 75% and 100% of `TreeBounds.view_distance`, measured along x and z from the camera. So no tree appears or vanishes at full size. Sun shadows keep the full size. `Canopy.set_detail_switches(false)` draws every visible tree with all three cards and skips the cut at the view distance. Both tapers stay. Its picture equals the normal picture when no detail switch shows. Forest and Mountains select it with `--no-tree-switches`.
+The canopy builds two broadleaf and two conifer skeletons from `CanopyStyle.seed` on creation. Placement and variant determine the extra bends at forks, leaf arrangements, orientation, lean, width and tint. A tree keeps these when its chunk returns. All trees share the same index stream and projection atlas.
 
-For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw the same mask with `.Shadow` and the cascade index. The shadow uses the rest pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
+Call `Canopy.update` once per frame after setting the camera. Call `Canopy.draw` in the surface pass for direct drawing. Wind and the previous camera position supply motion for antialiasing.
+
+| Distance from camera to root | Work per tree |
+|---|---|
+| Inside 36% of the mesh range | A tapered trunk, roots, branches, textured sprays and up to 1,152 individual folded leaves. The leaves shrink before the end of this range. |
+| Up to the mesh limit | The branch mesh and masked sprays use 2,810 triangles. From 72% to 100% of the range, complementary pixel masks crossfade the mesh and sprite. |
+| Farther away | One quad with two triangles. Three nearby projections supply blended coverage, color and normals for the current lighting. |
+
+The mesh range is the smaller of `impostor_distance` (52 metres by default) and the tree's height multiplied by `max(2, pixels_per_meter_at_1m / mesh_pixels)`. Larger `mesh_pixels` moves the switch closer to the camera. The default is 215. These values and the fade ranges are visual choices.
+
+At startup the GPU projects each skeleton at 16 bearings on seven elevation rings, plus one view at each pole. A straight-down view rotates the top projection in the tree's local coordinates. This gives 456 shared 144 × 144 tiles, about 48 MiB of RGBA8 across five mip levels before driver alignment. The atlas stores surface properties, so the sun and weather can change without rebuilding it.
+
+Trees shrink to nothing from 75% to 100% of `TreeBounds.view_distance`, using the larger of the absolute x and z distances. Sun shadows keep the full size. `Canopy.set_detail_switches(false)` extends the submitted mesh and leaf ranges beyond both fades and skips the streaming distance cut. The shader keeps the same fades. Forest and Mountains select this comparison mode with `--no-tree-switches`.
+
+For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw with `.Shadow` and the cascade index. Each tree casts a single projected mask from the sun's direction in its resting pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
 
 ### Cull outdoor surfaces against the current frame
 
-Mountains uses the camera patch path, with tree cards under `--trees`. Forest uses both under `--materials`. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Impostors and crossed cards keep their separate draws and distance order. Sun shadows keep their own view.
+Mountains uses the camera patch path and adds the canopy under `--trees`. Forest uses both by default. A project with painted terrain also uses the same path. The nearest visible ring of patches draws directly, so the depth pyramid includes those hills and the opaque models. The GPU tests the remaining patches and the bounds of each visible tree's current streaming chunk. Rows with individual leaves draw directly. The remaining meshes and sprites keep separate draws in distance order. Sun shadows keep their own view.
 
 For a custom scene, call `app.renderer.begin_outdoor()` after the ground and canopy updates. Pass its result to `ground.prepare_patches` and `canopy.prepare_cards` before `app.begin_shadow_pass`. In the first surface pass draw `ground.draw_occluders`, then call `surface.after_occluders()` once. Draw `ground.draw_remaining` and `canopy.draw_cards` in the returned pass. See [Forest's camera and shadow draws](../../samples/forest/woodland.blood).
 
-Set `app.renderer.gpu_occlusion` to `false` before preparation for a direct comparison. A class also draws directly below 64 candidate rows, above the dispatch limit or with multisampled depth. Terrain with missing pages, a backdrop, cliffs, floors or trenches stays direct. `app.publish_outdoor()` reports `terrain_visibility` and `canopy_visibility` to the harness. Counts refer to patch and tree rows. Use the completed frame serial and validity flag when matching delayed counts to a view.
+Set `app.renderer.gpu_occlusion` to `false` before preparation for a direct comparison. A class also draws directly below 64 candidate rows, above the dispatch limit or with multisampled depth. Terrain with missing pages, a backdrop, cliffs, floors or trenches stays direct. `app.publish_outdoor()` reports `terrain_visibility` and `canopy_visibility` to the harness. Counts refer to patch and tree rows. Forest and Mountains also publish `canopy_detail` before GPU occlusion. `meshes` includes `trees_with_blades`. Add `sprites_only` to `meshes` for the total camera candidates. Use the completed frame serial and validity flag when matching delayed counts to a view.
 
 ### A large ground behind a loading page
 
