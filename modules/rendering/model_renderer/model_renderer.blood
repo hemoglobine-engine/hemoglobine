@@ -13,7 +13,7 @@ priv const WHOLE_MODEL: u32 = 0xffffffff
 
 priv struct GroupResources { group_id: u64, buffers: Vec<platform.Buffer>, textures: Vec<platform.Texture> }
 
-priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [] }
+priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [], blocks: Vec<SurfaceBlock> }
 
 @derive(Copy) priv struct TransparentItem { distance: f32, instance: u32, pane: u32 }
 
@@ -103,13 +103,9 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     for has_textures in [true, false] { for number in 0..meshes.len() {
         let mesh: view models.Model = meshes[number]
         if mesh.has_textures() != has_textures { continue }
-        let first_vertex = (vertices.len() / models.VERTEX_STRIDE).to_u32()
         first_indices[number] = indices.len()
         first_panes[number] = panes.len().to_u32()
-        for i in mesh.indices { indices.push(i + first_vertex) }
-        vertices.append_copy(mesh.vertices)
-        texture_coordinates.append_copy(mesh.texture_coordinates)
-        for i in 0..mesh.vertex_count() { tints.push(if mesh.tints.len() > 0 { mesh.tints[i] } else { 0xffffff }) }
+        append_mesh(mesh, mut vertices, mut tints, mut texture_coordinates, mut indices)?
         for pane in mesh.panes { panes.push(ModelPane { a: platform.float4_from(pane.a, pane.lod_end), b: platform.float4_from(pane.b, pane.group.to_f32()), c: platform.float4_from(pane.c, 0.0) }) }
     } }
     let (vertex_buffer, tint_buffer, index_buffer, pane_buffer) = (gpu.create_buffer_u32(vertices), gpu.create_buffer_u32(tints), gpu.create_buffer_u32(indices), gpu.create_buffer_of(panes))
@@ -134,13 +130,14 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     for mesh in move meshes {
         let number = handles.len()
         let model = move mesh
+        let blocks = surface_blocks(model)
         model.vertices = []
         model.indices = []
         model.tints = []
         model.texture_coordinates = []
         let model_textures: Vec<platform.TextureRef> = []
         for file in model.texture_files { if find_texture(textures, file) is .Some(index) { model_textures.push(uploaded[index]) } }
-        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures }
+        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures, blocks: move blocks }
         let slot = renderer.find_free_entry()
         if slot is .Some(index) {
             entry.generation = renderer.entries[index].generation
@@ -155,6 +152,44 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     handles
 }
 
+// Store vertex attributes in first-use order across all detail and shadow
+// ranges. The original index sequence still addresses the same tuples.
+priv fn append_mesh(mesh: models.Model, mut vertices: Vec<u32>, mut tints: Vec<u32>, mut uv: Vec<f32>, mut indices: Vec<u32>) fails { platform.GpuError } {
+    let count = mesh.vertex_count()
+    let textured = mesh.has_textures()
+    if mesh.vertices.len() % models.VERTEX_STRIDE != 0 || (textured && mesh.texture_coordinates.len() != 2 * count) || (!mesh.tints.is_empty() && mesh.tints.len() < count) {
+        fail platform.GpuError { message: "incomplete vertex attributes in model ${mesh.name}" }
+    }
+    // Avoid a remap allocation for small models and pane-only meshes.
+    if count < 256 || mesh.indices.is_empty() {
+        let first = tints.len().to_u32()
+        for source in mesh.indices {
+            if source.to_u64() >= count { fail platform.GpuError { message: "invalid vertex index in model ${mesh.name}" } }
+            indices.push(first + source)
+        }
+        vertices.append_copy(mesh.vertices)
+        if textured { uv.append_copy(mesh.texture_coordinates) }
+        for i in 0..count { tints.push(if mesh.tints.is_empty() { 0xffffff } else { mesh.tints[i] }) }
+        return
+    }
+    let remap: Vec<u32> = Vec.filled(count, NOT_DRAWN)
+    for source in mesh.indices {
+        let i = source.to_u64()
+        if i >= count { fail platform.GpuError { message: "invalid vertex index in model ${mesh.name}" } }
+        if remap[i] == NOT_DRAWN {
+            remap[i] = tints.len().to_u32()
+            let start = i * models.VERTEX_STRIDE
+            for k in start..(start + models.VERTEX_STRIDE) { vertices.push(mesh.vertices[k]) }
+            tints.push(if mesh.tints.is_empty() { 0xffffff } else { mesh.tints[i] })
+            if textured {
+                uv.push(mesh.texture_coordinates[i * 2])
+                uv.push(mesh.texture_coordinates[i * 2 + 1])
+            }
+        }
+        indices.push(remap[i])
+    }
+}
+
 priv fn find_texture(textures: [TextureImage], file: str) -> Option<u64> {
     for index in 0..textures.len() { if textures[index].file == file { return .Some(index) } }
     .None
@@ -165,6 +200,7 @@ pub fn Renderer.unload_models(mut renderer: Renderer, group: str, mut instances:
     for index in 0..renderer.entries.len() {
         if !renderer.entries[index].is_loaded || renderer.entries[index].group != group { continue }
         instances.remove_model(ModelHandle { index, generation: renderer.entries[index].generation })
+        renderer.entries[index].blocks = []
         renderer.entries[index].is_loaded = false
         renderer.entries[index].generation += 1
         unloaded_group = .Some(renderer.entries[index].buffers.id)
@@ -515,8 +551,26 @@ priv fn GroupBuffers.bind(buffers: GroupBuffers, pass: platform.RenderPass) need
     if buffers.texture_coordinates is .Some(buffer) { pass.set_vertex_buffer(TEXTURE_COORDINATE_SLOT, buffer, 0) }
 }
 
-priv fn Renderer.draw_texture_ranges(renderer: Renderer, pass: platform.RenderPass, model: u64, lod: u64, instance_count: u64, plain_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline) needs { platform.Rt } {
+priv fn Renderer.block_view(renderer: Renderer, view: camera.View, call: DrawCall, floor: f32) -> Option<BlockView> {
+    if call.lod != 0 || call.instance_count != 1 || renderer.entries[call.model].blocks.is_empty() || view.frustum_override.is_some() { return .None }
+    let index = renderer.visible_instances[call.first_instance].to_u64()
+    let first = index * models.INSTANCE_STRIDE
+    let a = renderer.instance_rows.view_of()
+    if a[first + DETAIL_FLOAT] != 0.0 || a[first + FIRST_BONE_FLOAT].to_bits() != 0 { return .None }
+    let x = math.Vec3.new(a[first], a[first + 4], a[first + 8])
+    let y = math.Vec3.new(a[first + 1], a[first + 5], a[first + 9])
+    let z = math.Vec3.new(a[first + 2], a[first + 6], a[first + 10])
+    let offset = math.Vec3.new(a[first + 3], a[first + 7], a[first + 11])
+    // Expand outward for CPU/GPU rounding at the view and water boundaries.
+    // The half-precision sink endpoint can also introduce cancellation at t=1.
+    let slack = 0.002 + 0.00001 * (offset.length() + view.cam.eye.length() + renderer.cull_entries[index].size)
+    let pad = x.abs().add(y.abs()).add(z.abs()).scale(0.016).add(math.Vec3.new(slack, slack, slack))
+    .Some(BlockView { frustum: view.frustum(), x, y, z, offset, pad, floor })
+}
+
+priv fn Renderer.draw_texture_ranges(renderer: Renderer, pass: platform.RenderPass, model: u64, lod: u64, instance_count: u64, plain_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, visible: Option<BlockView> = .None) needs { platform.Rt } {
     let entry: view ModelEntry = renderer.entries[model]
+    let block = 0u64
     let range_count = entry.model.ranges_per_lod()
     for number in lod * range_count..(lod + 1) * range_count {
         let range = entry.model.texture_ranges[number]
@@ -525,7 +579,25 @@ priv fn Renderer.draw_texture_ranges(renderer: Renderer, pass: platform.RenderPa
             pass.set_pipeline(textured_pipeline)
             pass.set_fragment_texture(MODEL_TEXTURE_SLOT, entry.textures[texture])
         } else { pass.set_pipeline(plain_pipeline) }
-        pass.draw_indexed(entry.buffers.indices, entry.first_index + range.first_index, range.index_count, instance_count)
+        if visible is .Some(clip) {
+            // Merge adjacent surviving blocks without crossing material boundaries.
+            let start = entry.first_index + range.first_index
+            let end = start + range.index_count
+            let first = start
+            let run = first
+            while first < end {
+                let stop = std.num.min(first + BLOCK_INDICES, end)
+                if !clip.visible(entry.blocks[block]) {
+                    if run < first { pass.draw_indexed(entry.buffers.indices, run, first - run, 1) }
+                    run = stop
+                }
+                block += 1
+                first = stop
+            }
+            if run < end { pass.draw_indexed(entry.buffers.indices, run, end - run, 1) }
+        } else {
+            pass.draw_indexed(entry.buffers.indices, entry.first_index + range.first_index, range.index_count, instance_count)
+        }
     }
 }
 
@@ -538,7 +610,7 @@ pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera
     } else {
         pass.set_fragment_data(camera.VIEW_SLOT, view.constants)
         pass.set_fragment_data(1, [if two_sided { 1.0f32 } else { 0.0f32 }])
-        renderer.draw_list(pass, view, list, renderer.surface_pipeline, .Some(renderer.textured_pipeline), if two_sided { .None } else { .Front })
+        renderer.draw_list(pass, view, list, renderer.surface_pipeline, .Some(renderer.textured_pipeline), if two_sided { .None } else { .Front }, .Some(std.f32.NEG_INFINITY))
     }
 }
 
@@ -551,9 +623,10 @@ pub fn Renderer.draw_lamp_casters(renderer: Renderer, pass: platform.RenderPass,
 }
 
 // Draw both sides with the caller's depth state and forward lighting.
-// Textured models keep their separate material ranges.
-pub fn Renderer.draw_forward(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, plain: platform.Pipeline, textured: platform.Pipeline) needs { platform.Rt } {
-    renderer.draw_list(pass, view, list, plain, .Some(textured), .None)
+// Supply a clip height only for a mirror using the standard model transform
+// and an upward-facing world-space clip plane. Other callers draw the full list.
+pub fn Renderer.draw_forward(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, plain: platform.Pipeline, textured: platform.Pipeline, clip_height: Option<f32> = .None) needs { platform.Rt } {
+    renderer.draw_list(pass, view, list, plain, .Some(textured), .None, clip_height)
 }
 
 // The caller sets the depth state.
@@ -561,7 +634,7 @@ pub fn Renderer.draw_shapes(renderer: Renderer, pass: platform.RenderPass, view:
     renderer.draw_list(pass, view, list, pipeline, .None, if two_sided { .None } else { .Front })
 }
 
-priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, textured_pipeline: Option<platform.Pipeline>, cull_mode: platform.CullMode) needs { platform.Rt } {
+priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, textured_pipeline: Option<platform.Pipeline>, cull_mode: platform.CullMode, clip_height: Option<f32> = .None) needs { platform.Rt } {
     pass.set_pipeline(pipeline)
     pass.set_cull_mode(cull_mode)
     renderer.bind_instances(pass, view)
@@ -575,7 +648,8 @@ priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: 
         }
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), call.first_instance * 4)
         if textured_pipeline is .Some(textured) && renderer.entries[call.model].model.has_textures() {
-            renderer.draw_texture_ranges(pass, call.model, call.lod, call.instance_count, pipeline, textured)
+            let clip: Option<BlockView> = if clip_height is .Some(height) { renderer.block_view(view, call, height) } else { .None }
+            renderer.draw_texture_ranges(pass, call.model, call.lod, call.instance_count, pipeline, textured, clip)
             pass.set_pipeline(pipeline)
             continue
         }
