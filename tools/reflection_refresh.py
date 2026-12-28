@@ -7,7 +7,7 @@ writes what Room measured into the folder OUT. At the end it asks two questions 
 It needs samples/room/out/room. docs/guide/picture.md, section Reflections, says what the numbers mean.
 On macOS with cjpeg, REFLECTION_PICTURES=1 repeats the spread changes for pictures after scoring.
 OUT --material runs the separate probe-only table colour and motion check.
-OUT --cost compares the default reflection budget and a lower setting with screen tracing on.
+OUT --cost compares local probes and local screen tracing at the original ray count.
 """
 import json
 import os
@@ -33,7 +33,7 @@ NAMES = [
     "reflection_steps", "reflection_step_max_ns", "reflection_interval_max_ns", "reflection_restarts",
     "reflection_capturing", "reflection_spread", "frame_interval_ns", "reflection_quality", "lamp_on", "door_open",
     "reflection_budget_percent", "reflection_budget_frames", "reflection_game_cpu_ns", "reflection_game_gpu_ns",
-    "reflection_gpu_ns", "reflection_trace_steps",
+    "reflection_gpu_ns", "reflection_trace_steps", "reflection_pixels",
 ]
 ROWS = ["lamp_off", "lamp_on", "hour_noon", "hour_morning", "door_1", "door_2", "object_move", "object_free", "rendering_hour", "rendering_reset"]
 
@@ -144,7 +144,7 @@ def scenario(game, label, spread, out):
                 "step_max_ns": after.get("reflection_step_max_ns"), "interval_max_ns": after.get("reflection_interval_max_ns"),
                 "restarts": after.get("reflection_restarts"), "face_cost_max_ns": face_cost(profile),
                 "filter_gpu_ns": (profile or {}).get("filter_gpu_ns"),
-                **{key: after[key] for key in NAMES if key.startswith(("reflection_budget", "reflection_game", "reflection_gpu", "reflection_trace"))},
+                **{key: after[key] for key in NAMES if key.startswith(("reflection_budget", "reflection_game", "reflection_gpu", "reflection_trace", "reflection_pixels"))},
             })
             interval = record["interval_max_ns"]
             record["stale"] = record["reached"] and not record["failed"]
@@ -162,10 +162,18 @@ def drop(game, out):
     before = values(game)
     game.ask("play", {"script": "key F; wait 0.05; key F; wait 0.05; key F"})  # no source: 0.05 s is three frames at 60 FPS
     advance(game, 5.0)
-    after = values(game)
+    first = values(game)
+    after = first
+    # Preserve the original sample. A paced refresh may still be running.
+    # In that case use only the remainder of the same D2 window as the ten rows.
+    if first["reflection_capturing"] and not first["reflection_failed"]:
+        game.ask("run", {"seconds": WAIT_SECONDS - 5.0, "until": [{"value": "reflection_capturing", "equals": False}],
+                         "fast": False, "hold": False}, timeout=WAIT_SECONDS * 4 + 60)
+        after = values(game)
     game.ask("play", {"script": "key F"})
     advance(game, 3.0)
     result = {
+        "first_sample_refreshes": first["reflection_refreshes"], "first_sample_capturing": first["reflection_capturing"],
         "refreshes_before": before["reflection_refreshes"], "refreshes_after": after["reflection_refreshes"], "restarts": after.get("reflection_restarts"),
         "failed": bool(after.get("reflection_failed")), "capturing": bool(after.get("reflection_capturing")),
         "passed": after["reflection_refreshes"] > before["reflection_refreshes"] and not after.get("reflection_failed") and not after.get("reflection_capturing"),
@@ -250,6 +258,9 @@ def watch_changes(game, out):
     """Repeat the changes for pictures only. Looks never contribute to the scored rows."""
     out.mkdir(exist_ok=True)
     state = {}
+    current = values(game)
+    if current["reflection_capturing"]:
+        wait_refresh(game, current["reflection_refreshes"])
     picture(game, out, "start", with_interface=True)
     for row in ROWS:
         start = values(game)
@@ -363,8 +374,9 @@ def material(out):
 def cost(out):
     """Compare screen passes separately from the extra submissions for a room change."""
     out.mkdir(parents=True, exist_ok=True)
-    # No source for the lower setting or the length of the timing sample.
-    for label, options in (("default", []), ("lower", ["--reflection-budget", "5", "--reflection-steps", "24"])):
+    # No source for the second budget or the length of the timing sample.
+    # The normal screen trace in flat_renderer.Reflections uses 48 steps.
+    for label, options in (("default", []), ("traced", ["--reflection-budget", "3", "--reflection-steps", "48"])):
         folder = out / label
         folder.mkdir(exist_ok=True)
         process = start("spread", folder, options)
