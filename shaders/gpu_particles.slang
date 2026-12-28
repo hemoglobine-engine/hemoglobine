@@ -11,6 +11,38 @@
     return float3(particle_random(seed), particle_random(seed + 1), particle_random(seed + 2));
 }
 
+// One number from -1 to 1 for each lattice point. The multiplier is that of modules/foundation/rand/hashed_random.blood:23.
+// The way of joining the three numbers: no source
+[ForceInline] float lattice_random(int3 cell) {
+    return particle_random(uint(cell.x) + 0x9E3779B9u * (uint(cell.y) + 0x9E3779B9u * uint(cell.z)));
+}
+
+// Value noise from -1 to 1 with the fade of Perlin, "Improving Noise" (2002), as in clouds.slang.
+[ForceInline] float air_noise(float3 point) {
+    float3 corner = floor(point), f = point - corner;
+    f = f * f * f * (f * (f * 6 - 15) + 10);
+    int3 c = int3(corner);
+    float low = lerp(lerp(lattice_random(c), lattice_random(c + int3(1, 0, 0)), f.x), lerp(lattice_random(c + int3(0, 1, 0)), lattice_random(c + int3(1, 1, 0)), f.x), f.y);
+    float high = lerp(lerp(lattice_random(c + int3(0, 0, 1)), lattice_random(c + int3(1, 0, 1)), f.x), lerp(lattice_random(c + int3(0, 1, 1)), lattice_random(c + int3(1, 1, 1)), f.x), f.y);
+    return lerp(low, high, f.z);
+}
+
+// Bridson, Hourihan and Nordenstam, "Curl-Noise for Procedural Fluid Flow" (SIGGRAPH 2007), sections 2.1 and 2.2:
+// the velocity is the curl of a potential, so it has no divergence. The three parts of the potential are one noise at large offsets.
+// The values of the offsets: no source
+[ForceInline] float3 air_potential(float3 point) {
+    return float3(air_noise(point), air_noise(point + float3(31.4, 47.9, 12.7)), air_noise(point + float3(-19.1, 5.3, 71.2)));
+}
+
+// The same paper takes the derivatives as differences over a very small step.
+[ForceInline] float3 curl_noise(float3 point) {
+    const float step = 0.01; // in lattice cells. no source
+    float3 dx = (air_potential(point + float3(step, 0, 0)) - air_potential(point - float3(step, 0, 0))) / (2 * step);
+    float3 dy = (air_potential(point + float3(0, step, 0)) - air_potential(point - float3(0, step, 0))) / (2 * step);
+    float3 dz = (air_potential(point + float3(0, 0, step)) - air_potential(point - float3(0, 0, step))) / (2 * step);
+    return float3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+}
+
 [ForceInline] GpuMote spawn_mote(uint number) {
     // The bursts carry cumulative end indices. The CPU never visits a particle.
     uint first = 0, last = tick.bursts - 1;
@@ -73,7 +105,10 @@ void particle_simulate_cs(uint3 id : SV_DispatchThreadID) {
             float dt = tick.elapsed;
             float drag = p.acceleration_drag.w;
             float factor = drag * dt > 0.0001 ? (1 - exp(-drag * dt)) / drag : dt;
-            p.velocity_life.xyz += (p.acceleration_drag.xyz - drag * old_velocity) * factor;
+            // The drag pulls a mote toward the air. The swirls rise at their own speed, so one turns over in eddy size / speed.
+            float3 air = tick.wind.xyz;
+            if (p.tint.w > 0) air += p.tint.w * curl_noise((p.position_age.xyz - float3(0, p.tint.w * view.time, 0)) * p.size.w);
+            p.velocity_life.xyz += (p.acceleration_drag.xyz + drag * (air - old_velocity)) * factor;
             p.position_age.xyz += (old_velocity + p.velocity_life.xyz) * (dt * 0.5);
             float radius = particle_curve(p.size.xyz, p.position_age.w / p.velocity_life.w);
             if (p.opacity_bounce.w >= 0 && dt > 0) collide(p, before, radius);
