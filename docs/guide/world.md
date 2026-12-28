@@ -20,7 +20,7 @@ screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a l
 screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 ```
 
-- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. `samples/level_editor/kinds.json` shows it.
+- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. `samples/level_editor/kinds.json` shows it. With a `terrain.json` in the same folder, float and sink count from the sculpted height under the object.
 - `rules.json` beside the level says what must be true in it. `{"rules": [{"rule": "reach", "from": "PlayerStart", "to": "Gem", "within": 0.8}, {"rule": "count", "of": "Gem", "at_least": 1}]}` means that a player walks from the point to each gem, and that there is a gem. `from` and `to` are a kind, a point or an area. `walker` gives the `radius`, `height` and `step_height` of the player, and `"levels": ["level.json"]` in a rule names the levels that it is for.
 - An object has a `position`, which means that a person put it there, or relations, never both. `{"id": 25, "kind": "Crate", "against": "wall 8", "at": "south edge"}` stands at the wall and follows it when the wall moves. The keys are `on`, `against`, `beside`, `between`, `in`, `at`, `gap` and `facing`, and `row`, `ring`, `grid` or `scatter` as `"2 of 5"`. A thing is named by its kind and its number. Beside, between or against something the front takes the quarter turn that is nearest to `facing`. An area that is called `floor` or `north` is meant before the ground or the compass. North is -z, and the front of a thing is +z.
 - `gap` has a name and no length: `touching`, `a walker fits through` or `out of reach`. The `walker` of `rules.json` and the sizes in `kinds.json` give the meters. It goes with `beside`, `between`, a row, a ring, a grid or a scatter. What stands `against` something touches it, so there `gap` is only between the members of a row. A ring around `beside` keeps it from the thing in the middle, and a ring in an area between its members. A `gap` that nothing can keep is refused.
@@ -67,6 +67,12 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
 
 Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. The Level Editor sample checks for `PlayerStart`, `Exit` and `Guard` before accepting changes during play. An incomplete F1 draft can stay open while paused. Restore the missing item before saving or returning to play.
+
+### Prove a level round trip
+
+`tools/level_roundtrip.py` is for the person. It starts a game without a window, edits its level through the harness, saves, starts it again and compares. `edit starter` and `edit level_editor` cover selection order, refused edits, layers, prefabs, undo, save and reopen. `play starter --fixture` writes a small `terrain.json` and `assets/timeline.json` into Starter, compares them with the answer of the command `play_world`, and removes them. `window starter` drives an editor without a window. Each row prints PASS or FAIL with the measured values. The run restores every file of the sample and ends the programs that it started.
+
+`play_world` is read-only. A rules game answers with its things, moved things, terrain heights and cues, and with the ground of the rules and of the picture at the places in `ground_at`. Level Editor answers with its solids. With a `terrain.json` beside a level, the level checks measure float and sink against the sculpted height under each object.
 
 ## Ground and water
 
