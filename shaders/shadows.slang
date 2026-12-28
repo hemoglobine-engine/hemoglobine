@@ -100,17 +100,17 @@ struct Blockers { float distance_sum; float count; bool is_everywhere; };
 }
 
 // The question if anything moves in the cascade comes once here and not for each of the many samples: a graphics card would otherwise read both maps each time, although most cascades have nothing that moves.
-[ForceInline] float cascade_light(ShadowPoint point, float pixel_size) {
+[ForceInline] float cascade_light(ShadowPoint point, float pixel_size, bool is_quick) {
     [branch] if (point.has_moving) {
         point.has_moving = true;
-        return soft_shadow(point, pixel_size);
+        return is_quick ? sharp_shadow(point) : soft_shadow(point, pixel_size);
     }
     point.has_moving = false;
-    return soft_shadow(point, pixel_size);
+    return is_quick ? sharp_shadow(point) : soft_shadow(point, pixel_size);
 }
 
-// The share of the sun that reaches a point, from 0 to 1. `depth` is its distance from the camera.
-[ForceInline] float sunlight(float3 position, float3 normal, float depth) {
+// The share of the sun that reaches a point, from 0 to 1. `depth` is its distance from the camera. `is_quick` is a constant for each call: it leaves out the search for the width of the penumbra, so each shadow has the same narrow edge.
+[ForceInline] float sunlight(float3 position, float3 normal, float depth, bool is_quick = false) {
     if (view.shadow_strength <= 0) return 1;
     float light = 0, rest = 1, pixel_size = 1 / pixels_per_meter_at(depth);
     for (int i = 0; i < CASCADE_COUNT; i++) {
@@ -120,7 +120,7 @@ struct Blockers { float distance_sum; float count; bool is_everywhere; };
         if (any(point.place.xy <= 0) || any(point.place.xy >= 1)) continue;
         // Behind the last cascade everything is lit.
         float share = 1 - smoothstep(sun.blend_starts[i], sun.far_distances[i], depth);
-        light += rest * share * cascade_light(point, pixel_size);
+        light += rest * share * cascade_light(point, pixel_size, is_quick);
         rest *= 1 - share;
         if (rest <= 0) break;
     }

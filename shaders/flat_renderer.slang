@@ -16,20 +16,27 @@
 #include "flat_renderer_reflections.slang"
 
 // The alpha stays 0 until something is drawn over the light, so that the antialiasing knows where that is.
-[shader("fragment")]
-float4 light_fs(Full in) : SV_Target {
-    float2 pixel = in.at.xy;
+// Both flags are constants for each call, so each entry point below holds only what its frames need. `LightPipelines` in modules/rendering/flat_renderer/light_pipelines.blood chooses one.
+[ForceInline] float4 light_at(float2 pixel, bool has_materials, bool is_quick) {
     float depth = surface_depth[uint2(pixel)];
     if (depth <= 0) {
         float4 volume = fog_to_sky(pixel);
         return float4(sky_behind(pixel) * volume.a + volume.rgb, 0);
     }
-    SurfacePoint surface = read_surface(pixel, depth);
+    SurfacePoint surface;
+    if (has_materials) surface = read_surface(pixel, depth);
+    else surface = read_plain_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
     float coverage;
     float3 bounced = probe_indirect(surface.position, surface.normal, coverage);
-    return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), bounced, coverage), 1), surface.position).rgb, 0);
+    float3 color = lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), bounced, coverage, is_quick);
+    return float4(fogged(float4(color, 1), surface.position).rgb, 0);
 }
+
+[shader("fragment")] float4 light_fs(Full in) : SV_Target { return light_at(in.at.xy, true, false); }
+[shader("fragment")] float4 quick_light_fs(Full in) : SV_Target { return light_at(in.at.xy, true, true); }
+[shader("fragment")] float4 plain_light_fs(Full in) : SV_Target { return light_at(in.at.xy, false, false); }
+[shader("fragment")] float4 plain_quick_light_fs(Full in) : SV_Target { return light_at(in.at.xy, false, true); }
 
 struct EmissionVertex { float4 at : SV_Position; float3 position : POSITION; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
@@ -187,6 +194,7 @@ float4 glass_fs(GlassV in) : SV_Target {
 #include "flat_renderer_exposure.slang"
 #include "flat_renderer_histogram.slang"
 #include "flat_renderer_antialiasing.slang"
+#include "flat_renderer_mirror.slang"
 #include "flat_renderer_motion_blur.slang"
 #include "flat_renderer_depth_of_field.slang"
 #include "flat_renderer_halo.slang"

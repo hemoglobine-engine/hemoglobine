@@ -1,0 +1,103 @@
+namespace flat_renderer
+
+// What flat water mirrors: the solid models once more, seen from below the water. It shows what stands outside of the picture and behind things too, which a trace through the picture cannot.
+const MIRROR_SLOT: u64 = 12
+const MIRROR_SKY_SLOT: u64 = 60
+const MIRROR_DEPTH_SLOT: u64 = 61
+// The mirror has this part of the width and height of the picture. Waves blur it anyway. No source.
+priv const MIRROR_DIVISOR: u64 = 2
+// Blocks without water near them stay empty, so nothing is lit there. No source for their number.
+const MIRROR_COLUMNS: u64 = 48
+const MIRROR_ROWS: u64 = 30
+// How far waves move the mirrored picture at most, as a share of its width and height. No source.
+const MIRROR_REACH: f32 = 0.1
+
+struct Mirror {
+    // The height of the water that the next frame draws a mirror for.
+    priv requested: Option<f32> = .None
+    // The height for which this frame has one.
+    height: Option<f32> = .None
+    view: camera.View
+    lamps: lighting.ViewLamps
+    color: Option<platform.Texture> = .None
+    depth: Option<platform.Texture> = .None
+    priv blocks: platform.Pipeline
+    priv sky: platform.Pipeline
+    priv models: model_renderer.LitPipelines
+    priv block_state: platform.DepthState
+}
+
+fn Mirror.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Mirror needs { platform.Rt } fails { platform.GpuError } {
+    let blocks = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "mirror_block_vs", fragment_function: "mirror_block_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+    let sky = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "mirror_sky_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+    let models = model_renderer.LitPipelines {
+        plain: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "mirror_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+        textured: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_transparent_vs", fragment_function: "textured_mirror_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+        material: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "blended_material_vs", fragment_function: "material_mirror_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+    }
+    Mirror { view: camera.View.new(), lamps: lighting.ViewLamps.new(gpu), blocks, sky, models, block_state: gpu.create_depth_state(.Always, true) }
+}
+
+// Call it before `prepare` in each frame that draws flat water at this height. A frame has one mirror, so the first height counts.
+pub fn Renderer.request_mirror(mut renderer: Renderer, height: f32) { if renderer.mirror.requested.is_none() { renderer.mirror.requested = .Some(height) } }
+
+// The mirrored picture, upside down. The alpha is 1 / (1 + the way from the water to the thing in meters), so 0 is the sky. Below 0 there is no picture, because no water is near. Nothing comes back if this frame has no mirror for the height.
+pub fn Renderer.mirror_picture(renderer: Renderer, height: f32) -> Option<platform.TextureRef> {
+    if renderer.mirror.height == .Some(height) && renderer.mirror.color is .Some(color) { .Some(color.as_ref()) } else { .None }
+}
+
+// After the view of the frame has its size.
+fn Renderer.prepare_mirror(mut renderer: Renderer, sun: math.Vec3) needs { platform.Rt } {
+    renderer.mirror.height = .None
+    let .Some(height) = renderer.mirror.requested.take() else {
+        if renderer.mirror.color.take() is .Some(old) { old.free() }
+        if renderer.mirror.depth.take() is .Some(old) { old.free() }
+        return
+    }
+    let w = (renderer.targets.depth.w + MIRROR_DIVISOR - 1) / MIRROR_DIVISOR
+    let h = (renderer.targets.depth.h + MIRROR_DIVISOR - 1) / MIRROR_DIVISOR
+    if !renderer.mirror.view.set_mirrored(renderer.view, height, w, h) { return }
+    renderer.mirror.view.set_sun(sun, 1.0)
+    renderer.mirror.height = .Some(height)
+    if renderer.mirror.color is .Some(color) && color.w == w && color.h == h { return }
+    if std.mem.replace(mut renderer.mirror.color, .Some(renderer.gpu.create_texture(SCENE_COLOR_FORMAT, w, h, true, false, .Private))) is .Some(old) { old.free() }
+    if std.mem.replace(mut renderer.mirror.depth, .Some(renderer.gpu.create_texture(SCENE_DEPTH_FORMAT, w, h, true, false, .Private))) is .Some(old) { old.free() }
+}
+
+fn Renderer.mirror_frustum(renderer: Renderer) -> Option<camera.Frustum> { if renderer.mirror.height.is_some() { .Some(renderer.mirror.view.frustum()) } else { .None } }
+
+fn Renderer.mirror_parts(renderer: Renderer, list: u64) -> u64 { std.num.max(renderer.model_draws.draw_count(list), 1) }
+
+fn Renderer.add_mirror_pass(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, list: u64, reads: [platform.ResourceId]) {
+    if renderer.mirror.color is .Some(color) && renderer.mirror.depth is .Some(depth) { graph.add_render_pass(
+        .Mirror, "mirror", [platform.ColorTarget { texture: color.as_ref(), clear_color: .Some(NOTHING) }], .Some(render_graph.DepthTarget { texture: depth.as_ref(), clear: .Some(0.0) }), reads
+        render_graph.PassSize { draws: renderer.model_draws.draw_count(list) + 3, parts: renderer.mirror_parts(list) }
+    ) }
+}
+
+fn Renderer.record_mirror(renderer: Renderer, pass: platform.RenderPass, list: u64, first_part: u64, end_part: u64, data: FrameData, mut upload: platform.UploadArena) needs { platform.Rt } {
+    let mirror: view Mirror = renderer.mirror
+    let numbers = [mirror.height ?? 0.0, MIRROR_REACH, MIRROR_COLUMNS.to_f32(), MIRROR_ROWS.to_f32()]
+    if first_part == 0 {
+        // These look at the picture itself, to find the water in it.
+        pass.set_pipeline(mirror.blocks)
+        pass.set_depth_state(mirror.block_state)
+        pass.set_cull_mode(.None)
+        pass.set_vertex_data(camera.VIEW_SLOT, renderer.view.constants)
+        pass.set_vertex_data(MIRROR_SLOT, numbers)
+        pass.set_vertex_texture(MIRROR_DEPTH_SLOT, renderer.targets.depth)
+        pass.draw(.TriangleStrip, 0, 4, MIRROR_COLUMNS * MIRROR_ROWS, 0)
+    }
+    renderer.bind_uploaded_lighting(pass, mirror.view, data, mut upload)
+    mirror.lamps.bind(pass)
+    pass.set_fragment_data(MIRROR_SLOT, numbers)
+    renderer.ambient_sky.bind_fragment(pass, MIRROR_SKY_SLOT)
+    renderer.model_draws.draw_lit(pass, mirror.view, list, mirror.models, model_renderer.DrawRange { first: first_part, end: end_part })
+    if end_part < renderer.mirror_parts(list) { return }
+    // Last, so that it is only where nothing stands.
+    pass.set_pipeline(mirror.sky)
+    pass.set_depth_state(renderer.scene_depth_state)
+    pass.set_cull_mode(.None)
+    pass.draw(.Triangles, 0, 3, 1, 0)
+    renderer.draw_lamp_glow(pass, mirror.view, data)
+}

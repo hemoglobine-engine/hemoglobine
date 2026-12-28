@@ -35,3 +35,22 @@
     }
     return weights > 0 ? sum / weights : 1;
 }
+
+// All light of the sky that comes to a surface. With a `step` above 1, which is a constant for each call, it asks only each second, third and so on of the directions.
+[ForceInline] Open sky_around(DepthTexture2D sky_map, float3 position, float3 normal, int step = 1) {
+    Open out = { float3(0), 0 };
+    float weight_sum = 0;
+    for (int i = 0; i < SKY_DIRECTIONS; i += step) {
+        SkyDirection sky_direction = skylight.directions[i];
+        float3 direction = sky_direction.direction.xyz;
+        float facing = dot(normal, direction), weight = smoothstep(0.02, 0.2, abs(facing));
+        if (weight == 0) continue;
+        float visibility = open_towards(sky_map, i, position + normal * (skylight.texel * (facing > 0 ? 2.2 - 1.2 * facing : 2.2 * saturate(-normal.y))));
+        out.all += visibility * weight;
+        weight_sum += weight;
+        out.light += visibility * weight * max(facing, 0.0) * lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, sky_direction.direction.w);
+    }
+    out.light *= 2.0 * step / SKY_DIRECTIONS;
+    out.all /= max(weight_sum, 1e-6);
+    return out;
+}

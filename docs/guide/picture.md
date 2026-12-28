@@ -547,6 +547,10 @@ Interactive Room then loads its saved settings, including the quality choice whe
 | High | 1536 px | 3 | 87.5% | Available | Available |
 | Highest | 2048 px | 6 | 100% | Available | Available |
 
+Low and Medium also use a shorter light: shadows of the sun and of lamps have a border of one width, and each lamp takes four samples of its shadow map. The other presets widen the border with the distance from what casts it.
+
+Without real materials in the frame, each preset takes a light shader that leaves them out. The picture stays the same, and the renderer chooses it by itself.
+
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
 
 ### Bounced light
