@@ -30,7 +30,7 @@ program=$folder/check_scenes
 tried=$folder/last_try
 lock=$folder/lock
 modules=$engine/modules
-sources=("$engine/apps/check_scenes" "$modules/scenes/scene_checks" "$modules/scenes/levels" "$modules/scenes/object_relations" "$modules/scenes/static_world" "$modules/foundation/data_tables" "$modules/rendering/models")
+sources=("$engine/apps/check_scenes" "$modules/scenes/scene_checks" "$modules/scenes/levels" "$modules/scenes/object_relations" "$modules/scenes/static_world" "$modules/foundation/data_tables" "$modules/rendering/models" "$modules/app/game_rules")
 
 # It runs after each edit of an agent, so it starts no other program.
 needs_build() {
