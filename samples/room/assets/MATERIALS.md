@@ -8,7 +8,9 @@ Run `python3 -I samples/room/tools/furnish.py` from the engine root to rebuild. 
 
 The garland mesh uses an original braided cable, brass sockets and four opal bulbs per span. The four wall runs use 22 spans. Five shorter drops light the shelves. At four lamps per span, the room has 108 decorative lights plus the pendant and outside lantern. The wall switch still controls the pendant alone.
 
-The candle on the table is a taper of wax without a flame. `candle` in `samples/room/tools/furnish.py` builds it with `KHR_materials_diffuse_transmission` and `KHR_materials_volume`, so the pendant lamp shines through its body. Its size, colour, roughness, transmission share and absorption have no source. Run `python3 -I samples/room/tools/furnish.py --only candle` from the engine root to rebuild it alone.
+The unlit candle on the table uses the dimensions of a [Duni stearin candle](https://fi.duni.com/en/Candles/Taper-candles/Crown-candles/Stearin-Crown-Candles/p/134286) (22 mm across and 200 mm tall). The ivory tint is [CSS oldlace](https://www.w3.org/TR/css-color-4/#named-colors) in linear RGB. The diffuse transmission factor of 0.5 comes from the [Khronos candle example](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_diffuse_transmission/README.md#khr_materials_volume).
+
+The [SideFX stearin example](https://www.sidefx.com/docs/houdini/solaris/support/sss.html#wax) supplies roughness 0.25 and RGB scattering distances of 20, 6 and 4 mm. We approximate each distance as the path that reduces its channel to 1/e. This gives the [glTF volume](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_volume/README.md) an attenuation colour of about (0.333, 0.0256, 0.00409) across the diameter. These are rendering choices. The wax has no laboratory calibration. Run `python3 -I samples/room/tools/furnish.py --only candle` from the engine root to rebuild it alone.
 
 ## Door sound
 

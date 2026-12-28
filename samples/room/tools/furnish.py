@@ -129,7 +129,9 @@ def garland(folder):
 
 def candle(folder):
     """A taper of wax, closed at both ends. Light goes through its body: KHR_materials_diffuse_transmission and KHR_materials_volume."""
-    radius, height, sides = 0.011, 0.2, 24  # no source
+    # Duni stearin crown candle, article 134286, diameter 22 mm and height 200 mm.
+    radius, height = 0.011, 0.2
+    sides = 24  # no source for the mesh resolution
     # Rings from the top to the bottom, with the triangles of `lathe` in `garland`.
     rings = [(height, 0), (height, radius), (0, radius), (0, 0)]
     points = []
@@ -142,10 +144,17 @@ def candle(folder):
                 points.extend((p, q, v))
             if s:
                 points.extend((p, v, u))
-    # The thickness is the diameter, the longest straight way across the taper. No source for the colour, the roughness, the share and the absorption.
-    wax = dict(name="Wax", pbrMetallicRoughness=dict(baseColorFactor=[0.93, 0.89, 0.78, 1], metallicFactor=0, roughnessFactor=0.6),  # no source
-               extensions={"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.5},  # no source
-                           "KHR_materials_volume": {"thicknessFactor": 2 * radius, "attenuationDistance": 2 * radius, "attenuationColor": [0.95, 0.6, 0.3]}})  # no source
+    # W3C CSS Color 4, oldlace (#fdf5e6) converted to linear RGB with lin_sRGB.
+    ivory = [0.982251, 0.913099, 0.791298, 1]
+    # SideFX, Subsurface scattering, Wax: roughness 0.25, scale 0.02 m, RGB radii (1, 0.3, 0.2).
+    # Approximate each scaled radius as the path that leaves 1/e of that channel.
+    # KHR_materials_volume stores the remaining fraction over attenuationDistance.
+    diameter = 2 * radius
+    attenuation = [math.exp(-diameter / (0.02 * channel)) for channel in (1, 0.3, 0.2)]
+    # Khronos KHR_materials_diffuse_transmission, candle example with factor 0.5.
+    wax = dict(name="Wax", pbrMetallicRoughness=dict(baseColorFactor=ivory, metallicFactor=0, roughnessFactor=0.25),
+               extensions={"KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.5},
+                           "KHR_materials_volume": {"thicknessFactor": diameter, "attenuationDistance": diameter, "attenuationColor": attenuation}})
     taper = Mesh("candle", [wax])
     taper.triangles(0, points)
     taper.save(folder, extensions=["KHR_materials_diffuse_transmission", "KHR_materials_volume"])
