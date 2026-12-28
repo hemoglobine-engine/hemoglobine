@@ -159,7 +159,56 @@ priv fn ClipEditor.read_gaits(mut editor: ClipEditor) needs { std.sys.Fs } fails
     for own in step_table.steps { if !is_compendium_clip(editor.assets, HUMAN, own.name)? { if step_table.motion(own.name, gait_table)? is .Some(steps) { editor.add_generated(own.name, "$folder/steps.json", .Steps(steps.clone())) } } }
 }
 
-priv fn ClipEditor.kit_for_clip(editor: ClipEditor, i: u64) -> authoring.Kit { if editor.clips[i].source is .Some(source) { editor.kit.kit_for(source, editor.clips[i].lesson) } else { editor.kit.clone() } }
+priv fn ClipEditor.kit_for_clip(editor: ClipEditor, i: u64) -> authoring.Kit {
+    // An approved lesson replaces only the style. Its poses still come from the project's kit.
+    let kit = editor.kit.clone()
+    if editor.clips[i].is_approved() {
+        if editor.clips[i].lesson is .Some(lesson) { kit.style = lesson.style.clone() }
+    }
+    kit
+}
+
+// An upper-body key normally locks the hips and any arm it never names.
+// If that leaves a standing action out of balance or in collision, try the same
+// weight with the feet still planted and let unused arms hang clear (UPPER-3, UPPER-16).
+// Only the solver's copy changes. Keep the original diagnostics unless every hold passes.
+pub fn Job.run_with_balance(job: Job) -> JobResult needs { std.sys.Fs } {
+    let result = job.run()
+    if result.is_draft || result.error != "" || result.issues.is_empty() { return result }
+    let .Some(.Keyframes(source)) = job.motion else { return result }
+    if source.moves || source.loops || !source.held.is_empty() || source.keys.any({ key =>
+        key.airborne || key.falls || !key.feet.is_empty() || !key.rests.is_empty()
+    }) { return result }
+    let standing = source.clone()
+    for h in 0..job.kit.rig.hands.len() {
+        let side = job.kit.hand_side(h)
+        if !source.keys.any({ key => key.hands.any({ hand => hand.hand == side }) }) {
+            standing.keys[0].hands.push(authoring.HandKey { hand: side, free: true })
+        }
+    }
+    for k in 1..source.keys.len() {
+        let body = source.keys[k].body.clone() ?? authoring.BodyKey {}
+        body.weight = .Some(source.number(k, .Weight))
+        standing.keys[k].body = .Some(move body)
+    }
+    let retry = Job { motion: .Some(.Keyframes(move standing)), kind: .Solve, ..job.clone() }
+    let balanced = retry.run()
+    if !balanced.solved_file.is_empty() { return balanced }
+
+    // An inserted passing key releases the arm before its first target. Allow
+    // the solver to move that arm from rest up to its first explicit instruction.
+    let .Some(.Keyframes(relaxed)) = retry.motion.clone() else { return result }
+    let changed = false
+    for h in 0..job.kit.rig.hands.len() {
+        let side = job.kit.hand_side(h)
+        if relaxed.keys[0].hands.any({ hand => hand.hand == side }) { continue }
+        relaxed.keys[0].hands.push(authoring.HandKey { hand: side, free: true })
+        changed = true
+    }
+    if !changed { return result }
+    let loose = Job { motion: .Some(.Keyframes(move relaxed)), ..retry.clone() }.run()
+    if loose.solved_file.is_empty() { result } else { loose }
+}
 
 priv fn ClipEditor.request(mut editor: ClipEditor, i: u64, kind: JobKind) {
     // A source with an error has nothing to solve. Its error stays.
@@ -452,7 +501,7 @@ priv fn ClipEntry.push_undo(mut entry: ClipEntry, source: authoring.ClipSource) 
     entry.undo_stack.push(source.clone())
     entry.is_approval_pending = false
     entry.last_value = .None
-    if entry.undo_stack.len() > MAX_UNDO { let _ = entry.undo_stack.remove(0) catch { _ => return } }
+    if entry.undo_stack.len() > MAX_UNDO { let _ = entry.undo_stack.remove(0) catch { std.NotFound { .. } => return } }
     entry.redo_stack.clear()
 }
 
@@ -465,7 +514,7 @@ priv fn ClipEditor.commit_edit(mut editor: ClipEditor, source: authoring.ClipSou
 pub fn ClipEditor.undo(mut editor: ClipEditor) {
     let i = editor.selected_clip
     let .Some(source) = editor.clips[i].source.clone() else { return }
-    let older_source = editor.clips[i].undo_stack.pop() catch { _ => return }
+    let older_source = editor.clips[i].undo_stack.pop() catch { std.NotFound { .. } => return }
     editor.clips[i].redo_stack.push(source.clone())
     editor.take_keys_of(move source, older_source)
 }
@@ -473,7 +522,7 @@ pub fn ClipEditor.undo(mut editor: ClipEditor) {
 pub fn ClipEditor.redo(mut editor: ClipEditor) {
     let i = editor.selected_clip
     let .Some(source) = editor.clips[i].source.clone() else { return }
-    let newer_source = editor.clips[i].redo_stack.pop() catch { _ => return }
+    let newer_source = editor.clips[i].redo_stack.pop() catch { std.NotFound { .. } => return }
     editor.clips[i].undo_stack.push(source.clone())
     editor.take_keys_of(move source, newer_source)
 }
@@ -562,7 +611,13 @@ priv fn ClipEditor.finish_approval(mut editor: ClipEditor, i: u64) needs { std.s
     editor.message = "$name is approved"
     // The lesson is one of the sources, so the record of the built clip needs a new line.
     let path = "${animation_folder(editor.assets, HUMAN)}/built/$name"
-    try { saved_files.save("$path.sources", std.bytes.of_str(source_record(editor.assets, HUMAN, name, std.sys.Fs.read("$path.clip")?, true)?))? } catch { _ => { editor.message = "$name is approved, but its built clip needs a new record" } }
+    try {
+        let record = source_record(editor.assets, HUMAN, name, std.sys.Fs.read("$path.clip")?, true)?
+        saved_files.save("$path.sources", std.bytes.of_str(record))?
+    } catch {
+        std.sys.IoError { .. } => { editor.message = "$name is approved, but its built clip needs a new record" }
+        data_tables.DataError { .. } => { editor.message = "$name is approved, but its built clip needs a new record" }
+    }
 }
 
 priv fn ClipEditor.write_lesson(mut editor: ClipEditor, i: u64, lesson: authoring.Lesson) -> bool needs { std.sys.Fs } {
@@ -587,11 +642,23 @@ pub fn ClipEditor.save(mut editor: ClipEditor, saves_now: bool) needs { std.sys.
         if !editor.clips[i].needs_solve && !editor.clips[i].has_unsaved_changes { continue }
         if !saves_now && editor.now - editor.clips[i].changed_at < SAVE_DELAY { continue }
         if editor.clips[i].has_unsaved_changes {
-            editor.clips[i].has_unsaved_changes = false
+            let is_written = true
             editor.clips[i].write_source() catch {
-                data_tables.DataError { message } => { editor.message = message.clone() }
-                std.sys.IoError { path, .. } => { editor.message = "Could not write $path" }
+                data_tables.DataError { message } => {
+                    editor.message = message.clone()
+                    is_written = false
+                }
+                std.sys.IoError { path, .. } => {
+                    editor.message = "Could not write $path"
+                    is_written = false
+                }
             }
+            // A refused write stays unsaved, so the next turn and the closing of the editor write it again.
+            if !is_written {
+                editor.clips[i].changed_at = editor.now
+                continue
+            }
+            editor.clips[i].has_unsaved_changes = false
             editor.record_correction(i)
         }
         // The solver takes the lesson that has just been written.
@@ -603,7 +670,10 @@ priv fn ClipEntry.write_source(mut entry: ClipEntry) needs { std.sys.Fs } fails 
     let .Some(source) = entry.source else { return }
     let text = authoring.with_keys(entry.file_text, source.keys)?
     if text == entry.file_text { return }
-    let text_on_disk = std.sys.Fs.read_text(entry.path) catch { _ => entry.file_text.clone() }
+    let text_on_disk = std.sys.Fs.read_text(entry.path) catch {
+        std.sys.IoError { .. } => entry.file_text.clone()
+        std.Malformed { .. } => entry.file_text.clone()
+    }
     if text_on_disk != entry.file_text { fail data_tables.make_error("Not saved: another program changed ${entry.name}.json at the same time") }
     saved_files.save(entry.path, std.bytes.of_str(text))?
     entry.file_text = move text
