@@ -40,10 +40,43 @@ The workspace and five sample checks passed. Forest, Mountains, Hills, Driving a
 
 ## Occlusion pairs
 
-Codex runs the capture in the plan 05 worktree. Set `OCCLUSION_UNDER_LOAD=1` on a shared machine to record GPU times without judging performance.
+**Plan 05 stopped at S11 on 2026-12-28. Six of eight views differed from direct drawing.** Exact picture equality (D10) failed. GPU savings remain unverified. Keep the backlog item and G1 and G4 open.
+
+The branch `plan-05-occlusion-culling` started at `4120176d`. The comparison used `70ed8628` for the instrumented baseline and `f115f3c7` for both the changed renderer and its direct reference. Direct runs set `HEMOGLOBINE_GPU_OCCLUSION=0`. The changed renderer tests smaller draws, selects up to 64 additional occluders by apparent size and tests models after the outdoor pass. The minimum remains one eligible row. No timing-based adjustment or L2 session took place.
+
+### Scripted evidence
+
+All 52 L1 runs completed on an Apple M5 with macOS 27.2.1, Metal, High, a 2560 × 1664 picture at scale 2 and a 2240 × 1456 scene. All offline checks passed (D1–D7, D15–D16). Room and both outdoor scenes rejected models (D8–D9). Ordered shadow reasons and counts matched in every view (D11). D12–D14 remain unjudged because all GPU times were measured under load.
+
+Trial 0 camera counts and largest absolute RGB channel differences on a 0–255 scale follow. The control compares two direct captures.
+
+| Scene and view | Rejected before | Rejected after | Direct vs after | Before vs after | Direct controls |
+|---|---:|---:|---:|---:|---|
+| Starter start | 0 | 0 | 0 | 0 | Unneeded |
+| Room start | 0 | 102 | 0 | 0 | Unneeded |
+| Room walk | 0 | 71 | 1 | 1 | Equal |
+| Forest start | 1 | 1,269 | 10 | 3 | Different |
+| Forest walk | 0 | 1,012 | 12 | 3 | Equal |
+| Mountains start | 0 | 0 | 2 | 0 | Equal |
+| Mountains ridge | 0 | 0 | 2 | 0 | Equal |
+| Mountains wide | 0 | 3 | 1 | 1 | Equal |
+
+Mountains start and ridge matched the old build byte for byte across all trials. Neither had eligible camera rows. Room walk matched direct drawing in two of four trials. Forest showed the largest differences from direct drawing in both builds. These results do not establish a missing model. Check repeatability in Room, isolate terrain and canopy drawing in Mountains, then compare Forest surface buffers before post-processing and inspect equal-depth draw order. Keep the exact image check intact.
+
+### Full-screen spot check and character decision
+
+The short full-screen check used a 3420 × 2148 scene and drawable. Room rejected 107 of 268 rows and Forest rejected 1,181–1,201 of 3,822. The first Mountains pair submitted different row counts. A zoom-only repeat matched camera position, direction and field of view and rejected 2–3 of 214 rows. Direct runs rejected zero. The brief histories lack an independent presentation trace, and one later Room lamp-shadow sample lacked a corresponding direct frame. All windows closed.
+
+Skinned figures submitted as model instances participate in culling. The separate character renderer still draws directly. Alex's follow-up decision is to keep AI, movement, weapons, collisions and gameplay animation running behind cover. A game may opt decorative characters into skipping cosmetic updates only when no gameplay, shadow or other view depends on them. Restore the correct pose before reappearance. A future character draw path needs conservative current-frame bounds and indirect camera draws in the protected character renderer and shader. Neither file changed here.
+
+### Resuming the comparison
+
+The local worktree holds the full command record in `out/occlusion/report.md`, the window investigation in `out/occlusion/follow-up.md`, the profiles in `out/occlusion/window/` and the L1 pictures, metadata and table in `out/occlusion/L1/`. These are ignored build outputs. Preserve the original `before/` and `after/` binaries and the L1 directory. The [capture tool](../../tools/occlusion_pairs.py) expects a fresh destination for each new session.
+
+At handoff, `main` was at `7144ee93`, which removed Starter. Reproduce the 52-run schedule on the recorded branch revisions. Before running against a newer sample set, choose a replacement small-scene control and establish a new baseline. Keep the old results separate. Resolve D10 before drawing performance conclusions. Set `OCCLUSION_UNDER_LOAD=1` on shared machines. Use an idle machine for timing decisions.
+
+To read the completed session again from the plan worktree, run the following command. It rewrites the generated table and returns exit status 1 for this capture.
 
 ```zsh
-python3 -I tools/occlusion_pairs.py capture out/occlusion/L1
+python3 -I tools/occlusion_pairs.py report out/occlusion/L1
 ```
-
-Results follow after the session.
