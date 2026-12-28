@@ -1,6 +1,6 @@
 # Mac builds · 95c4f6cb
 
-We built Forest, Mountains, Room, Outpost, Crates, Hills, Starter and Hello for arm64 at High quality with ad hoc signatures. The build Mac ran macOS 27.2.1 and Blood 0.0.22. The raw files are in `out/mac-builds-22/`. No game, sample, editor or packaged app was started.
+We built Forest, Mountains, Room, Outpost, Crates, Hills, Starter and Hello for arm64 at High quality with ad hoc signatures. The build Mac ran macOS 27.2.1 and Blood 0.0.22. The raw files are in `out/mac-builds-22/`. The offline checks ran without launching the editor or games. The live checks below followed on the same Mac.
 
 Commit `7144ee93` removed the Starter sample, so we used the editor’s `templates/new_game` template at `out/mac-builds-22/.blood/starter`, with sources linked from the worktree’s ignored build area.
 
@@ -13,8 +13,8 @@ Commit `7144ee93` removed the Starter sample, so we used the editor’s `templat
 | D5 | Extract each archive and compare every signed file with the original | pass · 8 × `PASS archive` | `archives/SHA256SUMS`, `archive-check/<package>.txt` |
 | D6 | Verify delivery archives beside the script and three argument files | pass · `forest.zip: OK`, `mountains.zip: OK`, `room.zip: OK`, `starter.zip: OK` | `deliver/SHA256SUMS` |
 | D7 | Record build checks and live sessions | this page | — |
-| D8 | Build Starter and Room twice in the editor and compare the first exports | open: live session L1 | `compare-editor-starter.txt`, `compare-editor-room.txt`, L1 answer |
-| D9 | Launch, quit and relaunch on a clean Apple silicon Mac | open: live session L2 | `clean-mac/results.txt`, `clean-mac/evidence/` |
+| D8 | Build Starter and Room twice in the editor and compare the first exports | pass · Starter `PASS compare (executable=exact, shaders=exact)` · Room `PASS compare (executable=exact, shaders=exact)` · Yes (answered by Codex), both second presses showed `Build could not start` and `already exists. Choose another title.` | `compare-editor-starter.txt`, `compare-editor-room.txt`, `editor/L1.txt` |
+| D9 | Launch, quit and relaunch on a clean Apple silicon Mac | not seen running · a second clean Mac was unavailable | `clean-mac/status.txt`, local observations in `local-mac/observations.txt` |
 
 Both exact checks passed. The compare flags file contains one empty line.
 The two Starter release links had identical SHA-256 digests. Both independent shader packs matched byte for byte. The saved profile JSON was accepted.
@@ -33,6 +33,12 @@ The two Starter release links had identical SHA-256 digests. Both independent sh
 | hello | 15.0 | 15.0 |
 
 ## Live sessions
+
+For L1, Codex used the unchanged executable from `tools/editor.sh` in a temporary app bundle so the screen tool could select its window. Starter used `BLOOD_DB=out/plan22-store` for the project’s own compiler cache. Both signed executables and both pairs of signature files also matched.
+
+For the local part of L2, Codex ran the extracted apps from a separate volume outside all checkouts with `PATH=/usr/bin:/bin` on macOS 27.2.1. Forest and Room showed their scenes three times each, Starter twice and Mountains once. Mountains had no per-game master-volume control for the requested 1% setting, so the remaining local launches were skipped. All four apps kept their original file hashes and valid signatures. No new crash reports appeared. All times were measured under load and excluded from the verdict.
+
+Clean Mac launches, relaunches and quarantine handling for all four games were **not seen running**. P12 still requires the second Mac’s `clean-mac/results.txt` and `clean-mac/evidence/`.
 
 The original sheets and proof commands follow verbatim. For this revision, substitute the template project above for `samples/starter` in L1 and P11 and pass its workspace path to `tools/editor.sh` before `--open starter`.
 
