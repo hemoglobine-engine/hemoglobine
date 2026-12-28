@@ -22,6 +22,8 @@ PERIODS = {"paving": 4.0, "trim": 2.75}
 PERIOD = 5.33
 STONES = ("stone", "paving", "trim", "rock")
 PICTURES = (*STONES, "bark")
+# No root grows into these.
+HARD = (*STONES, "slate", "bronze", "iron")
 
 
 def v(*numbers):
@@ -51,6 +53,23 @@ def scrambled(x):
         x = (x ^ x >> np.uint32(16)) * np.uint32(0x7FEB352D)
         x = (x ^ x >> np.uint32(15)) * np.uint32(0x846CA68B)
     return x ^ x >> np.uint32(16)
+
+
+def crosses(ones, others):
+    """If an edge of the triangles `ones` goes through one of `others` (Moeller and Trumbore, "Fast, Minimum Storage Ray/Triangle Intersection", 1997)."""
+    a, b, c = others[:, 0], others[:, 1], others[:, 2]
+    first, second = b - a, c - a
+    for one in ones:
+        for start, way in zip(one, np.roll(one, -1, axis=0) - one):
+            side = np.cross(way, second)
+            size = (first * side).sum(1)
+            size[abs(size) < 1e-12] = np.inf
+            u = ((start - a) * side).sum(1) / size
+            turned = np.cross(start - a, first)
+            w, along = turned @ way / size, (second * turned).sum(1) / size
+            if np.any((u >= 0) & (w >= 0) & (u + w <= 1) & (along >= 0) & (along <= 1) & np.isfinite(size)):
+                return True
+    return False
 
 
 class Random:
@@ -270,17 +289,19 @@ class Ruin:
         for number, (first, last, at, radius, height) in enumerate(self.rocks):
             for _, foot, tall in self.trees:
                 away = np.hypot(at[0] - foot[0], at[2] - foot[2])
-                if away < radius * 1.14 + tall * 0.11 and at[1] + height * 1.07 > foot[1] - 0.24 and at[1] - height * 0.25 < foot[1] + 0.55:
+                if away < radius * 1.14 + tall * 0.11 and at[1] + height * 1.07 > foot[1] - 0.37 and at[1] - height * 0.25 < foot[1] + 0.55:
                     gone.add(number)
         removed = {i for number in gone for i in range(*self.rocks[number][:2])}
         self.rocks = [rock for number, rock in enumerate(self.rocks) if number not in gone]
         self.triangles = [x for i, x in enumerate(self.triangles) if i not in removed]
 
     def plant_trees(self):
-        """Each trunk stands in a mound of soil, and its roots go round the rocks."""
+        """Each trunk stands in a mound of soil, and its roots go round the rocks and past what is built."""
+        stones = np.array([corners for _, material, _, _, *corners in self.triangles if material in HARD])
         for name, foot, height in self.trees:
             self.name = name
-            reach, bottom, sides = height * 0.28, foot[1] - 0.30 if foot[1] > 3 else -1.19, 18
+            # The tree on the gate stands 0.11 above the stone.
+            reach, bottom, sides = height * 0.28, foot[1] - 0.12 if foot[1] > 3 else -1.19, 18
 
             def at(share, angle, lift=0.0):
                 wide = reach * share * (1 + 0.12 * np.sin(angle * 3 + foot[0]) + 0.07 * np.cos(angle * 5 + foot[2]))
@@ -293,9 +314,9 @@ class Ruin:
                 for near, far in zip(shares, shares[1:]):
                     self.quad(at(near, a), at(far, a), at(far, b), at(near, b), "soil", 1, Y)
             for i in range(6):
-                self.root(at, height, i)
+                self.root(at, height, i, stones)
 
-    def root(self, at, height, number):
+    def root(self, at, height, number, stones):
         for end in (0.72, 0.58, 0.45):
             for offset in (0, 0.24, -0.24, 0.43, -0.43):
                 angle = TAU * number / 6 + 0.27 + offset
@@ -303,10 +324,15 @@ class Ruin:
                     continue
                 a, b = at(0.22, angle, height * 0.067), at(mix(0.22, end, 0.38), angle, height * 0.027)
                 c, d = at(mix(0.22, end, 0.70), angle, height * 0.011), at(end, angle, -height * 0.012)
+                before = len(self.triangles)
                 self.rod(a, b, height * 0.037, height * 0.024, "bark", 6)
                 self.rod(b, c, height * 0.023, height * 0.012, "bark", 6)
                 self.rod(c, d, height * 0.011, 0, "bark", 6)
-                return
+                own = np.array([corners for _, _, _, _, *corners in self.triangles[before:]])
+                close = stones[np.all((stones.min(1) <= own.max((0, 1))) & (stones.max(1) >= own.min((0, 1))), axis=1)]
+                if not crosses(own, close) and not crosses(close, own):
+                    return
+                del self.triangles[before:]
 
     def is_free(self, point, radius):
         for _, _, at, wide, height in self.rocks:
@@ -407,7 +433,7 @@ def build():
     for _ in range(34):
         at = (random(-6.9, -3.68), -0.2, random(-1, 10))
         rock(at, random(0.5, 1.9), random(0.7, 2))
-    for i, (at, height, lean) in enumerate((((-5.35, 0.86, 3.26), 7.9, 0.168), ((-6.42, 0.74, 8.1), 5.1, -0.08), ((6.64, 0.65, 5.88), 6.7, -0.26), ((4.64, 0.46, 2.4), 6.4, -0.21)), 1):
+    for i, (at, height, lean) in enumerate((((-5.55, 0.86, 3.45), 7.9, 0.168), ((-6.42, 0.74, 8.1), 5.1, -0.08), ((6.64, 0.65, 5.88), 6.7, -0.26), ((4.64, 0.46, 2.4), 6.4, -0.21)), 1):
         piece(f"oak_{i}", at)
         ruin.tree(at, height, lean)
     for _ in range(144):
