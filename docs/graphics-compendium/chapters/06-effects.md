@@ -12,7 +12,7 @@ Capture a full-resolution world with surface sampling intact. Toggle only the wo
 
 ## FX-2 Test a restrained dither
 
-Use a high-precision gradient as a control. Try fewer colour levels at native resolution, first without dither and then with some. In this engine these are `Film.color_levels` and `Film.ordered_dither`. For another renderer see [finish.glsl](../tools/finish.glsl). A small ordered pattern, a fine noise texture and no pattern are separate experiments. The algorithm of the studied game is unknown.
+Use a high-precision gradient as a control. Try fewer colour levels at native resolution, first without dither and then with some. In this engine these are `Film.color_levels` and `Film.ordered_dither`. For another renderer see [finish.glsl](../tools/finish.glsl). A small ordered pattern, a fine noise texture and no pattern are separate experiments. The algorithm of the reference pictures is unknown.
 
 **Check** Inspect sky, midtone wall and dark doorway at rest and in motion. Reject visible crossing stripes, patterned shadows or dominant grid structure.
 

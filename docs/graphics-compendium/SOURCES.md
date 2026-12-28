@@ -1,6 +1,6 @@
 # Sources
 
-This is an independent study. Queen’s Domain and its pictures belong to their owners. No picture of the game is stored in this folder. Do not add one, and do not take art from the links into a game.
+The game Queen’s Domain was only a reference for this guide. The engine does not rebuild it. The game and its pictures belong to their owners. No picture of the game is stored in this folder. Do not add one, and do not take art from the links into a game.
 
 The sources were collected on 27 December 2026. “Confirmed” says if the text of the page was opened again on 28 December 2026 and says what this guide takes from it.
 

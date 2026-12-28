@@ -29,9 +29,11 @@ The rules hold for any renderer. This table says where Hemoglobine has the match
 | CHECK-1 to CHECK-4 | A script plays the game without a window, and `shot NAME` writes a PNG | [A run without a window](../guide/start.md#a-run-without-a-window) |
 | CHECK-5, FX-5 | `app.show_profiler` and the `profile` command give the times on the CPU and the GPU. There is no view of overdraw | [Tools for development](../guide/start.md#tools-for-development), [measuring a Mac window](../harness.md#measuring-a-mac-window) |
 
-`samples/queens_domain` uses a fixed exposure, mist with its own light, lamp glow, 32 colour levels and ordered dither.
+`samples/flooded_ruin` uses a fixed exposure, mist with its own light, lamp glow, 32 colour levels and ordered dither.
 
-## What is known about the studied game
+## About the game that served as a reference
+
+Nothing here is a target for this engine or for a game made with it.
 
 ### Documented
 

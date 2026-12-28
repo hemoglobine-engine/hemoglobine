@@ -1,6 +1,6 @@
 # Graphics compendium
 
-This guide is about the look of a first-person place: its scale, surfaces, light, nature, effects and interface. It was made by studying 23 published pictures of the game Queen’s Domain. Use it to design a different place with a related sense of scale, texture and light. The pictures are not stored here. Each one has a [written study](SOURCES.md#studies) with measured display colours and a link to the publisher.
+This guide is about the look of a first-person place: its scale, surfaces, light, nature, effects and interface. Its rules hold for any such place and belong to no game. The reference for them was 23 published pictures of one game, which [the sources](SOURCES.md) name. The pictures are not stored here. Each one has a [written study](SOURCES.md#studies) with measured display colours and a link to the publisher.
 
 For a quick start read [the tide gauge](examples/tide-gauge.md), a worked brief.
 

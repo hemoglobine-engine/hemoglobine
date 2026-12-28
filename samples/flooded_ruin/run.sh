@@ -3,5 +3,5 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out
-(cd ../.. && "${BLOOD:-blood}" build queens_domain.main -o samples/queens_domain/out/queens_domain)
-exec ./out/queens_domain "$@"
+(cd ../.. && "${BLOOD:-blood}" build flooded_ruin.main -o samples/flooded_ruin/out/flooded_ruin)
+exec ./out/flooded_ruin "$@"
