@@ -177,6 +177,8 @@ pub struct RoomCaptureRun {
     priv targets: Option<RenderTargets> = .None
     priv pending: Option<platform.PendingFrame> = .None
     priv filtered: Option<environment_light.RoomProbes> = .None
+    priv cpu_ns: u64 = 0
+    priv gpu_ns: u64 = 0
     priv next_face: u64 = 0
     priv measure: bool = false
     priv report: RoomCaptureReport = RoomCaptureReport {}
@@ -204,6 +206,14 @@ pub fn RoomCaptureRun.free(move run: RoomCaptureRun) needs { platform.Rt } {
     for cube in move cubes { cube.free() }
 }
 
+// Time spent on the GPU so far, including the final filter after publication.
+pub fn RoomCaptureRun.gpu_ns(run: RoomCaptureRun) -> u64 { run.gpu_ns }
+
+// The caller can count submissions separately from polls and budget deferrals.
+pub fn RoomCaptureRun.submissions(run: RoomCaptureRun) -> u64 {
+    run.next_face + (if run.filtered.is_some() { 1 } else { 0 })
+}
+
 // A pending face and a harness look use the same spare upload slot.
 pub fn RoomCaptureRun.busy(run: RoomCaptureRun) -> bool needs { platform.Rt } {
     if run.pending is .Some(frame) { return !frame.is_completed() }
@@ -226,15 +236,17 @@ pub fn RoomCaptureRun.models_available(mut run: RoomCaptureRun, renderer: Render
 // After an error the installed maps stay, and the caller frees the run.
 pub fn Renderer.step_room_capture(
     mut renderer: Renderer, mut run: RoomCaptureRun, sky: skylight.Sky,
-    settings: RenderSettings = RenderSettings {}, seconds: f32 = 0.0
+    settings: RenderSettings = RenderSettings {}, seconds: f32 = 0.0, budget_ns: u64 = std.u64.MAX
 ) -> bool needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
     if renderer.particles.is_some() || renderer.refraction.requested {
         fail platform.GpuError { message: "capture probes outside a frame, before scheduling water or particles" }
     }
     if run.busy() { return false }
+    let began = std.perf.now_ns()
     if run.pending.take() is .Some(frame) {
         // is_completed has already observed the fence. Consume its result and release the slot.
         let done = frame.wait()
+        run.gpu_ns += measured_gpu_ns(done) ?? 0
         if run.measure {
             if run.filtered.is_some() { run.report.filter_gpu_ns = measured_gpu_ns(done) }
             else {
@@ -254,8 +266,13 @@ pub fn Renderer.step_room_capture(
         std.mem.replace(mut renderer.reflections.rooms, move maps).free()
         return true
     }
+    // The first face can start immediately. Charge each following submission
+    // against the cumulative budget supplied by the game. CPU and GPU overlap.
+    // Never delay publication of a completed set to meet the budget.
+    if std.num.max(run.cpu_ns, run.gpu_ns) > budget_ns { return false }
     if run.next_face == run.rooms.len() * 6 {
         renderer.filter_room_capture(mut run)?
+        run.cpu_ns += std.perf.now_ns() - began
         return false
     }
     if run.next_face == 0 {
@@ -310,6 +327,7 @@ pub fn Renderer.step_room_capture(
     renderer.renew_all_shadows()
     renderer.reset_history()
     run.next_face += 1
+    run.cpu_ns += std.perf.now_ns() - began
     false
 }
 

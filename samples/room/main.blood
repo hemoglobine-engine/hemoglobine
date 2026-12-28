@@ -19,7 +19,9 @@ room                    a room and its yard, in a window
   --bounce              traces diffuse light at Scene or High quality, automatic at Highest
   --reflections         refreshes room cubes after lighting or door changes and traces screen reflections
   --reflection-burst    draws a whole set of room cubes in one frame gap, to measure it
-  --reflection-spread   draws one face of the room cubes in each frame gap
+  --reflection-spread   draws at most one face between game frames
+  --reflection-budget P targets P percent of ordinary frame work for spread refreshes (1 to 100, default 15)
+  --reflection-steps N  screen trace steps per ray in a window (1 to 128, 0 for probes only)
   --reflection-proof    with --reflections, B changes the table colour, L moves it, screen trace off
   --develop             shows frame timings and reloads shaders and talk.json on edits
                         Slang compiles in the background when more than one worker is available
@@ -295,10 +297,20 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
     app.show_profiler(mut run, has_flag("--develop"))
     let seconds = number_option("--seconds", 0.0)
     let spread = spreads_reflections()
+    let percent = number_option("--reflection-budget", captures.budget_percent)
+    if percent.is_finite() { captures.budget_percent = std.f64.clamp(percent, 1.0, 100.0) }
+    let tracing = flat_renderer.Reflections {}
+    // ReflectionPass.prepare accepts 1 to 128 steps. Distance zero skips screen tracing.
+    let steps = number_option("--reflection-steps", tracing.steps.to_f64())
+    if steps.is_finite() {
+        if steps < 1.0 { tracing.distance = 0.0 }
+        else { tracing.steps = std.f64.min(steps, 128.0).to_u32() }
+    }
     while !app.input.quit_requested {
         poll_reloads(mut app)
         app.defer_looks(captures.busy())
         let .Some(turn) = app.next_frame(mut run) else { continue }
+        let game_start = std.perf.now_ns()
         app.update_saves(save_worker)
         for event in app.take_save_events() { session.handle_save_event(mut app, event, turn.total_time) }
         for path in std.mem.take(mut app.changed_files) { session.reload_story(mut app, path, turn.total_time) }
@@ -320,6 +332,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         app.profiler.end()
         let step_fraction = app.steps.fraction
         let scene = update_scene(mut app, mut session, (turn.target.w.to_f32(), turn.target.h.to_f32()), step_fraction, turn.dt)
+        if scene.render_settings.reflections.is_some() { scene.render_settings.reflections = .Some(tracing) }
         if captures.proof.take() is .Some(taken) {
             let table = taken
             table.show(mut app, mut scene, run.frame_count)
@@ -342,6 +355,12 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
             app.publish("reflection_profile", captures.measurement)
             app.publish("reflection_steps", captures.steps)
             app.publish("reflection_deferred_frames", captures.deferred_frames)
+            app.publish("reflection_budget_percent", captures.budget_percent)
+            app.publish("reflection_budget_frames", captures.budget_frames)
+            app.publish("reflection_game_cpu_ns", captures.game_cpu_ns)
+            app.publish("reflection_game_gpu_ns", captures.game_gpu_ns)
+            app.publish("reflection_gpu_ns", captures.gpu_ns)
+            app.publish("reflection_trace_steps", if captures.proof.is_some() || tracing.distance == 0.0 { 0 } else { tracing.steps })
             app.publish("reflection_step_max_ns", captures.step_max_ns)
             app.publish("reflection_interval_max_ns", captures.interval_max_ns)
             app.publish("reflection_restarts", captures.restarts)
@@ -357,7 +376,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
             app.publish("door_open", session.game.is_door_open)
         }
         app.present_scene(mut run, move turn, move scene_pass)
-        captures.mark_frame()
+        captures.mark_frame(game_start, run.window_gpu_seconds)
         if !run.has_pending_look() && !app.look_waiting() { captures.refresh(mut app, session, spread) }
         if seconds > 0.0 && app.frame_time.total_seconds > seconds {
             std.sys.Stdio.eprintln("${run.frame_count} frames in $seconds s, ${app.fps_counter.label()}, ${(app.renderer.dynamic_resolution.scale * 100.0).round().to_u64()} % of the resolution")
@@ -454,6 +473,12 @@ struct RoomCaptures {
     // The newest refresh: the calls that drew, the longest of them, and their sum.
     steps: u64 = 0
     deferred_frames: u64 = 0
+    // No source for the default share. Keep the full cube and vary how often we submit.
+    budget_percent: f64 = 15.0
+    budget_frames: u64 = 0
+    game_cpu_ns: u64 = 0
+    game_gpu_ns: u64 = 0
+    gpu_ns: u64 = 0
     step_max_ns: u64 = 0
     run_ns: u64 = 0
     // The time between two frames, and the longest one that held drawing of the newest refresh.
@@ -470,6 +495,10 @@ struct RoomCaptures {
 priv fn RoomCaptures.begin_attempt(mut captures: RoomCaptures) {
     captures.steps = 0
     captures.deferred_frames = 0
+    captures.budget_frames = 0
+    captures.game_cpu_ns = 0
+    captures.game_gpu_ns = 0
+    captures.gpu_ns = 0
     captures.step_max_ns = 0
     captures.run_ns = 0
     captures.interval_max_ns = 0
@@ -483,8 +512,12 @@ priv fn RoomCaptures.note_work(mut captures: RoomCaptures, elapsed_ns: u64) {
 }
 
 // Call it once in each frame, before `refresh`. The drawing of one call counts in the interval that the next call measures.
-priv fn RoomCaptures.mark_frame(mut captures: RoomCaptures) {
+priv fn RoomCaptures.mark_frame(mut captures: RoomCaptures, game_start: u64, gpu_seconds: f64) {
     let now = std.perf.now_ns()
+    if captures.run.is_some() {
+        captures.game_cpu_ns += now - game_start
+        if gpu_seconds > 0.0 { captures.game_gpu_ns += (gpu_seconds * 1.0e9).round().to_u64() }
+    }
     if captures.frame_mark_ns != 0 {
         captures.frame_interval_ns = now - captures.frame_mark_ns
         if captures.worked { captures.interval_max_ns = std.num.max(captures.interval_max_ns, captures.frame_interval_ns) }
@@ -565,13 +598,23 @@ priv fn RoomCaptures.step_run(mut captures: RoomCaptures, mut renderer: flat_ren
         instance.is_visible = false
         instance.casts_shadow = false
     }
-    let result = try { renderer.step_room_capture(mut run, sky, settings)? }
+    let game_ns = std.num.max(captures.game_cpu_ns, captures.game_gpu_ns)
+    let budget_ns = (game_ns.to_f64() * captures.budget_percent / 100.0).to_u64()
+    let before = run.submissions()
+    let result = try { renderer.step_room_capture(mut run, sky, settings, 0.0, budget_ns)? }
+    captures.gpu_ns = run.gpu_ns()
     renderer.instances.update(figure) { mut instance =>
         instance.is_visible = visible
         instance.casts_shadow = casting
     }
     // Collecting the filter result publishes the maps without another submission.
-    if result is .Ok(false) { captures.note_work(std.perf.now_ns() - start) }
+    if result is .Ok(false) {
+        if run.submissions() > before { captures.note_work(std.perf.now_ns() - start) }
+        else {
+            captures.budget_frames += 1
+            captures.worked = true
+        }
+    }
     result?
 }
 
