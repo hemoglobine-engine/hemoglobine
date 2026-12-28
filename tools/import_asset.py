@@ -75,7 +75,7 @@ def pack_gltf(source, dest):
         out.write(binary)
 
 
-def prepare(source, stage):
+def prepare(source, stage, smoothing=None):
     source = source.resolve(strict=True)
     ext = source.suffix.lower()
     if not source.is_file() or source.name.startswith(".") or ext not in {".glb", ".gltf", ".png", ".ogg", ".wav"}:
@@ -89,6 +89,13 @@ def prepare(source, stage):
             pack_gltf(source, glb)
         else:
             shutil.copyfile(source, glb)
+        settings = inputs / (source.stem + ".subdivision.json")
+        beside = source.with_suffix(".subdivision.json")
+        if smoothing:
+            levels, angle, crease = map(float, smoothing)
+            settings.write_text(json.dumps({"levels": levels, "crease_angle": angle, "crease": crease}, indent=2) + "\n", encoding="utf-8")
+        elif beside.is_file():
+            shutil.copyfile(beside, settings)
         command = Path(__file__).resolve().with_name("models.sh")
         subprocess.run(["bash", command, inputs, stage / "assets/models", source.stem], check=True)
     else:
@@ -109,6 +116,6 @@ def prepare(source, stage):
 
 if __name__ == "__main__":
     try:
-        prepare(Path(sys.argv[1]), Path(sys.argv[2]))
+        prepare(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:6])
     except (OSError, ValueError, IndexError, KeyError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Import failed: {error}")
