@@ -261,6 +261,8 @@ Add `canopy` to the shader files and include `plants_view.shader_header()`, `wea
 
 Call `Canopy.update` once per frame after setting the camera. This prepares the visible list and the wind of two frames. Call `Canopy.draw` in the surface pass. Nearby trees have three masked cards. The side cards taper to zero near `CanopyStyle.impostor_distance`, leaving one camera-facing impostor. Wind bends the cards and writes motion for antialiasing.
 
+Trees shrink to nothing between 75% and 100% of `TreeBounds.view_distance`, measured along x and z from the camera. So no tree appears or vanishes at full size. Sun shadows keep the full size. `Canopy.set_detail_switches(false)` draws every visible tree with all three cards and skips the cut at the view distance. Both tapers stay. Its picture equals the normal picture when no detail switch shows. Forest and Mountains select it with `--no-tree-switches`.
+
 For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw the same mask with `.Shadow` and the cascade index. The shadow uses the rest pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
 
 ### Cull outdoor surfaces against the current frame
