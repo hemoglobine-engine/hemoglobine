@@ -312,6 +312,20 @@ reflections.request_planar_reflection(mut app.renderer, height, rain)
 
 Keep the height, rain, plane limit and ripple strength unchanged until `draw_reflected`. The renderer checks opaque depth in 16 by 16 pixel blocks and skips shading mirror tiles that no visible water sample can reach. It expands the bounds for waves and bilinear filtering. Both views retain the original pixel scale. Rain and a camera within two centimetres of the plane fall back to the full mirror when above water. Keep `app.renderer.request_planar_reflection(height)` for other consumers and for a full comparison view.
 
+When a single horizontal lake is the only draw after lighting, the lake can read the lit colour in place and compare the original opaque depth. This avoids copying two whole textures. Use this request instead of the ordinary planar request, before the surface pass.
+
+```blood
+lake.request_final_reflection(reflections, mut app.renderer, height, rain)
+let surfaces = app.begin_surface_pass(frame, scene)
+let pass = app.light_surfaces(frame, move surfaces)
+lake.draw_reflected(reflections, pass.pass, app.renderer, wind, rain)
+app.finish_scene(frame, target, move pass)
+```
+
+Use the same lake, height and optical settings throughout. Finish or present immediately after drawing the lake. The direct pass has no depth attachment. It reads the original depth as a texture and tests it in the lake shader. In this mode `renderer.uses_direct_planar_pass()` returns true and `renderer.refraction_view()` returns `.None`.
+
+The renderer uses the usual copies if another consumer requests refraction, the lake has mixed heights, rain is active, the requested plane is unavailable, or the frame has transparent models, glass or a separate emission draw. For multiple water draws or extra scene geometry, keep the ordinary request and its depth attachment.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.

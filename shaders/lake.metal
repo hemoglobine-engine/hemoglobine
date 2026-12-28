@@ -161,6 +161,28 @@ static inline float4 planar_water(LakeFragment in, constant View& view, constant
     return float4(light * shore, shore);
 }
 
+static inline float3 lake_transmission(LakeFragment in, constant View& view, constant LakeData& lake,
+                                       constant LakeOptics& optics, float stored, thread float& path) {
+    path = 0;
+    if (stored <= 0) return 0;
+    path = max(0.0, length(point_at(view, in.position.xy, stored) - view.eye.xyz) - length(in.world - view.eye.xyz));
+    return exp(-max(optics.extinction.rgb, 0.0) * (path / max(lake.clear_depth, 1e-3)));
+}
+
+// This variant has no depth attachment. It compares against the original
+// depth texture and fetches the current HDR colour from the same pixel.
+fragment float4 direct_planar_lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SETTINGS_ARGS,
+                                      SUN_ARGS, FOG_ARGS, LAMP_ARGS, LAKE_FRAGMENT_ARGS, LAKE_OPTICS_ARGS, float4 current [[color(0)]]) {
+    if (in.depth <= 0) discard_fragment();
+    float stored = bed_depth.read(uint2(in.position.xy));
+    if (stored > in.position.z || (optics.plane.w > 0 && view_depth(view, in.world) >= optics.plane.w)) discard_fragment();
+    float path;
+    float3 through = lake_transmission(in, view, lake, optics, stored, path);
+    float4 color = planar_water(in, view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lake, optics,
+                                planar_color, current.rgb, through, path);
+    return fogged(color, fog, fog_levels, in.world);
+}
+
 fragment float4 reflected_lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SETTINGS_ARGS,
                                   SUN_ARGS, FOG_ARGS, LAMP_ARGS, LAKE_FRAGMENT_ARGS, LAKE_OPTICS_ARGS) {
     if (in.depth <= 0) discard_fragment();
@@ -169,12 +191,8 @@ fragment float4 reflected_lake_fs(LakeFragment in [[stage_in]], constant View& v
     if (stored > in.position.z) discard_fragment();
     // Straight-through transmission along the camera ray. The two samples
     // use the same pixel centre and the same reverse-depth projection.
-    float3 through = 0;
-    float path = 0;
-    if (stored > 0) {
-        path = max(0.0, length(point_at(view, in.position.xy, stored) - view.eye.xyz) - length(in.world - view.eye.xyz));
-        through = exp(-max(optics.extinction.rgb, 0.0) * (path / max(lake.clear_depth, 1e-3)));
-    }
+    float path;
+    float3 through = lake_transmission(in, view, lake, optics, stored, path);
     if (optics.plane.y > 0 && abs(in.world.y - optics.plane.x) < 1e-4) {
         if (optics.plane.w > 0 && view_depth(view, in.world) >= optics.plane.w) discard_fragment();
         float4 color = planar_water(in, view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lake, optics,
