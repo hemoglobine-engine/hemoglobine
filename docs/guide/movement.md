@@ -242,7 +242,7 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - On later slices of a fast turn or a redirected path, the engine checks ground, static solids, hulls and mesh triangles even when the body starts closer than the solver’s contact tolerance. A small positive gap stays clear until contact. A point already touching can settle within the allowed overlap. At the limit the sweep checks for inward motion, allowing a micrometre of rounding at the boundary. On a plane it uses the full remaining line segment to detect a shallow descent.
 - On a horizontal plane the cylinder sweep follows the lowest support at each end of each chord. Tilting can put this point between rim samples. If the first support was already within tolerance and rocking lowers the opposite rim too far, the sweep also checks that point from its own starting height. Spinning around the cylinder's own axis leaves its support height unchanged.
 - When a wide body descends across a ridge, the sweep checks whether its underside approaches the shared edge even on the slope facing away from its travel. This works on supplied grids and on ridges represented by the fallback height samples.
-- A landscape reports its grid automatically. Other height functions use 5 cm squares by default. Each square has four triangles meeting at a sampled center. This catches some ridges between corner samples. Smaller features can still fall between probes. For a known grid, return `.Grid { cell_size, origin }` from `Terrain.collision_sampling` or override it with `Config.ground_cells`. These grids keep their original two triangles per cell. A flat plane can return `.Plane`.
+- A landscape reports its grid automatically. Other height functions use 5 cm squares by default. Each square has four triangles meeting at a sampled center. This catches some ridges between corner samples. A ridge narrower than one square falls between the samples. The sweep course in Crates has such a ridge, 0.02 m wide. Set `Config.ground_cells` to a cell no larger than half the base of the narrowest ridge. For a known grid, return `.Grid { cell_size, origin }` from `Terrain.collision_sampling` or override it with `Config.ground_cells`. These grids keep their original two triangles per cell. A flat plane can return `.Plane`.
 - Call `step` only with fixed steps. The same calls give the same result.
 - `save_state` preserves handles, sleeping groups, moving targets and the impulses used to resume joints and contacts. Pass the same `Config`, world and fixed step when resuming. Older saves have no per-point impulses, so an awake pile can settle differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
@@ -348,6 +348,40 @@ To instrument another scene, call `bodies.set_solver_profiling(true)` once and r
 - `grouping_ns` covers constraint grouping and scratch space. `solve_ns` includes integration, parallel work, joins and the serial scatter of results. `scatter_ns` is already part of `solve_ns`.
 - `writeback_ns` covers storing motions and joint results. `finish_ns` includes continuous sweeps, events and sleep. `total_ns` spans the rigid-body step. Cloth, buoyancy setup, fracture processing and rendering occur outside it.
 - `active_threads` counts distinct threads that executed chunks, including the caller if it participated. `least_chunks` and `most_chunks` give the range per participating thread. All three are zero on the serial path. The widest group counts are zero when grouping was skipped. These counts cannot establish simultaneous execution or a match in simulation state.
+
+### Running the sweep course
+
+Crates with `--course` adds 18 cases in three separate rigid-body worlds beside the yard.
+
+```sh
+blood build crates.main --release -o samples/crates/out/course/crates
+(cd samples/crates && env -u BLOOD_THREADS -u HEMOGLOBINE_PHYSICS_TRACE ./out/course/crates --course --script "wait 5" 2>out/course/final.log; echo "final exit $?" >> out/course/exits.txt)
+```
+
+The script writes the course report to `samples/crates/out/course/final.log`. In each event, the number is the step within the case, starting at zero. `B` marks entry and `E` marks exit.
+
+| Case | What moves | Expected report |
+|---|---|---|
+| `pass` | A free ball crosses a thin plate | `events=0B,0E` |
+| `shuttle` | A moving ball crosses the plate six times, reversing each step | `events=0B,0E,1B,1E,2B,2E,3B,3E,4B,4E,5B,5E` |
+| `dwell` | A ball stops inside the plate and leaves on step 4 | `events=0B,4E` |
+| `gap_wide` | A ball passes two plates with an 8 cm gap between visits | `events=0B,0E,0B,0E` |
+| `gap_brief` | A ball passes two plates with a 1 cm gap between visits | `events=0B,0E,0B,0E` |
+| `turn` | A bar spins past a stationary ball twice | `events=0B,0E,2B,2E` |
+| `turn_gap` | Two blades spin past the ball twice each | `events=0B,0E,0B,0E,2B,2E,2B,2E` |
+| `carried` | A moving plate carries the ball back through the sensor | `events=0B,0E,0B,0E` |
+| `teleport` | A ball jumps clear, moves back inside and leaves again | `events=0B,2E,2B,4E` |
+| `ground_twice` | A sensor ball crosses two ridges in one step | `events=0B,0E,0B,0E` |
+| `ridge_wide_drop_sampled` | A box drops onto the wide ridge on default squares | `deepest_mm` at most 25 |
+| `ridge_wide_lee_sampled` | A box falls across the far slope of the wide ridge on default squares | `deepest_mm` at most 25 |
+| `ridge_narrow_drop_sampled` | A box drops onto the narrow ridge between default samples | Record `deepest_mm` only |
+| `ridge_narrow_lee_sampled` | A box falls across the far slope of the narrow ridge between default samples | Record `deepest_mm` only |
+| `ridge_wide_drop_grid` | A box drops onto the wide ridge on the supplied grid | `deepest_mm` at most 25 |
+| `ridge_wide_lee_grid` | A box falls across the far slope of the wide ridge on the supplied grid | `deepest_mm` at most 25 |
+| `ridge_narrow_drop_grid` | A box drops onto the narrow ridge on the supplied grid | `deepest_mm` at most 25 |
+| `ridge_narrow_lee_grid` | A box falls across the far slope of the narrow ridge on the supplied grid | `deepest_mm` at most 25 |
+
+`limits=` lists the sums of `sensor_limits`, `path_limits`, `ground_limits` and the five search counters over the 20 steps of the case.
 
 ## A car to drive
 
