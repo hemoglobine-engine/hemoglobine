@@ -1,6 +1,7 @@
 #include "flat_renderer_lighting.slang"
 #include "flat_renderer_fog.slang"
 #include "flat_renderer_weather.slang"
+#include "flat_renderer_edges.slang"
 #include "fullscreen.slang"
 #include "screen_trace.slang"
 
@@ -56,7 +57,7 @@ float4 reflection_fs(Full in) : SV_Target {
     if (depth <= 0) return lit;
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
-    surface = weathered(surface, sky.all);
+    surface = weathered(edged(surface, pixel), sky.all);
     float3 to_eye = direction_to_eye(surface.position);
     float3 way = reflect(-to_eye, surface.normal);
     float4 hit = screen_reflection(surface.position, surface.normal, way, surface.roughness);

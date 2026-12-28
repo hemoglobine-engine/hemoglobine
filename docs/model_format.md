@@ -11,6 +11,8 @@ A `.body` file holds one model with its levels of detail. `tools/levels.py` writ
 
 Version 2 holds colours, and textures of the base colour. `tools/levels.py` writes it for a model of Forma. Version 3 holds materials. It writes that for a `.glb` or a `.gltf`. An engine from before version 3 refuses the new file, and this one reads both. A model of version 2 looks as it did.
 
+Worn edges and grime in joints need nothing in this file. The renderer finds the edges in the picture, and an instance says if it takes them, see `docs/guide/picture.md`.
+
 ## The body
 
 Both versions begin with the same parts. V is the number of vertices, L that of the levels of detail, S that of the lines and W that of the panes.

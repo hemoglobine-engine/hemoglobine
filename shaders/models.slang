@@ -3,6 +3,9 @@ static const float FINEST_GROW = 0.8;
 // The last three are x, y and z of the last frame.
 struct Stand { float4 x, y, z; float f, size; uint part, tint; float4 more; float4 last_x, last_y, last_z; };
 
+// 1 for an instance that takes edge bands. Bit 24 of the third number of `more` says so, above the colour of its own light. modules/rendering/model_renderer/instance_blocks.blood writes it.
+[ForceInline] float edge_band_flag(Stand s) { return float((asuint(s.more.z) >> 24) & 1u); }
+
 // A buffer of these and not of single words, because an index such as `first + 3` costs an addition for each read.
 struct VertexWords { uint words[9]; };
 
