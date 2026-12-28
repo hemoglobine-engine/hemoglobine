@@ -33,10 +33,10 @@ static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough)
     return a2 / (d * d) * (0.04 + 0.96 * pow(1 - lh, 5.0)) / max(4 * lh * lh, 0.2);
 }
 
-static inline float3 misted(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, float3 p, float4 light) {
+static inline float3 misted(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, float3 p, float4 light, bool tinted = false) {
     float3 ray = p - v.eye.xyz;
     float dist = length(ray), lost = 1 - exp(-dist * settings.mist_density);
-    if (settings.mist_color[0] >= 0) {
+    if (tinted || settings.mist_color[0] >= 0) {
         float3 tint = float3(settings.mist_color[0], settings.mist_color[1], settings.mist_color[2]);
         float elevation = saturate(ray.y / max(dist, 1e-6));
         return mix(light.rgb, tint * max(0.0, 1 + settings.mist_lift * elevation) * light.a, lost);
@@ -56,9 +56,9 @@ struct SurfacePoint { float3 p, n, color; float rough, glows; };
 
 // A hemisphere centred on the horizon. A positive rise darkens the lowest
 // band of the scene, measured in metres above the chosen base height.
-static inline float3 diffuse_fill(constant SkyData& sky, constant RenderSettings& settings, SurfacePoint s) {
+static inline float3 diffuse_fill(constant SkyData& sky, constant RenderSettings& settings, SurfacePoint s, bool explicit_fill = false) {
     float3 light = mix(sky.ground.rgb, sky.zenith.rgb, 0.5 + 0.5 * s.n.y) + settings.fill_light;
-    if (settings.diffuse_ambient[0] >= 0) {
+    if (explicit_fill || settings.diffuse_ambient[0] >= 0) {
         float3 ambient(settings.diffuse_ambient[0], settings.diffuse_ambient[1], settings.diffuse_ambient[2]);
         float3 lift(settings.diffuse_lift[0], settings.diffuse_lift[1], settings.diffuse_lift[2]);
         light = max(ambient + lift * s.n.y, 0.0);
@@ -68,10 +68,13 @@ static inline float3 diffuse_fill(constant SkyData& sky, constant RenderSettings
 }
 
 // An omnidirectional emitter has a bright core and a soft surround.
-// Ray and distance describe the visible segment, including sky rays.
-static inline float3 lamp_halo(constant View& v, constant LightList& lamps, float3 ray, float distance, float strength) {
-    if (strength <= 0) return 0;
-    float3 glow = 0;
+// Both limits are on the same ray. Compute the radial falloff once,
+// then test each light against the surface and the bed independently.
+struct LampHalos { float3 surface, bed; };
+
+static inline LampHalos lamp_halos(constant View& v, constant LightList& lamps, float3 ray, float distance, float bed_distance, float strength) {
+    if (strength <= 0) return {0, 0};
+    float3 glow = 0, bed = 0;
     #pragma clang loop unroll(full)
     for (int i = 0; i < int(sizeof(lamps.all) / sizeof(LightData)); ++i) {
         if (i >= int(lamps.count)) continue;
@@ -84,9 +87,15 @@ static inline float3 lamp_halo(constant View& v, constant LightList& lamps, floa
         float r2 = dot(radial, radial);
         // The narrow Gaussian is the fifth power of the wide one.
         float w = exp(-1.8 * r2), w2 = w * w;
-        glow += (along >= 0 && along <= distance + 0.21) ? lamp.color.rgb * (w * (0.029 + 0.128 * w2 * w2)) : float3(0);
+        float3 energy = lamp.color.rgb * (w * (0.029 + 0.128 * w2 * w2));
+        glow += (along >= 0 && along <= distance + 0.21) ? energy : float3(0);
+        bed += (along >= 0 && along <= bed_distance + 0.21) ? energy : float3(0);
     }
-    return glow * (strength * lamps.night);
+    return { glow * (strength * lamps.night), bed * (strength * lamps.night) };
+}
+
+static inline float3 lamp_halo(constant View& v, constant LightList& lamps, float3 ray, float distance, float strength) {
+    return lamp_halos(v, lamps, ray, distance, distance, strength).surface;
 }
 
 static inline float3 diffuse_emission(SurfacePoint s, float3 to_eye, float time, constant RenderSettings& settings) {
@@ -102,28 +111,21 @@ static inline float3 diffuse_emission(SurfacePoint s, float3 to_eye, float time,
     return light;
 }
 
-static inline float point_open(constant LightList& lamps, constant LightData& lamp, depth2d<float> map, float3 r) {
+static inline float point_open(constant LightList& lamps, constant LightData& lamp, depth2d<float> map, float3 r, bool full_faces) {
     float3 a = abs(r);
     float distance = max(max(a.x, a.y), a.z);
     if (distance < 2 * LIGHT_SHADOW_NEAR) return 1;
-    float2 face;
-    int index = int(lamp.first_shadow_cell);
-    if (a.y == distance) {
-        if (r.y > 0 && lamp.is_omnidirectional < 0.5) return 1;
-        face = float2(r.x, r.y > 0 ? -r.z : r.z);
-        index += r.y > 0 ? 5 : 0;
-    } else if (a.x == distance) {
-        face = float2(r.x > 0 ? r.z : -r.z, -r.y);
-        index += r.x > 0 ? 1 : 2;
-    } else {
-        face = float2(r.z > 0 ? -r.x : r.x, -r.y);
-        index += r.z > 0 ? 3 : 4;
-    }
+    // Preserve the Y, X, Z tie order on cube edges.
+    bool y = a.y == distance, x = a.x == distance;
+    if (!full_faces && y && r.y > 0 && lamp.is_omnidirectional < 0.5) return 1;
+    uint index = uint(lamp.first_shadow_cell) + (y ? (r.y > 0 ? 5 : 0) : x ? (r.x > 0 ? 1 : 2) : (r.z > 0 ? 3 : 4));
+    float2 face = y ? float2(r.x, r.y > 0 ? -r.z : r.z)
+                    : float2(x ? (r.x > 0 ? r.z : -r.z) : (r.z > 0 ? -r.x : r.x), -r.y);
     // The padded 1.02 face leaves over seven texels at each edge,
     // wider than the four bilinear comparisons, even at a face seam.
     float scale = distance * lamp.shadow_tan_half;
     float2 grid = float2(LIGHT_SHADOW_CELLS.x, lamps.reserved > 0 ? lamps.reserved : LIGHT_SHADOW_CELLS.y);
-    int cols = int(LIGHT_SHADOW_CELLS.x);
+    uint cols = uint(LIGHT_SHADOW_CELLS.x);
     float2 uv = (float2(index % cols, index / cols) + 0.5 + face * (0.5 / scale)) / grid;
     float2 radius = clamp(0.006 / distance, 0.75 * lamps.uv_texel, 2 * lamps.uv_texel) / grid;
     float z = LIGHT_SHADOW_NEAR / max(distance - 0.004 - 3 * scale * lamps.uv_texel, LIGHT_SHADOW_NEAR);
@@ -134,7 +136,7 @@ static inline float point_open(constant LightList& lamps, constant LightData& la
 }
 
 static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunShadowMaps sun_maps,
-                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false) {
+                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false, bool static_points = false) {
     float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
     float dist = length(ray), rough = s.rough;
     float3 to_eye = -ray / dist;
@@ -142,8 +144,8 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
     float3 day = sky_colors.sun.rgb * max(v.sun.y, 0.0) + mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
     bool diffuse = points_only || settings.diffuse_lighting > 0;
     if (diffuse && s.glows > 0)
-        return misted(v, sky_colors, settings, p, float4(diffuse_emission(s, to_eye, v.time, settings) * contact, 1));
-    float3 light = diffuse ? diffuse_fill(sky_colors, settings, s) :
+        return misted(v, sky_colors, settings, p, float4(diffuse_emission(s, to_eye, v.time, settings) * contact, 1), static_points);
+    float3 light = diffuse ? diffuse_fill(sky_colors, settings, s, static_points) :
         sky.light + sky_colors.ground.rgb * day * sky.all * (0.35 + 0.65 * down) + settings.fill_light * day * (0.75 + 0.25 * n.y);
     float3 shine = 0;
 
@@ -151,7 +153,9 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
     if (facing > 0) {
         // The fine static map already offsets each comparison on the receiver plane.
         float3 receiver = sun.static_uv_texel < sun.uv_texel ? p : p + n * (1.5 * sun.static_texel * (1 - facing));
-        float open = sunlight(v, sun, sun_maps, receiver, n, view_depth(v, p));
+        float depth = view_depth(v, p);
+        float open = static_points ? static_sunlight(sun, sun_maps.static_map, static_shadow_point(v, sun, receiver, n, depth))
+                                   : sunlight(v, sun, sun_maps, receiver, n, depth);
         if (!diffuse) open *= smoothstep(0.0, 0.08, facing);
         light += sky_colors.sun.rgb * facing * open;
         if (!diffuse) shine += sky_colors.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
@@ -176,7 +180,7 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
             float fade = 1 - squared / (range * range);
             if (lamp.first_shadow_cell >= 0) {
                 float offset = 0.006 + 0.004 * sqrt(squared) + 0.016 * sqrt(1 - on * on);
-                on *= point_open(lamps, lamp, lamp_map, r + n * offset);
+                on *= point_open(lamps, lamp, lamp_map, r + n * offset, static_points);
             }
             float3 c = lamp.color.rgb * lamps.night * (fade * fade);
             light += c * (on / (squared + 0.22));
@@ -207,7 +211,7 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
         shine += sky_to(v, sky_colors, reflect(-to_eye, n)) * sky.all * (0.04 * (1 - rough) + 0.6 * edge);
     }
 
-    return misted(v, sky_colors, settings, p, float4((s.color * light + shine + s.color * s.glows * settings.glow_strength) * contact, 1));
+    return misted(v, sky_colors, settings, p, float4((s.color * light + shine + s.color * s.glows * settings.glow_strength) * contact, 1), static_points);
 }
 
 static inline SurfacePoint surface_point(float3 p, float3 n, float4 tint) {

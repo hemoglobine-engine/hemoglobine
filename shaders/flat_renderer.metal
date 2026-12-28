@@ -114,14 +114,14 @@ static inline float near_contact_light(depth2d<float> depth, int2 pixel, float a
 static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings,
                                  depth2d<float> depth, texture2d<float> normals, texture2d<float> tints, texture2d<float> skylight,
                                  constant SunShadowData& sun, SunShadowMaps maps, constant LightList& lamps, depth2d<float> lamp_map,
-                                 constant FogData& fog, const device float* fog_levels, bool points_only, bool quads = false) {
+                                 constant FogData& fog, const device float* fog_levels, bool points_only, bool quads = false, bool static_points = false) {
     uint2 at = uint2(in.at.xy);
     float z = depth.read(at);
     float halo = quads ? 0.0 : settings.lamp_halo;
     if (z <= 0) {
         float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
         float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
-        float3 sky = settings.cloud_tint[0] >= 0 ? layered_sky(sky_colors, settings, d)
+        float3 sky = (static_points || settings.cloud_tint[0] >= 0) ? layered_sky(sky_colors, settings, d)
                     : clouded(v, sky_colors, settings, d, sky_to(v, sky_colors, d) + sky_colors.sun.rgb * 20 * disc);
         return float4(sky + lamp_halo(v, lamps, d, INFINITY, halo), 1);
     }
@@ -133,11 +133,12 @@ static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sk
     SurfacePoint surface = surface_point(p, n, tints.read(at));
     if (!points_only && (settings.diffuse_lighting <= 0 || surface.glows <= 0)) surface = weathered(settings, surface, sky.all);
     float contact = 1;
-    if (settings.diffuse_lighting > 0 && settings.contact_strength > 0)
-        contact = settings.contact_strength > 1 ? near_contact_light(depth, int2(at), v.near_distance / z, n, v)
+    if (static_points || (settings.diffuse_lighting > 0 && settings.contact_strength > 0))
+        contact = (static_points || settings.contact_strength > 1) ? near_contact_light(depth, int2(at), v.near_distance / z, n, v)
             : mix(1.0, contact_light(depth, int2(at), v.near_distance / z, v), saturate(settings.contact_strength));
-    float3 color = lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, contact, points_only);
+    float3 color = lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, contact, points_only, static_points);
     color += lamp_halo(v, lamps, (p - v.eye.xyz) / dist, dist, halo);
+    if (static_points) return float4(color, 1);
     return fogged(float4(color, 1), fog, fog_levels, p);
 }
 
@@ -154,6 +155,11 @@ fragment float4 point_light_fs(LIGHT_INPUTS) {
 }
 fragment float4 point_surface_fs(LIGHT_INPUTS) {
     return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true, true);
+}
+// Same twelve contact samples and shadow filters. The CPU verifies
+// these frame-wide choices once, before dispatching the fullscreen draw.
+fragment float4 static_point_surface_fs(LIGHT_INPUTS) {
+    return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true, true, true);
 }
 #undef LIGHT_INPUTS
 

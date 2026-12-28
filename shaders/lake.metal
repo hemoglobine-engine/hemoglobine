@@ -147,8 +147,9 @@ static inline float4 planar_water(LakeFragment in, constant View& view, constant
     float3 foam = optics.foam.rgb * fade * smoothstep(0.72, 0.86, s);
     // The opaque copy already includes mist and lamp glow. Remove the
     // latter before transmission, then limit it to the nearer water depth.
+    LampHalos glow = lamp_halos(view, lamps, ray, dist, dist + path, settings.lamp_halo);
     if (any(through > 0)) {
-        bed -= lamp_halo(view, lamps, ray, dist + path, settings.lamp_halo);
+        bed -= glow.bed;
         if (settings.mist_color[0] >= 0) {
             float3 mist(settings.mist_color[0], settings.mist_color[1], settings.mist_color[2]);
             bed = mist + (bed - mist) * exp(min(path * settings.mist_density, 8.0));
@@ -156,7 +157,7 @@ static inline float4 planar_water(LakeFragment in, constant View& view, constant
     }
     float3 body = mix(misted(view, sky_colors, settings, p, float4(deep, 1)), bed, through);
     body += misted(view, sky_colors, settings, p, float4(foam, 0));
-    float3 light = mix(body, reflected, fresnel) + lamp_halo(view, lamps, ray, dist, settings.lamp_halo);
+    float3 light = mix(body, reflected, fresnel) + glow.surface;
     float shore = saturate(in.depth / 0.08);
     return float4(light * shore, shore);
 }

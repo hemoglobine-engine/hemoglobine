@@ -304,6 +304,10 @@ For reserved lights, count a previous frame as submitted only if it included the
 
 For point-only diffuse lighting, the renderer groups the active light spheres into 64 intervals along their longest world axis. Both cameras use these intervals to skip lights outside a surface's range. The remaining lights keep their original order and exact distance and normal checks. Halo intensity follows the same depth test, drawn inside a projected rectangle in the lighting pass. The shader limits the omitted Gaussian tail to less than 0.000001 linear intensity per source. Half-float blending can change a pixel by one display step.
 
+The renderer selects a shorter lighting shader for dry diffuse surfaces with explicit ambient, cloud and mist colours, near-field contact shadows, no visibility grid and no moving sun casters. All shadowed point lights must use six faces. The renderer checks these conditions each frame. Changing a light to five faces or adding a moving caster restores the regular shader automatically. Both paths keep the same contact samples, receiver-plane filtering and point shadow comparisons.
+
+Planar water evaluates each lamp’s glow once along the viewing ray and applies separate depth limits for the bed and surface. A glow behind the surface can still illuminate the bed without appearing in front of the water.
+
 When one horizontal lake is the only consumer of the mirror, request it through the lake optics before the surface pass.
 
 ```blood
