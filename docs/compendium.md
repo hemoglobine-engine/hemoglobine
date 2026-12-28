@@ -769,3 +769,35 @@ The unchanged GATE-06 uses only the feet to infer unsupported flight. Keep all s
 | Swim and tread water | Three UPPER-6 cycles at 31 breaths per minute gave 708 samples per clip. The mouth stayed 87.20 and 102.00 mm above the water. UPPER-16 projected support margins were 192.62 and 69.34 mm. |
 
 USE-9 directs the eyes to the road. The two wheel and two handlebar warnings in GATE-39 ask for a look at a grasp point. The measured road direction was within 0.00002 degrees in the car and 0.00005 degrees on the bike. Retain these four warnings alongside the five reload warnings. The remaining ordinary-walk comparisons flag swing knees in the crouch and limp, the limp duty factor, and pelvis excursion in limp and directional walks.
+
+## Corrections to measured clips
+
+A measured clip has no keyframes. A person corrects it with offsets on single joint axes. The file `assets/clip_corrections/NAME.json` holds them. The studio does not read it. The data tool of `tools/correct_clips` adds the offsets to a rebuilt clip.
+
+```json
+{
+  "clip": "NAME",
+  "sources_sha256": "the digest of the sources that the correction was made for",
+  "edits": [
+    {"channel": "head.side", "degrees": 2.0, "from_frame": 30, "full_from_frame": 60, "full_to_frame": 90, "to_frame": 120}
+  ],
+  "built_sha256": "the SHA-256 of the clip file that holds built_edits",
+  "built_edits": []
+}
+```
+
+- `channel` is a joint axis: the name of a bone, a dot, and `flex`, `side` or `twist`. The pelvis has no correction, because the legs are solved after it (FEET-2).
+- `degrees` is the offset at full weight. It is a number of the person, and nobody else writes one.
+- The four frames count the stored poses of the clip from 0. The offset rises from `from_frame` to `full_from_frame` and falls from `full_to_frame` to `to_frame`, each with the smoothstep of TIME-11. Only frame 0 can start without a rise, and only the last frame can end without a fall. In a loop the first and the last frame have the same weight (TIME-6).
+- Only the human has corrections.
+
+1. Open the tab **Animation** and choose the clip. In the panel Pose, type a joint axis and press **Add a correction on this joint axis**. Move the sliders. The body shows the change at once, and the editor saves the file.
+2. Build the data tool once: `blood build correct_clips.main -o out/tools/correct_clips`.
+3. Run the gate command with a new folder: `python3 -B tools/compendium_corrections.py --gate --out FOLDER NAME`. It builds the clip with the studio, adds the correction, plays the clip with and without it through both checkers, and fails when a gate is worse with the correction.
+4. Copy `NAME.clip` and `NAME.sources` from `FOLDER/build` to `assets/animation/built`.
+
+`tools/modules.py` refuses a correction that the built clip does not hold. So a rebuild that was copied without step 3 cannot pass. The rebuild audit adds the corrections itself before it compares.
+
+A correction belongs to the sources that it was made for. When the request, a table, a prop or the skeleton of the clip changes, the correction is stale. The data tool stops at it, `tools/modules.py` refuses it, and the panel Pose says so. There a person presses **Keep this correction on the new sources** or **Remove this correction**. A change of solver code is not a change of the sources. The rebuild audit reports it as a difference of the clip.
+
+An agent writes the file with an empty `sources_sha256`, an empty `built_sha256` and an empty list `built_edits`, and runs `python3 -B tools/compendium_corrections.py --stamp NAME`. Without options the command lists every correction as current, waiting, stale or invalid.
