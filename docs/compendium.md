@@ -529,6 +529,32 @@ In `out/pair-1`, contact and release are taken from the shoving actor. At 25 sim
 
 The akimbo file matched `hips-2` byte for byte, including its source record. The motion holds both palms on the moving hip sites, peak drift 0.00046 mm and peak turn error 0.00005 degrees. In 32,400 poses the original 14 body and 9 applicable hand checks passed. GATE-34 and GATE-42 have no solid pair here. The complete trace retains 194,400 web chords and shows no distinct digit crossing.
 
+### Both bodies of a pair on one timeline
+
+`assets/animation_pairs.json` names six pairs. The tab Animation of the editor draws both bodies from the stored clips, with no correction of either pose. In `out/pair-timeline-01` the running editor reported these values.
+
+| Selected clip | Partner clip | Partner x and z in m, yaw in degrees | Own length in s | Partner length in s |
+|---|---|---|---:|---:|
+| `carry` | `carried` | 0.0, 0.0, 0.0 | 1.9355 | 0.0167 |
+| `carried` | `carry` | 0.0, 0.0, 0.0 | 0.0167 | 1.9355 |
+| `drag` | `dragged` | 0.0, -1.13, 0.0 | 1.9355 | 0.0167 |
+| `dragged` | `drag` | 0.0, 1.13, 0.0 | 0.0167 | 1.9355 |
+| `hide_body` | `dragged` | 0.0, -1.13, 0.0 | 1.9355 | 0.0167 |
+| `choke` | `choked` | 0.0, -0.45, 0.0 | 3.0 | 3.0 |
+| `choked` | `choke` | 0.0, 0.45, 0.0 | 3.0 | 3.0 |
+| `disarm` | `disarmed` | 0.0, -0.72, 180.0 | 1.0 | 1.0 |
+| `disarmed` | `disarm` | 0.0, -0.72, -180.0 | 1.0 | 1.0 |
+| `shove` | `shoved` | 0.0952, -0.9816, 180.0 | 2.3 | 2.93 |
+| `shoved` | `shove` | 0.0952, -0.9816, -180.0 | 2.93 | 2.3 |
+
+The shove pair has two lengths. With `shoved` selected at 2.9 s, the shoving body held its last frame of 2.3 s. With `shove` selected, the timeline ends at 2.3 s, and the last 0.63 s of `shoved` show only when `shoved` is selected. The place of the shoved body comes from the line `USE-7` of a rebuild of `shoved` that matched the stored clip byte for byte. Hiding the partner changed 299221 bytes of the window picture. Two pictures of one moment differed by 0 bytes. The session left 36 pictures of the stage from the front and from the side.
+
+- Q1 (answered by Codex) — Yes. The first click on Partner hid the dragged body and the second brought it back.
+- Q2 (answered by Codex) — Yes. With the stage focused, P hid the partner and a second press restored it.
+- Q3 (answered by Codex) — Yes. Pose showed “Plays together with shoved. shoved goes on for 0.63 s after this clip. Choose shoved to see its end.”
+- Q4 (answered by Codex) — Yes. Both complete bodies with skin and clothes fit in all 36 pictures. In some front views, especially `choke` and `disarm`, one body obscures part of the other.
+- Q5 (answered by Codex) — No. Comparing front and side views, I saw no overlap between body parts the action keeps apart.
+
 ## Closing verification
 
 The [feature report and backlog](compendium-report.md) distinguish current source records, independent comparisons and open issues. These results supersede the earlier passive fall trials.
