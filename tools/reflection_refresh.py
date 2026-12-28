@@ -167,7 +167,7 @@ def start(mode, out):
     # docs/mac-engine/capture.md:13-16, and its Room row at line 23.
     env.update({"HEMOGLOBINE_GRAPHICS": "metal", "HEMOGLOBINE_QUALITY": "high", "HEMOGLOBINE_FULL_DISPLAY": "1", "HEMOGLOBINE_HARNESS": "window"})
     log = open(out / f"room-{mode}.log", "w")
-    process = subprocess.Popen(["./out/room", "--bounce", "--reflections", f"--reflection-{mode}"], cwd=ROOM, env=env, stdout=log, stderr=subprocess.STDOUT)
+    process = subprocess.Popen([str((ROOM / "out" / "room").resolve()), "--bounce", "--reflections", f"--reflection-{mode}"], cwd=ROOM, env=env, stdout=log, stderr=subprocess.STDOUT)
     info = Path.home() / "Library/Caches/hemoglobine/sessions" / f"{process.pid}.json"
     for _ in range(START_SECONDS):
         if info.exists():
