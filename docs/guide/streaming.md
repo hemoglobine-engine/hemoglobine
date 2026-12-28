@@ -26,7 +26,7 @@ Landscape ground pages heights, cliffs, floors and backdrop tiles through the sp
 
 | Route | Tile slots | Mac heap bytes | Height mip bytes | Tree rows | Maximum tree pool bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Forest with `--materials` | 125 | 2,179,072 | 442,260 | 1,849 before placement exclusions | 59,168 |
+| Forest | 125 | 2,179,072 | 442,260 | 1,849 before placement exclusions | 59,168 |
 | Mountains with `--trees` | 232 | 3,932,160 | 1,577,940 | 122,880 before water exclusions | 3,932,160 |
 
 Each of the four heaps reserves two extra 16 KiB tiles. Mip tails are included in the heap allowance. An update can copy each live tile once plus changed tail data, and each newly requested tree row once. Terrain keeps at most 64 staging tiles between updates. Larger transfers use temporary storage. The window frame queue allows two submitted frames, including the current frame after submission. Terrain upload buffers stay charged to their frame until completion. In both terrain counters, `retiring_bytes` samples pending uploads at the end of recording. The separate `retiring_bound_bytes` adds uploads still pending just before the ground update to all new uploads. This bounds overlap when a previous frame finishes during the update. Tree rows are written directly to the pool. These ceilings apply to streamed payloads. The original height grid, persistent paint textures, visibility lists, collision data, allocator overhead and driver memory are separate.
