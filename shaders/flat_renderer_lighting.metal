@@ -151,7 +151,8 @@ static inline void add_point_light(thread float3& light, constant LightList& lam
 }
 
 static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunShadowMaps sun_maps,
-                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false, bool static_points = false) {
+                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky, float contact = 1.0, bool points_only = false, bool static_points = false,
+                               bool bounded = false, texture2d<float> bounds = {}) {
     float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
     float dist = length(ray), rough = s.rough;
     float3 to_eye = -ray / dist;
@@ -169,8 +170,11 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
         // The fine static map already offsets each comparison on the receiver plane.
         float3 receiver = sun.static_uv_texel < sun.uv_texel ? p : p + n * (1.5 * sun.static_texel * (1 - facing));
         float depth = view_depth(v, p);
-        float open = static_points ? static_sunlight(sun, sun_maps.static_map, static_shadow_point(v, sun, receiver, n, depth))
-                                   : sunlight(v, sun, sun_maps, receiver, n, depth);
+        float open;
+        if (static_points) {
+            StaticShadowPoint point = static_shadow_point(v, sun, receiver, n, depth);
+            open = bounded ? bounded_sunlight(sun, sun_maps.static_map, point, bounds) : static_sunlight(sun, sun_maps.static_map, point);
+        } else open = sunlight(v, sun, sun_maps, receiver, n, depth);
         if (!diffuse) open *= smoothstep(0.0, 0.08, facing);
         light += sky_colors.sun.rgb * facing * open;
         if (!diffuse) shine += sky_colors.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);

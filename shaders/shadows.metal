@@ -66,6 +66,19 @@ static inline float static_sunlight(constant SunShadowData& sun, depth2d<float> 
     return point.fade >= 1 ? 1 : mix(sample_shadow(static_map, point.position, sun.static_uv_texel, point.slope), 1.0, point.fade);
 }
 
+// Only bypass the filter when all four bilinear comparisons agree.
+// Each receiver depth moves by less than two texels of slope per axis.
+// Widen both limits for roundoff and retain the distance fade.
+static inline float bounded_sunlight(constant SunShadowData& sun, depth2d<float> map, StaticShadowPoint point, texture2d<float> bounds) {
+    if (point.fade >= 1) return 1;
+    uint2 block = uint2(point.position.xy * float2(bounds.get_width(), bounds.get_height()));
+    float2 range = bounds.read(block).xy;
+    float pad = 2.1 * sun.static_uv_texel * (abs(point.slope.x) + abs(point.slope.y)) + 0.000001;
+    if (point.position.z - pad > range.y || point.position.z + pad < range.x)
+        return mix(float(point.position.z > range.y), 1.0, point.fade);
+    return static_sunlight(sun, map, point);
+}
+
 static inline float dynamic_sunlight(constant View& view, constant SunShadowData& sun, depth2d<float> dynamic_map, float3 position, float depth) {
     return view.shadow_strength > 0 && sun.has_dynamic > 0 ? sample_dynamic_shadow(sun, dynamic_map, position, 1 / pixels_per_meter_at(view, depth)) : 1;
 }

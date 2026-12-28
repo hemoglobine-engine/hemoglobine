@@ -28,6 +28,10 @@ pub struct Renderer {
     priv lighting_pipeline: platform.Pipeline
     priv point_pipeline: platform.Pipeline
     priv static_point_pipeline: platform.Pipeline
+    priv bounded_point_pipeline: platform.Pipeline
+    priv sun_bounds_pipeline: platform.Pipeline
+    priv sun_bounds: Option<platform.Texture> = .None
+    priv bounds_ready: bool = false
     priv glow_pipeline: platform.Pipeline
     priv halo_pipeline: platform.Pipeline
     priv output_pipeline: platform.Pipeline
@@ -73,7 +77,7 @@ priv fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
     halo.free()
 }
 
-@derive(Copy) priv struct DrawLists { camera: u64, static_casters: Option<u64>, dynamic_casters: Option<u64>, first_sky: u64, skylight: [u64; 24], first_lamp: u64, lamp_cells: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
+@derive(Copy) priv struct DrawLists { build_sun_bounds: bool, camera: u64, static_casters: Option<u64>, dynamic_casters: Option<u64>, first_sky: u64, skylight: [u64; 24], first_lamp: u64, lamp_cells: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
 
 @derive(Copy) pub struct PreparedFrame { priv lists: DrawLists, priv sky: skylight.SkyData, priv settings: RenderSettings }
 
@@ -101,6 +105,8 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let library = shaders.library("flat_renderer")?
     let lit = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "light_fs", color_formats: [.Rgba16F] })?
     let point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "point_surface_fs", color_formats: [.Rgba16F] })?
+    let sun_bounds_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "sun_bounds_fs", color_formats: [.Rg32F] })?
+    let bounded_point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "bounded_point_surface_fs", color_formats: [.Rgba16F] })?
     let static_point_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "static_point_surface_fs", color_formats: [.Rgba16F] })?
     let glow_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "lamp_quad_vs", fragment_function: "lamp_quad_fs", color_formats: [.Rgba16F], blend: .PremultipliedAlpha })?
     let spread = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "halo_fs", color_formats: [.Rgba16F] })?
@@ -130,7 +136,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, outlines, scene_depth_state, targets
-        shapes, auto_exposure, model_pictures, planar, forward_pipeline, textured_forward_pipeline, point_pipeline, static_point_pipeline, glow_pipeline
+        shapes, auto_exposure, model_pictures, planar, forward_pipeline, textured_forward_pipeline, point_pipeline, static_point_pipeline, bounded_point_pipeline, sun_bounds_pipeline, glow_pipeline
     }
 }
 
@@ -175,6 +181,8 @@ pub fn Renderer.set_static_shadow_size(mut renderer: Renderer, size: u64) needs 
     if renderer.sun_shadows.static_map.w == size { return }
     renderer.sun_shadows.set_static_size(renderer.gpu, size)
     renderer.previous_sun_revision = .None
+    if renderer.sun_bounds.take() is .Some(old) { old.free() }
+    renderer.bounds_ready = false
 }
 
 // Request before each prepare, only for scenes with no external shadow draws.
@@ -265,7 +273,19 @@ pub fn Renderer.prepare(
     renderer.model_draws.upload()
     renderer.character_draws.upload()
     renderer.auto_exposure.prepare(renderer.view.time)
-    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, first_sky, skylight: above, first_lamp, lamp_cells, emissive, outlined, probed }
+    // Only build a depth range after the original shadow map has actually
+    // been reused. A missed submission also invalidates the range.
+    if !reuse_sun { renderer.bounds_ready = false }
+    let build_sun_bounds = reuse_sun && !renderer.bounds_ready && first_sky != 0 && renderer.lights.supports_point_pass()
+        && static_point_surface(render_settings, renderer.sun_shadows, renderer.lights, renderer.fog)
+    if build_sun_bounds {
+        if renderer.sun_bounds.is_none() {
+            let size = renderer.sun_shadows.static_map.w / 4
+            renderer.sun_bounds = .Some(renderer.gpu.create_texture(.Rg32F, size, size, true, false, .Private))
+        }
+        renderer.bounds_ready = true
+    }
+    let lists = DrawLists { build_sun_bounds, camera: eye, static_casters: still, dynamic_casters: moving, first_sky, skylight: above, first_lamp, lamp_cells, emissive, outlined, probed }
     PreparedFrame { lists, sky: sky.shader_data(), settings: render_settings }
 }
 
@@ -278,6 +298,12 @@ pub fn Renderer.sun_view(renderer: Renderer) -> view camera.View { renderer.shad
 
 pub fn Renderer.begin_shadow_pass(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) -> platform.RenderPass needs { platform.Rt } {
     let .Some(list) = prepared.lists.static_casters else {
+        // Keep this in the submitted shadow pass contract, even for callers
+        // which skip the surface pass.
+        if prepared.lists.build_sun_bounds && renderer.sun_bounds is .Some(bounds) {
+            let pass = shader_library.begin_fullscreen_pass(frame, renderer.sun_bounds_pipeline, bounds.as_ref(), [renderer.sun_shadows.static_map.as_ref()], "sun depth bounds")
+            shader_library.draw_fullscreen(move pass)
+        }
         return frame.begin_pass([], .Some(renderer.sun_shadows.static_map.as_ref()), .None, "reuse sun shadows")
     }
     let pass = frame.begin_pass([], .Some(renderer.sun_shadows.static_map.as_ref()), .Some(0.0), "sun shadows")
@@ -353,10 +379,15 @@ pub fn Renderer.draw_light(renderer: Renderer, frame: platform.Frame, prepared: 
         renderer.ambient_sky.draw(frame, renderer.view, prepared.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref())
     }
     let mode = renderer.point_mode(prepared)
+    // Static point lighting has no skylight input. Use its slot for the
+    // conservative bounds only in the matching specialization.
+    let bounded = mode == 2.0 && renderer.bounds_ready
+    let sky = if bounded && renderer.sun_bounds is .Some(bounds) { bounds.as_ref() } else { targets.sky.as_ref() }
     let pipeline = if mode == 0.0 { renderer.lighting_pipeline }
+        else if bounded { renderer.bounded_point_pipeline }
         else if mode == 2.0 { renderer.static_point_pipeline }
         else { renderer.point_pipeline }
-    let pass = shader_library.begin_fullscreen_pass(frame, pipeline, targets.light.as_ref(), [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref()], "lighting")
+    let pass = shader_library.begin_fullscreen_pass(frame, pipeline, targets.light.as_ref(), [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), sky], "lighting")
     renderer.bind_lighting(pass, prepared)
     pass.draw(.Triangles, 0, 3, 1, 0)
     if mode > 0.0 && prepared.settings.lamp_halo > 0.0 {

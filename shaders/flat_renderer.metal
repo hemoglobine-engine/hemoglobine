@@ -96,17 +96,26 @@ static inline float near_contact_light(depth2d<float> depth, int2 pixel, float a
 
     // Project a pair of depth differences onto the receiver normal.
     // A smooth depth cutoff keeps distant silhouettes from darkening the surface.
-    float2 blocked = 0;
+    float2 gap[6], rise[6];
+    float highest = 0;
     constexpr sampler edge(coord::pixel, filter::nearest, address::clamp_to_edge);
     #pragma clang loop unroll(full)
     for (int i = 0; i < 6; ++i) {
         float2 offset = round(arms[i] * radius);
         float2 center = float2(pixel) + 0.5;
         float2 z = v.near_distance / max(float2(depth.sample(edge, center - offset), depth.sample(edge, center + offset)), 1e-7);
-        float2 gap = z - axial;
-        float2 rise = facing * gap + float2(-1, 1) * dot(plane * step, offset) * z;
-        float2 weight = saturate(1 - gap * gap * (1 / (0.26 * 0.26)));
-        blocked += saturate((rise - 0.006) * 14) * weight * weight;
+        gap[i] = z - axial;
+        rise[i] = facing * gap[i] + float2(-1, 1) * dot(plane * step, offset) * z;
+        highest = max(highest, max(rise[i].x, rise[i].y));
+    }
+    // Below the bias every saturated term is zero. Leave a margin for
+    // contraction and keep the original pair order for any possible hit.
+    if (highest < 0.00599) return 1;
+    float2 blocked = 0;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 6; ++i) {
+        float2 weight = saturate(1 - gap[i] * gap[i] * (1 / (0.26 * 0.26)));
+        blocked += saturate((rise[i] - 0.006) * 14) * weight * weight;
     }
     return 1 - 0.06 * (blocked.x + blocked.y);
 }
@@ -114,7 +123,7 @@ static inline float near_contact_light(depth2d<float> depth, int2 pixel, float a
 static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings,
                                  depth2d<float> depth, texture2d<float> normals, texture2d<float> tints, texture2d<float> skylight,
                                  constant SunShadowData& sun, SunShadowMaps maps, constant LightList& lamps, depth2d<float> lamp_map,
-                                 constant FogData& fog, const device float* fog_levels, bool points_only, bool quads = false, bool static_points = false) {
+                                 constant FogData& fog, const device float* fog_levels, bool points_only, bool quads = false, bool static_points = false, bool bounded = false) {
     uint2 at = uint2(in.at.xy);
     float z = depth.read(at);
     float halo = quads ? 0.0 : settings.lamp_halo;
@@ -136,7 +145,7 @@ static inline float4 light_pixel(Full in, constant View& v, constant SkyData& sk
     if (static_points || (settings.diffuse_lighting > 0 && settings.contact_strength > 0))
         contact = (static_points || settings.contact_strength > 1) ? near_contact_light(depth, int2(at), v.near_distance / z, n, v)
             : mix(1.0, contact_light(depth, int2(at), v.near_distance / z, v), saturate(settings.contact_strength));
-    float3 color = lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, contact, points_only, static_points);
+    float3 color = lit_color(v, sky_colors, settings, sun, maps, lamps, lamp_map, surface, sky, contact, points_only, static_points, bounded, skylight);
     color += lamp_halo(v, lamps, (p - v.eye.xyz) / dist, dist, halo);
     if (static_points) return float4(color, 1);
     return fogged(float4(color, 1), fog, fog_levels, p);
@@ -161,7 +170,30 @@ fragment float4 point_surface_fs(LIGHT_INPUTS) {
 fragment float4 static_point_surface_fs(LIGHT_INPUTS) {
     return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true, true, true);
 }
+fragment float4 bounded_point_surface_fs(LIGHT_INPUTS) {
+    return light_pixel(in, v, sky_colors, settings, depth, normals, tints, skylight, sun, SUN_SHADOW_MAPS, lamps, lamp_map, fog, fog_levels, true, true, true, true);
+}
 #undef LIGHT_INPUTS
+
+// One range per 4x4 block. The cubic filter reaches two texels beyond
+// either edge. Include one extra texel on each side for rounding.
+// Gather at texel boundaries so each lookup covers a full 2x2 square.
+fragment float2 sun_bounds_fs(Full in [[stage_in]], depth2d<float> map [[texture(0)]]) {
+    constexpr sampler edge(filter::nearest, address::clamp_to_edge);
+    float2 step = 1.0 / float2(map.get_width(), map.get_height());
+    float2 start = floor(in.at.xy) * 4 - 2;
+    float4 lo = 1, hi = 0;
+    #pragma clang loop unroll(full)
+    for (int y = 0; y < 5; ++y) {
+        #pragma clang loop unroll(full)
+        for (int x = 0; x < 5; ++x) {
+            float4 depths = map.gather(edge, (start + float2(x, y) * 2) * step);
+            lo = min(lo, depths);
+            hi = max(hi, depths);
+        }
+    }
+    return float2(min(min(lo.x, lo.y), min(lo.z, lo.w)), max(max(hi.x, hi.y), max(hi.z, hi.w)));
+}
 
 // Restrict the depth-limited Gaussian to its projected sphere. Bounds
 // are projected from tangents, or conservatively clipped at the eye.

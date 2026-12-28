@@ -306,6 +306,8 @@ For point-only diffuse lighting, the renderer groups the active light spheres in
 
 The renderer selects a shorter lighting shader for dry diffuse surfaces with explicit ambient, cloud and mist colours, near-field contact shadows, no visibility grid and no moving sun casters. All shadowed point lights must use six faces. The renderer checks these conditions each frame. Changing a light to five faces or adding a moving caster restores the regular shader automatically. Both paths keep the same contact samples, receiver-plane filtering and point shadow comparisons.
 
+On the first reuse of a static sun map with this shorter shader, the renderer stores the minimum and maximum depth around each 4 by 4 block. This adds a one-time pass per reused map and a texture of 2 MiB at 2048 or 8 MiB at 4096. The direct view skips filtering only when the entire receiver footprint is fully lit or fully shaded. At uncertain depths and shadow edges it evaluates the original filter. Redrawing the sun map invalidates the stored ranges. Resizing the map frees the texture. Near-field contact still reads all twelve depths and skips weighting only when no sample can darken the surface.
+
 Planar water evaluates each lamp’s glow once along the viewing ray and applies separate depth limits for the bed and surface. A glow behind the surface can still illuminate the bed without appearing in front of the water.
 
 When one horizontal lake is the only consumer of the mirror, request it through the lake optics before the surface pass.
