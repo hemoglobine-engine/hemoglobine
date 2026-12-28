@@ -1,0 +1,262 @@
+namespace gait_editor
+
+// BEAST-1 and compendium_animal/hoof.blood timing, in m/s² and Froude numbers.
+priv const GRAVITY: f64 = 9.81
+priv const WALK_BELOW: f64 = 0.5
+priv const TROT_UP_TO: f64 = 3.0
+priv const TROT_UP_TO_PLANTIGRADE: f64 = 2.0
+// RUN-3 cadence range in timing, m/s.
+priv const TROT_LEAST_SPEED: f64 = 2.2
+priv const TROT_MOST_SPEED: f64 = 5.0
+// BEAST-3, Q36 greyhound speed in m/s.
+priv const MOST_SPEED: f64 = 16.0
+// FEET-7, samples/studio/hoof.blood, metres.
+priv const MOST_MISS: f32 = 0.0001
+// assets/animation/compendium.json and the limbs in assets/skeletons/{bear,deer,dog,hare}.json.
+priv const HOOF_COMPILER: str = "compendium_hoof"
+priv const HIND_LEG: str = "leg_hind_l"
+// Slider increment in m/s. No source.
+pub const SPEED_STEP: f64 = 0.01
+// Match the keyframe editor's save delay, grouping interval in seconds and history size. No source.
+priv const SAVE_DELAY: f64 = 0.3
+priv const SAME_CHANGE_SECONDS: f64 = 1.0
+priv const MAX_UNDO: u64 = 200
+
+pub struct Job {
+    pub name: str, pub revision: u64
+    priv assets: str, priv creature: str, priv request: compendium_animal.Request
+    priv rig: armature.Skeleton, priv table: str, priv files: Vec<str>
+}
+
+pub struct JobResult {
+    name: str, revision: u64, clip: Option<animation.Clip> = .None
+    record: str = "", game_has_it: bool = false, issues: Vec<str> = [], error: str = ""
+}
+
+pub struct GaitEditor {
+    pub assets: str, pub creature: str, pub name: str, pub path: str
+    pub kind: str, pub speed: f64, pub least: f64, pub most: f64, pub hip: f64
+    pub is_solving: bool = false, pub is_saved: bool = true, pub game_has_it: bool = false
+    pub record: str = "", pub issues: Vec<str> = [], pub error: str = "", pub message: str = ""
+    pub preview: Option<animation.Clip> = .None, pub preview_revision: u64 = 0
+    priv rig: armature.Skeleton, priv source: clip_editor.CompendiumSource, priv animal_kind: str
+    priv file_text: str, priv now: f64 = 0.0, priv changed_at: f64 = 0.0
+    priv undo_stack: Vec<f64> = [], priv redo_stack: Vec<f64> = [], priv groups_changes: bool = false
+    priv revision: u64 = 0, priv needs_solve: bool = true
+}
+
+priv fn gait_at(kind: str, creature: str, hip: f64, speed: f64) -> str {
+    let fr = speed * speed / (GRAVITY * hip)
+    let limit = if kind == "plantigrade" { TROT_UP_TO_PLANTIGRADE } else { TROT_UP_TO }
+    if fr > limit { return "gallop" }
+    if fr < WALK_BELOW { return "walk" }
+    if kind != "digitigrade" && creature != "hare" && (speed < TROT_LEAST_SPEED || speed > TROT_MOST_SPEED) { return "" }
+    "trot"
+}
+
+priv fn speed_range(kind: str, creature: str, gait: str, hip: f64) -> (f64, f64) fails { data_tables.DataError } {
+    let least = 0.0f64
+    let most = 0.0f64
+    if hip <= 0.0 || gait == "" { fail data_tables.make_error("Missing gait or standing hip height for $creature") }
+    for k in 1..=std.f64.round(MOST_SPEED / SPEED_STEP).to_u64() {
+        let speed = k.to_f64() * SPEED_STEP
+        if gait_at(kind, creature, hip, speed) != gait { continue }
+        if least == 0.0 { least = speed }
+        most = speed
+    }
+    if least == 0.0 { fail data_tables.make_error("No speed for $creature $gait in BEAST-1") }
+    (least, most)
+}
+
+// One or two decimal places for the hundredths of a metre per second in SPEED_STEP.
+priv fn speed_text(speed: f64) -> str {
+    let h = std.f64.round(speed * 100.0).to_u64()
+    let whole = h / 100
+    let rest = h % 100
+    if rest % 10 == 0 { return "$whole.${rest / 10}" }
+    if rest < 10 { "$whole.0$rest" } else { "$whole.$rest" }
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn with_speed(text: str, number: str) -> str fails { data_tables.DataError } {
+    let field = "\"speed\""
+    let at = text.find(field) catch { _ => fail data_tables.make_error("Missing speed") }
+    let start = at + field.len()
+    while start < text.len() && space(text.byte(start)) { start += 1 }
+    if start == text.len() || text.byte(start) != ':' { fail data_tables.make_error("Expected a colon after speed") }
+    start += 1
+    while start < text.len() && space(text.byte(start)) { start += 1 }
+    let end = start
+    while end < text.len() {
+        let c = text.byte(end)
+        if !(c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { break }
+        end += 1
+    }
+    if end == start { fail data_tables.make_error("Missing speed value") }
+    "${text[0..start]}$number${text[end..text.len()]}"
+}
+
+priv fn read_request(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail data_tables.make_error("$path is not UTF-8")
+        _ => ?
+    }
+}
+
+pub fn GaitEditor.open(assets: str, rig: armature.Skeleton, name: str, revision: u64 = 0) -> Option<GaitEditor> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if rig.name == clip_editor.HUMAN || animation.gait_of(name) != name { return .None }
+    if !clip_editor.is_compendium_clip(assets, rig.name, name)? { return .None }
+    let source = clip_editor.CompendiumSource.load(assets, rig.name, name)?
+    if source.compiler != HOOF_COMPILER { return .None }
+    let .Some(i) = rig.limbs.find_index({ limb => limb.name == HIND_LEG }) else { return .None }
+    let path = "$assets/${source.files[0]}"
+    let text = read_request(path)?
+    let request: compendium_animal.Request = data_tables.load(path)?
+    let hip = rig.bones[rig.limbs[i].root.to_u64()].rest.y.to_f64()
+    let (least, most) = speed_range(request.kind, rig.name, request.gait, hip)?
+    .Some(GaitEditor {
+        assets: assets.clone(), creature: rig.name.clone(), name: name.clone(), path: move path
+        kind: request.gait.clone(), speed: request.speed, least, most, hip, revision
+        rig: rig.clone(), source: move source, animal_kind: request.kind.clone(), file_text: move text
+    })
+}
+
+pub fn GaitEditor.advance(mut editor: GaitEditor, now: f64) { editor.now = now }
+
+priv fn GaitEditor.change(mut editor: GaitEditor, speed: f64, groups: bool) {
+    editor.speed = speed
+    editor.changed_at = editor.now
+    editor.groups_changes = groups
+    editor.is_saved = false
+    editor.needs_solve = true
+    editor.game_has_it = false
+}
+
+pub fn GaitEditor.set_speed(mut editor: GaitEditor, speed: f64) {
+    let next = std.f64.clamp(std.f64.round(speed / SPEED_STEP) * SPEED_STEP, editor.least, editor.most)
+    if next == editor.speed { return }
+    if !editor.groups_changes || editor.now - editor.changed_at >= SAME_CHANGE_SECONDS {
+        editor.undo_stack.push(editor.speed)
+        if editor.undo_stack.len() > MAX_UNDO { let _ = editor.undo_stack.remove(0) catch { std.NotFound { .. } => return } }
+    }
+    editor.redo_stack.clear()
+    editor.change(next, true)
+}
+
+pub fn GaitEditor.undo(mut editor: GaitEditor) {
+    let speed = editor.undo_stack.pop() catch { std.NotFound { .. } => return }
+    editor.redo_stack.push(editor.speed)
+    editor.change(speed, false)
+}
+
+pub fn GaitEditor.redo(mut editor: GaitEditor) {
+    let speed = editor.redo_stack.pop() catch { std.NotFound { .. } => return }
+    editor.undo_stack.push(editor.speed)
+    editor.change(speed, false)
+}
+
+pub fn GaitEditor.save(mut editor: GaitEditor, saves_now: bool) needs { std.sys.Fs } {
+    if editor.is_saved || (!saves_now && editor.now - editor.changed_at < SAVE_DELAY) { return }
+    try {
+        let text = with_speed(editor.file_text, speed_text(editor.speed))?
+        if read_request(editor.path)? != editor.file_text {
+            editor.message = "Not saved: another program changed ${editor.name}.json at the same time"
+            let path = editor.path.clone()
+            editor.reload_file(path)
+            return
+        }
+        saved_files.save(editor.path, std.bytes.of_str(text))?
+        editor.file_text = move text
+        editor.is_saved = true
+        // A solve sent during the drag may have read the old file for its record.
+        editor.needs_solve = true
+    } catch {
+        std.sys.IoError { .. } => { editor.message = "Could not write ${editor.path}" }
+        data_tables.DataError { message } => { editor.message = message.clone() }
+    }
+}
+
+pub fn GaitEditor.reload_file(mut editor: GaitEditor, path: str) needs { std.sys.Fs } {
+    if path != editor.path { return }
+    try {
+        let text = read_request(path)?
+        if text == editor.file_text && editor.error == "" { return }
+        let source = clip_editor.CompendiumSource.load(editor.assets, editor.creature, editor.name)?
+        if source.compiler != HOOF_COMPILER { fail data_tables.make_error("${editor.name} is no longer a four-legged gait") }
+        let request: compendium_animal.Request = data_tables.load(path)?
+        let (least, most) = speed_range(request.kind, editor.creature, request.gait, editor.hip)?
+        editor.file_text = move text
+        editor.source = move source
+        editor.kind = request.gait.clone()
+        editor.animal_kind = request.kind.clone()
+        editor.speed = request.speed
+        editor.least = least
+        editor.most = most
+        editor.undo_stack.clear()
+        editor.redo_stack.clear()
+        editor.groups_changes = false
+        editor.is_saved = true
+        editor.game_has_it = false
+        editor.needs_solve = true
+    } catch {
+        std.sys.IoError { .. } => { editor.error = "Could not read $path" }
+        data_tables.DataError { message } => { editor.error = message.clone() }
+    }
+}
+
+pub fn GaitEditor.take_job(mut editor: GaitEditor) -> Option<Job> {
+    if !editor.needs_solve { return .None }
+    editor.revision += 1
+    editor.needs_solve = false
+    editor.is_solving = true
+    editor.record = ""
+    editor.error = ""
+    editor.issues.clear()
+    .Some(Job {
+        name: editor.name.clone(), revision: editor.revision, assets: editor.assets.clone(), creature: editor.creature.clone()
+        request: compendium_animal.Request { kind: editor.animal_kind.clone(), gait: editor.kind.clone(), speed: editor.speed }
+        rig: editor.rig.clone(), table: "${editor.assets}/${editor.source.table}", files: editor.source.files.clone()
+    })
+}
+
+pub fn Job.run(job: Job) -> JobResult needs { std.sys.Fs } {
+    let result = JobResult { name: job.name.clone(), revision: job.revision }
+    try {
+        let (clip, _, miss, gap, _) = compendium_animal.hooves(job.rig, job.request, job.name, job.table)?
+        let file = clip.encode()
+        let written = animation.Clip.decode(file) catch { animation.BadClip { what } => fail data_tables.make_error("${job.name}: $what") }
+        result.record = clip_editor.record_for(job.assets, job.files, file, true)?
+        let path = "${clip_editor.animation_folder(job.assets, job.creature)}/built/${job.name}.sources"
+        let installed = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        result.game_has_it = installed == result.record
+        // Convert the solver's metres to millimetres as in samples/studio/hoof.blood.
+        if miss >= MOST_MISS { result.issues.push("FEET-7: a foot misses its print by ${miss * 1000.0} mm") }
+        if gap < 0.0 { result.issues.push("UPPER-3: two parts of the body overlap by ${-gap * 1000.0} mm") }
+        result.clip = .Some(move written)
+    } catch {
+        std.sys.IoError { path, .. } => { result.error = "Could not read $path" }
+        data_tables.DataError { message } => { result.error = message.clone() }
+    }
+    result
+}
+
+pub fn GaitEditor.receive(mut editor: GaitEditor, move result: JobResult) {
+    if result.name != editor.name || result.revision != editor.revision || editor.needs_solve { return }
+    let JobResult { clip, record, game_has_it, issues, error, .. } = move result
+    editor.record = move record
+    editor.game_has_it = editor.is_saved && game_has_it
+    editor.issues = move issues
+    editor.error = move error
+    editor.is_solving = false
+    if clip.is_some() {
+        editor.preview = move clip
+        editor.preview_revision += 1
+    }
+}
+
+pub fn GaitEditor.froude(editor: GaitEditor) -> f64 { editor.speed * editor.speed / (GRAVITY * editor.hip) }
+pub fn GaitEditor.period(editor: GaitEditor) -> f32 { if editor.preview is .Some(clip) { clip.duration() } else { 0.0 } }
+pub fn GaitEditor.stride(editor: GaitEditor) -> f32 {
+    if editor.preview is .Some(clip) { clip.roots[0].z - clip.roots[clip.count - 1].z } else { 0.0 }
+}
