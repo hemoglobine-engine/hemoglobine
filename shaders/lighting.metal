@@ -24,10 +24,11 @@
     float texel = 2 * distance * light.shadow_tan_half * lamps.uv_texel, reference_depth = LIGHT_SHADOW_NEAR / max(distance - 0.03 - 1.5 * texel, LIGHT_SHADOW_NEAR);
     constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
     float2 cell_position = float2(fmod(cell, LIGHT_SHADOW_CELLS.x), floor(cell / LIGHT_SHADOW_CELLS.x));
+    float2 grid = float2(LIGHT_SHADOW_CELLS.x, lamps.reserved > 0 ? lamps.reserved : LIGHT_SHADOW_CELLS.y);
     float step = max(lamps.uv_texel, 0.018 / (distance * light.shadow_tan_half)), visibility = 0;
     for (int i = 0; i < 16; i++) {
         float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step;
-        visibility += shadow_map.sample_compare(shadow_sampler, (cell_position + clamp(uv + sample_offset, lamps.uv_texel, 1 - lamps.uv_texel)) / LIGHT_SHADOW_CELLS, reference_depth);
+        visibility += shadow_map.sample_compare(shadow_sampler, (cell_position + clamp(uv + sample_offset, lamps.uv_texel, 1 - lamps.uv_texel)) / grid, reference_depth);
     }
     return visibility / 16;
 }

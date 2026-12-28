@@ -1,0 +1,141 @@
+namespace flat_renderer
+
+// Read the production lighting pass before tone mapping.
+priv fn diffuse_pixels(gpu: platform.Gpu, pipeline: platform.Pipeline, view: camera.View, sun: shadows.SunShadows, lamps: lighting.Lights,
+                       fog: Fog, inputs: [platform.TextureRef], settings: RenderSettings, glow: Option<platform.Pipeline> = .None) -> Vec<u8> needs { platform.Rt } {
+    let sky = skylight.Sky { sun_direction: math.Vec3.Z, sun_color: math.Vec3.new(0.2, 0.0, 0.0), horizon_color: math.Vec3.ZERO, zenith_color: math.Vec3.ZERO }
+    let target = gpu.create_texture(.Rgba8, 33, 33, true, false)
+    let frame = gpu.begin_frame()
+    let pass = shader_library.begin_fullscreen_pass(frame, pipeline, target.as_ref(), inputs)
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_value(skylight.SKY_SLOT, sky.shader_data())
+    pass.set_fragment_value(SETTINGS_SLOT, settings)
+    sun.bind(pass)
+    lamps.bind(pass)
+    fog.bind(pass)
+    pass.draw(.Triangles, 0, 3, 1, 0)
+    if glow is .Some(quad) {
+        pass.set_pipeline(quad)
+        pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
+        pass.set_vertex_value(SETTINGS_SLOT, settings)
+        lamps.draw_halos(pass)
+    }
+    pass.end()
+    frame.commit(true)
+    let pixels = target.read_rgba()
+    target.free()
+    move pixels
+}
+
+test "diffuse light separates contact, visible lamp halos and emission on Metal" {
+    provide { platform.Rt, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let gpu = platform.Gpu.open()
+        let shaders = load_shaders(["shaders"], [])?
+        shaders.precompile(gpu, ["flat_renderer"])?
+        let pipeline = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "light_fs", color_formats: [.Rgba8] })?
+        let points = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "point_light_fs", color_formats: [.Rgba8] })?
+        let base = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "point_surface_fs", color_formats: [.Rgba8] })?
+        let quad = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "lamp_quad_vs", fragment_function: "lamp_quad_fs", color_formats: [.Rgba8], blend: .PremultipliedAlpha })?
+        let view = camera.View.new()
+        view.set(camera.Camera.orbit(math.Vec3.ZERO, 0.0, 0.0, 2.0, 60.0), math.Vec3.Z, 0.0, 33, 33, 1.0, 0.0)
+        let sun = shadows.SunShadows.new(gpu)
+        let lamps = lighting.Lights.new(gpu)
+        lamps.add_dynamic(lighting.Light { color: math.Vec3.Z, range: 2.0, is_fire: true, ..lighting.Light.torch(math.Vec3.Z) })
+        lamps.update(view, math.Vec3.ZERO, 1.0)
+        let fog = Fog.new(gpu)
+        let depth = gpu.create_texture(.Depth32F, 33, 33, false, false)
+        let normal = gpu.create_texture(.Rgba8, 33, 33, false, false)
+        let tint = gpu.create_texture(.Rgba8, 33, 33, false, false)
+        let sky = gpu.create_texture(.Rgba8, 17, 17, false, false)
+        let inputs = [depth.as_ref(), normal.as_ref(), tint.as_ref(), sky.as_ref()]
+        depth.write_region_f32(0, 0, 33, 33, Vec.filled(33 * 33, view.cam.near / 2.0))
+        normal.write_level(0, 33, 33, [if i % 4 == 2 { 255u8 } else { 0u8 } for i in 0..33u64 * 33 * 4])
+        tint.write_level(0, 33, 33, [if i % 4 == 3 { 0u8 } else { 255u8 } for i in 0..33u64 * 33 * 4])
+        sky.write_level(0, 17, 17, [0u8; 1156])
+        let settings = RenderSettings { diffuse_lighting: 1.0, diffuse_ambient: [0.0, 0.2, 0.0], diffuse_lift: [0.0, 0.1, 0.0], mist_density: 0.0, glow_strength: 0.4 }
+        // Compare every pixel of the dry, unshadowed specialization with
+        // the general pass. The centre pixel also has a known lighting value.
+        let center = 4u64 * (16 * 33 + 16)
+        // Red sun, green ambient, blue point light at one metre with radius two.
+        // Blue is 255 * (1 - 1/4)^2 / (1 + 0.22), rounded to 118.
+        let flat = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, settings)
+        assert flat[center] == 51 && flat[center + 1] == 51 && flat[center + 2] == 118
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, settings) == flat
+        let halo = RenderSettings { lamp_halo: 1.0, ..settings }
+        let visible = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, halo)
+        assert visible[center] == 51 && visible[center + 1] == 51 && visible[center + 2] == 158
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, halo) == visible
+        let visible_quad = diffuse_pixels(gpu, base, view, sun, lamps, fog, inputs, halo, .Some(quad))
+        for i in 0..visible.len() { assert (visible_quad[i].to_i64() - visible[i].to_i64()).abs() <= 1 }
+        let contact = RenderSettings { contact_strength: 1.0, ..settings }
+        assert diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, contact) == flat
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, contact) == flat
+        // Six opposite depth pairs are each 10 cm closer. The retained share
+        // is 1 - 6 * 0.074 * (1 - 1.7 * 0.1).
+        depth.write_region_f32(0, 0, 33, 33, Vec.filled(33 * 33, view.cam.near / 1.9))
+        depth.write_region_f32(16, 16, 1, 1, [view.cam.near / 2.0])
+        let shaded = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, contact)
+        assert shaded[center] == 32 && shaded[center + 1] == 32 && shaded[center + 2] == 74
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, contact) == shaded
+        // A detached silhouette must not darken the receiver. A nearby edge
+        // on the right should still contribute despite the jump on the left.
+        let near_contact = RenderSettings { contact_strength: 2.0, ..settings }
+        depth.write_region_f32(0, 0, 33, 33, Vec.filled(33 * 33, view.cam.near / 0.5))
+        depth.write_region_f32(16, 16, 1, 1, [view.cam.near / 2.0])
+        let detached = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, near_contact)
+        assert detached[center] == flat[center]
+        depth.write_region_f32(17, 0, 16, 33, Vec.filled(16 * 33, view.cam.near / 1.9))
+        let edge = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, near_contact)
+        assert edge[center] < flat[center] && edge[center] > shaded[center]
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, near_contact) == edge
+        // The surface now hides the lamp. A clear sky lets its halo through.
+        depth.write_region_f32(16, 16, 1, 1, [view.cam.near / 0.5])
+        let hidden = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, halo)
+        assert hidden[center + 2] == 0
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, halo) == hidden
+        let hidden_quad = diffuse_pixels(gpu, base, view, sun, lamps, fog, inputs, halo, .Some(quad))
+        for i in 0..hidden.len() { assert (hidden_quad[i].to_i64() - hidden[i].to_i64()).abs() <= 1 }
+        depth.write_region_f32(16, 16, 1, 1, [0.0])
+        let clear = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, halo)
+        assert clear[center + 2] == 40
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, halo) == clear
+        let clear_quad = diffuse_pixels(gpu, base, view, sun, lamps, fog, inputs, halo, .Some(quad))
+        for i in 0..clear.len() { assert (clear_quad[i].to_i64() - clear[i].to_i64()).abs() <= 1 }
+        // The upward-facing surface is halfway through the height transition.
+        // Only green ambient remains, at (0.2 + 0.1) * (0.71 + 0.29 / 2).
+        depth.write_region_f32(16, 16, 1, 1, [view.cam.near / 2.0])
+        normal.write_region(16, 16, 1, 1, [0u8, 255, 0, 0], 4)
+        let raised = RenderSettings { diffuse_base: -0.5, diffuse_rise: 1.0, ..settings }
+        let lifted = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, raised)
+        assert lifted[center] == 0 && lifted[center + 1] == 65 && lifted[center + 2] == 0
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, raised) == lifted
+        tint.write_region(16, 16, 1, 1, [255u8; 4], 4)
+        let emitted = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, settings)
+        for c in 0..3u64 { assert emitted[center + c] == 102 }
+        assert diffuse_pixels(gpu, points, view, sun, lamps, fog, inputs, settings) == emitted
+        // Different rows exercise different world-space masks. Include a
+        // lamp beyond the edge and clear the list before a second draw.
+        normal.write_region(16, 16, 1, 1, [0u8, 0, 255, 0], 4)
+        tint.write_region(16, 16, 1, 1, [255u8, 255, 255, 0], 4)
+        depth.write_region_f32(0, 0, 33, 33, Vec.filled(33 * 33, view.cam.near / 2.0))
+        for axis in [math.Vec3.X, math.Vec3.Y] {
+            for k in 0..12u64 {
+                let source = axis.scale((k.to_f32() - 5.0) * 0.21).add(math.Vec3.Z.scale(0.18))
+                lamps.add_dynamic(lighting.Light {
+                    color: math.Vec3.Z.scale(0.05), range: 0.47, is_fire: true, ..lighting.Light.torch(source)
+                })
+            }
+            lamps.update(view, math.Vec3.ZERO, 1.0)
+            let unbinned = diffuse_pixels(gpu, pipeline, view, sun, lamps, fog, inputs, settings)
+            let binned = diffuse_pixels(gpu, base, view, sun, lamps, fog, inputs, settings)
+            assert unbinned[center + 2] > 0 && unbinned[2] == 0
+            for i in 0..unbinned.len() { assert (unbinned[i].to_i64() - binned[i].to_i64()).abs() <= 1 }
+        }
+        lamps.update(view, math.Vec3.ZERO, 1.0)
+        assert diffuse_pixels(gpu, base, view, sun, lamps, fog, inputs, settings)[center + 2] == 0
+        depth.free()
+        normal.free()
+        tint.free()
+        sky.free()
+    }
+}

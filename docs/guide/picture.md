@@ -207,6 +207,111 @@ app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut inst
 - Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
 - Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
 
+## Sharp texels and ordered colour
+
+For close, square texels, add `model_renderer.crisp_texture_header()` to `AppConfig.shader_headers` before creating the app. It applies to textured models, including transparent models and model pictures. The renderer measures both UV derivatives in texels per render pixel before wrapping. It reads the nearest texel when the larger footprint is at most `sqrt(0.5)` texels per pixel. It blends into the usual anisotropic mip filter over the last half mip, reaching full filtering at one texel per pixel. Colour mips still average in linear light. Omit the header for smooth magnification.
+
+The output pass has an independent control. Keep exposure fixed to compare settings.
+
+```blood
+app.renderer.auto_exposure.is_enabled = false
+let settings = flat_renderer.RenderSettings { color_levels: 32, ordered_dither: 0.85 }
+let scene = application.Scene { focus_point, sky, render_settings: settings }
+```
+
+| Levels per channel | Dither strength | Result |
+| --- | --- | --- |
+| 0, the default | Ignored | Standard reconstruction and fine noise |
+| 256 | 0 | Clean eight-bit control |
+| 32 | 0 | Five-bit colour with plain rounding |
+| 32 | 0.85 | Five-bit colour with a fixed 4 × 4 Bayer pattern |
+
+Nonzero levels clamp to 2–256. The pattern uses one threshold across RGB after tone mapping and sRGB encoding. Strength ranges from 0 to 1. The renderer enlarges the resulting world pixels by nearest sampling, then draws outlines and UI. Keep the view at full scale or choose exact integer enlargement for equal blocks. Fractional enlargement repeats some columns and rows more than others. These controls leave the render size unchanged.
+
+## Reflections on a lake
+
+Use the usual `"lake"` shader and `water_view.lake_shader_header()`. Create one pipeline for the lakes that share a renderer.
+
+```blood
+let reflections = water_view.LakeReflections.new(app.renderer.gpu, app.shaders)?
+let style = water_view.LakeStyle { clear_depth: 1.0, absorption: math.Vec3.new(1.90, 0.95, 1.20) }
+let lake = water_view.Lake.new(app.renderer.gpu, app.shaders, land, area, style)?
+```
+
+Request a copy every frame after `app.begin_scene` and before `app.begin_scene_pass`. For a separate surface pass, request it before `app.begin_surface_pass` and draw the water after `app.light_surfaces`.
+
+```blood
+app.renderer.request_refraction()
+let pass = app.begin_scene_pass(context.frame, scene)
+lake.draw_reflected(reflections, pass.pass, app.renderer, wind, rain)
+app.present_scene(mut runner, move context, move pass)
+```
+
+One copy of opaque HDR light and depth serves every lake in the pass. It includes emissive model surfaces. The lake reads the nearest submerged surface along the same camera ray. Each channel retains `exp(-absorption * path_metres / clear_depth)` of that light. An empty depth sample reaches the lit deep colour. A missing request falls back to `lake.draw`, which uses the shallow and deep tints.
+
+The reflected ray looks for visible above-water surfaces up to `reflections.distance` metres (32 by default). It fades to the sky at screen edges and on misses. Set the distance to zero to compare sky alone with the same transmission. Hidden geometry, off-screen objects, glass and later particles are absent from the copy. Use this path with opaque banks and beds. Water can cover overlapping transparent objects drawn earlier. Draw foreground particles after it.
+
+### A horizontal mirror
+
+Use `app.renderer.request_planar_reflection(height)` in place of `request_refraction()` before each frame's surface pass. Draw the lake with the same `draw_reflected` call. This includes the opaque scene copy, then builds one additional HDR view of opaque models at the scene resolution. A reflected camera can see objects outside the direct view. It keeps the original time, lens, shadow maps and light list, including lights visible only in the mirror. Geometry below the plane is clipped. The sky fills uncovered pixels.
+
+The last requested level wins. Other levels, or an eye below the mirror, use the ordinary screen trace. A frame without either request uses the basic lake and releases both sets of textures. The mirror omits characters, transparent models, decals, particles and geometry added by custom surface passes. Do not retain the borrowed textures after the scene pass.
+
+Planar waves use world space and the view clock. Wind scrolls the pattern. Zero wind keeps the built-in current. `reflections.ripple_strength` controls distortion, `foam_light` is linear RGB, and `plane_limit` optionally clips the lake at an axial distance in metres. Lake body colours are sRGB, while `absorption / clear_depth` is linear extinction per metre. The screen trace distance does not limit a planar capture.
+
+### Lighting opaque models
+
+`RenderSettings.two_sided_opaque = 1` draws both sides of plain and textured opaque models, including emissive overlays. Normals face the eye independently of authored winding. The default retains one-sided culling. Sun shadows already see both sides.
+
+Use `diffuse_lighting = 1.0` for hemispherical fill with diffuse sun and local lights. A nonnegative `diffuse_ambient[0]` supplies linear RGB at the horizon. The engine adds `diffuse_lift` times the normal's vertical component. A positive `diffuse_rise` fades fill from 71 percent at `diffuse_base` to full strength that many metres above it. Smooth surfaces below roughness 0.5 receive a directional highlight. `contact_strength` scales short-range contact darkening. `lamp_halo` adds depth-limited glows for omnidirectional lights. Use `cone_angle = 0.0` for a point source. Add dynamic lamps before preparing each frame.
+
+In this mode emissive materials supply their own light. `emission_noise` blends in moving grain. A positive `emission_pulse` reserves the brightest packed glow code (255) for a time- and angle-dependent pulse with that peak scale. Other glow codes use `glow_strength`. Leave both controls at zero for steady emission.
+
+For a coloured atmosphere, set `mist_color` to linear RGB and `mist_lift` to its fractional increase straight up. A half-distance of D metres needs `mist_density = ln(2) / D`. A nonnegative `cloud_tint[0]` selects layered clouds in both direct and reflected sky. `film_curve = 1` selects the Narkowicz fit after exposure and before sRGB conversion and ordered display levels. All options default to the established rendering path.
+
+### Static scenes
+
+Dry diffuse scenes with explicit ambient light retain the overhead sky view for weather shelter. If no pass needs shelter, set `renderer.keep_sky_shelter = false`. Zero halo and disabled auto exposure avoid building light mipmaps.
+
+For fixed geometry with no external shadow draws, set `full_detail: true` on the model instances to keep their finest meshes independent of distance. Before each prepare, call `renderer.request_static_sun(revision, previous_submitted)`. Supply a new revision when the caster set or geometry changes. Pass false on the first frame and after any frame whose shadow pass was not submitted. Reuse requires an unchanged sun projection, revision and instance collection. Characters, posed or moving casters, distance-dependent detail and missed requests force a new shadow draw. Leave this option off when using external shadow geometry.
+
+### Static sun and local shadows
+
+For a fixed, detailed environment, configure the maps once before preparing the first frame.
+
+```blood
+app.renderer.set_static_shadow_size(4096)
+app.renderer.lights.reserve_point_shadows(app.renderer.gpu, 6)
+```
+
+The default static sun map is 2048 square. The 4096 option costs another 48 MiB, moves in whole texels, and adjusts each filtered depth comparison to the receiving surface. Moving shadows stay at 2048. Set the static size back to 2048 to restore the default.
+
+Reserve between one and nine static sources. Each omnidirectional light needs six 768-square depth cells. Six sources use a 3072 by 6912 atlas (81 MiB). Zero restores the original 3072 by 2304 atlas. With a reservation, the nearest static shadow sources take priority over the frustum and brightness sort. The light list still holds at most twelve lights. In mixed scenes a cone or a dynamic shadow can also consume atlas space.
+
+For a lamp with a fixed position and flickering intensity, submit a light like this before preparing each frame.
+
+```blood
+app.renderer.lights.add_dynamic(lighting.Light {
+    position, direction: math.Vec3.Y, color, range: 7.5, cone_angle: 0.0,
+    is_omnidirectional: true, is_static: true, is_fire: false
+})
+app.renderer.request_static_sun(revision, previous_submitted)
+```
+
+The `is_fire` flag excludes a light from shadow allocation. In diffuse mode, luminous model faces are excluded from the lamp caster pass so a flame shell can surround its source. Opaque housings still block light. Use `contact_strength: 2.0` for twelve short-range depth comparisons against the receiver plane. This screen-space effect fades at image boundaries and only sees surfaces in the direct depth buffer. Values from zero through one retain the original contact filter.
+
+For reserved lights, count a previous frame as submitted only if it included the surface pass with its lamp shadows. A change of colour alone allows reuse. Changing a face projection, owner, range, caster, diffuse mode or atlas allocation forces a redraw. The same static geometry and submission conditions as the sun cache apply. An unsubmitted frame must pass `false` on the next request.
+
+For point-only diffuse lighting, the renderer groups the active light spheres into 64 intervals along their longest world axis. Both cameras use these intervals to skip lights outside a surface's range. The remaining lights keep their original order and exact distance and normal checks. Halo intensity follows the same depth test, drawn inside a projected rectangle in the lighting pass. The shader limits the omitted Gaussian tail to less than 0.000001 linear intensity per source. Half-float blending can change a pixel by one display step.
+
+When one horizontal lake is the only consumer of the mirror, request it through the lake optics before the surface pass.
+
+```blood
+reflections.request_planar_reflection(mut app.renderer, height, rain)
+```
+
+Keep the height, rain, plane limit and ripple strength unchanged until `draw_reflected`. The renderer checks opaque depth in 16 by 16 pixel blocks and skips shading mirror tiles that no visible water sample can reach. It expands the bounds for waves and bilinear filtering. Both views retain the original pixel scale. Rain and a camera within two centimetres of the plane fall back to the full mirror when above water. Keep `app.renderer.request_planar_reflection(height)` for other consumers and for a full comparison view.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.

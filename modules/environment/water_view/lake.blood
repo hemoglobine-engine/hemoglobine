@@ -4,19 +4,52 @@ namespace water_view
     pub shallow_color: math.Vec3 = math.Vec3 { x: 0.24, y: 0.42, z: 0.40 }
     pub deep_color: math.Vec3 = math.Vec3 { x: 0.07, y: 0.20, z: 0.24 }
     pub clear_depth: f32 = 0.9
+    // Relative extinction per clear_depth for draw_reflected.
+    pub absorption: math.Vec3 = math.Vec3 { x: 1.1, y: 0.52, z: 0.35 }
 }
 
 @derive(Copy) pub struct LakeArea { pub min: math.Vec2, pub max: math.Vec2, pub spacing: f32 = 1.0 }
 
 pub struct Lake { pub style: LakeStyle, priv vertex_buffer: platform.Buffer, priv vertex_count: u64, priv pipeline: platform.Pipeline, priv depth_state: platform.DepthState }
 
+// One pipeline can serve every lake in the scene. A distance of zero
+// disables the reflected ray while keeping the same view of the bed.
+@derive(Copy) pub struct LakeReflections {
+    pub distance: f32 = 32.0
+    // For planar captures, in world units along the view axis. Zero is unlimited.
+    pub plane_limit: f32 = 0.0
+    pub ripple_strength: f32 = 1.0
+    pub foam_light: math.Vec3 = math.Vec3 { x: 0.31, y: 0.38, z: 0.34 }
+    priv pipeline: platform.Pipeline
+}
+
+pub fn LakeReflections.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> LakeReflections needs { platform.Rt } fails { platform.GpuError } {
+    LakeReflections { pipeline: gpu.create_pipeline(shaders.library("lake")?, lake_pipeline("reflected_lake_fs"))? }
+}
+
+// Request before prepare when only this lake samples the mirror. Keep the
+// same rain, ripple strength and plane limit until draw_reflected.
+pub fn LakeReflections.request_planar_reflection(reflections: LakeReflections, mut renderer: flat_renderer.Renderer, height: f32, rain: f32) {
+    // In planar_water the two noise channels are in [0,1]. Wind translates
+    // their domain and the footprint fade can only reduce the displacement.
+    if rain != 0.0 { renderer.request_planar_reflection(height); return }
+    let amplitude = 0.5 * std.f32.max(reflections.ripple_strength, 0.0)
+    renderer.request_planar_reflection(height, .Some(flat_renderer.PlanarBounds {
+        uv_shift: math.Vec2.new(0.075, 0.225).scale(amplitude), max_depth: reflections.plane_limit
+    }))
+}
+
+priv fn lake_pipeline(fragment: str) -> platform.PipelineDescriptor {
+    platform.PipelineDescriptor {
+        vertex_function: "lake_vs", fragment_function: fragment.clone(), color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    }
+}
+
 @derive(Copy) priv struct WaterSample { level: Option<f32>, depth: f32 }
 
 pub fn Lake.new<G: interfaces.Terrain>(gpu: platform.Gpu, shaders: shader_library.Shaders, ground: G, area: LakeArea, style: LakeStyle = LakeStyle {}) -> Lake needs { platform.Rt } fails { platform.GpuError } {
     let vertices = build_lake_vertices(ground, area)
-    let descriptor = platform.PipelineDescriptor {
-        vertex_function: "lake_vs", fragment_function: "lake_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
-    }
+    let descriptor = lake_pipeline("lake_fs")
     Lake {
         style, vertex_buffer: gpu.create_buffer_of(vertices), vertex_count: vertices.len(), pipeline: gpu.create_pipeline(shaders.library("lake")?, descriptor)?
         depth_state: gpu.create_depth_state(.GreaterEqual, false)
@@ -26,6 +59,33 @@ pub fn Lake.new<G: interfaces.Terrain>(gpu: platform.Gpu, shaders: shader_librar
 pub fn Lake.draw(lake: Lake, pass: platform.RenderPass, view: camera.View, wind: math.Vec2, rain: f32) needs { platform.Rt } {
     if lake.vertex_count == 0 { return }
     pass.set_pipeline(lake.pipeline)
+    lake.draw_surface(pass, view, wind, rain)
+}
+
+// Call renderer.request_refraction before preparing this frame. If there
+// was no request, use the ordinary sky and sun without stale textures.
+pub fn Lake.draw_reflected(lake: Lake, reflections: LakeReflections, pass: platform.RenderPass, renderer: flat_renderer.Renderer, wind: math.Vec2, rain: f32) needs { platform.Rt } {
+    if lake.vertex_count == 0 { return }
+    let .Some(behind) = renderer.refraction_view() else {
+        lake.draw(pass, renderer.view, wind, rain)
+        return
+    }
+    pass.set_pipeline(reflections.pipeline)
+    let a = lake.style.absorption
+    let plane = renderer.planar_reflection()
+    let height = if plane is .Some(mirror) { mirror.height } else { 0.0 }
+    pass.set_fragment_value(OPTICS_SLOT, LakeOptics {
+        extinction: platform.float4_from(a, reflections.distance)
+        plane: platform.float4(height, if plane.is_some() { 1.0 } else { 0.0 }, reflections.ripple_strength, reflections.plane_limit)
+        foam: platform.float4_from(reflections.foam_light, 0.0)
+    })
+    pass.set_fragment_texture(PLANAR_COLOR_SLOT, if plane is .Some(mirror) { mirror.color } else { behind.color })
+    pass.set_fragment_texture(BED_COLOR_SLOT, behind.color)
+    pass.set_fragment_texture(BED_DEPTH_SLOT, behind.depth)
+    lake.draw_surface(pass, renderer.view, wind, rain)
+}
+
+priv fn Lake.draw_surface(lake: Lake, pass: platform.RenderPass, view: camera.View, wind: math.Vec2, rain: f32) needs { platform.Rt } {
     pass.set_depth_state(lake.depth_state)
     pass.set_cull_mode(.None)
     pass.set_vertex_data(camera.VIEW_SLOT, view.constants)

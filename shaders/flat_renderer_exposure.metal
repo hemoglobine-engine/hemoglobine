@@ -2,6 +2,7 @@ constant int EXPOSURE_COLUMNS = 16, EXPOSURE_ROWS = 9, EXPOSURE_SAMPLES = EXPOSU
 constant int FIRST_MEASURED = EXPOSURE_SAMPLES / 2, LAST_MEASURED = EXPOSURE_SAMPLES * 95 / 100;
 
 fragment float4 exposure_fs(Full in [[stage_in]], EXPOSURE_ARGS, texture2d<float> light [[texture(0)]], texture2d<float> previous [[texture(1)]]) {
+    if (exposure_data.blend >= 1 && exposure_data.min_exposure == exposure_data.max_exposure) return float4(exposure_data.min_exposure);
     constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
     float mip = max(log2(float(light.get_width()) / EXPOSURE_COLUMNS), 0.0), sorted[EXPOSURE_SAMPLES];
     for (int i = 0; i < EXPOSURE_SAMPLES; i++) {
