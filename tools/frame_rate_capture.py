@@ -145,8 +145,10 @@ def live_sessions() -> list[int]:
 def frontmost_pid() -> int | None:
     front = output("/usr/bin/lsappinfo", "front").strip()
     info = output("/usr/bin/lsappinfo", "info", "-only", "pid", front)
-    # Match "pid"\s*=\s*([0-9]+) using the literal delimiter and ASCII digits.
-    for part in info.split('"pid"')[1:]:
+    # lsappinfo prints either "pid" or a bare pid at the start of a field.
+    # Match (?:^|\s)(?:"pid"|pid)\s*=\s*([0-9]+) without an extra import.
+    fields = " " + " ".join(info.replace('"pid"', "pid").split())
+    for part in fields.split(" pid")[1:]:
         tail = part.lstrip()
         if tail.startswith("="):
             value = tail[1:].lstrip()
