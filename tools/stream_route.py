@@ -671,16 +671,21 @@ def advance(sample):
 
 def levels_and_collision(report, snapshots, marks, sequence, scenario):
     # Slot order, serials and required solid counts from memory.md, Switching playable levels.
-    with report.check("K1", "solids by slot 2,3,4", MEMORY + ":65-70") as record:
+    with report.check("K1", "empty before publication, then 2,3,4", MEMORY + ":65-70") as record:
         observed = set()
+        startup = set()
         for v in snapshots:
             level = field(v, "hills_level")
+            count = field(v, "hills_solids")
             if level.get("slot") is None and level.get("ticket") == 0:
-                continue  # no published level during startup
-            observed.add((field(level, "slot"), field(v, "hills_solids")))
+                # samples/hills/main.blood builds an empty world before ActiveLevel.install.
+                startup.add(count)
+                continue
+            observed.add((field(level, "slot"), count))
         if not observed:
             raise KeyError("slot")
-        record(sorted(observed), observed <= {(0, 2), (1, 3), (2, 4)})
+        record(f"startup {sorted(startup)}, slots {sorted(observed)}",
+               startup <= {0} and observed <= {(0, 2), (1, 3), (2, 4)})
     with report.check("K2", f"0 < advance <= {APPROACH} m", "samples/hills/levels.blood") as record:
         steps = [advance(marks["P" + name[1:]]) for name in sequence]
         record(f"{min(steps)}..{max(steps)}", min(steps) > 0 and max(steps) <= APPROACH)
