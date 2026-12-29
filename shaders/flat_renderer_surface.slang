@@ -1,7 +1,12 @@
 // What a surface is: what solid things write into the targets, and what the light reads from them.
 #include "camera.slang"
 
-// The alpha of the normal carries sunlight through a leaf. All other surfaces write zero.
+// Normal alpha carries leaf transmission, normally zero. Both the plain and material
+// passes have this floating-point target. Reserve negative values for characters,
+// mapping [0,1] to [-1,-2] so zero transmission is unambiguous (also character_renderer.metal).
+[ForceInline] float normal_alpha(bool is_character, float transmission = 0) { return is_character ? -1 - transmission : transmission; }
+[ForceInline] float leaf_transmission(float alpha) { return alpha < 0 ? -1 - alpha : alpha; }
+
 // `material` holds the occlusion, the roughness, the metallic part and the flags, and `motion` is what `screen_motion` gives. A flag says that something of it is set.
 // Without a flag everything is as in the first two targets: the light takes the shine from the alpha of `tint`, and the point has moved only because the camera has. The cleared targets say the same, for people, who write only the first two. `SURFACE_STANDS_STILL` says that surely nothing but the camera has moved. People never have it, so the antialiasing knows them.
 // Square-root encoding preserves precision for dark dielectric F0 values.
@@ -18,23 +23,23 @@ static const uint SURFACE_GROUND = 16;
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
 
 // `tint` has the same alpha as the vertices of a model.
-[ForceInline] SurfaceOutput moving_surface_output(float3 normal, float4 tint, float2 motion, bool has_edge_bands = false) { return { float4(normal, 0), tint, float4(0, 0, 0, (SURFACE_HAS_MOTION | (has_edge_bands ? SURFACE_TAKES_EDGE_BANDS : 0u)) / 255.0), motion, float4(0) }; }
+[ForceInline] SurfaceOutput moving_surface_output(float3 normal, float4 tint, float2 motion, bool has_edge_bands = false, bool is_character = false) { return { float4(normal, normal_alpha(is_character)), tint, float4(0, 0, 0, (SURFACE_HAS_MOTION | (has_edge_bands ? SURFACE_TAKES_EDGE_BANDS : 0u)) / 255.0), motion, float4(0) }; }
 
 // For a surface with a real material. `color` is linear. The alpha of the tint gets the shine that comes nearest, for a shader that knows only the first two targets.
 static const float REFLECTANCE_OF_GLASS = 0.04;
 static const float4 DEFAULT_OPTICS = float4(REFLECTANCE_OF_GLASS, REFLECTANCE_OF_GLASS, REFLECTANCE_OF_GLASS, 1);
 
-[ForceInline] SurfaceOutput material_surface_output(float3 normal, float3 color, float occlusion, float roughness, float metallic, float2 motion, float4 optics = DEFAULT_OPTICS, float through_leaf = 0, bool has_edge_bands = false) {
-    return { float4(normal, through_leaf), float4(to_srgb(color), (1 - saturate(roughness)) * 127 / 255), float4(occlusion, roughness, metallic, (SURFACE_HAS_MOTION | SURFACE_HAS_MATERIAL | (has_edge_bands ? SURFACE_TAKES_EDGE_BANDS : 0u)) / 255.0), motion, float4(sqrt(saturate(optics.rgb)), optics.a) };
+[ForceInline] SurfaceOutput material_surface_output(float3 normal, float3 color, float occlusion, float roughness, float metallic, float2 motion, float4 optics = DEFAULT_OPTICS, float through_leaf = 0, bool has_edge_bands = false, bool is_character = false) {
+    return { float4(normal, normal_alpha(is_character, through_leaf)), float4(to_srgb(color), (1 - saturate(roughness)) * 127 / 255), float4(occlusion, roughness, metallic, (SURFACE_HAS_MOTION | SURFACE_HAS_MATERIAL | (has_edge_bands ? SURFACE_TAKES_EDGE_BANDS : 0u)) / 255.0), motion, float4(sqrt(saturate(optics.rgb)), optics.a) };
 }
 
 // A legacy pixel uses the old shine and glow encoding and ignores optics.
-struct SurfacePoint { float3 position, normal, color; float occlusion, roughness, metallic, glow; float4 optics; bool has_material; };
+struct SurfacePoint { float3 position, normal, color; float occlusion, roughness, metallic, glow; float4 optics; bool has_material, is_character; };
 
 // The alpha of `tint` is a shine below 128 and a glow from there on.
-[ForceInline] SurfacePoint surface_point(float3 position, float3 normal, float4 tint) {
+[ForceInline] SurfacePoint surface_point(float3 position, float3 normal, float4 tint, bool is_character = false) {
     float kind = round(tint.a * 255);
-    return { position, normal, to_linear(tint.rgb), 1, kind < 128 ? 1 - kind / 127 : 1, 0, kind < 128 ? 0 : (kind - 128) / 127, DEFAULT_OPTICS, false };
+    return { position, normal, to_linear(tint.rgb), 1, kind < 128 ? 1 - kind / 127 : 1, 0, kind < 128 ? 0 : (kind - 128) / 127, DEFAULT_OPTICS, false, is_character };
 }
 
 // The numbers follow the pass `Lighting` in modules/rendering/flat_renderer/frame_passes.blood. Texture 3 is the light of the sky, in flat_renderer_ambient.slang.
@@ -47,7 +52,8 @@ struct SurfacePoint { float3 position, normal, color; float occlusion, roughness
 // What the first two targets say. That is all if nothing in the picture has a real material.
 [ForceInline] SurfacePoint read_plain_surface(float2 pixel, float depth) {
     uint2 place = uint2(pixel);
-    return surface_point(point_at(pixel, depth), surface_normal[place].xyz, surface_tint[place]);
+    float4 normal = surface_normal[place];
+    return surface_point(point_at(pixel, depth), normal.xyz, surface_tint[place], normal.w < 0);
 }
 
 [ForceInline] SurfacePoint read_surface(float2 pixel, float depth) {

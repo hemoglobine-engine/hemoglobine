@@ -40,7 +40,7 @@ static const float MILLIMETERS_PER_METER = 1000;
     float number = light.first_tile;
     if (light.direction_cone.w == LIGHT_NO_CONE) {
         if (magnitude.y >= magnitude.x && magnitude.y >= magnitude.z) {
-            if (from_light.y > 0 && light.is_omnidirectional < 0.5) return -1;
+            if (from_light.y > 0 && (light.flags & LIGHT_OMNIDIRECTIONAL) == 0) return -1;
             number += from_light.y > 0 ? 5 : 0;
         } else if (magnitude.x >= magnitude.z) {
             number += from_light.x > 0 ? 1 : 2;
@@ -73,7 +73,7 @@ static const float MILLIMETERS_PER_METER = 1000;
 
 // The light of the sun and of the lamps that comes through a body to a point on it. The caller multiplies it with the colour of the surface.
 // `fallback` is the path in meters where no shadow map holds a surface in front of the point. Below zero such a light gives nothing.
-[ForceInline] float3 scattered_light(float3 position, float3 normal, float3 extinction, float fallback) {
+[ForceInline] float3 scattered_light(float3 position, float3 normal, float3 extinction, float fallback, bool is_character) {
     if (settings.subsurface <= 0) return float3(0);
     float3 sum = float3(0);
     if (dot(normal, view.sun.xyz) < 0) {
@@ -84,6 +84,7 @@ static const float MILLIMETERS_PER_METER = 1000;
         uint cluster = lamp_cluster_at(position), end = lamp_lists[cluster + 1];
         for (uint i = lamp_lists[cluster]; i < end; i++) {
             LightData lamp = lamp_rows[lamp_lists[i]];
+            if (!receives_lamp(lamp, is_character)) continue;
             float3 from_lamp = position - lamp.position_range.xyz;
             float distance = length(from_lamp);
             if (distance >= lamp.position_range.w) continue;

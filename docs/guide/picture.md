@@ -184,6 +184,8 @@ app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting
 | `headlight`, a beam | 16 | 14 | 1.7 | 0.16 | 45 m |
 
 - `cone_angle` is the angle from the middle of a beam to its rim, in radians. The beam gets weaker toward the rim. An angle of 0 gives light to all sides.
+- Set `lighting.Light.characters_only` to true for a rim light. Skinned characters receive it automatically. For a model, set `model_renderer.ModelInstance.is_character` to true. Rules games mark actors and leave level objects on the default channel. A custom level renderer can use `lamp.characters_only ?? false` for the light.
+- Ordinary lamps still light both characters and scenery. A restricted lamp skips shared probe bounce, fog and lamp glow. Objects can still cast shadows. Bloom or a reflection of the lit character can remain visible.
 - `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
 - A scene can hold any number of lamps. A frame lights with the 1024 most important ones in view, and `app.renderer.lights.dropped_count` says how many it left out. A pixel only pays for the lamps whose range reaches its part of the view, so keep `range` short.
 - `falloff: .InverseSquare` gives `color / distance²`, as a real lamp does. It is much brighter close to the lamp than the ready lights, which have `.Soft`.

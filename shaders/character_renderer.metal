@@ -55,7 +55,8 @@ vertex CharacterCastV character_cast_vs(uint i [[vertex_id]], uint k [[instance_
 struct CharacterSurface { float4 normal [[color(0)]]; float4 tint [[color(1)]]; };
 fragment CharacterSurface character_fs(CharacterV in [[stage_in]]) {
     CharacterSurface o;
-    o.normal = float4(normalize(in.n), 0);
+    // Negative normal alpha marks a character with zero leaf transmission (flat_renderer_surface).
+    o.normal = float4(normalize(in.n), -1);
     o.tint = float4(in.tint, in.gloss);
     return o;
 }

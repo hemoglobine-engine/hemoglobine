@@ -7,7 +7,7 @@
 #include "materials.slang"
 #include "samplers.slang"
 
-struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation float scale : SCALE; };
+struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint character : CHARACTER; nointerpolation float scale : SCALE; };
 
 [shader("vertex")]
 MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -25,6 +25,7 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     out.scale = (length(float3(instance.x.x, instance.y.x, instance.z.x)) + length(float3(instance.x.y, instance.y.y, instance.z.y)) + length(float3(instance.x.z, instance.y.z, instance.z.z))) / 3;
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
+    out.character = character_instance(instance);
     return out;
 }
 
@@ -38,7 +39,7 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     float4 volume = material_data.attenuation_distance;
     // The same lower bound as for the tube of a lamp in lighting.slang.
     float3 extinction = volume.w > 0 ? -log(max(saturate(volume.rgb), 1e-6)) / volume.w : float3(0);
-    return color * (1 - material_data.metallic) * share * scattered_light(in.position, normal, extinction, thickness);
+    return color * (1 - material_data.metallic) * share * scattered_light(in.position, normal, extinction, thickness, in.character != 0);
 }
 
 [shader("fragment")]
@@ -50,7 +51,7 @@ float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace
     return light;
 }
 
-struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation float3 scale : SCALE; };
+struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint character : CHARACTER; nointerpolation float3 scale : SCALE; };
 
 [shader("vertex")]
 BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -68,6 +69,7 @@ BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
     out.scale = float3(length(float3(instance.x.x, instance.y.x, instance.z.x)), length(float3(instance.x.y, instance.y.y, instance.z.y)), length(float3(instance.x.z, instance.y.z, instance.z.z)));
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
+    out.character = character_instance(instance);
     return out;
 }
 
@@ -78,7 +80,7 @@ struct BlendedPoint { SurfacePoint surface; float opacity, roughness; bool is_cu
     float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     float3 numbers = occlusion_roughness_metal(in.uv);
     BlendedPoint point;
-    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true };
+    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true, in.character != 0 };
     point.opacity = in.opacity * ((material_data.flags & MATERIAL_IS_BLENDED) != 0 ? color.a : 1);
     point.roughness = numbers.y;
     point.is_cut = is_cut_out(color.a);

@@ -67,7 +67,9 @@ In the saved group’s `lamp`, set `kind` to `"rectangle"` with `width` and `hei
 
 For **Point** or **Spot**, enter the emitting radius in **Radius (m)** and press **Enter** or **Set**. With shadows enabled, a chair leg casts a sharp shadow at its foot that softens across the floor. Increase the radius for a softer edge or enter zero for the original fixed softness. The radius also widens highlights. Like reach, it uses local metres before scaling. Undo reverses one edit. Save the level to keep it.
 
-**Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file keeps the shape and output. The sky controls work independently.
+To put a rim on a character, place a lamp behind and slightly to one side of the character. Select the lamp in **Light** and choose **Characters only**. The character catches the light while the wall stays dark. Choose **Everything** to light the room again. Each change takes one undo step. Save the level to keep the choice.
+
+**Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file keeps the shape, output and channel. The sky controls work independently.
 
 ### Set physical light units
 
