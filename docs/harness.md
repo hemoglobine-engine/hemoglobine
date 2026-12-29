@@ -53,8 +53,8 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 |---|---|
 | Left | Above, the scene: the objects of the game, its level if it has one, the animations, and the tab Dialogue with the talks and asides of a dialogue file. Below, the files of the project. Text files open in the centre. Media files open in their usual application |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
-| Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation. Preview, which plays a talk, belongs to the tab Dialogue |
-| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity, the Speed frame history and the Memory history of streamed bytes |
+| Right | Agents chat and game activity, object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation. Preview, which plays a talk, belongs to the tab Dialogue |
+| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, the Speed frame history and the Memory history of streamed bytes |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
@@ -207,7 +207,15 @@ Click **Shell** to return to your shell, and the program name to resume. Exit th
 
 ## An agent of the editor
 
-On the page Agents a person writes an order. The editor starts `claude` with the tools of this server and nothing else: no shell, no files, no settings and no other server. The first message of the program lists its tools. If it lists a foreign one, the editor ends it at once and names the tool. It does the same when the program calls a foreign tool later, or speaks before it has listed any. The page shows what the agent says, calls and gets back. The person can write again, or stop it, and it ends when they open another project.
+Open **Agents** on the right. Use **Standard** to choose a model before starting a chat. Type a message and press Enter or **Send**. Replies appear as they arrive. Click a tool name to expand its arguments and result. The waveform shows requests to the running game. Scroll up to read earlier messages and use the down arrow to follow the latest reply again.
+
+While tools are building or an answer is in progress, **Queue** adds an order. The next order goes out only after the previous result. Use the × beside a pending order to remove it. **Stop** interrupts the agent and discards pending orders. Changing projects also stops the agent.
+
+After a turn, use **+** for a new chat or the clock for **Past chats**. Each entry shows the first order, model and number of retained orders. Opening one sends nothing. Sending a follow-up after a restart gives a fresh agent up to 32,000 bytes of recent quoted user and assistant dialogue. Tool results, editor messages and pending orders stay out of that context. Ask the agent to check the current game again if it needs live facts.
+
+The editor stores chats as plain JSON under `~/Library/Application Support/Hemoglobine Editor/Chats` on macOS or `%APPDATA%/Hemoglobine Editor/Chats` on Windows, grouped by a digest of the project path. Each retains the last 400 notes, each limited to 4,000 bytes plus a truncation mark. Saved notes can include tool data. Close the editor before removing files there. Claude's own session persistence stays off.
+
+Only a person can send orders or choose a session in the panel. The editor starts `claude` with this server's tools alone and disables personal settings. If the program speaks before listing its tools, lists a foreign tool or starts a foreign call even during streaming, the editor ends it. Recorded projects still require review of outside changes in **Problems**.
 
 From a shell the same goes with `tools/editor.sh --order TEXT`, once for each order, and `--model NAME`. With `--headless` no window opens, the words of the agent go to the shell, and the editor ends after the last answer. `CLAUDE` names the program if it does not lie on the `PATH`.
 
