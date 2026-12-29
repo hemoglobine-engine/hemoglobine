@@ -1,14 +1,17 @@
 namespace atmosphere
 
+// No source for this artistic default. Full scattering is available at 1.
+pub const DEFAULT_CLOUD_HIGHLIGHTS: f32 = 0.65
+
 // The noise volume holds both the large shapes and the fine edges. These sizes are quality choices with no source.
 priv const NOISE_SIZE: u64 = 64
 priv const WEATHER_SIZE: u64 = 256
-// Keep every row count divisible by the tile and dispatch group.
-// Target dimensions and shadow budgets have no source. An unqualified
-// scene retains its original maps even when its Air uses fewer steps.
-priv fn CloudQuality.rows(quality: CloudQuality) -> u64 {
-    match quality { .Low => 128, .Medium => 256, .High => CLOUD_VIEW_SIZE[1], .Highest => 1024 }
+// Sample one hemisphere outside the layer. The same storage covers
+// the full sphere from inside. No source for these quality budgets.
+priv fn CloudQuality.columns(quality: CloudQuality) -> u64 {
+    match quality { .Low => 768, .Medium => 1536, .High => 2048, .Highest => 4096 }
 }
+
 // The number of meters across the ground under the map. No source.
 pub const SHADOW_WIDTH: f32 = 8192.0
 // In shaders/clouds.slang the noise fills a volume, and the other passes each fill one plane.
@@ -56,9 +59,13 @@ struct Clouds {
     mask: Option<platform.Texture> = .None
     field: Option<weather.CloudField> = .None
     revision: u64 = 0
+    last_caster: math.Vec3 = math.Vec3.ZERO
+    last_sea_height: f32 = 0.0
+    reuse_shadows: bool = false
     last_cover: f32 = 0.0
     last_haze: f32 = 0.0
-    rows: u64 = 0
+    highlights: f32 = DEFAULT_CLOUD_HIGHLIGHTS
+    columns: u64 = 0
     shadow_size: u64 = 0
     steps: f32 = 0.0
     current: u64 = 0
@@ -81,35 +88,37 @@ fn Clouds.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Clouds need
     }
 }
 
-fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32, quality: Option<CloudQuality>, continuous: bool, field: Option<weather.CloudField>) needs { platform.Rt } {
+fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32, quality: Option<CloudQuality>, continuous: bool, field: Option<weather.CloudField>, highlights: f32) needs { platform.Rt } {
     let was_enabled = clouds.enabled
     clouds.enabled = false
     let .Some(lit) = air else { return }
     if cover <= 0.0 { return }
     clouds.enabled = true
     let changed = field != clouds.field
-    let rows = if quality is .Some(tier) { tier.rows() } else { CLOUD_VIEW_SIZE[1] }
-    clouds.is_new = clouds.maps.is_none()
-    let resized = rows != clouds.rows
-    clouds.rows = rows
-    clouds.shadow_size = std.num.max(rows / 2, 128)
-    if changed || resized {
+    let columns = (quality ?? lit.air.cloud_quality).columns()
+    let resized = columns != clouds.columns
+    clouds.columns = columns
+    clouds.shadow_size = columns / 4
+    let relit = highlights != clouds.highlights
+    clouds.highlights = highlights
+    if changed || resized || relit {
         clouds.field = field
         clouds.revision += 1
     }
+    clouds.is_new = clouds.maps.is_none()
     if clouds.is_new {
-        let size = [2 * rows, rows]
+        let size = [columns, columns / 4]
         clouds.maps = .Some(CloudMaps {
             noise: gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: NOISE_SIZE, h: NOISE_SIZE, shape: .Volume(NOISE_SIZE), shader_write: true })
             weather: new_table(gpu, [WEATHER_SIZE, WEATHER_SIZE]), shadows: new_table(gpu, [clouds.shadow_size, clouds.shadow_size])
-            rays: new_table(gpu, [rows, rows / 2])
+            rays: new_table(gpu, [columns / 2, columns / 8])
             views: [new_table(gpu, size), new_table(gpu, size)]
         })
     } else if resized && clouds.maps.take() is .Some(maps) {
         // Keep the noise volume and weather map. Only the view targets
         // and the shadow budget depend on the selected quality.
-        let size = [2 * rows, rows]
-        maps.rays.replace(new_table(gpu, [rows, rows / 2]))
+        let size = [columns, columns / 4]
+        maps.rays.replace(new_table(gpu, [columns / 2, columns / 8]))
         maps.views[0].replace(new_table(gpu, size))
         maps.views[1].replace(new_table(gpu, size))
         if maps.shadows.w != clouds.shadow_size {
@@ -145,7 +154,16 @@ fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air:
         && same_source(moon, clouds.last_moon, lit.moon_light, clouds.last_moon_light)
         && change == 0.0 && clouds.last_haze == lit.air.haze
     clouds.continuous = continuous
-    clouds.has_history = continuous && was_enabled && !changed && !resized && same_daylight && elapsed >= 0.0 && elapsed < 0.25 && clouds.relative_move.length_sq() < 25.0 && clouds.steps == steps
+    clouds.has_history = continuous && was_enabled && !changed && !resized && hemisphere(clouds.last_eye.y) == hemisphere(eye.y) && same_daylight && elapsed >= 0.0 && elapsed < 0.25 && clouds.relative_move.length_sq() < 25.0 && clouds.steps == steps
+    // A turn or a change in exposure cannot move the ground footprint.
+    // Require exact positions, wind, level altitude and casting direction.
+    let light = std.simd.f32x4.to_array(view.data.sun)
+    let caster = math.Vec3.new(light[0], light[1], light[2])
+    clouds.reuse_shadows = clouds.has_history && eye == clouds.last_eye && movement == math.Vec2.ZERO
+        && clouds.last_caster == caster && clouds.last_sea_height == lit.air.height_above_sea
+    clouds.last_caster = caster
+    clouds.last_sea_height = lit.air.height_above_sea
+    if relit { clouds.has_history = false }
     clouds.steps = steps
     clouds.current = 1 - clouds.current
     // The seed at every even column and row already contains phases
@@ -181,6 +199,10 @@ pub fn Atmosphere.cloud_mask(atmosphere: Atmosphere) -> platform.TextureRef {
 
 pub fn Atmosphere.cloud_revision(atmosphere: Atmosphere) -> u64 { atmosphere.clouds.revision }
 
+priv fn hemisphere(height: f32) -> i64 {
+    if height < CLOUD_BASE.to_f32() { 1 } else if height > CLOUD_TOP.to_f32() { -1 } else { 0 }
+}
+
 priv fn same_source(direction: math.Vec3, previous: math.Vec3, light: math.Vec3, last: math.Vec3) -> bool {
     if direction == previous { return light == last }
     let height = CLOUD_TOP / 1000.0
@@ -209,6 +231,8 @@ pub fn Atmosphere.cloud_shape(atmosphere: Atmosphere) -> platform.TextureRef {
 pub fn Atmosphere.last_cloud_view(atmosphere: Atmosphere) -> platform.TextureRef {
     if atmosphere.cloud_maps() is .Some(maps) { maps.views[1 - atmosphere.clouds.current].as_ref() } else { atmosphere.sky_view.as_ref() }
 }
+
+pub fn Atmosphere.needs_cloud_shadows(atmosphere: Atmosphere) -> bool { !atmosphere.clouds.reuse_shadows }
 
 pub fn Atmosphere.needs_cloud_noise(atmosphere: Atmosphere) -> bool { atmosphere.clouds.is_new }
 
@@ -252,7 +276,7 @@ pub fn Atmosphere.record_cloud_view(atmosphere: Atmosphere, pass: platform.Compu
     let stride = atmosphere.clouds.stride()
     let target = if atmosphere.interleaves_clouds() { maps.rays.as_ref() } else { atmosphere.cloud_view() }
     pass.set_texture(MAP_OUTPUT, target)
-    pass.dispatch_threads(platform.Extent { w: 2 * atmosphere.clouds.rows / stride, h: atmosphere.clouds.rows / stride }, MAP_GROUP)
+    pass.dispatch_threads(platform.Extent { w: atmosphere.clouds.columns / stride, h: atmosphere.clouds.columns / (4 * stride) }, MAP_GROUP)
 }
 
 pub fn Atmosphere.record_cloud_resolve(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
@@ -262,7 +286,7 @@ pub fn Atmosphere.record_cloud_resolve(atmosphere: Atmosphere, pass: platform.Co
     pass.set_texture(RAYS_INPUT, maps.rays)
     pass.set_texture(HISTORY_INPUT, atmosphere.last_cloud_view())
     pass.set_texture(MAP_OUTPUT, atmosphere.cloud_view())
-    pass.dispatch_threads(platform.Extent { w: 2 * atmosphere.clouds.rows, h: atmosphere.clouds.rows }, MAP_GROUP)
+    pass.dispatch_threads(platform.Extent { w: atmosphere.clouds.columns, h: atmosphere.clouds.columns / 4 }, MAP_GROUP)
 }
 
 priv fn Atmosphere.bind_cloud_fields(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View, maps: CloudMaps) needs { platform.Rt } {
@@ -291,7 +315,12 @@ priv fn Atmosphere.bind_cloud_frame(atmosphere: Atmosphere, pass: platform.Compu
         profile = [start, end, field.kind.cover(), if field.mask.is_some() { 1.0 } else { 0.0 }]
     }
     pass.set_data(CLOUD_DATA, [
-        clouds.phase.to_f32(), clouds.steps, clouds.stride().to_f32(), reuse, delta.x, delta.y, delta.z, clouds.rows.to_f32()
+        clouds.phase.to_f32(), clouds.steps, clouds.stride().to_f32(), reuse, delta.x, delta.y, delta.z, clouds.columns.to_f32()
         profile[0], profile[1], profile[2], profile[3]
+        highlights_rolloff(clouds.highlights), 0.0, 0.0, 0.0
     ])
 }
+
+// Curve the control so full glare is reachable without a jump at one.
+// No source for this artistic range.
+priv fn highlights_rolloff(value: f32) -> f32 { 6.0 * (1.0 - value) * (1.0 - value) }

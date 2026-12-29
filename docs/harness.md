@@ -139,6 +139,8 @@ The editor action `light` accepts `cloud_type` with a kind as text and `cloud_ma
 
 Use the Light action `quality` to open the Quality tab. The active `clouds` record includes `width`, `height` and `shadow_size` in pixels.
 
+Use `cloud_highlights` in the level light, `level_light` or `set_rendering`. The range is 0 for softest to 1 for full forward scattering. The default is 0.65. Check `rendering.clouds.highlights` for the applied value. This control acts on direct sunlight in the lower layer. It leaves the global camera exposure and the ground beam unchanged.
+
 Use `high_clouds` (0–1, default 1) in the level light, `level_light` or `set_rendering` to control the streaks above that layer. With the volume active, `rendering.clouds.high_clouds` gives the strength sent to the shader and `rendering.clouds.high` gives the same direct light estimate at 9000 m, or null at zero strength. See [High clouds](guide/picture.md#high-clouds).
 
 Read `frame` for the last picture and `last_change` for the frame when the beam last changed. `refreshed` and `waiting` count shadow cascades, `environment` marks publication of a complete filtered sky and `bounce_layers` counts updated grid layers. These are rendering decisions, independent of GPU timings.

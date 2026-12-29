@@ -21,22 +21,32 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 // Original shape and erosion repeats from clouds.slang (no source).
 static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_PERIOD = 32768;
 
-// Longitude wraps between the end columns. Latitude stays between
-// the polar texel centres even with the repeating sampler.
+// A ground observer cannot see the layer by looking down. Spend the
+// same texels on the visible hemisphere. Keep both poles from inside.
+[ForceInline] float2 cloud_latitudes() {
+    float eye = view.eye.y + air.moon_light.w * 1000;
+    if (eye < CLOUD_BASE) return float2(0.0, 1.57079633);
+    if (eye > CLOUD_BASE + CLOUD_THICKNESS) return float2(-1.57079633, 1.57079633);
+    return float2(-1.57079633, 3.14159265);
+}
+
 [ForceInline] float2 cloud_place(float3 direction, float rows) {
     float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
-    float up = asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5;
-    return float2(around, (0.5 + up * (rows - 1)) / rows);
+    float2 latitude = cloud_latitudes();
+    float up = (asin(clamp(direction.y, -1.0, 1.0)) - latitude.x) / latitude.y;
+    return float2(around, clamp(up, 0.5 / rows, 1 - 0.5 / rows));
 }
 
 // Reconstruct the fine boundary at the actual shading sample, outside
 // history. The detail follows the same wind as density_at. Use the
 // lower quarter of the layer as the proxy for visible edges (no source).
 [ForceInline] float4 resolved_cloud(float3 direction, float rows, out float opening) {
-    float4 cloud = sample_tile_base(cloud_view, cloud_place(direction, rows));
-    opening = cloud.a;
     float strength = air.cloud_detail.z;
-    if (strength <= 0) return cloud;
+    if (strength <= 0) {
+        float4 plain = sample_tile_base(cloud_view, cloud_place(direction, rows));
+        opening = plain.a;
+        return plain;
+    }
 
     float height = CLOUD_BASE + 0.25 * CLOUD_THICKNESS - (view.eye.y + air.moon_light.w * 1000);
     // Stereographic projection about the zenith. A plane sampled at
@@ -44,16 +54,25 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_
     // scale here is between height and twice height in every direction.
     float scale = 2 * abs(height) / (1 + abs(direction.y));
     float2 point = view.eye.xz - air.cloud_detail.xy + direction.xz * scale;
-    // One tile lookup gives both frequency bands. The finest cells
-    // cover 1/64 of a repeat. Fade out as they approach two pixels.
-    float period = CLOUD_ROUGH_SCALE / 2;
-    float samples = (period / 64) * view.pixels_per_meter_at_1m / max(scale, 1.0);
-    float2 bands = sample_tile_base(cloud_shape, point / period).zw;
-    float rough = dot(bands, saturate(samples * float2(2, 1) - 1));
+    // Advect two scales of angular displacement. Move the integrated
+    // radiance and transmission together so thin strands take on the
+    // light of their parent billow. No source for scale or amplitude.
+    float2 uv = point / CLOUD_ROUGH_SCALE;
+    float pixels = view.pixels_per_meter_at_1m / max(scale, 1.0);
+    float2 coarse = sample_tile_base(cloud_shape, uv).zw;
+    float2 fine = sample_tile_base(cloud_shape, uv * 3 + coarse / 32).zw;
+    float samples = (CLOUD_ROUGH_SCALE / 64) * pixels;
+    float rough = dot(fine, saturate(samples * float2(2, 1) / 3 - 1));
+    float2 curl = float2(coarse.x + coarse.y, fine.x + fine.y) * saturate(samples - 1);
+    float3 tangent = normalize(cross(direction, float3(0, 1, 0)) + float3(1e-6, 0, 0));
+    float3 displaced = normalize(direction + (tangent * curl.x + cross(tangent, direction) * curl.y) *
+        (strength * 0.006 * smoothstep(0.0, 0.22, abs(direction.y))));
+    float4 cloud = sample_tile_base(cloud_view, cloud_place(displaced, rows));
+    opening = cloud.a;
     // Smoothstep plus erosion, with opacity factored out so there
     // is no division by zero in empty sky. No source for erosion gain.
     float opacity = 1 - cloud.a;
-    float gain = max(0.0, 1 + strength * cloud.a * (4 * rough + 2 * opacity - 1));
+    float gain = max(0.0, 1 + strength * cloud.a * (1.2 * rough + 1.5 * opacity - 0.75));
     float edge = min(opacity * gain, 1.0);
     return float4(cloud.rgb * min(gain, 1 / max(opacity, 1e-6)), 1 - edge);
 }
@@ -76,14 +95,19 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_
     // layer. The broadest noise has four cells per repeat. Project one
     // cell at the layer entrance and fade below two angular samples.
     // Apply this after detail so the fade itself never grows wisps.
-    uint columns, rows;
-    cloud_view.GetDimensions(columns, rows);
+    float2 latitude = cloud_latitudes();
+    if ((latitude.x == 0 && direction.y <= 0) || (latitude.x + latitude.y == 0 && direction.y >= 0)) return float4(0, 0, 0, 1);
+    uint w, rows;
+    cloud_view.GetDimensions(w, rows);
     float4 cloud = resolved_cloud(direction, float(rows), opening);
     float height = view.eye.y + air.moon_light.w * 1000;
     float gap = max(CLOUD_BASE - height, height - (CLOUD_BASE + CLOUD_THICKNESS));
     if (gap <= 0) return cloud;
     float angle = (CLOUD_SHAPE_PERIOD / 4) * direction.y * direction.y / gap;
-    float resolved = smoothstep(0.0, 6.2831853 / (float(rows) - 1), angle);
+    float resolved = smoothstep(0.0, 2 * latitude.y / rows, angle);
+    // Fade across the final part of the finite march as well. Even at
+    // high angular resolution a long flat layer ends before the horizon.
+    resolved *= 1 - smoothstep(0.5, 1.0, gap / (abs(direction.y) * 1000 * HAZE_DEPTH));
     opening = lerp(1.0, opening, resolved);
     return lerp(float4(0, 0, 0, 1), cloud, resolved);
 }
