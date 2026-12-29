@@ -107,6 +107,14 @@ The action `dialogue` takes the button in `name` and its argument in `text`. Whi
 | `choose` | The number of an offer. `fail` after it lets a check fail |
 | `value` | `NAME=NUMBER` for the preview |
 
+### Accessibility
+
+With a game attached, open **Accessibility** on the right. Each selection saves to the running game’s player preferences. **Preview subtitles and marks** draws a named line, a warning and, when enabled, a sound description in the game. **Try camera shake** applies one impulse at the chosen strength. Close the in-game options to view the preview.
+
+The game command `accessibility` returns `rows`, `open` and `preview`. Each row has a key, label, ordered choices and zero-based selected index. Send `set_accessibility` with `{"key":"text_size","value":2}` to save the largest size. The game refuses unknown keys and invalid indices. Use `{"preview":true}` or `{"preview":false}` to show or hide the preview and `{"shake":true}` to try an impulse. These preview controls last only for the session. Rules games publish `holding_act` alongside `sounds_begun`.
+
+In the editor use action `show` with name `accessibility`, then action `accessibility` with the row key as name and the exact choice label as text. The names `preview`, `hide` and `shake` operate the preview buttons.
+
 ### Saves
 
 With a rules game running, open **Saves** in the bottom panel or use the editor action `show` with `name` set to `saves`. The panel identifies the slot used by Continue, shows which saves will upgrade on load and gives the menu reason for each refused slot.
