@@ -1,0 +1,106 @@
+namespace game_editor
+
+struct EditArea { world: landscape.PaintedWorld, at: landscape.WindowAt, reads: u64 }
+
+fn TerrainDocument.in_area(move world: landscape.PaintedWorld, at: landscape.WindowAt, move loaded: landscape.PaintedArea, move original: Option<Vec<u8>>) -> TerrainDocument {
+    let landscape.PaintedArea { file, scatter, reads } = move loaded
+    let stack = landscape.TerrainStack.new(file)
+    stack.scatter = move scatter
+    // The same reversible brushes as ordinary layers. Pages store the
+    // painted result, so there are no global layer settings to mutate.
+    stack.edits.push(landscape.EditLayer { settings: landscape.LayerSettings { number: 1, paint: false } })
+    stack.edits.push(landscape.EditLayer { settings: landscape.LayerSettings { number: 2, paint: true } })
+    let base = if original is .Some(bytes) { std.hash.blake3(bytes).to_vec() } else { Vec<u8>.new() }
+    TerrainDocument {
+        area: .Some(EditArea { world, at, reads }), base, saved_palette: file.layers.clone()
+        saved: if original.is_some() { .Some(0) } else { .None }, file, stack, original
+    }
+}
+
+fn TerrainDocument.create_world(mut doc: TerrainDocument, project: str, mut problem: str) needs { std.sys.Fs } {
+    if doc.original.is_some() || doc.changed() { problem = "Start a world on an empty project."; return }
+    let grid = doc.file.grid()
+    let center = grid.origin.lerp(grid.max_corner(), 0.5)
+    let world = landscape.PaintedWorld.new(center, doc.file.heights[0])
+    let at = world.near(center)
+    let loaded = world.load(project, at) catch {
+        std.sys.IoError { path, kind } => { problem = "$path: ${kind.message()}"; return }
+        data_tables.DataError { message } => { problem = move message; return }
+    }
+    doc = TerrainDocument.in_area(move world, at, move loaded, .None)
+}
+
+fn TerrainDocument.visit(mut doc: TerrainDocument, project: str, point: math.Vec2, mut problem: str) needs { std.sys.Fs } {
+    if doc.changed() { problem = "Save or reset before changing area."; return }
+    let .Some(area) = doc.area else { return }
+    let at = area.world.near(point)
+    if at == area.at { return }
+    let loaded = area.world.load(project, at) catch {
+        std.sys.IoError { path, kind } => { problem = "$path: ${kind.message()}"; return }
+        data_tables.DataError { message } => { problem = move message; return }
+    }
+    let next = TerrainDocument.in_area(area.world.clone(), at, move loaded, doc.original.take())
+    next.selected = doc.selected
+    doc = move next
+}
+
+fn TerrainDocument.save_area(mut doc: TerrainDocument, project: str, target: workbench.TerrainDestination, mut problem: str) needs { std.sys.Fs } {
+    let .Some(area) = doc.area else { return }
+    try {
+        let save = area.world.snapshot(project, area.at, doc.file, doc.stack.scatter, doc.touched.keys())?
+        let header = std.json.decode_bytes<landscape.TerrainFile>(save.manifest)?
+        let .Some(world) = header.take_world()? else { problem = "Missing landscape index."; return }
+        if target.write(doc.original, save) is .Some(reason) { problem = reason.clone(); return }
+        doc.area = .Some(EditArea { world, at: area.at, reads: area.reads })
+        doc.base = std.hash.blake3(save.manifest).to_vec()
+        doc.original = .Some(move save.manifest)
+        doc.saved = .Some(doc.undo.len())
+        doc.touched = Map.new()
+        doc.pending.clear()
+    } catch {
+        std.sys.IoError { kind, path } => { problem = "$path: ${kind.message()}" }
+        std.json.Bad { .. } => { problem = "Invalid landscape index." }
+        data_tables.DataError { message } => { problem = move message }
+    }
+}
+
+fn Editor.travel_to_area(mut editor: Editor, go: bool) {
+    let .Some(doc) = editor.panels.terrain.document else { return }
+    if doc.area.is_none() { return }
+    if doc.changed() { return editor.refuse("Save or reset before changing area.") }
+    let eye = editor.stage.view.cam.detail_center()
+    let grid = doc.file.grid()
+    let target = if go { editor.panels.terrain.destination ?? grid.origin.lerp(grid.max_corner(), 0.5) } else { math.Vec2.new(eye.x, eye.z) }
+    editor.panels.terrain.destination = .None
+    editor.panels.terrain.frame_area = go
+    editor.panels.terrain.action = .Some(.Visit(target))
+}
+
+// Move only after validation. A corrupt destination keeps the current view.
+fn Editor.frame_area(mut editor: Editor, doc: TerrainDocument) {
+    if editor.stage.frame.is_none() || doc.area.is_none() { return }
+    let grid = doc.file.grid()
+    let center = grid.origin.lerp(grid.max_corner(), 0.5)
+    let height = doc.file.heights[(doc.file.rows / 2) * doc.file.cols + doc.file.cols / 2]
+    editor.set_mode(.Inspect)
+    editor.stage.orbit = Orbit { target: math.Vec3.new(center.x, height, center.y) }
+    editor.send_camera()
+}
+
+fn TerrainPanel.draw_area(panel: TerrainPanel, mut v: ui.View<Msg>, doc: TerrainDocument, area: EditArea, width: f32, camera_ready: bool) {
+    let grid = doc.file.grid()
+    let center = grid.origin.lerp(grid.max_corner(), 0.5)
+    let at = panel.destination ?? center
+    let span = landscape.WORLD_METRES.to_f32()
+    let low = area.world.origin
+    note(mut v, "world", "4 × 4 km  ·  256 m area  ·  ${area.reads} blocks read")
+    note(mut v, "location", "Center  X ${format.decimal(center.x, 1)} m   Z ${format.decimal(center.y, 1)} m")
+    if panel.stage.active { return }
+    if doc.changed() { note(mut v, "locked", "Save or reset to visit another area."); return }
+    terrain_slider(mut v, "east", "East · X", "${format.decimal(at.x, 1)} m", at.x, ui.kit.SliderSpec { min: low.x, max: low.x + span, step: 1.0, width }) { x => .Terrain(.Destination(math.Vec2.new(x, at.y))) }
+    terrain_slider(mut v, "south", "South · Z", "${format.decimal(at.y, 1)} m", at.y, ui.kit.SliderSpec { min: low.y, max: low.y + span, step: 1.0, width }) { z => .Terrain(.Destination(math.Vec2.new(at.x, z))) }
+    v.row("travel", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        text_button(mut v, "go", "Go to area", .Plain, .Terrain(.Visit), .Fill)
+        if camera_ready { text_button(mut v, "here", "At camera", .Plain, .Terrain(.AtCamera), .Fill) }
+    }
+}

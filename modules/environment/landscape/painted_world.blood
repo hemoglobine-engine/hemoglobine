@@ -1,0 +1,182 @@
+namespace landscape
+
+// Landscape painter, row 10 and "What the painted data is". One metre
+// per sample. Include the far edges, even in the last partial pages.
+pub const WORLD_METRES: u64 = 4000
+pub const PAGE_SIDE: u64 = 128
+pub const WINDOW_SIDE: u64 = PAGE_SIDE * 2 + 1
+const WORLD_SIDE: u64 = WORLD_METRES + 1
+const ACROSS: u64 = WORLD_METRES / PAGE_SIDE + 1
+// Little-endian f32, preset weights, then grass, flowers and rocks.
+const RECORD: u64 = 4 + TERRAIN_LAYERS + SCATTER_KINDS
+const PAGE_BYTES: u64 = PAGE_SIDE * PAGE_SIDE * RECORD
+
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct WorldPages {
+    pub height: f32
+    pub keys: Vec<str>
+}
+
+pub struct PaintedWorld { pub origin: math.Vec2, pub pages: WorldPages }
+pub struct PaintedArea { pub file: TerrainFile, pub scatter: Vec<u8>, pub reads: u64 = 0 }
+@derive(Copy, Eq, std.Json) pub struct WindowAt { pub x: u64, pub z: u64 }
+
+pub fn PaintedWorld.new(center: math.Vec2, height: f32) -> PaintedWorld {
+    let half = WORLD_METRES.to_f32() / 2.0
+    PaintedWorld { origin: center.sub(math.Vec2.new(half, half)), pages: WorldPages { height, keys: Vec.filled(ACROSS * ACROSS, "") } }
+}
+
+pub fn TerrainFile.take_world(mut file: TerrainFile) -> Option<PaintedWorld> fails { data_tables.DataError } {
+    let .Some(pages) = file.pages.take() else { return .None }
+    let origin = file.grid().origin
+    if file.cols != WORLD_SIDE || file.rows != WORLD_SIDE || file.spacing != 1.0 ||
+        !origin.x.is_finite() || !origin.y.is_finite() || !pages.height.is_finite() ||
+        !file.heights.is_empty() || !file.weights.is_empty() || file.stack.is_some() ||
+        !file.plants.is_empty() || file.layers != TERRAIN_PRESETS.to_vec() ||
+        pages.keys.len() != ACROSS * ACROSS || pages.keys.any({ key => key != "" && !valid_key(key) }) {
+        fail data_tables.make_error("Invalid 4 km landscape index.")
+    }
+    .Some(PaintedWorld { origin, pages: move pages })
+}
+
+pub fn WorldPages.paths(pages: WorldPages) -> Vec<str> {
+    [block_name(key) for key in pages.keys if valid_key(key)]
+}
+
+priv fn window_start(metres: f32) -> u64 {
+    // The last center is only 32 m past the penultimate one. Split
+    // their overlap at the actual midpoint so both centers round-trip.
+    let last = WORLD_METRES - PAGE_SIDE
+    let prior = last / PAGE_SIDE * PAGE_SIDE
+    if metres >= (prior + last).to_f32() * 0.5 { return WORLD_SIDE - WINDOW_SIDE }
+    let page = std.f32.max(metres / PAGE_SIDE.to_f32(), 1.0).round().to_u64()
+    (page - 1) * PAGE_SIDE
+}
+
+pub fn PaintedWorld.near(world: PaintedWorld, point: math.Vec2) -> WindowAt {
+    let local = point.sub(world.origin)
+    WindowAt { x: window_start(local.x), z: window_start(local.y) }
+}
+
+pub fn PaintedWorld.corner(world: PaintedWorld, at: WindowAt) -> math.Vec2 {
+    world.origin.add(math.Vec2.new(at.x.to_f32(), at.z.to_f32()))
+}
+
+priv fn WindowAt.slots(at: WindowAt) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for row in at.z / PAGE_SIDE..(at.z + WINDOW_SIDE - 1) / PAGE_SIDE + 1 {
+        for col in at.x / PAGE_SIDE..(at.x + WINDOW_SIDE - 1) / PAGE_SIDE + 1 {
+            slots.push(row * ACROSS + col)
+        }
+    }
+    slots
+}
+
+priv fn page_sample(x: u64, z: u64) -> u64 { ((z % PAGE_SIDE) * PAGE_SIDE + x % PAGE_SIDE) * RECORD }
+
+priv fn read_page(folder: str, key: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let bytes = read_block(folder, key, PAGE_BYTES)?
+    if bytes.len() != PAGE_BYTES { fail data_tables.make_error("Incomplete landscape page $key.") }
+    for i in 0..PAGE_SIDE * PAGE_SIDE {
+        let first = i * RECORD
+        let total = 0u64
+        for c in 0..TERRAIN_LAYERS { total += bytes[first + 4 + c].to_u64() }
+        if total != 255 || !std.f32.from_bits(std.bytes.load_u32_le(bytes, first)).is_finite() {
+            fail data_tables.make_error("Invalid height or material weights in landscape page $key.")
+        }
+    }
+    bytes
+}
+
+pub fn PaintedWorld.load(world: PaintedWorld, folder: str, at: WindowAt) -> PaintedArea needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if world.pages.keys.len() != ACROSS * ACROSS || at.x > WORLD_SIDE - WINDOW_SIDE || at.z > WORLD_SIDE - WINDOW_SIDE { fail data_tables.make_error("Window outside landscape.") }
+    let low = world.corner(at)
+    let n = WINDOW_SIDE * WINDOW_SIDE
+    let file = TerrainFile {
+        cols: WINDOW_SIDE, rows: WINDOW_SIDE, spacing: 1.0, west: low.x, north: low.y
+        layers: TERRAIN_PRESETS.to_vec(), heights: Vec.filled(n, world.pages.height), weights: Vec.filled(n * TERRAIN_LAYERS, 0)
+    }
+    for i in 0..n { file.weights[i * TERRAIN_LAYERS] = 255 }
+    let scatter: Vec<u8> = Vec.filled(n * SCATTER_KINDS, 0)
+    let reads = 0u64
+    for slot in at.slots() {
+        let key: view str = world.pages.keys[slot]
+        if key == "" { continue }
+        let bytes = read_page(folder, key)?
+        reads += 1
+        let (west, north) = (slot % ACROSS * PAGE_SIDE, slot / ACROSS * PAGE_SIDE)
+        for z in std.num.max(north, at.z)..std.num.min(north + PAGE_SIDE, at.z + WINDOW_SIDE) {
+            for x in std.num.max(west, at.x)..std.num.min(west + PAGE_SIDE, at.x + WINDOW_SIDE) {
+                let i = (z - at.z) * WINDOW_SIDE + (x - at.x)
+                let p = page_sample(x, z)
+                file.heights[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, p))
+                for c in 0..TERRAIN_LAYERS { file.weights[i * TERRAIN_LAYERS + c] = bytes[p + 4 + c] }
+                for c in 0..SCATTER_KINDS { scatter[i * SCATTER_KINDS + c] = bytes[p + 4 + TERRAIN_LAYERS + c] }
+            }
+        }
+    }
+    PaintedArea { file, scatter, reads }
+}
+
+// Packaging and standalone validation also check unvisited pages.
+pub fn PaintedWorld.check(world: PaintedWorld, folder: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let seen: Set<str> = Set.new()
+    for key in world.pages.keys {
+        if key != "" && seen.insert(key.clone()) { let _ = read_page(folder, key)? }
+    }
+}
+
+priv fn blank_page(height: f32) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(PAGE_BYTES)
+    for _ in 0..PAGE_SIDE * PAGE_SIDE {
+        bytes.push_u32_le(height.to_bits())
+        bytes.push(255)
+        for _ in 1..TERRAIN_LAYERS + SCATTER_KINDS { bytes.push(0) }
+    }
+    bytes
+}
+
+// Only dirty pages are read. Preserve samples outside the editor window
+// even when that window cuts through a page on the east or south edge.
+pub fn PaintedWorld.snapshot(world: PaintedWorld, folder: str, at: WindowAt, file: TerrainFile, scatter: [u8], tiles: [u64]) -> TerrainSave
+        needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if world.pages.keys.len() != ACROSS * ACROSS || file.cols != WINDOW_SIDE || file.rows != WINDOW_SIDE || file.layers != TERRAIN_PRESETS.to_vec() ||
+        file.grid().origin != world.corner(at) || scatter.len != WINDOW_SIDE * WINDOW_SIDE * SCATTER_KINDS ||
+        at.x > WORLD_SIDE - WINDOW_SIDE || at.z > WORLD_SIDE - WINDOW_SIDE || file.problem().is_some() {
+        fail data_tables.make_error("Invalid landscape window.")
+    }
+    let dirty: Set<u64> = Set.new()
+    for tile in tiles {
+        if tile >= WINDOW_SIDE * WINDOW_SIDE { fail data_tables.make_error("Invalid landscape tile.") }
+        let (x, z) = (tile % WINDOW_SIDE, tile / WINDOW_SIDE)
+        for r in [z, std.num.min(WINDOW_SIDE - 1, z + BRUSH_TILE - 1)] {
+            for c in [x, std.num.min(WINDOW_SIDE - 1, x + BRUSH_TILE - 1)] {
+                let _ = dirty.insert((at.z + r) / PAGE_SIDE * ACROSS + (at.x + c) / PAGE_SIDE)
+            }
+        }
+    }
+    let blank = blank_page(world.pages.height)
+    let pages = world.pages.clone()
+    let blocks: Vec<LayerBlock> = []
+    for slot in at.slots() {
+        if !dirty.contains(slot) { continue }
+        let key: view str = world.pages.keys[slot]
+        let bytes = if key == "" { blank.clone() } else { read_page(folder, key)? }
+        let (west, north) = (slot % ACROSS * PAGE_SIDE, slot / ACROSS * PAGE_SIDE)
+        for z in std.num.max(north, at.z)..std.num.min(north + PAGE_SIDE, at.z + WINDOW_SIDE) {
+            for x in std.num.max(west, at.x)..std.num.min(west + PAGE_SIDE, at.x + WINDOW_SIDE) {
+                let i = (z - at.z) * WINDOW_SIDE + (x - at.x)
+                let p = page_sample(x, z)
+                let bits = file.heights[i].to_bits()
+                for c in 0..4 { bytes[p + c] = ((bits >> (8 * c.to_u32())) & 255).to_u8() }
+                for c in 0..TERRAIN_LAYERS { bytes[p + 4 + c] = file.weights[i * TERRAIN_LAYERS + c] }
+                for c in 0..SCATTER_KINDS { bytes[p + 4 + TERRAIN_LAYERS + c] = scatter[i * SCATTER_KINDS + c] }
+            }
+        }
+        pages.keys[slot] = if bytes == blank { "" } else { add_block(mut blocks, move bytes) }
+    }
+    let header = TerrainFile {
+        cols: WORLD_SIDE, rows: WORLD_SIDE, spacing: 1.0, west: world.origin.x, north: world.origin.y
+        heights: [], weights: [], layers: TERRAIN_PRESETS.to_vec(), pages: .Some(move pages)
+    }
+    TerrainSave { manifest: std.bytes.of_str("${std.json.encode(header)}\n"), blocks }
+}

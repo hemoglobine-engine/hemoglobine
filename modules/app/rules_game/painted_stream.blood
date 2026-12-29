@@ -1,0 +1,197 @@
+namespace rules_game
+
+// Like LevelStream, admit a single replacement. The worker owns the
+// decode. The frame thread never waits for a result or a free slot.
+struct PageRequest { folder: str, world: landscape.PaintedWorld, at: landscape.WindowAt, generation: u64 }
+struct ReadyArea { area: landscape.PaintedArea, terrain: landscape.Terrain, planting: plants_view.PreparedScatter }
+struct PageReply { at: landscape.WindowAt, generation: u64, result: Result<ReadyArea, str> }
+struct PageWorker {
+    requests: std.sync.Channel<PageRequest>
+    replies: std.sync.Channel<PageReply>
+    caller: u64
+    carriers: u64
+    inline_run: std.sync.Atomic<u64>
+}
+
+fn PageWorker.new(enabled: bool) -> PageWorker needs { std.tasks.Tasks } {
+    // Reserve the display and save carriers, as in rules_game.start.
+    let carriers = if enabled && std.tasks.Tasks.width() > 2 { 1u64 } else { 0u64 }
+    PageWorker {
+        requests: std.sync.Channel.new<PageRequest>(1), replies: std.sync.Channel.new<PageReply>(1)
+        caller: std.perf.thread_id(), carriers, inline_run: std.sync.Atomic.new<u64>(1 - carriers)
+    }
+}
+
+priv fn PageRequest.read(job: PageRequest) -> PageReply needs { std.sys.Fs } {
+    let result: Result<ReadyArea, str> = try {
+        let area = job.world.load(job.folder, job.at)?
+        let terrain = provide { std.tasks.Tasks.Deterministic } { area.file.terrain() }
+        let planting = plants_view.PreparedScatter.new(terrain, area.scatter)
+        .Ok(ReadyArea { area, terrain, planting })
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}")
+        data_tables.DataError { message } => .Err(move message)
+    }
+    PageReply { at: job.at, generation: job.generation, result: move result }
+}
+
+fn PageWorker.run(worker: PageWorker) needs { std.sys.Fs } {
+    if worker.carriers == 0 || worker.caller == std.perf.thread_id() {
+        worker.inline_run.store(1, .Release)
+        return
+    }
+    loop {
+        let job = worker.requests.recv() catch { std.sync.ChannelClosed {} => return }
+        let _ = worker.replies.try_send(job.read())
+    }
+}
+
+fn PageWorker.stop(worker: PageWorker) {
+    worker.requests.close()
+    worker.replies.close()
+}
+
+fn PageWorker.release(move worker: PageWorker) {
+    let PageWorker { requests, replies, .. } = move worker
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+struct PageRevision { world: landscape.PaintedWorld, base: Vec<u8> }
+struct Travel {
+    generation: u64 = 0
+    revision: Option<PageRevision> = .None
+    refused: Option<landscape.WindowAt> = .None
+    stats: PageStats = PageStats {}
+}
+
+@derive(std.Json) struct PageStats {
+    frames: u64 = 0
+    // Frames that continued with the last area because no reply was ready.
+    pending_frames: u64 = 0
+    pending: bool = false
+    background: bool = false
+    requests: u64 = 0
+    applied: u64 = 0
+    obsolete: u64 = 0
+    failures: u64 = 0
+    problem: str = ""
+    reads: u64 = 0
+    planted: u64 = 0
+}
+
+fn world_center(world: game_rules.World) -> math.Vec2 { world.min.lerp(world.max, 0.5) }
+
+fn Game.page_stats<S: std.Storable>(game: Game<S>) -> Option<PageStats> {
+    if game.files.painted.is_none() { return .None }
+    let stats = game.travel.stats.clone()
+    stats.reads = game.files.page_reads
+    if game.land is .Some(land) {
+        for field in land.scatter { stats.planted += field.occupied() }
+    }
+    .Some(move stats)
+}
+
+fn Travel.invalidate(mut travel: Travel) {
+    travel.generation += 1
+    travel.revision = .None
+    travel.refused = .None
+    travel.stats.problem = ""
+}
+
+fn Travel.request_reload(mut travel: Travel, folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    travel.invalidate()
+    let path = "$folder/${landscape.TERRAIN_FILE}"
+    if !std.sys.Fs.exists(path)? { return false }
+    let bytes = std.sys.Fs.read(path)?
+    let file = std.json.decode_bytes<landscape.TerrainFile>(bytes) catch { std.json.Bad { .. } => fail data_tables.make_error("Cannot read $path.") }
+    let .Some(world) = file.take_world()? else { return false }
+    travel.revision = .Some(PageRevision { world, base: std.hash.blake3(bytes).to_vec() })
+    true
+}
+
+// Publish exactly one complete set before encoding the terrain pass.
+// The cache and material bindings have the same dimensions at every stop.
+priv fn Game.install_window<S: std.Storable>(mut game: Game<S>, gpu: platform.Gpu, at: landscape.WindowAt, move ready: ReadyArea)
+        needs { platform.Rt } {
+    let .Some(taken) = game.land.take() else { return }
+    let land = move taken
+    let ReadyArea { area, terrain, planting } = move ready
+    let landscape.PaintedArea { file, scatter, reads } = move area
+    let origin = file.grid().origin
+    if game.travel.revision.take() is .Some(revision) {
+        game.files.painted = .Some(move revision.world)
+        game.files.terrain_base = move revision.base
+        // A later full asset reload must not reuse the old cache key.
+        game.files.terrain_key = .None
+        game.reload_count += 1
+        game.file_notice = ""
+    }
+    land.preview = .None
+    land.edited = false
+    land.ground.set_brush(math.Vec2.ZERO, 0.0)
+    land.terrain = move terrain
+    land.ground.mark_changed(land.terrain, landscape.GridRegion { first_row: 0, first_col: 0, last_row: file.rows - 1, last_col: file.cols - 1 })
+    // Pages have the same four presets and stride as the initial binding.
+    let updated = try { land.ground.update_weights(0, 0, file.cols, file.rows, file.weights)? }
+    assert updated is .Ok(_)
+    // GameFiles.read_terrain always supplies one density map in paged mode.
+    assert land.scatter.len() == 1
+    if game.files.painted is .Some(world) { land.scatter[0].world_origin = .Some(world.origin) }
+    land.scatter[0].install(gpu, move planting)
+    game.files.world.terrain = .Some(game_rules.GroundMap { cols: file.cols, rows: file.rows, origin, spacing: file.spacing, heights: file.heights.clone() })
+    game.files.window_at = .Some(at)
+    game.files.page_reads = reads
+    game.files.scatter = move scatter
+    game.files.terrain = .Some(move file)
+    game.land = .Some(move land)
+    game.travel.stats.applied += 1
+    game.travel.stats.problem = ""
+}
+
+fn Game.follow_ground<S: std.Storable>(mut game: Game<S>, mut app: application.App, folder: str, worker: PageWorker) needs { platform.Rt, std.sys.Fs } {
+    if game.files.painted.is_none() && !game.travel.stats.pending { return }
+    game.travel.stats.frames += 1
+    game.travel.stats.background = worker.inline_run.load(.Acquire) == 0
+    // A deferred or caller-run fork must not strand a request.
+    if !game.travel.stats.background && worker.requests.try_recv() is .Ok(job) {
+        let _ = worker.replies.try_send(job.read())
+    }
+    let eye = app.renderer.view.cam.detail_center()
+    let focus = math.Vec2.new(eye.x, eye.z)
+    let target = game.files.window_at
+    if game.travel.revision is .Some(next) { target = .Some(next.world.near(focus)) }
+    else if game.files.painted is .Some(world) {
+        if !(game.land is .Some(surface) && surface.preview.is_some()) { target = .Some(world.near(focus)) }
+    }
+    if target != game.travel.refused {
+        game.travel.refused = .None
+        game.travel.stats.problem = ""
+    }
+    if worker.replies.try_recv() is .Ok(reply) {
+        game.travel.stats.pending = false
+        if reply.generation != game.travel.generation || target != .Some(reply.at) { game.travel.stats.obsolete += 1 }
+        else {
+            match move reply.result {
+                .Ok(area) => game.install_window(app.renderer.gpu, reply.at, move area)
+                .Err(reason) => {
+                    game.travel.refused = target
+                    game.travel.stats.failures += 1
+                    game.travel.stats.problem = move reason
+                }
+            }
+        }
+    }
+    if game.travel.stats.pending {
+        game.travel.stats.pending_frames += 1
+        return
+    }
+    let .Some(at) = target else { return }
+    if game.travel.refused == target || (game.travel.revision.is_none() && game.files.window_at == target) { return }
+    let world = if game.travel.revision is .Some(next) { next.world.clone() }
+        else if game.files.painted is .Some(current) { current.clone() } else { return }
+    if worker.requests.try_send(PageRequest { folder: folder.clone(), world, at, generation: game.travel.generation }) is .Ok(_) {
+        game.travel.stats.pending = true
+        game.travel.stats.requests += 1
+    }
+}
