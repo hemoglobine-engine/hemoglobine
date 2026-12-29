@@ -41,6 +41,20 @@ struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; 
     #undef COLUMN
 }
 
+[ForceInline] float4 spline_weights(float fraction) {
+    float inverse = 1.0 - fraction;
+    return float4(inverse * inverse * inverse, 3 * fraction * fraction * fraction - 6 * fraction * fraction + 4, 3 * inverse * inverse * inverse - 6 * inverse * inverse + 4, fraction * fraction * fraction) / 6;
+}
+[ForceInline] float4 spline_slope_weights(float fraction) {
+    float inverse = 1.0 - fraction;
+    return float4(-inverse * inverse, 3 * fraction * fraction - 4 * fraction, -(3 * inverse * inverse - 4 * inverse), fraction * fraction) * 0.5;
+}
+[ForceInline] float2 spline_slope(float4x4 values, float2 fraction) {
+    float4 weights_x = spline_weights(fraction.x), slope_weights_x = spline_slope_weights(fraction.x);
+    return float2(dot(spline_weights(fraction.y), slope_weights_x.x * values[0] + slope_weights_x.y * values[1] + slope_weights_x.z * values[2] + slope_weights_x.w * values[3]),
+                  dot(spline_slope_weights(fraction.y), weights_x.x * values[0] + weights_x.y * values[1] + weights_x.z * values[2] + weights_x.w * values[3]));
+}
+
 [ForceInline] GroundSample interpolate_heights(float4x4 heights, float2 fraction, bool smooth_shading) {
     float4 interpolated = catmull_rom_rows(heights[0], heights[1], heights[2], heights[3], fraction.x);
     float4 lower = lower_bound(heights[0], heights[1], heights[2], heights[3]), upper = upper_bound(heights[0], heights[1], heights[2], heights[3]);
@@ -64,13 +78,9 @@ struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; 
     out.hollow = 0;
     out.shading_slope = out.slope;
     if (smooth_shading) {
-        float2 inverse = 1.0 - fraction;
-        float4 weights_x = float4(inverse.x * inverse.x * inverse.x, 3 * fraction.x * fraction.x * fraction.x - 6 * fraction.x * fraction.x + 4, 3 * inverse.x * inverse.x * inverse.x - 6 * inverse.x * inverse.x + 4, fraction.x * fraction.x * fraction.x) / 6;
-        float4 weights_y = float4(inverse.y * inverse.y * inverse.y, 3 * fraction.y * fraction.y * fraction.y - 6 * fraction.y * fraction.y + 4, 3 * inverse.y * inverse.y * inverse.y - 6 * inverse.y * inverse.y + 4, fraction.y * fraction.y * fraction.y) / 6;
-        float4 slope_weights_x = float4(-inverse.x * inverse.x, 3 * fraction.x * fraction.x - 4 * fraction.x, -(3 * inverse.x * inverse.x - 4 * inverse.x), fraction.x * fraction.x) * 0.5;
-        float4 slope_weights_y = float4(-inverse.y * inverse.y, 3 * fraction.y * fraction.y - 4 * fraction.y, -(3 * inverse.y * inverse.y - 4 * inverse.y), fraction.y * fraction.y) * 0.5;
-        out.hollow = dot(weights_y, weights_x.x * heights[0] + weights_x.y * heights[1] + weights_x.z * heights[2] + weights_x.w * heights[3]) - out.height;
-        out.shading_slope = float2(dot(weights_y, slope_weights_x.x * heights[0] + slope_weights_x.y * heights[1] + slope_weights_x.z * heights[2] + slope_weights_x.w * heights[3]), dot(slope_weights_y, weights_x.x * heights[0] + weights_x.y * heights[1] + weights_x.z * heights[2] + weights_x.w * heights[3]));
+        float4 weights_x = spline_weights(fraction.x);
+        out.hollow = dot(spline_weights(fraction.y), weights_x.x * heights[0] + weights_x.y * heights[1] + weights_x.z * heights[2] + weights_x.w * heights[3]) - out.height;
+        out.shading_slope = spline_slope(heights, fraction);
     }
     return out;
 }
@@ -90,6 +100,12 @@ struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; 
         share = max(share, 1 - fraction * fraction * (3 - 2 * fraction));
     }
     return share;
+}
+
+[ForceInline] float4x4 read_cliff_distances(int2 cell) {
+    #define COLUMN(column) float4(land_cliffs.Load(int3(cell + int2(column, -1), 0)).g, land_cliffs.Load(int3(cell + int2(column, 0), 0)).g, land_cliffs.Load(int3(cell + int2(column, 1), 0)).g, land_cliffs.Load(int3(cell + int2(column, 2), 0)).g)
+    return float4x4(COLUMN(-1), COLUMN(0), COLUMN(1), COLUMN(2));
+    #undef COLUMN
 }
 
 [ForceInline] GroundSample sample_heights(float2 position, int stride, bool smooth_shading) {
@@ -114,6 +130,8 @@ struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; 
             out.is_cliff = true;
             out.height += cliff.x * (narrow_step * narrow_step * (3 - 2 * narrow_step) - wide_step * wide_step * (3 - 2 * wide_step));
             out.slope += slope;
+            // The direction between four corners jumps at each cell and would cut the shade there.
+            if (smooth_shading && all(cliff_cell > 0) && all(int2(cliff_cell) + 2 < size)) slope = cliff.x * step_slope * spline_slope(read_cliff_distances(int2(cliff_cell)), fraction) / land_data.spacing;
             out.shading_slope += slope;
         }
     }
