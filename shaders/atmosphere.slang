@@ -26,7 +26,17 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 
 // RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
 [ForceInline] float4 clouds_to(float3 direction) {
-    if (air.ground_color.w <= 0) return float4(0, 0, 0, 1);
+    if (air.ground_color.w <= 0) {
+        // Low uses the painted layer's scale, thresholds and horizon fade (flat_renderer_sky.slang).
+        // Keep the noise fixed in world space. The discs and stars use the same transmission.
+        float cover = air.night_light.w;
+        if (cover <= 0 || direction.y <= 0.01) return float4(0, 0, 0, 1);
+        float2 place = (view.eye.xz + direction.xz * (1400 / direction.y)) / 900;
+        float amount = lerp(noise2(place), noise2(place * 2.03), 1.0 / 3.0); // first two octave weights, normalized
+        float threshold = lerp(0.72, 0.12, cover);
+        float density = smoothstep(threshold, threshold + 0.22, amount) * smoothstep(0.01, 0.12, direction.y);
+        return float4(0, 0, 0, 1 - density);
+    }
     return sample_linear(cloud_view, cloud_place(direction));
 }
 

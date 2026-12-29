@@ -608,17 +608,21 @@ Run `python3 -I tools/shader_cache.py` with compilers and games closed for a rea
 
 ## Sun, air, stars and moon
 
-Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
+Forest, Mountains and new rules games get a physical sky automatically. `skylight.Sky.from_day(day)` uses the sun, moon, stars and haze for that day. It starts with 0.25 cloud cover, the clear weather setting in Forest. `weather_view.sky_in(day, conditions)` takes the weather's cover instead, including zero.
 
-Set `AppConfig.night_sky_folder` to `.Some("../../assets/sky")` when launching from a sample folder. Include the two [night sky assets](../../assets/sky/SOURCES.md) at the configured path when packing the app. A game can also call `app.renderer.load_night_sky(folder)?` after startup. Without those files, leave the folder unset to keep the moonlight without drawing the disc and stars.
+In **Light**, select **Physical** or **Painted**. The preview keeps the game's clock running unless you set **Hour**. **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Give the light back to the game** clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
+
+For a custom atmosphere pass `.Some(air)` as the air argument. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air. For the keyframe colors and flat clouds use `skylight.Sky.painted(day, cover)`. Passing `.None` for air also selects the painted sky.
+
+`App.new` looks for the [star catalogue and moon texture](../../assets/sky/SOURCES.md) in `assets/sky`, then beside the engine shader directory during development. `AppConfig.night_sky_folder` takes precedence. A custom package without these files still gets moonlight but lacks the disc and stars. To replace both at runtime, call `app.renderer.load_night_sky(folder)?`.
 
 The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.
 
 ### Clouds
 
-With an atmosphere, set the cover from 0 to 1 with `Sky.with_clouds` or `RenderSettings.cloud_cover`. The larger value wins. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. With no atmosphere, both cover controls work as before.
+Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderSettings.cloud_cover` raises it. Set both to zero for a clear view. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. The Low graphics preset uses a stationary noise layer for physical skies and skips the cloud volume and its shadow map. The sun, moon and stars still shine through gaps.
 
-Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with clouds. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
+Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with volumetric clouds. The harness reports `physical_sky`, `volumetric_clouds` and the loaded star count `catalog_stars` in `describe.lighting`. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
 
 ## Inspect model files offline
 

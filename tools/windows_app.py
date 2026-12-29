@@ -166,6 +166,8 @@ def main():
         # Even an assets-only sample can refer to ../hello/assets/fonts.
         shutil.copytree(ROOT / "samples/hello/assets/fonts", resources / "assets/fonts",
                         dirs_exist_ok=True, copy_function=copy_missing)
+        shutil.copytree(ROOT / "assets/sky", resources / "assets/sky",
+                        dirs_exist_ok=True, copy_function=copy_missing)
         for folder in extra:
             shutil.copytree(folder, resources / folder.name)
         for source in shared:
