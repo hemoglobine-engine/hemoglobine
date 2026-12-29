@@ -3,7 +3,7 @@
 
 static const float CLIFF_HALF_WIDTH = 1.0, CLIFF_BLEND_HALF_WIDTH = 3.0;
 
-struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_cliff; };
+struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; bool is_cliff; };
 
 [ForceInline] float catmull_rom(float p0, float p1, float p2, float p3, float fraction) {
     return p1 + 0.5 * fraction * (p2 - p0 + fraction * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + fraction * (3.0 * (p1 - p2) + p3 - p0)));
@@ -59,6 +59,9 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
     } else {
         out.slope = float2(catmull_rom(row_slopes.x, row_slopes.y, row_slopes.z, row_slopes.w, fraction.y), catmull_rom_slope(rows.x, rows.y, rows.z, rows.w, fraction.y));
     }
+    // A cubic B-spline averages a wider patch than the interpolated
+    // surface. Positive differences locate hollows without more fetches.
+    out.hollow = 0;
     out.shading_slope = out.slope;
     if (smooth_shading) {
         float2 inverse = 1.0 - fraction;
@@ -66,6 +69,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
         float4 weights_y = float4(inverse.y * inverse.y * inverse.y, 3 * fraction.y * fraction.y * fraction.y - 6 * fraction.y * fraction.y + 4, 3 * inverse.y * inverse.y * inverse.y - 6 * inverse.y * inverse.y + 4, fraction.y * fraction.y * fraction.y) / 6;
         float4 slope_weights_x = float4(-inverse.x * inverse.x, 3 * fraction.x * fraction.x - 4 * fraction.x, -(3 * inverse.x * inverse.x - 4 * inverse.x), fraction.x * fraction.x) * 0.5;
         float4 slope_weights_y = float4(-inverse.y * inverse.y, 3 * fraction.y * fraction.y - 4 * fraction.y, -(3 * inverse.y * inverse.y - 4 * inverse.y), fraction.y * fraction.y) * 0.5;
+        out.hollow = dot(weights_y, weights_x.x * heights[0] + weights_x.y * heights[1] + weights_x.z * heights[2] + weights_x.w * heights[3]) - out.height;
         out.shading_slope = float2(dot(weights_y, slope_weights_x.x * heights[0] + slope_weights_x.y * heights[1] + slope_weights_x.z * heights[2] + slope_weights_x.w * heights[3]), dot(slope_weights_y, weights_x.x * heights[0] + weights_x.y * heights[1] + weights_x.z * heights[2] + weights_x.w * heights[3]));
     }
     return out;
@@ -117,6 +121,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
     if (floor_weight > 0) {
         GroundSample floor_sample = interpolate_heights(read_height_patch(land_floors, cell, stride, size), grid_position - grid_cell, false);
         out.height = lerp(out.height, floor_sample.height, floor_weight);
+        out.hollow *= 1 - floor_weight;
         out.slope = lerp(out.slope, floor_sample.slope / spacing, floor_weight);
         out.shading_slope = lerp(out.shading_slope, floor_sample.slope / spacing, floor_weight);
     }
@@ -219,6 +224,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
     if (blend > 0) {
         GroundSample coarse = sample_heights(position, stride * 2, false);
         out.height = lerp(out.height, coarse.height, blend);
+        out.hollow = lerp(out.hollow, coarse.hollow, blend);
         out.slope = lerp(out.slope, coarse.slope, blend);
         out.shading_slope = lerp(out.shading_slope, coarse.shading_slope, blend);
     }
