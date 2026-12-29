@@ -193,6 +193,16 @@ app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting
 let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2), falloff: .InverseSquare, ..lighting.Light.lamp(position) }
 ```
 
+### Rectangle and disc lights
+
+Choose a [lamp face in Light](world.md#edit-lamps-in-light) for a window or a luminous panel. A nearby floor picks up its shape. On polished boards the reflection follows the eye. Increasing roughness spreads the reflection. The light supplies no visible mesh.
+
+For a custom lamp set `lighting.Light.area` to a `lighting.Area` and aim the unit vector `direction` out of the front. Use `.Rectangle` with a unit `right` perpendicular to the front and full `width` and `height` in metres. Give `.Disc` its **radius** in metres. Use positive, finite sizes. A face takes precedence over cone, tube and radius. Each face occupies one lamp in the clusters. Reach still fades to zero at `range` from the centre, even for a very wide panel.
+
+The face emits uniformly on one side. For `lighting.Photometry`, pass zero for the half-angle and true for the last argument (`is_area`) to `problem`, `in_unit` and `color`. Integrating cosine over the front hemisphere gives π lumens per axial candela. Radiance is proportional to axial intensity divided by area. Enlarging the face spreads the same output. Direct light uses the solid angle of the face in place of point falloff and near-source softening.
+
+The renderer clips the face at the receiver horizon and integrates its edges using [linearly transformed cosines](https://eheitzresearch.wordpress.com/415-2/). The glossy response uses an approximate analytic transform based on roughness and view angle (interpolation has no source). The disc has 32 edges, matching the editor outline in `level_commands`. Probes use the diffuse integral. Fog integrates solid angle and evaluates scattering phase towards the centre. Shadows use the existing six maps from the centre with a circular filter of equal source area. A long panel can therefore cast a rounder penumbra than its reflection suggests.
+
 ### Soft lamp shadows
 
 Give a point or spot light a positive `radius` to keep a chair leg’s shadow sharp at the floor and soften it farther away. Increasing the radius widens the transition without changing the lamp’s output, reach or cone. Zero keeps the original fixed filter. Level lamps default to zero. [Set the radius in Light](world.md#edit-lamps-in-light).
@@ -214,9 +224,9 @@ Use `app.renderer.lighting_coverage()` or the `lighting` field of the harness `d
 
 ### Physical inputs
 
-A level lamp may add `"output":{"unit":"Lumen","value":800,"kelvin":2700}`. The [US DOE](https://www.energy.gov/cmei/femp/purchasing-energy-efficient-light-bulbs) gives the bulb reference. The candle uses `{"unit":"Candela","value":1,"kelvin":1800}` from [NIST](https://www.nist.gov/si-redefinition/candela) and [Unity](https://docs.unity3d.com/es/2017.4/ScriptReference/Light-colorTemperature.html). Without output, existing lamps retain their strength, colour and soft falloff. With it, both old fields remain available for restoring the lamp.
+A level lamp may add `"output":{"unit":"Lumen","value":800,"kelvin":2700}`. The [US DOE](https://www.energy.gov/cmei/femp/purchasing-energy-efficient-light-bulbs) gives the bulb reference. The candle uses `{"unit":"Candela","value":1,"kelvin":1800}` from [NIST](https://www.nist.gov/si-redefinition/candela) and [Unity](https://docs.unity3d.com/es/2017.4/ScriptReference/Light-colorTemperature.html). Without output, point and spot lamps retain their strength, colour and soft falloff. With it, both old fields remain available for restoring the lamp.
 
-For custom lights use `lighting.Photometry`, `lighting.BULB_60W` or `lighting.CANDLE`. Pass the same half-angle in radians to `problem`, `in_unit` and `color` as to the light, zero for a point. Check for problems first, then use the returned colour with `.InverseSquare`. The beam integrates the renderer's soft edge. A point emits 4π lumens per candela. The reach fade and near-source softening still apply. Unresolved cones and peak colours beyond half-float range at the softening distance are refused. The [Kang approximation](https://colour.readthedocs.io/en/develop/_modules/colour/temperature/kang2002.html) covers 1667–25000 K. The engine clips negative linear sRGB channels and normalizes luminance.
+For custom lights use `lighting.Photometry`, `lighting.BULB_60W` or `lighting.CANDLE`. Pass the same half-angle in radians to `problem`, `in_unit` and `color` as to the light, zero for a point. Check for problems first, then use the returned colour with `.InverseSquare`. The beam integrates the renderer's soft edge. A point emits 4π lumens per candela. For points and spots the reach fade and near-source softening still apply. Unresolved cones and peak colours beyond half-float range at the softening distance are refused. The [Kang approximation](https://colour.readthedocs.io/en/develop/_modules/colour/temperature/kang2002.html) covers 1667–25000 K. The engine clips negative linear sRGB channels and normalizes luminance.
 
 Set optional `sun_lux` and `ev100` on `levels.LevelLight` or `flat_renderer.RenderSettings`. The first calibrates the clear noon beam on a perpendicular surface while preserving changes with time and cloud cover. The second replaces the exposure multiplier and auto gain for that frame. Raising EV by one halves the light before the film curve. [Filament](https://google.github.io/filament/main/filament.html) supplies the noon measurement and saturation exposure formula. The engine uses its existing atmospheric scale of 3.53 scene units per 127500 lux. Legacy emissive materials retain their existing scale.
 

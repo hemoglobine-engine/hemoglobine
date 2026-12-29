@@ -55,7 +55,7 @@ These files must compile without an edit. So every public call that they use kee
 | What a surface is | `flat_renderer_surface.slang` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
 | How it answers to light | `flat_renderer_reflection.slang` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
 | The sun and its shadow | `flat_renderer_sun.slang`, `shadows.slang` | `add_sun`, `sunlight` |
-| Lamps and their shadows | `flat_renderer_lamps.slang`, `lighting.slang` | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`, `area_lights.slang`, `lighting.slang` | `add_lamps`, `add_panel`, `panel_cosine`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
 | Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
 | What a point in the open sees around it, for real materials | `surroundings.slang`, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
 | The haze of the air | `flat_renderer_mist.slang` | `mist_kept`, `misted` |

@@ -55,11 +55,17 @@ The table covers the unprotected windowed samples. [Scene Objects](../../samples
 
 ### Edit lamps in Light
 
-Start the game and open **Light**. The list includes point and spot lamps from the whole level, regardless of the Level search. Each name has its group ID. Load an unloaded layer in Level before editing its lamps.
+Start the game and open **Light**. The list includes point, spot, rectangle and disc lamps from the whole level, regardless of the Level search. Each name has its group ID. Load an unloaded layer in Level before editing its lamps.
 
 Click a row to frame the lamp in Inspect. Drag the amber ring for reach or the blue ring for the full angle of a spot. Reach is in metres before group scale. A locked lamp needs unlocking before a drag. Press Escape to cancel or release to keep one undo step. Save the level to keep the dimensions.
 
-Enter the emitting radius in **Radius (m)** and press **Enter** or **Set**. With shadows enabled, a chair leg casts a sharp shadow at its foot that softens across the floor. Increase the radius for a softer edge or enter zero for the original fixed softness. The radius also widens highlights. Like reach, it uses local metres before scaling. Undo reverses one edit. Save the level to keep it.
+Choose **Rectangle** for a window or strip light and enter **Width (m)** and **Height (m)**. Choose **Disc** for a round panel and enter **Diameter (m)**. Press **Set size** or Enter to apply the dimensions together. Changing kind remembers the previous dimensions. Undo reverses one change at a time.
+
+Turn the group to aim the face. The line from its centre points along local −Y towards the illuminated side. Width follows X and height follows Z. The largest group scale multiplies all dimensions and reach. For a clear [reflection](picture.md#rectangle-and-disc-lights), use a glossy floor and look towards the light from an angle.
+
+In the saved group’s `lamp`, set `kind` to `"rectangle"` with `width` and `height` or `"disc"` with `diameter`. These lengths must be positive and finite. The initial rectangle measures 2 × 1 m and the initial disc measures 1 m across (editor defaults, no source).
+
+For **Point** or **Spot**, enter the emitting radius in **Radius (m)** and press **Enter** or **Set**. With shadows enabled, a chair leg casts a sharp shadow at its foot that softens across the floor. Increase the radius for a softer edge or enter zero for the original fixed softness. The radius also widens highlights. Like reach, it uses local metres before scaling. Undo reverses one edit. Save the level to keep it.
 
 **Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file keeps the shape and output. The sky controls work independently.
 
@@ -67,7 +73,7 @@ Enter the emitting radius in **Radius (m)** and press **Enter** or **Set**. With
 
 Select an unlocked lamp. **60 W bulb** sets 800 lm at 2700 K. **Candle** sets 1 cd at 1800 K. Each preset is one level edit. Choose **Lumen** for total light or **Candela** for intensity along the beam. Switching units converts the value and keeps the same light. A narrower spot concentrates the same lumens. With candela selected, its centre stays as bright.
 
-Type a nonnegative output and a temperature from 1667 to 25000 K, then press Enter or **Apply**. Lower temperatures look warmer. The lamp still uses reach, shadow and flicker. **Restore legacy** brings back its old colour, strength and soft falloff. Save the level to keep lamp edits.
+Type a nonnegative output and a temperature from 1667 to 25000 K, then press Enter or **Apply**. Lower temperatures look warmer. The lamp still uses reach, shadow and flicker. **Restore legacy** brings back its old colour and strength, including soft falloff for points and spots. Save the level to keep lamp edits.
 
 In **Light**, **Noon sun** previews a cloudless sky with the clock fixed at hour 12, 105000 lux and EV100 15. A candle can be hard to see in sunlight. To compare the lamps indoors, try zero sun, zero fill and a lower EV100. **Auto exposure** returns to the game's metering. Use **Keep in level** and save to store the sky and exposure together. **Give the light back to the game** clears global choices and leaves the lamps alone. See [physical inputs](picture.md#physical-inputs) for the calibration.
 
@@ -99,7 +105,7 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
 
-For a custom lamp renderer, multiply the optional lamp radius (zero when absent) by the largest group scale component and pass it to `lighting.Light.radius`. Read the active ID from `editor.solo_lamp()` once per frame and skip other level lamps while it is present. Skip muted IDs with `editor.is_muted(id)` alongside your usual visibility checks. [Rules game](../../modules/app/rules_game/fixtures.blood) does this automatically.
+For a custom lamp renderer, pass `lamp.area(turn, scale)` to `lighting.Light.area` using the group rotation and largest scale component. Use the rotated local −Y direction and pass `lamp.is_area()` when converting output. For points and spots, multiply the optional lamp radius (zero when absent) by the largest group scale component and pass it to `lighting.Light.radius`. Read the active ID from `editor.solo_lamp()` once per frame and skip other level lamps while it is present. Skip muted IDs with `editor.is_muted(id)` alongside your usual visibility checks. [Rules game](../../modules/app/rules_game/fixtures.blood) does this automatically.
 
 Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. Check any required spawn points and paths before accepting a change.
 
