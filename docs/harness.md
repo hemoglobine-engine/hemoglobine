@@ -76,7 +76,7 @@ A clip that plays with a second person shows both bodies while the tab Animation
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
-The action `dialogue` takes the button in `name` and its argument in `text`. While the tab Dialogue is open, `state` holds `dialogue`: the file, the talks, the asides, the choice, the rows and fields of the choice, the problems and the preview.
+The action `dialogue` takes the button in `name` and its argument in `text`. While the tab Dialogue is open, `state` holds `dialogue`: the file, the talks, the asides, the choice, the rows and fields of the choice, the problems and the preview. While an aside is selected, talk warnings follow `problems` in `talk_notes`. Number the two lists together in that order.
 
 | `name` | `text` |
 |---|---|
