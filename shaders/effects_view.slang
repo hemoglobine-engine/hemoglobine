@@ -62,3 +62,86 @@ float4 ring_fs(RingFragment in) : SV_Target {
     float from_center = length(in.offset);
     return in.color * soft_coverage(abs(from_center - in.radius), in.half_width, in.softness, max(fwidth(from_center), 1e-6));
 }
+
+// World-sized quads share a single premultiplied pipeline. Zero source
+// alpha adds light without attenuating the destination.
+struct SpriteFragment {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD;
+    float3 world : WORLD;
+    nointerpolation float4 color : COLOR;
+    float soft : SOFTNESS;
+    nointerpolation uint shape : SHAPE;
+    nointerpolation float2 seed : SEED;
+};
+
+[shader("vertex")]
+SpriteFragment sprite_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_VulkanInstanceID) {
+    SpriteData s = sprites[instance_id];
+    SpriteFragment out;
+    out.uv = float2((vertex_id & 1) != 0 ? 1 : -1, (vertex_id & 2) != 0 ? 1 : -1);
+    out.world = s.center.xyz + (s.right.xyz * out.uv.x + s.up.xyz * out.uv.y) * s.center.w;
+    // A floor sprite at exactly the floor must remain visible. Lift the quad
+    // by its soft range along the view ray, capped at the existing ring bias.
+    float gap = min(s.right.w, view_depth(out.world) * (Z_FIGHTING_DEPTH_SCALE - 1));
+    out.world += view.back.xyz * (gap * s.up.w);
+    out.position = to_clip(out.world);
+    out.soft = s.up.w > 0 ? gap : s.right.w;
+    out.color = s.color;
+    out.shape = s.shape;
+    uint hash = s.seed * 747796405u + 2891336453u; // PCG RXS-M-XS
+    hash = ((hash >> ((hash >> 28u) + 4u)) ^ hash) * 277803737u;
+    hash ^= hash >> 22u;
+    out.seed = float2(hash & 65535u, hash >> 16u) / 1024;
+    return out;
+}
+
+[ForceInline] float soft_intersection(float4 position, float3 world, float soft) {
+    float depth = effect_depth[uint2(position.xy)];
+    return depth > 0 ? smoothstep(0, max(soft, 1e-6), camera_distance(depth) - view_depth(world)) : 1;
+}
+
+// Artistic profiles in the unit square, including noise frequencies, glows
+// and relative widths: no source. Noise coordinates never use frame or slot.
+[ForceInline] float sprite_mask(float2 uv, uint shape, float2 seed) {
+    float r = length(uv), t = uv.y * 0.5 + 0.5;
+    float2 a = abs(uv);
+    float pixel = max(fwidth(r), 1e-5);
+    float rim = 1 - smoothstep(0.8, 1, r);
+    if (shape == 0) return exp(-4 * r * r) * rim;
+    if (shape == 1) {
+        float w = 0.025 + 0.14 * t;
+        float shaft = (1 - smoothstep(0, w + pixel, a.x)) * t * (1 - smoothstep(0.7, 1, t));
+        return saturate(shaft + exp(-36 * dot(uv - float2(0, 0.4), uv - float2(0, 0.4)))) * rim;
+    }
+    if (shape == 2) {
+        float d = abs(r - 0.74);
+        return (0.7 * (1 - smoothstep(0.012, 0.04 + pixel, d)) + 0.3 * exp(-14 * d)) * rim;
+    }
+    if (shape == 3) {
+        float cloud = noise2(uv * 3 + seed);
+        float soot = noise2(uv * 9 + cloud + seed);
+        return (1 - smoothstep(0.1, 1, r + 0.28 * (0.5 - cloud))) * (0.3 + 0.45 * cloud + 0.25 * soot) * rim;
+    }
+    if (shape == 4) {
+        float swirl = noise2(uv * float2(3, 2) + seed) - 0.5;
+        float tongue = noise2(uv * float2(9, 3) + seed);
+        float d = length(float2((uv.x + swirl * t) / max(0.05, 0.85 - 0.75 * t), uv.y));
+        return (1 - smoothstep(0.28, 1, d + 0.5 * t * (tongue - 0.5))) * rim;
+    }
+    if (shape == 5) {
+        float x = noise2(seed + float2(0, 6 * t)) - 0.5;
+        x += 0.38 * (noise2(seed + float2(1, 21 * t)) - 0.5) + 0.12 * (noise2(seed + float2(2, 49 * t)) - 0.5);
+        float d = abs(uv.x - x * sin(t * 3.14159265));
+        float core = 1 - smoothstep(0, 0.025 + fwidth(d), d);
+        return (0.78 * core + 0.22 * exp(-15 * d)) * smoothstep(0, 0.08, min(t, 1 - t));
+    }
+    float ray = min(a.x, a.y) * (1 + 7 * max(a.x, a.y));
+    return saturate(exp(-30 * r * r) + (1 - smoothstep(0, 0.12 + pixel, ray)) * (1 - r)) * rim;
+}
+
+[shader("fragment")]
+float4 sprite_fs(SpriteFragment in) : SV_Target {
+    float weight = sprite_mask(in.uv, in.shape, in.seed);
+    return in.color * (weight * soft_intersection(in.position, in.world, in.soft));
+}
