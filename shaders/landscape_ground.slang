@@ -34,5 +34,17 @@ SurfaceOutput landscape_material_fs(LandscapeGroundFragment in) {
     float3 world = float3(in.ground_position.x, land.height, in.ground_position.y);
     float2 uv = (in.ground_position - land_data.origin) / land_data.extent;
     float3 color = sample_linear(colors, uv).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
-    return painted_ground(world, normal, color, sample_linear(ground_weights, uv));
+    SurfaceOutput surface = painted_ground(world, normal, color, sample_linear(ground_weights, uv));
+    // Only visible terrain fragments carry the cursor. Measure the radius in
+    // metres and feather the rim in pixels, even at a grazing angle.
+    if (ground_layers.brush.z > 0) {
+        float radial = distance(in.ground_position, ground_layers.brush.xy);
+        float pixel = fwidth(radial);
+        float rim = abs(radial - ground_layers.brush.z);
+        // No source for the dark keyline, gold tint or rim widths.
+        float edge = 1 - smoothstep(2 * pixel, 3 * pixel, rim);
+        float ink = 1 - smoothstep(pixel, 2 * pixel, rim);
+        surface.tint.rgb = lerp(surface.tint.rgb * (1 - edge), float3(1, 0.88, 0.38), ink);
+    }
+    return surface;
 }
