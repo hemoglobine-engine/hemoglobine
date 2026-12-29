@@ -1,0 +1,210 @@
+namespace levels
+
+// Blank only unquoted remarks. Keep all byte offsets, including those after
+// non-ASCII text, so syntax errors and source edits point into the real file.
+priv fn blank_remarks(bytes: [u8]) -> Vec<u8> {
+    let clean = bytes.to_vec()
+    let quoted = false
+    let i: u64 = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if quoted && c == '\\' { i += 2; continue }
+        if c == '"' { quoted = !quoted }
+        if !quoted && c == '#' {
+            while i < bytes.len && bytes[i] != '\n' && bytes[i] != '\r' { clean[i] = ' '; i += 1 }
+        } else { i += 1 }
+    }
+    clean
+}
+
+pub fn without_remarks(text: str) -> str {
+    if !text.contains("#") { return text.clone() }
+    std.text.from_utf8_lossy(blank_remarks(std.bytes.of_str(text)))
+}
+
+pub fn parse_level_bytes(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
+    if std.bytes.find(bytes, 0, bytes.len, std.bytes.of_str("#")) == bytes.len { return std.json.Value.parse_bytes(bytes)? }
+    std.json.Value.parse_bytes(blank_remarks(bytes))?
+}
+
+pub fn parse_level(text: str) -> std.json.Value fails { std.json.Bad } { parse_level_bytes(std.bytes.of_str(text))? }
+
+pub fn read_level_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    parse_level_bytes(std.sys.Fs.read(path)?) catch { std.json.Bad { .. } => fail data_tables.make_error("$path is no JSON") }
+}
+
+// The grammar and types have already been checked by JSON and Level.read.
+// Locate a value in the masked source without decoding or reformatting it.
+priv fn skip_space(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && text.byte(i) <= ' ' { i += 1 }
+    i
+}
+
+priv fn value_end(text: str, start: u64) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    let quoted = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted {
+            if c == '\\' { i += 2; continue }
+            if c == '"' { quoted = false; if depth == 0 { return i + 1 } }
+        } else if c == '"' { quoted = true }
+        else if c == '{' || c == '[' { depth += 1 }
+        else if c == '}' || c == ']' {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if depth == 0 && (c <= ' ' || c == ',') { return i }
+        i += 1
+    }
+    i
+}
+
+// A line-end comment goes with the preceding member, even after its
+// comma. Subsequent lines before a member belong to that member.
+priv struct Member { key: str, lead: str, value: str, tail: str }
+priv struct Container { members: Vec<Member> = [], by_key: Map<str, u64> = Map.new(), ending: str = "" }
+
+priv fn split_line(raw: str, from: u64, until: u64) -> u64 {
+    let i = from
+    while i < until && raw.byte(i) != '\n' && raw.byte(i) != '\r' {
+        if raw.byte(i) == '#' {
+            while i < until && raw.byte(i) != '\n' && raw.byte(i) != '\r' { i += 1 }
+            return i
+        }
+        i += 1
+    }
+    from
+}
+
+priv fn members(raw: str, identity: str) -> Container {
+    let parts = Container {}
+    let text = without_remarks(raw)
+    let object = text.starts_with("{")
+    let end = text.len() - 1
+    let from: u64 = 1
+    let i = skip_space(text, from)
+    while i < end {
+        let key = "${parts.members.len()}"
+        if object {
+            let stop = value_end(text, i)
+            key = (try { std.json.decode<str>(text[i..stop])? }).ok() ?? key
+            i = skip_space(text, skip_space(text, stop) + 1)
+        }
+        let stop = value_end(text, i)
+        if !object && identity != "" {
+            if (try { std.json.Value.parse(text[i..stop])? }).ok() is .Some(row) {
+                if row.get_view(identity) is .Some(id) { key = id.encode() }
+            }
+        }
+        let comma = skip_space(text, stop)
+        let next = if comma < end { comma + 1 } else { stop }
+        let split = split_line(raw, next, skip_space(text, next))
+        let tail = if comma < end { "${raw[stop..comma]}${raw[next..split]}" } else { "${raw[stop..split]}" }
+        parts.by_key.insert(key.clone(), parts.members.len())
+        parts.members.push(Member { key, lead: "${raw[from..i]}", value: "${raw[i..stop]}", tail })
+        from = split
+        i = skip_space(text, from)
+    }
+    parts.ending = "${raw[from..end]}"
+    parts
+}
+
+// Optional properties disappear when reset to their defaults. Retain
+// their remarks inside the surviving row, including inline remarks.
+priv fn property_notes(part: Member) -> str {
+    let text = "${part.lead}${part.value}${part.tail}"
+    if !text.contains("#") { return "" }
+    let masked = without_remarks(text)
+    let notes = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '#' || masked.byte(i) == '#' { i += 1; continue }
+        let from = i
+        while i < text.len() && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+        notes.push("\n${text[from..i]}\n")
+    }
+    notes
+}
+
+// Deleting the next member may also delete the newline that stopped this
+// remark. Don't let it swallow another key or the closing bracket.
+priv fn append_tail(mut result: str, tail: str, next: str) {
+    result.push(tail)
+    if !tail.contains("#") { return }
+    let i = tail.len()
+    while i > 0 {
+        i -= 1
+        if tail.byte(i) == '\n' || tail.byte(i) == '\r' { return }
+        if tail.byte(i) == '#' {
+            let first = skip_space(next, 0)
+            if !next[..first].contains("\n") && !next[..first].contains("\r") { result.push("\n") }
+            return
+        }
+    }
+}
+
+// Compare the two *typed* forms. Absent defaults, spelling of numbers,
+// order of fields, and formatting in untouched source are the author's.
+priv fn revise(raw: str, before: str, after: str, section: str, depth: u64) -> str {
+    if before == after { return raw.clone() }
+    if raw.len() < 2 || before == "" || after == "" { return after.clone() }
+    let first = raw.byte(0)
+    if (first != '[' && first != '{') || before.byte(0) != first || after.byte(0) != first { return after.clone() }
+    let identity = if depth == 1 { if section == "layers" { "name" } else { "id" } } else if depth == 3 && section == "changes" { "id" } else { "" }
+    let source = members(raw, identity)
+    let old = members(before, identity)
+    let fresh = members(after, identity)
+    let result = "${raw[..1]}"
+    let count: u64 = 0
+    let tail = ""
+    for part in source.members {
+        let absent = if depth == 0 && (part.key == "groups" || part.key == "layers") { "[]" } else { "" }
+        let previous = if old.by_key.lookup(part.key) is .Some(i) { old.members[i].value.clone() } else { absent.clone() }
+        let current = if fresh.by_key.lookup(part.key) is .Some(i) { fresh.members[i].value.clone() } else { absent.clone() }
+        // An explicit default may be absent from both canonical forms.
+        // It must still go when the row no longer permits that property.
+        let obsolete = depth == 2 && (
+            part.key == "rotation" && old.by_key.contains("position") && !fresh.by_key.contains("position") ||
+            (part.key == "ids" || part.key == "changes") && old.by_key.contains("prefab") && !fresh.by_key.contains("prefab")
+        )
+        if current == "" && (previous != "" || obsolete) {
+            if first == '{' && depth > 0 { tail.push(property_notes(part)) }
+            continue
+        }
+        if count > 0 { result.push(",") }
+        append_tail(mut result, tail, part.lead)
+        result.push(part.lead)
+        result.push(revise(part.value, previous, current, part.key, depth + 1))
+        tail = part.tail.clone()
+        count += 1
+    }
+    for part in fresh.members {
+        if source.by_key.contains(part.key) { continue }
+        if old.by_key.lookup(part.key) is .Some(i) { if old.members[i].value == part.value { continue } }
+        if count > 0 { result.push(",") }
+        append_tail(mut result, tail, part.lead)
+        if count > 0 && !part.lead.starts_with("\n") {
+            if !part.lead.starts_with(" ") { result.push(" ") }
+        }
+        result.push(part.lead)
+        result.push(part.value)
+        tail = ""
+        count += 1
+    }
+    append_tail(mut result, tail, source.ending)
+    result.push(source.ending)
+    result.push("${raw[raw.len() - 1..]}")
+    result
+}
+
+fn revise_level(raw: str, before: str, after: str) -> str {
+    if before == after { return raw.clone() }
+    let text = without_remarks(raw)
+    let start = skip_space(text, 0)
+    let end = value_end(text, start)
+    let changed = revise(raw[start..end], before.trim(), after.trim(), "", 0)
+    "${raw[..start]}$changed${raw[end..]}"
+}
