@@ -289,7 +289,7 @@ let render_settings = flat_renderer.RenderSettings {
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
-- `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx` or `.Aces`.
+- `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
 - `color_levels` gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
 
@@ -423,6 +423,25 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 - `samples/room` draws sparks this way when the lamp goes on or off.
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
+
+### Procedural sprites
+
+Select one unlocked emitter and open **Particles**. The seven buttons show halo, spark, ring, smoke, flame, lightning and glint. Choose one and click **Use**. **Preset** restores the drawing supplied by the motion preset. In **Object**, set `orientation` to `camera`, `ground` or `direction` (the emitter's local +Y axis). Set `blend` to `add` or `cover`. The `seed` controls the pattern inside smoke, flame and lightning.
+
+For direct drawing, use the same particle renderer and request the opaque depth copy before opening the scene pass.
+
+```blood
+particles.clear()
+let sprite = effects.Sprite { center, radius: 0.3, shape: .Flame, facing: .Camera, seed: 17, color: math.Vec3.new(5.0, 1.0, 0.1) }
+let accepted = particles.sprites.add(app.renderer.view, [sprite], .Add)
+app.renderer.request_soft_depth()
+let scene_pass = app.begin_scene_pass(context.frame, application.Scene { focus_point, sky })
+particles.upload()
+particles.draw(scene_pass.pass, app.renderer.view, app.renderer.soft_depth())
+app.present_scene(mut runner, move context, move scene_pass)
+```
+
+Set `.Direction(axis)` for a world direction, or `.Ground` for a horizontal quad. Radius and `soft_distance` are positive metres. An invalid sprite or more than 4096 sprites in either mode rejects the entire batch. `particles.sprites.counts.refused` counts rejected batches across frames. In Room, try `--shot sprites.png --at -0.6,1.9 --yaw 0 --pitch -50 --sprites` to see the three orientations and seed comparisons.
 
 ### Volumetric fog
 
