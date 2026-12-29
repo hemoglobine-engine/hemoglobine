@@ -184,6 +184,10 @@ When the live rules game refuses an edit, the previous scene remains active. It 
 
 Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved active level with prefabs expanded, or the first level if no game is connected. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
 
+A camera key has an eye, an aim, a field of view and a path. **Curved** glides through the key and **Cut** jumps to it. **Aim at selection** keeps the camera on a level item, also while a movement track moves it, and three offsets shift the aim in meters.
+
+**Shake strength** moves the eye by up to that many meters along each axis and the aim by 35 percent of the same movement. **Shake speed** gives the swings per second. Both ease to the next key inside a shot. The shake depends only on the keys and the time, so each playback shows the same camera. The player option **Camera shake** scales it.
+
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
 
 Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
