@@ -56,6 +56,12 @@
     return result;
 }
 
+// Turn the noise lattice away from the ground plane. These orthogonal
+// rows give a 60 degree turn about the unit cube diagonal.
+[ForceInline] float3 fog_turn(float3 p) {
+    return (2 * p + 2 * p.zxy - p.yzx) / 3;
+}
+
 // Sample upstream. The gust deforms only its neighbourhood, with the
 // same radial falloff as weather.WindField.pulse. The layer stays in place.
 [ForceInline] float fog_wisps(float3 point, float span) {
@@ -66,17 +72,28 @@
         point.xz -= drift.zw * (1 - smoothstep(0, gust.z, radius));
     }
     point.xz -= drift.xy;
-    // No source for the vertical compression, warp, detail weight or
-    // contrast. Fade each octave as a depth slice spans a lattice cell.
+    // Bend the wisps before adding smaller curls. Rotate successive
+    // octaves so that lattice faces cannot stack into straight stripes.
+    // No source for compression, warp, octave weights or contrast curve.
     float size = fog_grid.variation.y;
-    float3 p = point * float3(1, 4, 1) / size;
-    float broad = air_noise(p);
-    p.y += 0.5 * broad;
-    float detail = air_noise(2 * p);
     float width = span / size;
-    float shape = broad + 0.5 * detail * (1 - smoothstep(0.5, 1, 2 * width));
+    float3 p = point * float3(1, 3, 1) / size;
+    float roll = air_noise(fog_turn(0.65 * p));
+    p.y += 0.7 * roll;
+    float3 q = fog_turn(p);
+    float shape = air_noise(q);
+    // Low-pass each octave as the slice thickness approaches its period.
+    if (width < 0.5) {
+        q = fog_turn(float3(q.x, -q.z, q.y) * 2);
+        shape += 0.55 * air_noise(q) * (1 - smoothstep(0.5, 1, 2 * width));
+        if (width < 0.25) {
+            q = fog_turn(float3(q.y, q.x, -q.z) * 2);
+            shape += 0.3 * air_noise(q) * (1 - smoothstep(0.5, 1, 4 * width));
+        }
+    }
+    float t = smoothstep(-0.65, 0.75, shape);
     float contrast = fog_grid.variation.x * (1 - smoothstep(0.5, 1, width));
-    return lerp(1, 2 * smoothstep(-0.45, 0.45, shape), contrast);
+    return lerp(1, 0.08 + 2.85 * t * t, contrast);
 }
 
 // Extinction adds in overlapping volumes. RGB is the scattering coefficient.

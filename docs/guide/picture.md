@@ -428,7 +428,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
 
-Level fog uses the renderer defaults for base height (0 m), anisotropy and history. Its height is the scale height. Low approximates enabled level fog with simple distance mist using its density and colour. Medium uses 32-pixel tiles up to 80 × 45, and Scene, High and Highest use 16-pixel tiles up to 160 × 90. Both grids have 48 depth layers. A near plane beyond the fog range leaves the grid empty.
+Level fog uses the renderer defaults for base height (0 m), anisotropy and history. Its height is the scale height. Low approximates enabled level fog with simple distance mist using its density and colour. Medium uses 32-pixel tiles up to 80 × 45 with 48 layers. Scene, High and Highest use 16-pixel tiles up to 160 × 90 with 48 layers. Turning on wisps or pooling at those three settings refines the grid to 8-pixel tiles up to 320 × 180 with 96 layers. Budget for up to eight times as many cells. A near plane beyond the fog range leaves the grid empty.
 
 `RenderSettings.mist_density` is the thin mist of the whole scene. It takes the colour of the sky behind it. Below trees, in a cave or in a deep valley the mist gets less light than that: `mist_color` sets its light then.
 
@@ -443,7 +443,7 @@ Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable t
 - `history` sets the maximum share of the last frame, from zero up to but excluding one. Set it to zero to disable accumulation.
 - `app.renderer.volume_fog.set_regions(regions)` replaces up to 64 [placed fog volumes](world.md#place-a-fog-volume). Invalid input returns false and preserves the previous set. Pass an empty list to clear it. Resubmitting the same values keeps history.
 
-For moving fog, use the same fields on `levels.LevelFog` or `volumetric_fog.Settings`. Set `wisps` from 0 to 1 and `wisp_size` in metres (default 6). The renderer samples smooth world-space noise at two scales, fading detail as depth slices grow. Set `pooling` from 0 to 1 and `pool_level` to a world Y elevation (default 1 m). Full pooling increases density smoothly to four times the original over the metre below that elevation. Terrain above the surface stays clear of the increase. This is a horizontal layer with no flow or drainage simulation.
+For moving fog, use the same fields on `levels.LevelFog` or `volumetric_fog.Settings`. Set `wisps` from 0 to 1 and `wisp_size` in metres (default 6). The renderer bends a world-space noise field and samples it at three scales, fading detail as depth slices grow. Set `pooling` from 0 to 1 and `pool_level` to a world Y elevation (default 1 m). Full pooling increases density smoothly to four times the original over the metre below that elevation. Terrain above the surface stays clear of the increase. This is a horizontal layer with no flow or drainage simulation.
 
 Both strengths default to zero. The grid applies both effects to the combined scattering and extinction before lighting. A placed shape keeps its boundary as the pattern passes through it. Low's distance mist omits these effects.
 
