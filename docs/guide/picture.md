@@ -514,9 +514,9 @@ The model file takes over these parts of the glTF file:
 
 ### Smooth surfaces from coarse models
 
-A coarse `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
+A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
 
-Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. Models from Forma and skinned bodies take no subdivision.
+Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. For Forma, edges above the chosen angle get the specified sharpness. By default the limit is 35 degrees and the sharpness is 10.
 
 ### From glTF to a packaged material
 

@@ -9,7 +9,7 @@ A `.body` file holds one model with its levels of detail. `tools/levels.py` writ
 | 4 | Size of the body as `i32` |
 | rest | The body, packed with zlib |
 
-Version 2 holds colours, and textures of the base colour. `tools/levels.py` writes it for a model of Forma. Version 3 holds materials. It writes that for a `.glb` or a `.gltf`. An engine from before version 3 refuses the new file, and this one reads both. A model of version 2 looks as it did.
+Version 2 holds colours, and textures of the base colour. `tools/levels.py` writes it for a model of Forma without subdivision. A subdivided Forma model uses version 3 with the same colours and parts, followed by `SUBD`. Version 3 holds materials. It writes that for a `.glb` or a `.gltf`. An engine from before version 3 refuses the new file, and this one reads both. A model of version 2 looks as it did.
 
 Worn edges and grime in joints need nothing in this file. The renderer finds the edges in the picture, and an instance says if it takes them, see `docs/guide/picture.md`.
 
@@ -51,7 +51,7 @@ In version 3 `TINT` holds what a renderer without materials needs. It comes from
 
 ## Subdivision surfaces
 
-Settings file, all keys optional:
+Place `NAME.subdivision.json` beside `NAME.forma`, `NAME.glb` or `NAME.gltf`. Forma uses the angle rule. All keys are optional.
 
 | Key | Meaning | Default and source |
 |---|---|---|
