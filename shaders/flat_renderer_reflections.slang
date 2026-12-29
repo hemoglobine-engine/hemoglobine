@@ -35,7 +35,7 @@
     float3 direction = position + way * distance - reflection.eye[selected].xyz;
     direction.x *= reflection.eye[selected].w;
     float mip = level_of_roughness(roughness);
-    return float4(sample_room_cube(room_maps, direction, selected, mip).rgb, weight);
+    return float4(sample_room_cube(room_maps, direction, selected, mip).rgb, weight * reflection.high[selected].w);
 }
 
 // What the picture itself shows in the mirror. The last number is how much that counts.

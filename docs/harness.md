@@ -105,6 +105,10 @@ The level's `light` table, `level_light` and `set_rendering` accept `year` (1901
 
 With a round clock, a positive length advances the start hour by 24 × elapsed seconds / (60 × length), wrapping at midnight on the same date. Zero or an hour alone holds the start. Omitting both keeps game time. In `rendering`, `game` holds the unmodified sky and settings, `changed` holds temporary overrides, `clock` gives start hour, hours per second and round seconds when available, and `shown` reports the actual sky after preview.
 
+For a day sky, `rendering.daylight` describes the prepared light. `direction` points from a surface toward the directional light and `color` gives the linear beam after cloud cover and noon calibration. `sun_height` and physical `moon_height` are sines of elevation. `moon_share` runs from 0 at the solar horizon to 1 at −5°. It measures the handoff even if the moon is below the horizon. `ev100` is the manual setting if present. `exposure_blend` is the new frame’s adaptation weight. `rooms` counts installed room probes and `room_share` weights their light before spatial blending.
+
+Read `frame` for the last picture and `last_change` for the frame when the beam last changed. `refreshed` and `waiting` count shadow cascades, `environment` marks publication of a complete filtered sky and `bounce_layers` counts updated grid layers. These are rendering decisions, independent of GPU timings.
+
 Use editor action `light` with the field name and numeric text. Use `scrub` for a temporary hour and `follow` to return to playback. Only the person can keep the authored values as a single undo step. Save the level to write them. See [Day cycle in a level](guide/picture.md#day-cycle-in-a-level).
 
 ### Level fog
