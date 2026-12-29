@@ -37,7 +37,11 @@
         // Use the same lower bound as the surface reflection.
         if (has_size) reflection = lamp_reflection(lamp, surface.normal, to_eye, -from_lamp, max(surface.roughness * surface.roughness, surface.has_material ? MIN_ROUGHNESS * MIN_ROUGHNESS : 0.02));
         if (reflection.irradiance <= 0) continue;
-        if (lamp.shadow_position.w > 0) color *= lamp_open(lamp, surface.position + surface.normal * (0.012 + 0.008 * distance + 0.06 * sqrt(1 - on * on)), is_quick);
+        if (lamp.shadow_position.w > 0) {
+            // Sized lamps bias depth on the receiver plane instead. Keep the old offset for the fixed filter.
+            float bias = lamp.half_tube.w > 0 ? 0 : 0.012 + 0.008 * distance + 0.06 * sqrt(1 - on * on);
+            color *= lamp_open(lamp, surface.position + surface.normal * bias, is_quick, surface.normal);
+        }
         ArrivingLight light = { reflection.direction, color * reflection.irradiance };
         ReflectedLight own = { float3(0), float3(0) };
         add_light(own, surface, to_eye, light);
