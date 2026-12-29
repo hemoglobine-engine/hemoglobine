@@ -49,7 +49,7 @@ float4 mirror_block_fs() : SV_Target { return float4(0, 0, 0, -1e4); }
     float3 color = diffuse_color(surface) * sum.diffuse + sum.shine + surface.color * surface.glow * settings.glow_strength + own;
     float3 ray = surface.position - view.eye.xyz;
     float way = length(ray) * saturate((surface.position.y - mirror.x) / max(ray.y, 1e-4));
-    float3 behind = settings.mist_color.a > 0 ? settings.mist_color.rgb : sky_to(normalize(ray));
+    float3 behind = mist_light(ray);
     return float4(lerp(behind, color, mist_kept(way)), 1 / (1 + way));
 }
 

@@ -89,7 +89,7 @@ Light the fog with a lamp. Overlapping volumes add together. **Light → Fog** c
 
 ### Set fog in Light
 
-For sharper fog, raise **Light → Graphics quality → Fog**. Low uses distance mist, so choose Medium or above to see wind, pooling and placed volumes. Raise **Scene & depth** if steps or silhouettes look jagged. Check the buffer sizes under the sliders. These are session settings.
+For sharper fog, raise **Light → Graphics quality → Fog**. On Low, **Density** controls how quickly distant silhouettes disappear into sky-lit mist. **Height** controls the transition from the horizon to clear sky. Choose Medium or above to see wind, pooling and placed volumes. Raise **Scene & depth** if steps or silhouettes look jagged. Check the buffer sizes under the sliders. These are session settings.
 
 Start the game, open **Light** and turn **Fog** on. Use a perspective view. **Density** controls how quickly the air hides distant objects. **Height** sets how far the fog extends above the ground plane. Lower it to keep the air clearer overhead. **Distance** ends the grid at the chosen depth. More distant objects see all the fog up to that depth. The red, green and blue sliders set the colour of scattered light. The square beside the switch shows the chosen colour.
 

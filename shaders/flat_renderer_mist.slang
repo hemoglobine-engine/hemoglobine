@@ -3,8 +3,27 @@
 #include "sky.slang"
 #include "fog_medium.slang"
 
-// The share of the light that comes through.
-[ForceInline] float mist_kept(float distance) { return exp(-distance * settings.mist_density); }
+// Keep the same initial falloff as the grid. Low adds a squared distance
+// term so that distant contrast tends to zero without a hard cutoff.
+// No source for the factor of two. Weather and legacy mist stay exponential.
+[ForceInline] float mist_kept(float distance) {
+    float far = 2 * distance * settings.level_mist.x;
+    return exp(-distance * settings.mist_density - far * far);
+}
+
+// A level specifies scattering albedo, not self-lit radiance. Approximate
+// the upper hemisphere with the same sky fit as flat_renderer_ambient.
+// Use isotropic sun scattering (1 / 4 pi) with the projected sun elevation.
+[ForceInline] float3 level_mist_light() {
+    float3 sky = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float3 sun = sky_colors.sun.rgb * (saturate(view.sun.y) / 12.56637061);
+    return settings.mist_color.rgb * (0.5 * sky + sun);
+}
+
+[ForceInline] float3 mist_light(float3 ray) {
+    if (settings.level_mist.x > 0) return level_mist_light();
+    return settings.mist_color.a > 0 ? settings.mist_color.rgb : sky_to(normalize(ray));
+}
 
 // The same with the haze of a sky with air.
 [ForceInline] float air_kept(float3 p) {
@@ -21,7 +40,7 @@
         float4 haze = haze_before(p);
         light.rgb = light.rgb * haze.a + haze.rgb * light.a;
     }
-    float3 behind = settings.mist_color.a > 0 ? settings.mist_color.rgb : sky_to(normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z)));
+    float3 behind = mist_light(float3(ray.x, max(ray.y, 0.02 * dist), ray.z));
     float3 distant = lerp(light.rgb, behind * light.a, lost);
     float4 volume = fog_before(p);
     return distant * volume.a + volume.rgb * light.a;
