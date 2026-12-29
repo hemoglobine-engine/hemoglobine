@@ -2,6 +2,7 @@
 #include "materials.slang"
 #include "model_cutout.slang"
 #include "model_placement.slang"
+#include "model_rebuild.slang"
 #include "model_textures.slang"
 #include "model_vertices.slang"
 #include "flat_renderer_surface.slang"
@@ -17,10 +18,13 @@ CastV solid_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
 }
 
 [shader("fragment")]
-SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(rebuilt_tint_at(in.color, in.at, in.flags), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
 
 [shader("fragment")]
-SurfaceOutput textured_surface_fs(TexturedVertex in) { return moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+SurfaceOutput textured_surface_fs(TexturedVertex in) {
+    float4 tint = textured_tint(in.uv, float4(in.color, in.material));
+    return moving_surface_output(normalize(in.normal), float4(rebuilt_tint_at(tint.rgb, in.at, in.flags), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
+}
 
 // For a pass that has only the first two surface targets.
 struct Surface { float4 normal : SV_Target0; float4 tint : SV_Target1; };
@@ -62,6 +66,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 
 // The front of a model turns clockwise, and the engine counts what turns the other way as the front. So `is_behind` is `SV_IsFrontFace`.
 [ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
+    color = rebuilt_color_at(color, in.at, in.flags);
     float3 numbers = occlusion_roughness_metal(in.uv);
     // A material with a thickness gets the light through its body in `material_light_fs`, so it writes no light of a thin leaf.
     return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
@@ -83,7 +88,7 @@ SurfaceOutput masked_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFa
 [shader("fragment")]
 SurfaceOutput cut_solid_fs(SolidV in) {
     float share = cutout_share(in.at, in.flags);
-    SurfaceOutput out = moving_surface_output(normalize(in.n), float4(cutout_shade(in.color, share), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
+    SurfaceOutput out = moving_surface_output(normalize(in.n), float4(cutout_shade(rebuilt_tint_at(in.color, in.at, in.flags), share), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
     if (is_open(share)) discard;
     return out;
 }
@@ -92,7 +97,7 @@ SurfaceOutput cut_solid_fs(SolidV in) {
 SurfaceOutput cut_textured_fs(TexturedVertex in) {
     float share = cutout_share(in.at, in.flags);
     float4 tint = textured_tint(in.uv, float4(in.color, in.material));
-    SurfaceOutput out = moving_surface_output(normalize(in.normal), float4(cutout_shade(tint.rgb, share), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
+    SurfaceOutput out = moving_surface_output(normalize(in.normal), float4(cutout_shade(rebuilt_tint_at(tint.rgb, in.at, in.flags), share), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
     if (is_open(share)) discard;
     return out;
 }

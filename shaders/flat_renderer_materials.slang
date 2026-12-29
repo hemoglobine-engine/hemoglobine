@@ -5,6 +5,7 @@
 #include "flat_renderer_outlines.slang"
 #include "instance_effects.slang"
 #include "materials.slang"
+#include "model_rebuild.slang"
 #include "samplers.slang"
 
 struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint flags : FLAGS; nointerpolation float scale : SCALE; };
@@ -29,6 +30,12 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     return out;
 }
 
+// For a surface that is lit where it is drawn. The surface pass does the same for the others.
+[ForceInline] SurfacePoint rebuilt_point(SurfacePoint surface, uint flags) {
+    surface.color = rebuilt_color(surface.color, surface.position, flags);
+    return surface;
+}
+
 [ForceInline] float3 material_light(float4 uv, float3 position) { return moving_emission(uv, position) * settings.glow_strength; }
 
 // KHR_materials_diffuse_transmission with KHR_materials_volume: the light of the sun and the lamps that comes through a body with a thickness. The thickness is the path where no shadow map gives one.
@@ -46,7 +53,7 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
 float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
     float4 color = base_color(in.uv, in.tint);
     float3 normal = normalize(in.normal);
-    float4 light = fogged(instance_light(in.position, in.emissive + material_light(in.uv, in.position) + volume_light(in, color.rgb, is_behind ? -normal : normal), in.flash), in.position);
+    float4 light = fogged(instance_light(in.position, rebuilt_light(in.emissive + material_light(in.uv, in.position), in.position, in.flags) + volume_light(in, rebuilt_color(color.rgb, in.position, in.flags), is_behind ? -normal : normal), in.flash), in.position);
     if (is_cut_out(color.a)) discard;
     return light;
 }
@@ -80,15 +87,18 @@ struct BlendedPoint { SurfacePoint surface; float opacity, roughness; bool is_cu
     float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     float3 numbers = occlusion_roughness_metal(in.uv);
     BlendedPoint point;
-    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true, is_character(in.flags) };
+    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), rebuilt_color(color.rgb, in.position, in.flags), numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true, is_character(in.flags) };
     point.opacity = in.opacity * ((material_data.flags & MATERIAL_IS_BLENDED) != 0 ? color.a : 1);
     point.roughness = numbers.y;
     point.is_cut = is_cut_out(color.a);
     return point;
 }
 
-// The light and the flash of the instance, together with the light of the material.
-[ForceInline] float4 own_light(BlendedVertex in) { return instance_light(in.position, in.emissive + material_light(in.uv, in.position), in.flash); }
+// The light of the instance and of the material.
+[ForceInline] float3 given_light(BlendedVertex in) { return rebuilt_light(in.emissive + material_light(in.uv, in.position), in.position, in.flags); }
+
+// The same with the flash.
+[ForceInline] float4 own_light(BlendedVertex in) { return instance_light(in.position, given_light(in), in.flash); }
 
 [shader("fragment")]
 float4 blended_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {

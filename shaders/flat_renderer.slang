@@ -8,6 +8,7 @@
 #include "flat_renderer_edges.slang"
 #include "fullscreen.slang"
 #include "model_placement.slang"
+#include "model_rebuild.slang"
 #include "model_textures.slang"
 #include "instance_effects.slang"
 #include "flat_renderer_outlines.slang"
@@ -59,7 +60,7 @@ EmissionVertex emission_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 }
 
 [shader("fragment")]
-float4 emission_fs(EmissionVertex in) : SV_Target { return fogged(instance_light(in.position, in.emissive, in.flash), in.position); }
+float4 emission_fs(EmissionVertex in) : SV_Target { return fogged(instance_light(in.position, rebuilt_light(in.emissive, in.position, in.flags), in.flash), in.position); }
 
 struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint flags : FLAGS; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
@@ -81,9 +82,9 @@ TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstan
 
 [shader("fragment")]
 float4 transparent_fs(TransparentV in) : SV_Target {
-    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material), is_character(in.flags));
+    SurfacePoint surface = rebuilt_point(surface_point(in.p, normalize(in.n), float4(in.color, in.material), is_character(in.flags)), in.flags);
     float4 lit = float4(lit_color(surface, open_sky_over(surface.normal)), 1);
-    return fogged(with_instance_light(lit, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
+    return fogged(with_instance_light(lit, instance_light(in.p, rebuilt_light(in.emissive, in.p, in.flags), in.flash)), in.p) * in.opacity;
 }
 
 struct TexturedTransparentVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float3 color : COLOR; float2 uv : TEXCOORD; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint flags : FLAGS; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
@@ -107,9 +108,9 @@ TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, ui
 
 [shader("fragment")]
 float4 textured_transparent_fs(TexturedTransparentVertex in) : SV_Target {
-    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), is_character(in.flags));
+    SurfacePoint surface = rebuilt_point(surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), is_character(in.flags)), in.flags);
     float4 lit = float4(lit_color(surface, open_sky_over(surface.normal)), 1);
-    return fogged(with_instance_light(lit, instance_light(in.position, in.emissive, in.flash)), in.position) * in.opacity;
+    return fogged(with_instance_light(lit, instance_light(in.position, rebuilt_light(in.emissive, in.position, in.flags), in.flash)), in.position) * in.opacity;
 }
 
 // Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
@@ -199,7 +200,7 @@ float4 glass_fs(GlassV in) : SV_Target {
     float mirrored = fresnel(saturate(dot(n, to_eye)));
     float3 c = sky_with_sun(reflect(-to_eye, n), SUN_DISC_IN_GLASS);
     float4 glass = float4(c * mirrored + lamps_in_glass(in.p, n, to_eye, is_character(in.flags)), mirrored + GLASS_ABSORPTION * (1 - mirrored)) * air_kept(in.p);
-    return fogged(with_instance_light(glass, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
+    return fogged(with_instance_light(glass, instance_light(in.p, rebuilt_light(in.emissive, in.p, in.flags), in.flash)), in.p) * in.opacity;
 }
 
 #include "flat_renderer_exposure.slang"
