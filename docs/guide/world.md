@@ -61,6 +61,14 @@ Click a row to frame the lamp in Inspect. Drag the amber ring for reach or the b
 
 **Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file only keeps the shape. The sky controls work independently.
 
+### Set fog in Light
+
+Start the game, open **Light** and turn **Fog** on. Use a perspective view. **Density** controls how quickly the air hides distant objects. **Height** sets how far the fog extends above the ground plane. Lower it to keep the air clearer overhead. **Distance** ends the grid at the chosen depth. More distant objects see all the fog up to that depth. The red, green and blue sliders set the colour of scattered light. The square beside the switch shows the chosen colour.
+
+Watch the game as you move the sliders. Choose **Keep in level** to record all the Light choices in one undo step, then save the level. Switching Fog off keeps its values for next time. **Give the light back to the game** clears all level lighting choices. Games without level editing can still preview the effect.
+
+New projects start with fog on. An older file keeps its original mist or game settings until you choose fog. [Volumetric fog](picture.md#volumetric-fog) explains how to use the saved choice in a custom game.
+
 ### Keep a selection through edits
 
 The last selected item supplies the active axes. Undo, redo and label changes keep the IDs in the order you chose, even when the Level panel lists objects and groups in another order. Surface snapping includes the objects carried by a group and skips those same objects when looking for a surface to land on. A refused delete leaves the selection available for repair.
