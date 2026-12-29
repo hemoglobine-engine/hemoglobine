@@ -294,7 +294,7 @@ Each pixel has four bytes in red, green, blue, alpha order, one per layer. Rows 
 
 The [Terrain panel](start.md#paint-in-the-game-picture) uses `landscape.TerrainFile.brush_hit` on the shown camera ray. It samples the same cubic grid as the rules. `landscape_view.LandscapeGround.set_brush` takes an XZ centre and a radius in metres. A zero radius clears it. The cursor uses the material pass and follows visible fragments, including coarse patches. Very narrow ridges can fall between ray samples or rendered vertices.
 
-In a rules game, the editor connection sends `terrain_preview` with the digest of the saved grid, an optional ring and complete replacement tiles of heights and weights. The game validates the batch before applying it. A changed height updates the rules, terrain bounds, streamed heights, roots and sun shadows. A reset or lost editor connection restores the last accepted file. This command has no file write. The panel keeps its usual check for outside changes at Save. Projects with their own drawing loop must supply their own drawing and input integration.
+In a rules game, the editor connection sends `terrain_preview` with the digest of the saved grid, an optional ring and complete replacement tiles of heights, weights and optional scatter densities. The game validates the batch before applying it. A changed height updates the rules, terrain bounds, streamed heights, roots and sun shadows. A reset or lost editor connection restores the last accepted file. This command has no file write. The panel keeps its usual check for outside changes at Save. Projects with their own drawing loop must supply their own drawing and input integration.
 
 The shader uses displacement to blend the boundaries, projects the maps from three sides on cliffs and fades detail with distance. The same sky exposure, wetness and snow applied to other materials reach these layers too.
 
@@ -317,6 +317,14 @@ The optional `stack.roads` array in the manifest holds one `landscape.RoadCurve`
 After changing the vectors, check `stack.road_problem(file.grid())`. After editing lower layers, compose the changed samples first. Call `stack.rebuild_roads(mut file)` in either case. It restores the previous footprint from the stack and returns those indices. The new indices are in `stack.road_samples`. Refresh both sets. Loading through `build_layers` already performs these steps.
 
 A centripetal Catmull–Rom curve interpolates the points. `join_roads` smooths the sampled line and brings nearby ends together. The editor draws the resulting `stack.courses` over the surface. The road beds sample the same lower ground and ramp to meetings. At each grid point the closest section of each road gives its grade and a smooth fade from the edge of the bed through the verge, including around free ends. Overlaps average the profiles and materials by their coverage, with the strongest coverage controlling the blend against the ground. The output is one surface at terrain resolution. Keep paths wide enough for the grid to resolve them. No traffic network is generated.
+
+### Scatter placement
+
+The optional `stack.scatter` digest in the manifest names one binary block. `TerrainStack.scatter` holds its bytes in grid order, three per sample for grass, flowers and rocks. An empty vector means bare ground. A fully cleared map needs no block. Preview tiles use the same layout. An absent or empty tile mask leaves densities alone, while explicit zeroes clear them.
+
+Rules games display [painted scatter](start.md#grass-and-scatter) automatically. In a custom loop, register `scatter` and `plants_view.scatter_shader_header()`, create `plants_view.Scatter.new(gpu, shaders)?`, then call `reset(gpu, terrain, stack.scatter)`. Apply validated preview tiles with `apply`. Call `update(frame, view, terrain)` before rendering and `draw(pass, view)` in the opaque surface pass. Free the scatter with the terrain.
+
+The compute pass tests one candidate per kind per half-metre square anchored at the map origin. A fixed integer hash of the cell and kind sets the offset, density threshold and shape variation. The nearest grid byte controls acceptance from zero to all candidates at 255. Accepted roots sample the final cubic height, including road beds. The GPU writes three indirect draws. Placement repeats when the density or ground changes or the camera enters a new cell. The window spans 96 m per side near the camera, centred on the target in isometric view. Very small patches may contain no candidates. These decorations receive scene lighting and have no collision or shadow casters.
 
 ### Stream a forest
 
