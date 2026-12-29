@@ -40,7 +40,7 @@ A group holds modules of one subject. It says nothing about which module may use
 | `modules/battle/` | `combat`, `waves`, `traps`, `turns`, `command_queue`, `fog_of_war`, `fog_of_war_view`, `scope`, `scope_view` |
 | `modules/survival/` | `health`, `needs`, `stats`, `rest` |
 | `modules/items/` | `inventory`, `item_condition`, `dropped_items`, `loot`, `crafting`, `gathering`, `interaction` |
-| `modules/story/` | `dialogue`, `quests`, `barks`, `journal`, `map`, `cutscenes` |
+| `modules/story/` | `dialogue`, `dialogue_editor`, `quests`, `barks`, `journal`, `map`, `cutscenes` |
 
 ## Tables
 
@@ -218,6 +218,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `grid_placement` | Buildings on a grid: a footprint that turns by quarters, its cells, its middle and the cell of its door, rows and areas from a drag, who owns a cell, and a test that names the cells in the way | `interfaces` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory. `Story` asks the game for its values and reports each changed value | `data_tables`, `interfaces`, `rand`, `save` |
+| `dialogue_editor` | The work of a person on a dialogue file, without a window: the file cut into its talks and asides so that an entry that nobody changed keeps its bytes, edits with undo, the checks of the parser for each entry, the lines of a talk in reading order, and a preview that steps through a talk with values that the person sets | `data_tables`, `dialogue` |
 | `quests` | Quests with stages and objectives: counts, optional and hidden objectives, choices, several endings with rewards of the game, failure, time limits, quests that can be done again, quests that need other quests, and the events since the last look. It reads them from a JSON file and refuses wrong data | `data_tables` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files. `Player.update_stream` plays it through a stream of `game_audio` | `interfaces`, `rand` |
@@ -432,6 +433,20 @@ impl interfaces.ValueSource<str> for Bag {
 - `Story.player` is the `who` of each question.
 - A game without own values passes `dialogue.NoGameValues {}`.
 - `dialogue_screen.Screen` takes its whole layout from the area of each `update`.
+
+### Edit talks in the editor
+
+The tab Dialogue of the editor opens a dialogue file of the project: a JSON file with an object `talks`, in the folder of the project or in its folder `assets`. It lists the talks and the asides. The tab Lines shows the lines of the chosen talk in reading order, with the answers of the chosen line. The tab Preview plays the talk with the session of the engine and with the values that you set there.
+
+- A field takes its text over with Enter. A condition is written as in the file, `coins >= 5`, and several stand with `;` between them.
+- An effect is `set NAME NUMBER` or `add NAME NUMBER`.
+- For a game action, declare its argument count in the file's `actions` object. With `{"give": 2}`, type `call give ["key", "1"]` in `do`. The file stores `{"action": "give", "args": ["key", "1"]}`. The editor checks the name and argument count. Preview shows the call and the game carries it out. A game using `next_event` collects calls with `take_actions` after each event.
+- The `speakers` object maps each name to a list of tags. Those tags and the line's own `tags` can trigger asides. Use `if` to check a named value. Select a talk to edit the file's `speakers` and `actions` as JSON objects. Both default to empty.
+- A way is the id of a line. Several branches are `ID if CONDITION and CONDITION; ID`. The last branch has no condition. An empty way ends the talk.
+- Save refuses while the parser finds an error. An entry that nobody changed keeps its bytes. A changed entry is written in the layout of `samples/dialogue_tree/dialogue.json`.
+- `tools/check_dialogue.sh [FOLDER or FILE]` prints the same problems in a shell. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
+
+The tab reads the keys of `dialogue.Story`. A game that reads its talks with a parser of its own has other keys, and the tab does not open its file.
 
 ## Quests
 

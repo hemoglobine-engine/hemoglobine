@@ -30,6 +30,8 @@ An agent does not get past the checks in silence. `start_game` and the start of 
 
 `tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
 
+`tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
+
 ## What the harness promises
 
 - **No call stops the game.** Commands wait in the game until a frame can answer them, and the answers come in any order.
@@ -49,10 +51,10 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 
 | Place | What it holds |
 |---|---|
-| Left | Above, the scene: the objects of the game, its level if it has one, and the animations. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
+| Left | Above, the scene: the objects of the game, its level if it has one, the animations, and the tab Dialogue with the talks and asides of a dialogue file. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
-| Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation |
-| Below | The timeline of the clip while the tab Animation is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity, the Speed frame history and the Memory history of streamed bytes |
+| Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation. Preview, which plays a talk, belongs to the tab Dialogue |
+| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity, the Speed frame history and the Memory history of streamed bytes |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
@@ -72,7 +74,24 @@ While a game started by the editor is open, the editor periodically copies its u
 
 A clip that plays with a second person shows both bodies while the tab Animation is open. `assets/animation_pairs.json` names the two clips of each pair and the place of the second body in the frame of the first: `x` and `z` in metres and `yaw` in degrees. Forward is negative Z, and the left of the body is negative X. `distance` reads one number from another data file and moves the body by `x` and `z` times that number, so the number is typed in one file only. Both clips read the time of the timeline, which is as long as the chosen clip. A loop repeats at its own length, and a clip that plays once holds its last frame. The button Partner on the stage and the key P hide and show the second body, and an agent does the same with the action `animation_partner`.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+
+The action `dialogue` takes the button in `name` and its argument in `text`. While the tab Dialogue is open, `state` holds `dialogue`: the file, the talks, the asides, the choice, the rows and fields of the choice, the problems and the preview.
+
+| `name` | `text` |
+|---|---|
+| `open` | A path from the folder of the project on |
+| `reload`, `save`, `undo`, `redo` | Nothing |
+| `filter` | The words to look for |
+| `talk`, `aside`, `line` | An id |
+| `answer` | The number of an answer of the chosen line, from 1. 0 chooses the line again |
+| `set` | `FIELD=TEXT` for a field of the choice, as `state` names it |
+| `new_talk`, `new_aside`, `new_line`, `new_answer` | Nothing |
+| `delete` | Nothing. A talk or an aside goes with the second call |
+| `problem` | The number of a problem, from 1 |
+| `preview` | A line id, or nothing for the start |
+| `choose` | The number of an offer. `fail` after it lets a check fail |
+| `value` | `NAME=NUMBER` for the preview |
 
 ### Weather preview
 
