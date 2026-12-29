@@ -14,4 +14,9 @@ work=$(cd "$1" && pwd)
 cp "$here/../../skeletons/$rig" "$work/$rig"
 "${BAKU:-ba}" --session "$session" script "$here/$script" --root "$work" --module_paths "$here" --timeout_ms 1800000
 "${BAKU:-ba}" --session "$session" session.shutdown
-cp "$work/$mesh" "$here/../$mesh"
+# Bake from the new coarse mesh, never from a previous smoothed output.
+if [ -f "$here/../${mesh%.mesh}.subdivision.json" ]; then
+    uv run -q --script "$here/refine.py" "$work/$mesh" "$here/../$mesh"
+else
+    cp "$work/$mesh" "$here/../$mesh"
+fi

@@ -36,7 +36,11 @@ The two Starter release links had identical SHA-256 digests. Both independent sh
 
 For L1, Codex used the unchanged executable from `tools/editor.sh` in a temporary app bundle so the screen tool could select its window. Starter used `BLOOD_DB=out/plan22-store` for the project’s own compiler cache. Both signed executables and both pairs of signature files also matched.
 
-For the local part of L2, Codex ran the extracted apps from a separate volume outside all checkouts with `PATH=/usr/bin:/bin` on macOS 27.2.1. Forest and Room showed their scenes three times each, Starter twice and Mountains once. Mountains had no per-game master-volume control for the requested 1% setting, so the remaining local launches were skipped. All four apps kept their original file hashes and valid signatures. No new crash reports appeared. All times were measured under load and excluded from the verdict.
+For the local part of L2, Codex ran the extracted apps from a separate volume outside all checkouts with `PATH=/usr/bin:/bin` on macOS 27.2.1. Forest, Mountains and Room each showed their scenes three times, Starter twice. All four apps quit on Command-Q.
+
+Mountains showed green ridges and controls on the default relaunch and a foggy lake surrounded by trees with the five options in `deliver/mountains.args`. For both launches, Codex used LLDB to set and verify 1% gain on the engine’s own output AudioUnit before playback. Both processes exited with status 0 on Command-Q. See `local-mac/evidence/mountains-2.log`, `mountains-3.log` and `mountains-relaunch-check.txt`.
+
+All four apps kept their original file hashes and valid signatures. No new crash reports appeared. All times were measured under load and excluded from the verdict.
 
 Clean Mac launches, relaunches and quarantine handling for all four games were **not seen running**. P12 still requires the second Mac’s `clean-mac/results.txt` and `clean-mac/evidence/`.
 

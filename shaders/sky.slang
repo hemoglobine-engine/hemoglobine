@@ -6,6 +6,8 @@ struct Open { float3 light; float all; };
 // The last number of each cloud texel is the share of the sky behind it that shows through.
 [ForceInline] float3 sky_with_air(float3 direction) {
     float4 cloud = clouds_to(direction);
+    // sky_colors_cs stores the ambient cloud brightness in horizon.w.
+    if (air.ground_color.w <= 0) cloud.rgb = CLOUD_COLOR * sky_colors.horizon.w * (1 - cloud.a);
     float3 behind = lerp(clear_sky(direction), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
     return cloud.rgb + cloud.a * behind;
 }

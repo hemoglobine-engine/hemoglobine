@@ -524,6 +524,16 @@ The model file takes over these parts of the glTF file:
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
+### Smooth surfaces from coarse models
+
+A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
+
+Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. For Forma, edges above the chosen angle get the specified sharpness. By default the limit is 35 degrees and the sharpness is 10.
+
+For a human, dog or snake, put the same settings beside `assets/bodies/NAME.mesh` and run `assets/bodies/source/make.sh WORK NAME`. The last step needs uv. To keep the original mesh, put the settings beside a separate output and run `uv run --script assets/bodies/source/refine.py SOURCE.mesh OUTPUT.mesh`. Always start with the original mesh. Each triangle becomes six triangles in the first round. Each later round multiplies the count by four.
+
+Clothes use the Forma path. For example, put `knit_cap.subdivision.json` beside `assets/clothes/knit_cap.forma` and run `tools/models.sh assets/clothes assets/clothes knit_cap`. The engine binds the finished garment to the selected body. The body and each garment can use different settings.
+
 ### From glTF to a packaged material
 
 The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
@@ -610,17 +620,21 @@ Run `python3 -I tools/shader_cache.py` with compilers and games closed for a rea
 
 ## Sun, air, stars and moon
 
-Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
+Forest, Mountains and new rules games get a physical sky automatically. `skylight.Sky.from_day(day)` uses the sun, moon, stars and haze for that day. It starts with 0.25 cloud cover, the clear weather setting in Forest. `weather_view.sky_in(day, conditions)` takes the weather's cover instead, including zero.
 
-Set `AppConfig.night_sky_folder` to `.Some("../../assets/sky")` when launching from a sample folder. Include the two [night sky assets](../../assets/sky/SOURCES.md) at the configured path when packing the app. A game can also call `app.renderer.load_night_sky(folder)?` after startup. Without those files, leave the folder unset to keep the moonlight without drawing the disc and stars.
+In **Light**, select **Physical** or **Painted**. The preview keeps the game's clock running unless you set **Hour**. **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Give the light back to the game** clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
+
+For a custom atmosphere pass `.Some(air)` as the air argument. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air. For the keyframe colors and flat clouds use `skylight.Sky.painted(day, cover)`. Passing `.None` for air also selects the painted sky.
+
+`App.new` looks for the [star catalogue and moon texture](../../assets/sky/SOURCES.md) in `assets/sky`, then beside the engine shader directory during development. `AppConfig.night_sky_folder` takes precedence. A custom package without these files still gets moonlight but lacks the disc and stars. To replace both at runtime, call `app.renderer.load_night_sky(folder)?`.
 
 The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.
 
 ### Clouds
 
-With an atmosphere, set the cover from 0 to 1 with `Sky.with_clouds` or `RenderSettings.cloud_cover`. The larger value wins. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. With no atmosphere, both cover controls work as before.
+Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderSettings.cloud_cover` raises it. Set both to zero for a clear view. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. The Low graphics preset uses a stationary noise layer for physical skies and skips the cloud volume and its shadow map. The sun, moon and stars still shine through gaps.
 
-Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with clouds. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
+Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with volumetric clouds. The harness reports `physical_sky`, `volumetric_clouds` and the loaded star count `catalog_stars` in `describe.lighting`. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
 
 ## Inspect model files offline
 
