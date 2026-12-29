@@ -14,6 +14,7 @@ priv const MAP_OUTPUT: u64 = 1
 priv const NOISE_INPUT: u64 = 2
 priv const WEATHER_INPUT: u64 = 3
 priv const HISTORY_INPUT: u64 = 4
+priv const RAYS_INPUT: u64 = 5
 priv const CLOUD_DATA: u64 = 2
 
 @derive(Copy, Eq) pub enum CloudQuality { Low, Medium, High, Highest }
@@ -27,6 +28,7 @@ pub struct CloudMaps {
     pub noise: platform.Texture
     pub weather: platform.Texture
     pub shadows: platform.Texture
+    pub rays: platform.Texture
     views: [platform.Texture; 2]
 }
 
@@ -35,6 +37,7 @@ struct Clouds {
     weather_pipeline: platform.ComputePipeline
     shadow_pipeline: platform.ComputePipeline
     view_pipeline: platform.ComputePipeline
+    resolve_pipeline: platform.ComputePipeline
     maps: Option<CloudMaps> = .None
     offset: math.Vec2 = math.Vec2.ZERO
     last_time: f32 = 0.0
@@ -45,7 +48,9 @@ struct Clouds {
     last_haze: f32 = 0.0
     steps: f32 = 0.0
     current: u64 = 0
-    quarter: u64 = 0
+    phase: u64 = 0
+    continuous: bool = false
+    seeded: bool = false
     has_history: bool = false
     enabled: bool = false
     is_new: bool = false
@@ -58,10 +63,11 @@ fn Clouds.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Clouds need
         weather_pipeline: gpu.create_compute_pipeline(library, "cloud_weather_cs")?
         shadow_pipeline: gpu.create_compute_pipeline(library, "cloud_shadow_cs")?
         view_pipeline: gpu.create_compute_pipeline(library, "cloud_view_cs")?
+        resolve_pipeline: gpu.create_compute_pipeline(library, "cloud_resolve_cs")?
     }
 }
 
-fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32) needs { platform.Rt } {
+fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32, quality: Option<CloudQuality>, continuous: bool) needs { platform.Rt } {
     let was_enabled = clouds.enabled
     clouds.enabled = false
     let .Some(lit) = air else { return }
@@ -72,6 +78,7 @@ fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air:
         clouds.maps = .Some(CloudMaps {
             noise: gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: NOISE_SIZE, h: NOISE_SIZE, shape: .Volume(NOISE_SIZE), shader_write: true })
             weather: new_table(gpu, [WEATHER_SIZE, WEATHER_SIZE]), shadows: new_table(gpu, [SHADOW_SIZE, SHADOW_SIZE])
+            rays: new_table(gpu, [CLOUD_VIEW_SIZE[0] / 2, CLOUD_VIEW_SIZE[1] / 2])
             views: [new_table(gpu, CLOUD_VIEW_SIZE), new_table(gpu, CLOUD_VIEW_SIZE)]
         })
     }
@@ -81,14 +88,25 @@ fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air:
     clouds.offset = clouds.offset.add(movement)
     let eye = view.cam.eye.add(math.Vec3.new(0.0, lit.air.height_above_sea, 0.0))
     clouds.relative_move = eye.sub(clouds.last_eye).sub(math.Vec3.new(movement.x, 0.0, movement.y))
-    // A jump of the eye, light or weather makes the old view unreliable. No source for the cutoffs.
+    // Rotation cannot invalidate a direction. Use the frame history cut
+    // distances and time. Keep the original illumination cutoff (no source).
     let sun = lit.heavens.sun_direction
-    let steps = lit.air.cloud_quality.steps()
-    let same_daylight = sun.dot(clouds.last_sun) > 0.9999 && std.f32.abs(cover - clouds.last_cover) < 0.05 && clouds.last_haze == lit.air.haze
-    clouds.has_history = was_enabled && same_daylight && elapsed >= 0.0 && elapsed < 0.5 && clouds.relative_move.length() < 50.0 && clouds.steps == steps
+    // Mixing even a slow change of cover across 16 phases can show a
+    // grid at the edge. Use a single current map throughout a weather
+    // transition. At High, trade ray steps for coverage while it moves.
+    // Use the old 0.05 cut (no source) to distinguish a jump from a ramp.
+    let change = std.f32.abs(cover - clouds.last_cover)
+    let ramp = continuous && was_enabled && change > 0.0 && change < 0.05
+    let steps = if ramp && quality == .Some(.Medium) { CloudQuality.Low.steps() } else { (quality ?? lit.air.cloud_quality).steps() }
+    let same_daylight = sun.dot(clouds.last_sun) > 0.9999 && change == 0.0 && clouds.last_haze == lit.air.haze
+    clouds.continuous = continuous
+    clouds.has_history = continuous && was_enabled && same_daylight && elapsed >= 0.0 && elapsed < 0.25 && clouds.relative_move.length_sq() < 25.0 && clouds.steps == steps
     clouds.steps = steps
     clouds.current = 1 - clouds.current
-    clouds.quarter = (clouds.quarter + 1) % 4
+    // The seed at every even column and row already contains phases
+    // 0 through 3 of the 4x4 cycle. Start at the first missing offset.
+    clouds.phase = if !clouds.has_history { 0 } else if clouds.seeded { 4 } else { (clouds.phase + 1) % (CLOUD_TILE * CLOUD_TILE) }
+    clouds.seeded = continuous && !clouds.has_history
     clouds.last_eye = eye
     clouds.last_time = view.time
     clouds.last_sun = sun
@@ -96,11 +114,21 @@ fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air:
     clouds.last_haze = lit.air.haze
 }
 
-// A picture that stands alone computes every direction.
+// Discard even a stationary view when the game asks to start over.
 pub fn Atmosphere.reset_cloud_history(mut atmosphere: Atmosphere) { atmosphere.clouds.enabled = false }
 
 pub fn Atmosphere.cloud_view(atmosphere: Atmosphere) -> platform.TextureRef {
     if atmosphere.cloud_maps() is .Some(maps) { maps.views[atmosphere.clouds.current].as_ref() } else { atmosphere.sky_view.as_ref() }
+}
+
+fn Clouds.stride(clouds: Clouds) -> u64 {
+    if !clouds.continuous { 1 } else if clouds.seeded { 2 } else { CLOUD_TILE }
+}
+
+pub fn Atmosphere.interleaves_clouds(atmosphere: Atmosphere) -> bool { atmosphere.clouds.enabled && atmosphere.clouds.continuous }
+
+pub fn Atmosphere.cloud_shape(atmosphere: Atmosphere) -> platform.TextureRef {
+    if atmosphere.cloud_maps() is .Some(maps) { maps.weather.as_ref() } else { atmosphere.sky_view.as_ref() }
 }
 
 pub fn Atmosphere.last_cloud_view(atmosphere: Atmosphere) -> platform.TextureRef {
@@ -146,18 +174,33 @@ pub fn Atmosphere.record_cloud_view(atmosphere: Atmosphere, pass: platform.Compu
     pass.set_pipeline(atmosphere.clouds.view_pipeline)
     atmosphere.bind_cloud_fields(pass, view, maps)
     pass.set_texture(SKY_VIEW_SLOT, atmosphere.sky_view)
+    let stride = atmosphere.clouds.stride()
+    let target = if atmosphere.interleaves_clouds() { maps.rays.as_ref() } else { atmosphere.cloud_view() }
+    pass.set_texture(MAP_OUTPUT, target)
+    pass.dispatch_threads(platform.Extent { w: CLOUD_VIEW_SIZE[0] / stride, h: CLOUD_VIEW_SIZE[1] / stride }, MAP_GROUP)
+}
+
+pub fn Atmosphere.record_cloud_resolve(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    let .Some(maps) = atmosphere.cloud_maps() else { return }
+    pass.set_pipeline(atmosphere.clouds.resolve_pipeline)
+    atmosphere.bind_cloud_frame(pass, view)
+    pass.set_texture(RAYS_INPUT, maps.rays)
     pass.set_texture(HISTORY_INPUT, atmosphere.last_cloud_view())
     pass.set_texture(MAP_OUTPUT, atmosphere.cloud_view())
     pass.dispatch_threads(platform.Extent { w: CLOUD_VIEW_SIZE[0], h: CLOUD_VIEW_SIZE[1] }, MAP_GROUP)
 }
 
 priv fn Atmosphere.bind_cloud_fields(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View, maps: CloudMaps) needs { platform.Rt } {
+    atmosphere.bind_cloud_frame(pass, view)
+    pass.set_texture(NOISE_INPUT, maps.noise)
+    pass.set_texture(WEATHER_INPUT, maps.weather)
+}
+
+priv fn Atmosphere.bind_cloud_frame(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
     pass.set_data(camera.VIEW_SLOT, view.constants)
     pass.set_value(AIR_SLOT, atmosphere.data ?? NO_AIR)
     let clouds: view Clouds = atmosphere.clouds
-    let quarter = if clouds.has_history { clouds.quarter.to_f32() } else { -1.0 }
+    let reuse = if clouds.has_history { 1.0f32 } else { 0.0f32 }
     let delta = clouds.relative_move
-    pass.set_data(CLOUD_DATA, [clouds.offset.x, clouds.offset.y, quarter, clouds.steps, delta.x, delta.y, delta.z, 0.0])
-    pass.set_texture(NOISE_INPUT, maps.noise)
-    pass.set_texture(WEATHER_INPUT, maps.weather)
+    pass.set_data(CLOUD_DATA, [clouds.phase.to_f32(), clouds.steps, clouds.stride().to_f32(), reuse, delta.x, delta.y, delta.z, 0.0])
 }

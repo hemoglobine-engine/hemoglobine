@@ -18,10 +18,44 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 // From a share of a side of a table to its place in the texture, so that 0 and 1 are the middles of the outer texels.
 [ForceInline] float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
 
-// A map of directions stays still as the camera turns. The first and last columns meet behind the negative x axis.
+// The low layer of Schneider and Vos (2015), 1500 to 4000 metres.
+// CLOUD_ROUGH_SCALE is the original fine erosion repeat in clouds.slang.
+static const float CLOUD_BASE = 1500, CLOUD_THICKNESS = 4000 - CLOUD_BASE, CLOUD_ROUGH_SCALE = 1024;
+
+// Longitude wraps between the end columns. Latitude stays between
+// the polar texel centres even with the repeating sampler.
 [ForceInline] float2 cloud_place(float3 direction) {
     float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
-    return table_place(float2(around, asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5), CLOUD_VIEW_SIZE);
+    float up = asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5;
+    return float2(around, (0.5 + up * (CLOUD_VIEW_SIZE.y - 1)) / CLOUD_VIEW_SIZE.y);
+}
+
+// Reconstruct the fine boundary at the actual shading sample, outside
+// history. The detail follows the same wind as density_at. Use the
+// lower quarter of the layer as the proxy for visible edges (no source).
+[ForceInline] float4 resolved_cloud(float3 direction) {
+    float4 cloud = sample_tile_base(cloud_view, cloud_place(direction));
+    float strength = air.cloud_detail.z;
+    if (strength <= 0) return cloud;
+
+    float height = CLOUD_BASE + 0.25 * CLOUD_THICKNESS - (view.eye.y + air.moon_light.w * 1000);
+    // Stereographic projection about the zenith. A plane sampled at
+    // height / y stretches without bound near the horizon. The local
+    // scale here is between height and twice height in every direction.
+    float scale = 2 * abs(height) / (1 + abs(direction.y));
+    float2 point = view.eye.xz - air.cloud_detail.xy + direction.xz * scale;
+    // One tile lookup gives both frequency bands. The finest cells
+    // cover 1/64 of a repeat. Fade out as they approach two pixels.
+    float period = CLOUD_ROUGH_SCALE / 2;
+    float samples = (period / 64) * view.pixels_per_meter_at_1m / max(scale, 1.0);
+    float2 bands = sample_tile_base(cloud_shape, point / period).zw;
+    float rough = dot(bands, saturate(samples * float2(2, 1) - 1));
+    // Smoothstep plus erosion, with opacity factored out so there
+    // is no division by zero in empty sky. No source for erosion gain.
+    float opacity = 1 - cloud.a;
+    float gain = max(0.0, 1 + strength * cloud.a * (4 * rough + 2 * opacity - 1));
+    float edge = min(opacity * gain, 1.0);
+    return float4(cloud.rgb * min(gain, 1 / max(opacity, 1e-6)), 1 - edge);
 }
 
 // RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
@@ -37,7 +71,7 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
         float density = smoothstep(threshold, threshold + 0.22, amount) * smoothstep(0.01, 0.12, direction.y);
         return float4(0, 0, 0, 1 - density);
     }
-    return sample_linear(cloud_view, cloud_place(direction));
+    return resolved_cloud(direction);
 }
 
 // The share of the light that comes from outside of the air. The places in the table are those of Bruneton and Neyret, "Precomputed Atmospheric Scattering" (2008).
