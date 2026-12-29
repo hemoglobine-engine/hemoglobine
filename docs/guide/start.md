@@ -438,6 +438,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
 - End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
 - `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- Choose **Speed → Measure**, then drag over the graph. **Lost game time** gives the selected frame’s discarded game time in nanoseconds. In a harness `profile` with `history`, read `frames[].game_time`. For each frame, `carried_ns + elapsed_ns = steps × step_ns + kept_ns + dropped_ns`. Elapsed game time includes clock scaling and excludes pauses, loading and suspended intervals. When more whole steps are due than the frame limit, the clock discards the entire excess, including the fractional step.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
