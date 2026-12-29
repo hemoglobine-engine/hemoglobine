@@ -42,6 +42,18 @@ let _ = app.begin_scene(shake.apply(camera))
 - Shakes add up to `max_degrees`, and the rest halves in each `half_life`. `player_scale` is for a setting of the player: 0 turns the shake off.
 - `Rig.shake` moves an overhead camera by points of the picture. Use `camera.Shake` for the other cameras.
 
+### Inspect a level in isometric view
+
+Choose **Isometric** above the running game. The stage enters Inspect and looks down a cube diagonal. The panel shows the current heading. Its arrows turn the view by 90° about the centre. Right-drag to pan across the ground and scroll to zoom. A left click still selects a thing. Left-drag on a handle to edit it, or use the Select tool to draw a selection box. Press **F** to frame the selection without changing the angle.
+
+Choose **Isometric** again or **Inspect** to restore the previous perspective orbit. **Play** hands the camera and input back to the game. These controls leave level data alone.
+
+A game can pass `camera.Camera.isometric(target, turn, half_height)` to `app.begin_scene`. Turn zero looks from positive X and Z. The heading increases by a quarter turn each step and wraps after four. A positive half height is the distance in metres from the centre to the top edge. Width follows the picture aspect ratio. The vertical pixel count divided by twice the half height gives pixels per metre at every depth. `View.screen_to_ray` moves the ray origin across the picture plane. Use that origin with the returned direction for picking.
+
+The default lens remains perspective. In the harness, pass a positive `ortho_half_height`, a `target` and an optional `turn` to `set_camera` for isometry. Use `free` to release it. The frame event and `describe` report `ortho_half_height`. The editor actions are `isometric`, `turn_left` and `turn_right`.
+
+Near and far enclose the centre symmetrically. Eye clearance is the greater of 32 metres and twice the half height (no source for this margin). Geometry beyond that depth range clips. The preview keeps directional shadows and GPU occlusion culling. It omits perspective screen reflections, the planar water mirror, ambient occlusion and contact shadows, lens and motion blur, distance mist, volume fog and lamp glow. The game keeps its settings when you switch back. Content streamed around a player still depends on what the game has loaded.
+
 ## Models and instances
 
 ```blood

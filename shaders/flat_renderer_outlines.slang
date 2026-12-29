@@ -31,7 +31,7 @@ OutlineMaskVertex outline_mask_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
     float slope = (abs(ddx(distance)) + abs(ddy(distance))) * max(output_size.y * view.size.w, 1.0);
     if (outlines[outline].is_visible_through_walls < 0.5) {
         float margin = min(1.5 * slope, MAX_MASK_SLOPE_MARGIN * distance) + MASK_DEPTH_MARGIN * distance;
-        if (scene_depth_at(scene_depth_for_mask, pixel) > view.near_distance / (distance - margin)) discard;
+        if (scene_depth_at(scene_depth_for_mask, pixel) > (view.ortho_span > 0 ? 1 - (distance - margin - view.near_distance) / view.ortho_span : view.near_distance / (distance - margin))) discard;
     }
     return outline + 1;
 }

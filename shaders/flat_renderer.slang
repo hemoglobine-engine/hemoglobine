@@ -129,6 +129,10 @@ DecalVertex decal_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
 }
 
 [ForceInline] float3 step_on_surface(float2 pixel, float depth, float3 position, float3 normal) {
+    if (view.ortho_span > 0) {
+        float3 offset = point_at(pixel, depth) - position;
+        return offset - view.back.xyz * (dot(offset, normal) / max(dot(view.back.xyz, normal), 1e-5));
+    }
     float3 ray = point_at(pixel, depth) - view.eye.xyz;
     return view.eye.xyz + ray * (dot(position - view.eye.xyz, normal) / min(dot(ray, normal), -1e-5)) - position;
 }

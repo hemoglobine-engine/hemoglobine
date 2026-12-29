@@ -48,8 +48,8 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     if (in.depth <= 0) discard;
     float3 ray = in.world - view.eye.xyz;
     float distance = length(ray);
-    float3 to_eye = -ray / distance;
-    float pixel_size = distance / (view.pixels_per_meter_at_1m * max(abs(to_eye.y), 0.05));
+    float3 to_eye = view.ortho_span > 0 ? view.back.xyz : -ray / distance;
+    float pixel_size = 1 / (pixels_per_meter_at(distance) * max(abs(to_eye.y), 0.05));
     float2 slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
     float3 normal = normalize(float3(-slope.x, 1, -slope.y));
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
@@ -86,11 +86,11 @@ LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
     float2 edge = min(uv, 1 - uv);
     uv = lerp(here, uv, smoothstep(0.0, 0.04, min(edge.x, edge.y)) * step(0.0, projected.w));
     float stored = bed_depth[min(uint2(uv * view.size.xy), uint2(view.size.xy) - 1)];
-    float depth = view.near_distance / max(stored, 1e-7);
+    float depth = camera_distance(max(stored, 1e-7));
     if (depth <= from_eye || stored <= 0) {
         uv = here;
         stored = bed_depth[uint2(surface.position.xy)];
-        depth = view.near_distance / max(stored, 1e-7);
+        depth = camera_distance(max(stored, 1e-7));
     }
     if (stored > 0) path = min(path, max(0, depth - from_eye) / max(-dot(ray, view.back.xyz), 0.05));
     return sample_linear(bed_color, uv).rgb;
@@ -131,10 +131,10 @@ static const float MIRROR_THICKNESS = 4.0, HIDDEN_LIGHT = 0.06;
 
 // `has_mirror` is a constant for each call.
 [ForceInline] float4 wave_lake(LakeFragment in, bool has_mirror) {
-    float3 to_eye = normalize(view.eye.xyz - in.world);
+    float3 to_eye = view.ortho_span > 0 ? view.back.xyz : normalize(view.eye.xyz - in.world);
     float2 uv = in.world.xz * optics.absorption.w;
     float4 wave = sample_repeating(wave_map, uv, view.texture_bias);
-    float pixel_size = distance(in.world, view.eye.xyz) / (view.pixels_per_meter_at_1m * max(abs(to_eye.y), 0.05));
+    float pixel_size = 1 / (pixels_per_meter_at(distance(in.world, view.eye.xyz)) * max(abs(to_eye.y), 0.05));
     float2 slope = wave.xy * smoothstep(0.0, 0.5, in.depth) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
     float3 normal = normalize(float3(-slope.x, 1, -slope.y));
     // Snell refraction from air to water and Schlick's Fresnel approximation.

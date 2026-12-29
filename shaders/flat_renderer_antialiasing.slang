@@ -123,6 +123,7 @@ struct SamplesAround { LightSamples shared; float3 color; float4 soft_color; flo
     bool is_person = !is_sky && (flags & (SURFACE_HAS_MOTION | SURFACE_STANDS_STILL)) == 0;
     float2 moved = (flags & SURFACE_HAS_MOTION) != 0 ? surface_motion[nearest] : screen_motion(float3(at, 1), before);
     // A thing that moves with the camera keeps its distance, and one that stands still has that of `before`.
+    if (view.ortho_span > 0) before.z = distance - dot(history.eye_change.xyz, view.back.xyz);
     float2 distances = is_sky ? float2(FARTHEST) : is_person ? float2(before.z, distance) : float2(min(before.z, distance), max(before.z, distance));
     uint shown = (is_person ? SAMPLES_SHOW_PERSON : 0) | (has_effects ? SAMPLES_HAVE_EFFECTS : 0);
     LightSamples shared = { float4(float3(own), covered), float4(mean, float(shown)), float4(sqrt(max(squares / 9 - mean * mean, 0.0)), changed), float4(moved, clamp(distances, 0.0, FARTHEST)) };
@@ -164,7 +165,7 @@ struct NewSamples { float3 color, mean, deviation; float confidence; };
 // 1 when two surfaces are as good as one, and 0 when one of them lies far behind the other. `gap` is the way between them, and `distance` that to the one behind.
 [ForceInline] float agreement(float gap, float distance) {
     if (gap <= 0) return 1;
-    float pixels = length(view.size.xy), separation = DEPTH_SEPARATION * length(float3(1 / view.projection_scale, 1)) * pixels * distance;
+    float pixels = length(view.size.xy), separation = DEPTH_SEPARATION * length(float3(1 / view.projection_scale, 1)) * pixels * (view.ortho_span > 0 ? 1 : distance);
     return pow(saturate(separation / gap), lerp(1.0, 3.0, saturate(pixels / length(float2(1920, 1080)))));
 }
 

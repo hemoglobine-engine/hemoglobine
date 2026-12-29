@@ -153,7 +153,7 @@ static const int STEPS_PER_LAYER = 2;
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void haze_cs(uint2 cell : SV_DispatchThreadID) {
-    float3 direction = normalize(point_at(float2(cell) / (HAZE_SIZE - 1) * view.size.xy, 1) - view.eye.xyz);
+    float3 direction = view.ortho_span > 0 ? -view.back.xyz : normalize(point_at(float2(cell) / (HAZE_SIZE - 1) * view.size.xy, 1) - view.eye.xyz);
     float height = camera_height(), done_way = 0;
     FarLight sun = far_light(air.sun_light.rgb, air.sun.xyz, SUN_RADIUS, direction), moon = far_light(air.moon_light.rgb, air.moon.xyz, air.moon.w, direction);
     float3 clouds = CLOUD_COLOR * measured_colors[2].w;

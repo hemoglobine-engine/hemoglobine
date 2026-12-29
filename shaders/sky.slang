@@ -33,7 +33,7 @@ struct Open { float3 light; float all; };
     [ForceUnroll] for (int k = 0; k < 4; k++) {
         uint2 full_texel = min(2 * min(uint2(half_cell) + uint2(k & 1, k >> 1), last_texel), uint2(view.size.xy) - 1);
         float2 seen = (float2(full_texel) + 0.5 - view.jitter) * view.size.zw * float2(2, -2) + float2(-1, 1);
-        offsets[k] = view.near_distance / max(depth[full_texel], 1e-20) * (dot(seen, across) - back) - plane;
+        offsets[k] = view.ortho_span > 0 ? dot(seen, across) - back * camera_distance(depth[full_texel]) - plane : view.near_distance / max(depth[full_texel], 1e-20) * (dot(seen, across) - back) - plane;
     }
     // Most pixels lie on a flat part, and there one linear read gives the same.
     if (all(abs(offsets) < 0.002 * distance)) {

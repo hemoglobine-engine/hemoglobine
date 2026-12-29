@@ -7,7 +7,7 @@
 [ForceInline] uint lamp_cluster_at(float3 position) {
     float3 offset = position - view.eye.xyz;
     float depth = view_depth(position);
-    float2 ndc = float2(dot(offset, view.right.xyz), dot(offset, view.up.xyz)) * view.projection_scale / max(depth, 1e-4);
+    float2 ndc = float2(dot(offset, view.right.xyz), dot(offset, view.up.xyz)) * view.projection_scale / (view.ortho_span > 0 ? 1 : max(depth, 1e-4));
     return lamp_cluster(float2(0.5, -0.5) * ndc + 0.5, depth);
 }
 
