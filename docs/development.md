@@ -1,0 +1,205 @@
+# Hemoglobine developer guide
+
+Hemoglobine is a game engine written in Blood. On Apple silicon it draws with Metal. The Windows x64 build uses Vulkan 1.3. Most shaders are written in Slang and compiled for both backends. Character rendering and the editor’s shared game preview still require Metal and macOS respectively. See [build profiles](guide/start.md#package-a-game-from-the-editor), the [current scope review](engine-audit.md) and the [offline checkpoint record](engine-checkpoints.md) for setup and verification.
+
+## Start
+
+`samples/hello` opens a window with a model, a camera and a key. Its file has less than 60 lines. This is the main part:
+
+```blood
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError } {
+    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf", script: application.ScriptConfig.from_arguments() }
+    let app = application.App.new(config)?
+    let models = app.load_models("start", "assets/models", ["barrel"])?
+    let barrel = app.renderer.instances.add(model_renderer.ModelInstance { model: models[0], position: math.Vec3.ZERO, is_moving: true })
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 9.0, latitude: 47.0 })
+    let orbit = camera.Camera.orbit(math.Vec3.new(0.0, 0.5, 0.0), 30.0, 15.0, 4.0, 40.0)
+    let runner = app.start(config)
+    let previous_angle: f32 = 0.0
+    let angle: f32 = 0.0
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        let paused = app.is_paused() != app.input.pressed.contains(.Space)
+        app.set_paused(paused)
+        for _ in 0..app.steps.count {
+            previous_angle = angle
+            angle += TURN_SPEED * app.steps.seconds
+        }
+        let rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        app.renderer.instances.update(barrel) { mut instance => instance.rotation = rotation }
+        let top = app.begin_scene(orbit).world_to_screen(math.Vec3.new(0.0, 1.1, 0.0))
+        let x = top.x / app.renderer.view.w * app.canvas.w
+        let y = top.y / app.renderer.view.h * app.canvas.h
+        let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, game_ui.semibold(16.0), app.canvas.draw_list.theme.text, .Center)
+        app.present(mut runner, move context, application.Scene { focus_point: math.Vec3.ZERO, sky })
+    }
+    app.stop(move runner)?
+}
+```
+
+```zsh
+samples/hello/run.sh                                  # shows it
+tools/editor.sh                                       # "New project" starts with an empty level and a movable player
+```
+
+[`docs/new_game.md`](new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
+
+## Agents and the editor
+
+An AI agent and a person work on the same running game:
+
+```zsh
+tools/editor.sh                                       # the editor: a native window with the running game in it
+tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
+```
+
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Project creation, manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
+
+## Modules
+
+Each folder `modules/GROUP/MODULE` is one module with one concern. [`docs/modules.md`](modules.md) lists the groups, and the modules in three tables: core, common and genre. It says what each one uses, and holds the rules that they follow.
+
+## Look
+
+A game chooses one of two ways:
+
+- It uses `flat_renderer.Renderer`. It loads groups of models, adds instances, and gets a finished picture. It can draw particles, lines and its own things into the scene.
+- It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
+
+## Sample options
+
+| Sample | Options | What to inspect |
+|---|---|---|
+| Room | `--bounce --reflections` | A static triangle grid for diffuse light and a room capture behind screen reflections |
+| Forest | `--materials --props --waves --fog --particles` | Layered soil, leaf cards, fallen trunks, boulders, lake waves, local mist and GPU pollen |
+| Mountains | `--materials --trees --props --fog --waves` | Painted terrain, over 100,000 trees, rocky slopes, valley mist and a mountain lake |
+| Hills | `HEMOGLOBINE_STREAM_CELLS=1` in the environment | [Streamed level cells](guide/streaming.md), upload and residency budgets |
+| Outpost | Default | The stock platform changes as supplies arrive and leave |
+| AI planning | Default | Navigation tiles, avoidance, squad cover, radio coordination and a behaviour tree |
+
+For a heavier workload, Forest accepts `--dense` for 16,384 small stones and four outcrops. Crates accepts `--yard` for four conveyors with 576 independently driven rollers and 12 cargo crates. The [checkpoint guide](engine-checkpoints.md#analysing-measured-frames) explains how to compare worker settings.
+
+The [picture guide](guide/picture.md#graphics-quality) lists graphics settings. Each example keeps its own gameplay and scene setup.
+
+## Samples
+
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. It combines simple models with [brass, parquet and glass](../samples/room/assets/MATERIALS.md). The poster is a decal. The door uses [recorded effects](../samples/room/assets/sounds/SOURCES.md). Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+
+```zsh
+samples/room/run.sh
+```
+
+`samples/widget_gallery` shows each control of `widgets` on one screen: windows, a table, a graph, fields, a choice between cards and a shop.
+
+```zsh
+samples/widget_gallery/run.sh
+```
+
+`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision.
+
+```zsh
+samples/hills/run.sh
+```
+
+`samples/forest` is a hilly forest with grass and a lake. A figure walks through it with the camera behind it. R starts and ends rain, F does the same with snow, and N changes between day and night. It needs no model file, and it uses `plants_view`, `water_view`, `weather_view`, `ground_view` and `application`. `samples/forest/run.sh` starts it.
+
+`samples/mountains` is a mountain range of two kilometres. You fly over it, and T passes the time, so the shadows of the ridges move. It uses `landscape`, `landscape_view` and `asset_cache`. `samples/mountains/run.sh` starts it.
+
+`samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the loading screen of `brand`. It uses `brand`, `roads`, `traffic`, `minimap` and `ground_view`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
+
+`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`. `--measure --fire` writes the pictures of one torch that `tools/fire_pictures.py` checks. Its torches burn with `fire_view`.
+
+`samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
+
+`samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. The active unit and the unit under the pointer have an outline. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it.
+
+`samples/short_story` is a small yard with a house and a person who lost five lanterns, which give light. It opens with a cutscene, then a quest counts the lanterns, and a talk ends the quest in one of two ways. It has a tracker and a save slot (F5 and F9). It uses `cutscenes`, `quests`, `dialogue_screen` and `application`. The quest is in `quests.json` and the talk is in `talks.json`. `samples/short_story/run.sh` starts it.
+
+`samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all.
+
+`samples/driving` is a small hilly place with a road, a ramp and a van with six loose crates in its open back. You get in with E, drive with W A S D, slide with the handbrake on Space, and jump over the ramp. R makes the road wet and N makes it night. It uses `vehicles`, `rigid_bodies` and `static_world`. `samples/driving/run.sh` starts it. With `--script "key E; wait 2"` it opens no window and prints where the van is and how many crates it still carries.
+
+`samples/outpost` is a small settlement on a grid. You place houses, workshops and rows of walls. The workers carry the goods and build them. Keys 1 to 4 pick a building, R turns it, a click or a drag places it, and X demolishes the building under the mouse. It uses `jobs`, `grid_placement`, `pathfinding` and `time_of_day.Calendar`. Its rules are in `outpost.blood`. `samples/outpost/run.sh` starts it.
+
+`samples/animation` is one person in a small level with a ramp, steps and crates, in first and third person, with keyboard and mouse or a gamepad. It walks, runs, crouches, jumps, smokes, throws a stone, holds and reloads a rifle and gets up from the ground, in four bodies. `--creature dog --picture FILE` shows a dog. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`.
+
+```zsh
+samples/animation/run.sh
+```
+
+The tab **Animation** of the [editor](#agents-and-the-editor) plays each clip, shows its keyframes, foot contacts and issues, and changes a clip from keyframes with the mouse. A row of buttons chooses the human or an animal, and a slider changes the speed of a four-legged gait. A clip, a prop or a style that changes on disk is loaded again at once. `samples/studio/run.sh --help` lists what the command line does with clips. [`docs/animation.md`](animation.md) explains how to add and correct an animation, and how to add a creature or a piece of clothing.
+
+The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
+
+```zsh
+sample=inventory_containers
+mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/$sample && samples/$sample/out/$sample
+```
+
+| Sample | What it shows | Modules |
+|---|---|---|
+| `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
+| `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
+| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `controls`, `format`, `menus`, `platform`, `replay`, `save`, `settings` |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by menu actions, action points and the combat log | `controls`, `hud`, `interfaces`, `platform`, `turns`, `turns_screen`, `game_ui` |
+| `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
+| `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool that grows. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
+| `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `data_tables`, `format`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
+| `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `data_tables`, `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
+| `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
+| `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
+| `ai_planning` | A rover chooses a reachable site and plans its route on a tiled mesh. The rovers avoid each other with ORCA and use a behaviour tree to coordinate a survey | `behavior_tree`, `navigation_mesh`, `pathfinding`, `squads`, `utility_ai`, `world_navigation` |
+| `legged_locomotion` | A robot with six legs walks over the moon. Its rig and walk clip are built in code. It prints each footstep with dust or cracks, two portraits before and after a tank is unequipped, and a map of the footprints | `appearance`, `camera`, `effects`, `format`, `geometry`, `interfaces`, `locomotion`, `portrait`, `rand`, `skeleton` |
+| `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `interfaces`, `locomotion`, `skeleton` |
+| `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. With `--sound` it runs in real time, and you hear the tapes, the rain and the keys | `music`, `radio`, `rand` |
+
+## Models and rigs
+
+- `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` and `.gltf` files of Blender or of a model pack. Each file holds all levels of detail, and that of a `.glb` or a `.gltf` its materials too. Their textures go into `TO/textures`, compressed by `basisu` (`brew install basis_universal`). Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`. [`docs/model_format.md`](model_format.md) describes the files.
+- `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
+- [`docs/guide/picture.md`](guide/picture.md) says where to get Forma and BoneDry.
+
+## Rules
+
+- The engine never names a game, or an object, a place or a file of a game.
+- The engine holds no look of a game. The game gives its colours, fonts, shaders and paths.
+- The game owns the main loop and calls the engine. `application.App.next_frame` gives it one frame at a time.
+- A module uses only modules above it in the tables.
+- A name says what the thing is, in the usual words of game development.
+- Nothing depends on the frame rate.
+
+## Check
+
+Use Blood 0.0.26. Run this in the top folder:
+
+```zsh
+blood check
+tools/modules.py
+```
+
+For a clean engine checkout, `tools/check_offline.py dd4ca6c3 --check-only` also checks the sample and app entry points, shaders, scenes, models and recordings. Omit `--check-only` to link every native program. See the [checkpoint record](engine-checkpoints.md) for Windows links and log locations. Neither form launches games.
+
+An agent that opens a picture must review it before it works on. [`docs/picture_review.md`](picture_review.md) explains this lock.
+
+## Use it in a game
+
+"New project" in the editor does all of this for a new game. For a game that exists:
+
+1. Add this repository to the game as a Git submodule in `engine/`.
+2. Write `workspace.blood` in the top folder of the game:
+
+   ```blood
+   Workspace { members: [".", "engine"], toolchain: "0.0.26" }
+   ```
+
+3. Add the engine to `deps` in the `package.blood` of the game:
+
+   ```blood
+   Dep { name: "hemoglobine", source: .Path { path: "engine" }, allow_ffi: true }
+   ```
+
+   Without `allow_ffi` the check says `ok`, but the build does not link.
+
+Do not use a `.Git` source. Blood then allows only names that start with `hemoglobine.`, and the names here do not.
+
+A game cannot read a private field of an engine type. It cannot add a method to an engine type either.
