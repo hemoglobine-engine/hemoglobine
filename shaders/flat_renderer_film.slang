@@ -1,5 +1,5 @@
 // What the film does with the light: the exposure, the colours that a game wants, the curve into the range of the screen, the dark corners and the grain.
-// The colours and the curve go into a table of FILM_TABLE_SIZE steps for each of red, green and blue. So a pixel reads two places of it, however much there is to change. Without any change there is no table, and the pixel takes the neutral curve itself.
+// The colours and the curve go into a table of FILM_TABLE_SIZE steps for each of red, green and blue. So a pixel reads two places of it, however much there is to change. Without any change there is no table, and the pixel takes the neutral or soft-toe curve itself.
 #include "camera.slang"
 #include "catmull_rom.slang"
 #include "flat_renderer_data.slang"
@@ -33,7 +33,7 @@ static const float ACESCCT_BLACK = 0.0729055341958355;
     return max(lerp(float3(dot(color, float3(0.2126, 0.7152, 0.0722))), color, grading.saturation), 0.0);
 }
 
-[ForceInline] float3 in_range(float3 color) { return grading.tone_curve == TONE_CURVE_AGX ? agx(color) : grading.tone_curve == TONE_CURVE_ACES ? aces(color) : fits(color); }
+[ForceInline] float3 in_range(float3 color) { return grading.tone_curve == TONE_CURVE_AGX ? agx(color) : grading.tone_curve == TONE_CURVE_ACES ? aces(color) : grading.tone_curve == TONE_CURVE_SOFT_TOE ? soft_toe(color) : fits(color); }
 
 // The table of a game, from a .cube file, where red changes fastest. It takes and gives what the screen gets.
 [ForceInline] float3 in_color_table(float3 color) {
@@ -112,8 +112,10 @@ static const float DITHER_RANKS[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 
     return float4(color + noise * (film.dither_strength / 255), 1);
 }
 
+[ForceInline] float3 direct_curve(float3 light) { return film.tone_curve == TONE_CURVE_SOFT_TOE ? soft_toe(light) : fits(light); }
+
 [shader("fragment")]
-float4 show_fs(Full in) : SV_Target { return on_screen(to_srgb(fits(exposed_light(in.at.xy))), in.at.xy); }
+float4 show_fs(Full in) : SV_Target { return on_screen(to_srgb(direct_curve(exposed_light(in.at.xy))), in.at.xy); }
 
 [shader("fragment")]
 float4 show_graded_fs(Full in) : SV_Target { return on_screen(in_film_table(exposed_light(in.at.xy)), in.at.xy); }
@@ -138,7 +140,7 @@ float4 show_graded_fs(Full in) : SV_Target { return on_screen(in_film_table(expo
 [shader("fragment")]
 float4 show_linear_fs(Full in) : SV_Target {
     float3 light = exposed_light(in.at.xy);
-    return linear_output(light, to_srgb(fits(light)), in.at.xy);
+    return linear_output(light, to_srgb(direct_curve(light)), in.at.xy);
 }
 
 [shader("fragment")]
@@ -151,7 +153,7 @@ float4 show_graded_linear_fs(Full in) : SV_Target {
 [shader("fragment")]
 float4 film_colors_fs(Full in) : SV_Target {
     float3 light = exposed_light(in.at.xy);
-    return float4(to_srgb(fits(light)), highlight_gain(light));
+    return float4(to_srgb(direct_curve(light)), highlight_gain(light));
 }
 
 [shader("fragment")]
