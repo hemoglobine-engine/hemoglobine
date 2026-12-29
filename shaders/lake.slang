@@ -54,12 +54,16 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     float2 slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
     // A pattern fixed in stream coordinates travels around bends.
     // No source for the 1 m/s drift, streak scale, contrast or tint.
+    // Beyond an end the closest point is constant. Fade out streaks
+    // as the stream coordinate stops changing across the surface.
+    float gradient = length(float2(ddx(in.flow.x), ddy(in.flow.x)));
+    float current_weight = saturate(gradient / pixel_size);
     float foam = 0;
     if (in.flow.z > 0) {
         float2 current = float2(in.flow.x - view.time, in.flow.y);
         float detail = noise2(current * float2(1.5, 8));
-        foam = smoothstep(0.62, 0.9, detail) * 0.4;
-        slope += (detail - 0.5) * 0.16;
+        foam = smoothstep(0.62, 0.9, detail) * 0.4 * current_weight;
+        slope += (detail - 0.5) * 0.16 * current_weight;
     }
     float3 normal = normalize(float3(-slope.x, 1, -slope.y));
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
@@ -72,7 +76,7 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     float3 shine = sky_to(reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
     float shore = saturate(in.depth / 0.08), opacity = saturate(cover + mirror) * shore;
     float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
-    color = lerp(color, float4(sky_light, 1), foam * shore);
+    color = lerp(color, float4(sky_light, 1), foam * shore * sqrt(cover));
     return fogged(float4(misted(in.world, color), color.a), in.world);
 }
 
