@@ -642,13 +642,27 @@ Run `python3 -I tools/shader_cache.py` with compilers and games closed for a rea
 
 Forest, Mountains and new rules games get a physical sky automatically. `skylight.Sky.from_day(day)` uses the sun, moon, stars and haze for that day. It starts with 0.25 cloud cover, the clear weather setting in Forest. `weather_view.sky_in(day, conditions)` takes the weather's cover instead, including zero.
 
-In **Light**, select **Physical** or **Painted**. The preview keeps the game's clock running unless you set **Hour**. **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Give the light back to the game** clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
+In **Light**, select **Physical** or **Painted**. **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Give the light back to the game** clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
 
 For a custom atmosphere pass `.Some(air)` as the air argument. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air. For the keyframe colors and flat clouds use `skylight.Sky.painted(day, cover)`. Passing `.None` for air also selects the painted sky.
 
 `App.new` looks for the [star catalogue and moon texture](../../assets/sky/SOURCES.md) in `assets/sky`, then beside the engine shader directory during development. `AppConfig.night_sky_folder` takes precedence. A custom package without these files still gets moonlight but lacks the disc and stars. To replace both at runtime, call `app.renderer.load_night_sky(folder)?`.
 
 The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.
+
+### Day cycle in a level
+
+Start a rules game and open **Light**. Choose the year, month, day and latitude. Positive latitudes are north. Changing the month or year shortens the selected date to the last valid day if needed. Set **Start hour** and the number of simulation minutes in **Day length**. Drag the length to zero for **Fixed**. Physical **Haze** multiplies airborne particles independently of fog. Zero gives clean air, 1 a clear day and 4 the maximum. Painted keeps the date and clock and ignores haze.
+
+Drag **Scrub 24 hours** to check a time without changing the start or advancing play. Both endpoints show midnight. **Return to game clock** follows elapsed play again. Choose **Keep in level**, then save. Only the authored settings enter the file, even if you keep them while scrubbing.
+
+For example, this `light` entry starts at 06:30 and reaches 12:30 after five minutes of play.
+
+```json
+{"light":{"year":2028,"month":2,"day":29,"latitude":47,"hour":6.5,"day_minutes":20,"haze":1}}
+```
+
+Each turn repeats the chosen date. Pausing stops the clock and loading a round restores its elapsed seconds. With no choices the rules game starts on June 12, 2026 at 47° north, using its configured start and speed (normally 09:00 and 20 minutes per day). An older level with an hour and no length stays fixed. A length alone uses the game's start. Games that set `uses_own_light` keep their own day. A custom sky with a date but no round clock can preview an hour without a length control.
 
 ### Clouds
 
