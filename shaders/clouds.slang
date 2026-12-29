@@ -7,8 +7,9 @@
 [[vk::binding(2, 1)]] Texture3D<float4> cloud_noise : register(t2);
 [[vk::binding(3, 1)]] Texture2D<float4> weather_map : register(t3);
 [[vk::binding(4, 1)]] Texture2D<float4> previous_clouds : register(t4);
-// The quarter is negative for the first frame. The eye moves relative to the wind.
-struct CloudFrame { float2 wind_offset; float quarter; float steps; float4 relative_move; };
+[[vk::binding(5, 1)]] Texture2D<float4> fresh_rays : register(t5);
+// Stride one requests a complete image. Movement is relative to the wind.
+struct CloudFrame { float phase; float steps; float stride; float reuse; float4 relative_move; };
 [[vk::binding(2, 0)]] ConstantBuffer<CloudFrame> cloud_frame : register(b2);
 
 // The hash follows hash21 in camera.slang. Wrap the index before hashing so all three axes repeat.
@@ -64,7 +65,14 @@ void cloud_weather_cs(uint2 cell : SV_DispatchThreadID) {
     float3 uv = float3((float2(cell) + 0.5) / float2(w, h), 0.5);
     float cover = 0.5 + gradient_noise(uv, 4) + 0.5 * gradient_noise(uv, 8) + 0.25 * gradient_noise(uv, 16);
     float type = 0.5 + gradient_noise(uv + 0.5, 3);
-    map_out.Store(cell, float4(saturate(cover), saturate(type), 0, 1));
+    // Bake a seamless turbulence tile into the spare channels. Warp
+    // by one 16-cell lattice interval using the weather octaves. The
+    // upper octave gets four texels per cell on this 256 square map.
+    float3 warped = uv + float3(cover - 0.5, type - 0.5, 0) / 16;
+    float broad = gradient_noise(warped, 16);
+    float narrow = gradient_noise(warped + broad / 32, 32);
+    float tip = gradient_noise(warped + narrow / 64, 64);
+    map_out.Store(cell, float4(saturate(cover), saturate(type), broad + 0.5 * narrow, 0.25 * tip));
 }
 
 [ForceInline] float4 repeat_volume(Texture3D<float4> volume, float3 uv) {
@@ -76,23 +84,14 @@ void cloud_weather_cs(uint2 cell : SV_DispatchThreadID) {
     }
 }
 
-[ForceInline] float4 repeat_map(Texture2D<float4> image, float2 uv) {
-    __target_switch {
-    case metal:
-        __requirePrelude("constexpr sampler cloud_sampler(filter::linear, address::repeat);");
-        __intrinsic_asm "$0.sample(cloud_sampler, $1, level(0.0))";
-    default: return image.SampleLevel(repeating_sampler_slot, uv, 0);
-    }
-}
-
-// All positions are in meters. Base height follows the original sky. No source for thickness, scales and extinction.
-static const float CLOUD_BASE = 1400, CLOUD_THICKNESS = 2400, CLOUD_EXTINCTION = 0.008;
+// All positions are in metres. No source for the legacy extinction and noise scales.
+static const float CLOUD_EXTINCTION = 0.008;
 
 [ForceInline] float density_at(float3 position, bool detail) {
     float height = (position.y - CLOUD_BASE) / CLOUD_THICKNESS;
     if (height <= 0 || height >= 1) return 0;
-    position.xz -= cloud_frame.wind_offset;
-    float2 weather = repeat_map(weather_map, position.xz / 32768).xy;
+    position.xz -= air.cloud_detail.xy;
+    float2 weather = sample_tile_base(weather_map, position.xz / 32768).xy;
     float cover = smoothstep(0.80, 1.12, air.night_light.w + weather.x);
     float top = lerp(0.25, 1.0, weather.y);
     float profile = smoothstep(0.0, 0.12, height) * (1 - smoothstep(top * 0.5, top, height));
@@ -101,7 +100,7 @@ static const float CLOUD_BASE = 1400, CLOUD_THICKNESS = 2400, CLOUD_EXTINCTION =
     float erosion = dot(base.yzw, float3(0.625, 0.25, 0.125));
     float density = saturate((base.x - (1 - erosion) * 0.45) * profile - (1 - cover)) * cover;
     if (detail && density > 0) {
-        float3 rough = repeat_volume(cloud_noise, position / 1024).yzw;
+        float3 rough = repeat_volume(cloud_noise, position / CLOUD_ROUGH_SCALE).yzw;
         density = max(density - 0.2 * (1 - dot(rough, float3(0.625, 0.25, 0.125))), 0.0);
     }
     return density;
@@ -173,27 +172,71 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     return float4(light, through);
 }
 
-// Each frame computes one texel of every two by two square. The others look up the same part of the moving layer in the last frame.
-// A direction map covers the whole sky, including the part that a reflection sees outside the window.
+// Schneider and Vos (2015), one ray per 4x4 tile. Visit the four
+// quadrants before advancing the low bits. Every lane marches a ray.
+[ForceInline] uint2 phase_offset() {
+    uint n = uint(cloud_frame.phase);
+    if (cloud_frame.stride == 2) return uint2(n & 1, n >> 1);
+    return uint2(2 * (n & 1) + ((n >> 2) & 1), (n & 2) + (n >> 3));
+}
+
+[ForceInline] float3 cloud_direction(uint2 cell) {
+    float2 share = float2((cell.x + 0.5) / CLOUD_VIEW_SIZE.x, cell.y / (CLOUD_VIEW_SIZE.y - 1));
+    float2 angles = (share - 0.5) * float2(6.2831853, 3.14159265);
+    return float3(cos(angles.x) * cos(angles.y), sin(angles.y), sin(angles.x) * cos(angles.y));
+}
+
+// Clip to the layer before marching or moving the old ray. An even
+// number of rows puts the horizon between texels.
+[ForceInline] float2 cloud_segment(float height, float y) {
+    float bottom = (CLOUD_BASE - height) / y, top = (CLOUD_BASE + CLOUD_THICKNESS - height) / y;
+    return float2(max(0.0, min(bottom, top)), min(64000.0, max(bottom, top)));
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cloud_view_cs(uint2 cell : SV_DispatchThreadID) {
-    float2 angles = (float2(cell) / (CLOUD_VIEW_SIZE - 1) - 0.5) * float2(6.2831853, 3.14159265);
-    float3 direction = float3(cos(angles.x) * cos(angles.y), sin(angles.y), sin(angles.x) * cos(angles.y));
+    uint2 at = cell * uint(cloud_frame.stride) + phase_offset();
+    float3 direction = cloud_direction(at);
     float3 eye = view.eye.xyz + float3(0, air.moon_light.w * 1000, 0);
-    float bottom = (CLOUD_BASE - eye.y) / direction.y, top = (CLOUD_BASE + CLOUD_THICKNESS - eye.y) / direction.y;
-    float first = max(0.0, min(bottom, top)), last = min(64000.0, max(bottom, top));
-    if (first >= last) {
+    float2 segment = cloud_segment(eye.y, direction.y);
+    float4 result = float4(0, 0, 0, 1);
+    if (segment.x < segment.y) result = march_clouds(eye, direction, segment.x, segment.y);
+    map_out.Store(cell, result);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cloud_resolve_cs(uint2 cell : SV_DispatchThreadID) {
+    uint stride = uint(cloud_frame.stride);
+    uint2 tile = cell / stride;
+    if (cloud_frame.reuse == 0) {
+        // Reset: all directions come from this frame. Longitude wraps,
+        // but the poles must never interpolate with each other.
+        float2 uv = (float2(cell) + 1) / CLOUD_VIEW_SIZE;
+        uv.y = min(uv.y, 1 - 1 / CLOUD_VIEW_SIZE.y);
+        map_out.Store(cell, sample_tile_base(fresh_rays, uv));
+        return;
+    }
+    if (all(cell % stride == phase_offset())) {
+        map_out.Store(cell, fresh_rays[tile]);
+        return;
+    }
+    // A stationary layer, including on a turn, needs an exact copy.
+    float3 delta = cloud_frame.relative_move.xyz;
+    if (all(delta == 0)) {
+        map_out.Store(cell, previous_clouds[cell]);
+        return;
+    }
+    float3 direction = cloud_direction(cell);
+    float2 segment = cloud_segment(view.eye.y + air.moon_light.w * 1000, direction.y);
+    if (segment.x >= segment.y) {
         map_out.Store(cell, float4(0, 0, 0, 1));
         return;
     }
-    uint quarter = (cell.x & 1) + 2 * (cell.y & 1);
-    if (cloud_frame.quarter >= 0 && quarter != uint(cloud_frame.quarter)) {
-        float3 previous = direction * (0.5 * (first + last)) + cloud_frame.relative_move.xyz;
-        if (dot(previous, previous) > 1e-6) {
-            map_out.Store(cell, sample_linear(previous_clouds, cloud_place(normalize(previous))));
-            return;
-        }
-    }
-    map_out.Store(cell, march_clouds(eye, direction, first, last));
+    float3 previous = direction * (0.5 * (segment.x + segment.y)) + delta;
+    // A ray with no previous direction takes a current neighbour.
+    float4 result = dot(previous, previous) > 1e-6
+        ? sample_tile_base(previous_clouds, cloud_place(normalize(previous))) : fresh_rays[tile];
+    map_out.Store(cell, result);
 }

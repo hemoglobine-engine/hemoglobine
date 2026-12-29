@@ -51,7 +51,10 @@ struct Clouds { float amount, threshold, density; };
 }
 
 [ForceInline] float3 sky_behind(float2 pixel) {
-    float3 direction = view.ortho_span > 0 ? -view.back.xyz : normalize(point_at(pixel, 1) - view.eye.xyz);
+    // Form the ray before adding the eye. At kilometre coordinates,
+    // subtracting two world positions at the near plane loses fine wisps.
+    float2 ndc = ((pixel - view.jitter) * view.size.zw * float2(2, -2) + float2(-1, 1)) / view.projection_scale;
+    float3 direction = view.ortho_span > 0 ? -view.back.xyz : normalize(view.right.xyz * ndc.x + view.up.xyz * ndc.y - view.back.xyz);
     float3 sky = sky_with_sun(direction, SUN_DISC);
     if (has_air()) return sky;
     return clouded(direction, sky, view.pixels_per_meter_at_1m);
