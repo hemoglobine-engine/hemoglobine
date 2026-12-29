@@ -289,7 +289,7 @@ let render_settings = flat_renderer.RenderSettings {
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
-- `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx` or `.Aces`.
+- `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
 - `color_levels` gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
 
