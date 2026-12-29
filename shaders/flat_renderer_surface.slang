@@ -18,6 +18,9 @@ static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STAN
 // Landscape has fixed dielectric optics, so its optics target can carry
 // height, slope eligibility, local curvature and signed brush correction.
 static const uint SURFACE_GROUND = 16;
+// An imported character has these optics too, so its target can carry a glow with a colour of its own: three shares and one power of two (character_renderer.metal).
+static const uint SURFACE_GLOWS = 32;
+[ForceInline] float3 shared_exponent_light(float4 stored) { return stored.rgb * exp2(round(stored.a * 255) - 128); }
 
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
@@ -34,12 +37,13 @@ static const float4 DEFAULT_OPTICS = float4(REFLECTANCE_OF_GLASS, REFLECTANCE_OF
 }
 
 // A legacy pixel uses the old shine and glow encoding and ignores optics.
-struct SurfacePoint { float3 position, normal, color; float occlusion, roughness, metallic, glow; float4 optics; bool has_material, is_character; };
+// `glow` is a share of `color`, and `emission` is a light of its own.
+struct SurfacePoint { float3 position, normal, color; float occlusion, roughness, metallic, glow; float4 optics; bool has_material, is_character; float3 emission; };
 
 // The alpha of `tint` is a shine below 128 and a glow from there on.
 [ForceInline] SurfacePoint surface_point(float3 position, float3 normal, float4 tint, bool is_character = false) {
     float kind = round(tint.a * 255);
-    return { position, normal, to_linear(tint.rgb), 1, kind < 128 ? 1 - kind / 127 : 1, 0, kind < 128 ? 0 : (kind - 128) / 127, DEFAULT_OPTICS, false, is_character };
+    return { position, normal, to_linear(tint.rgb), 1, kind < 128 ? 1 - kind / 127 : 1, 0, kind < 128 ? 0 : (kind - 128) / 127, DEFAULT_OPTICS, false, is_character, float3(0) };
 }
 
 // The numbers follow the pass `Lighting` in modules/rendering/flat_renderer/frame_passes.blood. Texture 3 is the light of the sky, in flat_renderer_ambient.slang.
@@ -66,7 +70,8 @@ struct SurfacePoint { float3 position, normal, color; float occlusion, roughness
     surface.roughness = material.g;
     surface.metallic = material.b;
     float4 optics = surface_optics[place];
-    surface.optics = (flags & SURFACE_GROUND) != 0 ? DEFAULT_OPTICS : float4(optics.rgb * optics.rgb, optics.a);
+    surface.optics = (flags & (SURFACE_GROUND | SURFACE_GLOWS)) != 0 ? DEFAULT_OPTICS : float4(optics.rgb * optics.rgb, optics.a);
+    if ((flags & SURFACE_GLOWS) != 0) surface.emission = shared_exponent_light(optics);
     surface.has_material = true;
     return surface;
 }

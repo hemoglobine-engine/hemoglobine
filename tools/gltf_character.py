@@ -225,6 +225,18 @@ def weights(f, attr, count, joints):
     return np.take_along_axis(np.column_stack(indices), strongest, axis=1), w/w.sum(axis=1, keepdims=True)
 
 
+def material_values(m):
+    """glTF 2.0, 3.9: the name and the four values that an override by name can set. The colours are linear, and the glow holds its strength."""
+    pbr = m.get("pbrMetallicRoughness", {})
+    strength = m.get("extensions", {}).get("KHR_materials_emissive_strength", {}).get("emissiveStrength", 1)
+    made = dict(name=m.get("name", ""), parts=0, base_color=list(pbr.get("baseColorFactor", [1]*4)[:3]),
+                emission=[x*strength for x in m.get("emissiveFactor", [0]*3)],
+                metallic=pbr.get("metallicFactor", 1), roughness=pbr.get("roughnessFactor", 1))
+    check(len(made["base_color"]) == 3 and len(made["emission"]) == 3 and all(math.isfinite(x) and x >= 0 for x in made["emission"])
+          and all(0 <= x <= 1 for x in (*made["base_color"], made["metallic"], made["roughness"])), f"invalid values of material {made['name']}")
+    return made
+
+
 def build(f, settings):
     j = f.j
     parents, meshes = {}, []
@@ -252,7 +264,7 @@ def build(f, settings):
         root = root @ np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
     order = [k for k in parents if k in required]
     rig, scales, slots = bake(f, order, parents, settings["scale"], root)
-    bindings, palettes, colors, shapes, vertices, triangles = [], {}, [], [], [], []
+    bindings, palettes, materials, places, shapes, vertices, triangles = [], {}, [], {}, [], [], []
     start = 0
     for node in meshes:
         skin_id = node["skin"]
@@ -285,12 +297,13 @@ def build(f, settings):
                 np.add.at(normals, ix, np.repeat(np.cross(b-a, c-a), 3, axis=0))
                 normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
             bones, w = weights(f, attr, n, palettes[skin_id])
-            mat = f.entry("materials", prim["material"], "skin") if "material" in prim else {}
-            color = mat.get("pbrMetallicRoughness", {}).get("baseColorFactor", [1]*4)[:3]
-            if color not in colors:
-                colors.append(color)
-            check(len(colors) <= SLOTS, "skin has more than 256 colours")
-            vertices.append(np.column_stack((pos, normals, bones, w, np.full(n, colors.index(color)))))
+            k = prim.get("material")
+            if k not in places:
+                places[k] = len(materials)
+                materials.append(material_values(f.entry("materials", k, "skin") if k is not None else {}))
+                check(len(materials) <= SLOTS, "skin has more than 256 materials")
+            materials[places[k]]["parts"] += 1
+            vertices.append(np.column_stack((pos, normals, bones, w, np.full(n, places[k]))))
             triangles.append(ix.astype("<u4")+start)
             for i, target in enumerate(prim.get("targets", [])):
                 if "POSITION" in target:
@@ -313,8 +326,9 @@ def build(f, settings):
         bind["matrix"] = m.ravel().tolist()
     indices = np.concatenate(triangles)
     deltas = b"".join(entry.pop("delta") for entry in shapes)
-    header = json.dumps(dict(rig_bytes=len(rig), bindings=bindings, colors=colors, shapes=shapes,
-                             vertices=start, indices=len(indices), unit=step), allow_nan=False).encode()
+    # An engine from before the names of materials reads `colors`, one for each material.
+    header = json.dumps(dict(rig_bytes=len(rig), bindings=bindings, colors=[m["base_color"] for m in materials], shapes=shapes,
+                             vertices=start, indices=len(indices), unit=step, materials=materials), allow_nan=False).encode()
     # Use body_measure's existing SkinnedBody layout. Round the smaller
     # influences first, assigning the remaining bytes to the largest.
     weights8 = np.rint(data[:, 10:14]*255).astype("u1")

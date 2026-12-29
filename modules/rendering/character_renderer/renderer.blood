@@ -5,6 +5,8 @@ pub struct CharacterInstance {
     pub matrices: Vec<f32>
     pub hidden_parts: u32 = 0
     pub colors: Vec<u32> = []
+    // The values of the materials of an imported character for this copy, in the order of the file (`character_mesh.Dress.values`). Without them the copy looks as the file says.
+    pub materials: Vec<character_mesh.MaterialValues> = []
     pub is_visible: bool = true
     pub casts_shadow: bool = true
     pub is_moving: bool = true
@@ -13,7 +15,7 @@ pub struct CharacterInstance {
 
 @derive(Copy) priv struct PartRange { first_index: u64, index_count: u64, mark: u32 }
 
-priv struct Model { vertex_buffer: platform.Buffer, index_buffer: platform.Buffer, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, center: math.Vec3, radius: f32, height: f32, bone_count: u64 }
+priv struct Model { vertex_buffer: platform.Buffer, index_buffer: platform.Buffer, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64 }
 
 @derive(Copy) priv struct CullEntry { lod_key: u32, min: math.Vec3, max: math.Vec3, distance: f32, hidden_parts: u32, is_visible: bool, casts_shadow: bool, is_moving: bool, owner_id: u32 }
 
@@ -23,6 +25,8 @@ priv struct Model { vertex_buffer: platform.Buffer, index_buffer: platform.Buffe
 
 pub struct Renderer {
     priv surface_pipeline: platform.Pipeline
+    // For the models with materials. It writes all targets of `shader_library.SURFACE_COLOR_FORMATS`.
+    priv material_pipeline: platform.Pipeline
     priv shadow_pipeline: platform.Pipeline
     priv depth_state: platform.DepthState
     priv models: Vec<Model>
@@ -34,6 +38,8 @@ pub struct Renderer {
     priv visible_instances: Vec<u32>
     priv draw_calls: Vec<DrawCall>
     priv list_ends: Vec<u64>
+    // Some character of this frame has materials.
+    priv shows_materials: bool
     priv instance_buffers: platform.RingBuffer
     priv bone_buffers: platform.RingBuffer
     priv color_buffers: platform.RingBuffer
@@ -49,10 +55,11 @@ priv const BOUNDS_PER_HEIGHT: f32 = 0.75
 pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Renderer needs { platform.Rt } fails { platform.GpuError } {
     let library = shaders.library("character_renderer")?
     let surface = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_vs", fragment_function: "character_fs", color_formats: [.Rgba16F, .Rgba8], depth_format: .Some(.Depth32F) })?
+    let materials = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_material_vs", fragment_function: "character_material_fs", color_formats: shader_library.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(.Depth32F) })?
     let shadow = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_cast_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
     let room: u64 = 4096
     Renderer {
-        surface_pipeline: surface, shadow_pipeline: shadow, depth_state: gpu.create_depth_state(.Greater, true), models: [], instance_rows: [], bone_rows: [], color_rows: [], cull_entries: [], sorted_instances: [], visible_instances: [], draw_calls: [], list_ends: [],
+        surface_pipeline: surface, material_pipeline: materials, shadow_pipeline: shadow, depth_state: gpu.create_depth_state(.Greater, true), models: [], instance_rows: [], bone_rows: [], color_rows: [], cull_entries: [], sorted_instances: [], visible_instances: [], draw_calls: [], list_ends: [], shows_materials: false,
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), color_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
     }
 }
@@ -86,7 +93,7 @@ pub fn Renderer.import_skin(mut renderer: Renderer, gpu: platform.Gpu, skin: cha
     let model = Model {
         vertex_buffer: gpu.create_buffer_u32(skin.level.vertices), index_buffer: gpu.create_buffer_u32(skin.level.indices),
         vertex_offsets: [0], parts: [[PartRange { first_index: 0, index_count: skin.level.indices.len(), mark: 0 }]],
-        colors: skin.colors.clone(), center: math.Vec3.Y, radius: size.length(), height: std.f32.max(size.y, std.f32.max(size.x, size.z)), bone_count: skin.palette_size()
+        colors: skin.colors.clone(), materials: skin.dress().values(), center: math.Vec3.Y, radius: size.length(), height: std.f32.max(size.y, std.f32.max(size.x, size.z)), bone_count: skin.palette_size()
     }
     if replace is .Some(i) {
         renderer.models[i].vertex_buffer.free()
@@ -124,6 +131,7 @@ pub fn Renderer.begin_frame(mut renderer: Renderer, characters: [CharacterInstan
     renderer.visible_instances.clear()
     renderer.draw_calls.clear()
     renderer.list_ends.clear()
+    renderer.shows_materials = false
     for i in 0..characters.len() {
         let character: view CharacterInstance = characters[i]
         let m = character.model
@@ -139,9 +147,16 @@ pub fn Renderer.begin_frame(mut renderer: Renderer, characters: [CharacterInstan
         renderer.instance_rows.push(renderer.color_rows.len().to_u32())
         if key != NOT_DRAWN {
             renderer.bone_rows.append_copy(character.matrices)
-            for c in 0..renderer.models[m].colors.len() {
-                let color = if c < character.colors.len() { character.colors[c] } else { renderer.models[m].colors[c] }
-                renderer.color_rows.push(color)
+            if renderer.models[m].materials.is_empty() {
+                for c in 0..renderer.models[m].colors.len() {
+                    let color = if c < character.colors.len() { character.colors[c] } else { renderer.models[m].colors[c] }
+                    renderer.color_rows.push(color)
+                }
+            } else {
+                for c in 0..renderer.models[m].materials.len() {
+                    push_material(mut renderer.color_rows, if c < character.materials.len() { character.materials[c] } else { renderer.models[m].materials[c] })
+                }
+                if character.is_visible { renderer.shows_materials = true }
             }
             renderer.sorted_instances.push(key.to_u64() << 32 | i)
             if character.is_moving && character.casts_shadow { dynamic_casters.add(at, radius, far) }
@@ -151,6 +166,37 @@ pub fn Renderer.begin_frame(mut renderer: Renderer, characters: [CharacterInstan
         })
     }
     renderer.sorted_instances.sort_u64()
+}
+
+// A character with materials needs the light that knows them, and a pass with all targets.
+pub fn Renderer.has_materials(renderer: Renderer) -> bool { renderer.shows_materials }
+
+// Three numbers for each material, as shaders/character_renderer.metal reads them: what the targets `tint`, `material` and `optics` of shaders/flat_renderer_surface.slang hold.
+priv fn push_material(mut rows: Vec<u32>, values: character_mesh.MaterialValues) {
+    let color = character_mesh.screen_color(values.base_color)
+    let glow = shared_exponent(values.emission)
+    let flags = if glow == 0 { SURFACE_HAS_MATERIAL } else { SURFACE_HAS_MATERIAL | SURFACE_GLOWS }
+    rows.push(byte(color.x) | byte(color.y) << 8 | byte(color.z) << 16 | std.f32.round((1.0 - std.f32.clamp(values.roughness, 0.0, 1.0)) * 127.0).to_u32() << 24)
+    rows.push(NO_OCCLUSION | byte(values.roughness) << 8 | byte(values.metallic) << 16 | flags << 24)
+    rows.push(if glow == 0 { PLAIN_OPTICS } else { glow })
+}
+
+priv fn byte(x: f32) -> u32 { std.f32.round(std.f32.clamp(x, 0.0, 1.0) * 255.0).to_u32() }
+
+// Three shares and one power of two (G. Ward, "Real Pixels", Graphics Gems II), so that a strong glow fits into four bytes. No light gives 0.
+priv fn shared_exponent(light: math.Vec3) -> u32 {
+    let most = std.f32.max(light.x, std.f32.max(light.y, light.z))
+    let unit: f32 = 1.0
+    let power: u32 = 128
+    while unit < most && power < 255 {
+        unit *= 2.0
+        power += 1
+    }
+    while unit * 0.5 >= most && power > 0 {
+        unit *= 0.5
+        power -= 1
+    }
+    if power == 0 { 0 } else { byte(light.x / unit) | byte(light.y / unit) << 8 | byte(light.z / unit) << 16 | power << 24 }
 }
 
 // A cube around the character. A character without its bones has none.
@@ -242,11 +288,12 @@ pub fn Renderer.upload(mut renderer: Renderer) needs { platform.Rt } {
     renderer.visible_buffers.next_buffer(renderer.visible_instances.len() * 4).write_u32(0, renderer.visible_instances)
 }
 
-pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, shadow: bool) needs { platform.Rt } {
+// Characters with materials and those without draw their surfaces into passes with other targets, so one call draws only one of both. A shadow takes all.
+pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, shadow: bool, materials: bool = false) needs { platform.Rt } {
     let from = if list > 0 { renderer.list_ends[list - 1] } else { 0 }
     let to = renderer.list_ends[list]
     if from == to { return }
-    pass.set_pipeline(if shadow { renderer.shadow_pipeline } else { renderer.surface_pipeline })
+    pass.set_pipeline(if shadow { renderer.shadow_pipeline } else if materials { renderer.material_pipeline } else { renderer.surface_pipeline })
     pass.set_depth_state(renderer.depth_state)
     pass.set_cull_mode(if shadow { .None } else { .Back })
     pass.set_vertex_data(0, view.constants)
@@ -256,6 +303,7 @@ pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera
     for k in from..to {
         let call = renderer.draw_calls[k]
         let model = call.model.to_u64()
+        if !shadow && renderer.models[model].materials.is_empty() == materials { continue }
         pass.set_vertex_buffer(VERTEX_SLOT, renderer.models[model].vertex_buffer, call.vertex_offset)
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), call.first_instance * 4)
         pass.draw_indexed(renderer.models[model].index_buffer, call.first_index, call.index_count, call.instance_count)

@@ -45,6 +45,34 @@ vertex CharacterV character_vs(uint i [[vertex_id]], uint k [[instance_id]], con
     return o;
 }
 
+// An imported character with named materials. `push_material` in modules/rendering/character_renderer/renderer.blood packs three numbers for each: the tint, the material and the optics as the targets of flat_renderer_surface.slang hold them.
+struct CharacterMaterialV { float4 at [[position]]; float3 n; float4 tint [[flat]]; float4 material [[flat]]; float4 optics [[flat]]; };
+
+vertex CharacterMaterialV character_material_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], CHARACTER_ARGS, CHARACTER_COLOR_ARGS) {
+    uint2 row = rows[shown[k]];
+    CharacterPoint c = character_point(verts + i * CHARACTER_VERTEX, row.x, bones);
+    const device uint* own = colors + row.y + 3 * c.material;
+    CharacterMaterialV o;
+    o.at = to_clip(v, c.p);
+    o.n = c.n;
+    o.tint = unpack_unorm4x8_to_float(own[0]);
+    o.material = unpack_unorm4x8_to_float(own[1]);
+    o.optics = unpack_unorm4x8_to_float(own[2]);
+    return o;
+}
+
+// The material has no flag for a motion, so the point has moved only because the camera has, as for every other character.
+struct CharacterMaterialSurface { float4 normal [[color(0)]]; float4 tint [[color(1)]]; float4 material [[color(2)]]; float2 motion [[color(3)]]; float4 optics [[color(4)]]; };
+fragment CharacterMaterialSurface character_material_fs(CharacterMaterialV in [[stage_in]]) {
+    CharacterMaterialSurface o;
+    o.normal = float4(normalize(in.n), -1);
+    o.tint = in.tint;
+    o.material = in.material;
+    o.motion = 0;
+    o.optics = in.optics;
+    return o;
+}
+
 struct CharacterCastV { float4 at [[position]]; };
 vertex CharacterCastV character_cast_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], CHARACTER_ARGS) {
     CharacterCastV o;
