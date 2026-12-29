@@ -103,6 +103,12 @@ The action `dialogue` takes the button in `name` and its argument in `text`. Whi
 | `choose` | The number of an offer. `fail` after it lets a check fail |
 | `value` | `NAME=NUMBER` for the preview |
 
+### Saves
+
+With a rules game running, open **Saves** in the bottom panel or use the editor action `show` with `name` set to `saves`. The panel identifies the slot used by Continue, shows which saves will upgrade on load and gives the menu reason for each refused slot.
+
+The read-only game command `save_slots` takes an empty object. It returns the current format version in `current` and a `slots` array. Each row has a `label`, an `is_continue` flag and either a readable source `version`, a refusal `reason`, or neither for an empty slot. Version zero means the original unversioned format. The command uses the last scan, read or write. Polling does not rescan files or return the saved game data.
+
 ### Day cycle
 
 The level's `light` table, `level_light` and `set_rendering` accept `year` (1901–2099), `month` (1–12), `day` (valid Gregorian day of that month), `latitude` (−80 to 80 degrees north), `hour` (0–24), `day_minutes` (0–60 simulation minutes) and physical `haze` (0–4, default 1). Invalid choices leave the previous state in place. The level defaults to June 12, 2026 and 47° north. A preview inherits the current game date and latitude for omitted fields. Each call replaces the previous preview. Send an empty object to clear it.

@@ -9,6 +9,8 @@ priv const TAKE_SHAKE_DEGREES: f32 = 0.4
 // Everything that a game says about its program. The rules, the level and the numbers lie in files of their own.
 pub struct GameConfig {
     pub title: str
+    // Each step upgrades the previous round JSON (state and seconds) by one version.
+    pub save_upgrades: Vec<save.Upgrade> = []
     pub shaders: str
     pub font: str
     // The folder with `level.json`, `kinds.json` and `numbers.json`.
@@ -49,7 +51,8 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     let script = application.ScriptConfig.from_arguments()
     let folder_name = if script.is_some() { "${config.title} Script" } else { config.title.clone() }
     let data_folder = platform.data_folder(folder_name)
-    let saves = application.SaveConfig { folder_name: folder_name.clone(), slot_names: ["slot_1"], autosave: .Some(application.AutosaveConfig { interval_seconds: AUTOSAVE_SECONDS }) }
+    let format = save.Format { steps: config.save_upgrades.clone() }
+    let saves = application.SaveConfig { format: move format, folder_name: folder_name.clone(), slot_names: ["slot_1"], autosave: .Some(application.AutosaveConfig { interval_seconds: AUTOSAVE_SECONDS }) }
     let save_files = saves.files()
     let watched: Vec<str> = []
     for path in file_paths(config.folder) { watched.push(path.clone()) }
@@ -77,14 +80,15 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     }
     let app = application.App.new(app_config)?
     let game = Game.new(mut app, config, rules, move level, move files, move sounds, move data_folder)?
+    game.save_version = save_files.format.version()
     let splash = brand.SplashScreen.new()
     if app_config.script.is_some() || !app.has_window() { splash.end() }
     let save_worker = application.new_scoped_save_worker(save_files)
     app.offer_commands(level_commands.commands_for(.Workbench, true))
-    app.offer_commands([play_world_info(), terrain_preview_info()])
+    app.offer_commands([play_world_info(), terrain_preview_info(), save_slots_info()])
     let runner = app.start(app_config)
     scope {
-        let save_task = fork { save_worker.run(save_files) }
+        let save_task = fork { save_worker.run(save_files, .Some({ text => check_round<S>(text) })) }
         // Leave the frame thread and the save receiver their own carriers.
         if app.shaders.is_watching() && app_config.script.is_none() && std.tasks.Tasks.width() > 2 {
             let worker = app.shaders.reload_worker()
@@ -113,20 +117,21 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
 
 priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, mut runner: application.Runner, mut game: Game<S>, config: GameConfig, rules: game_rules.Rules<S>, mut splash: brand.SplashScreen, save_worker: save.Worker<save.EncodedState>, poll_reloads: |mut application.App|)
         needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    app.update_saves(save_worker)
-    app.finish_saves(save_worker)
+    let validate: Option<fn(str) -> Option<str>> = .Some({ text => check_round<S>(text) })
+    app.update_saves(save_worker, validate)
+    app.finish_saves(save_worker, validate)
     game.menu.screen.open(app.saves.slot_list, 0.0, true)
     while !app.input.quit_requested {
         poll_reloads(mut app)
         let .Some(context) = app.next_frame(mut runner) else { continue }
-        app.update_saves(save_worker)
+        app.update_saves(save_worker, validate)
         splash.take_input(mut app.input)
         splash.update(context.dt)
         let scene_pass = game.update(mut app, config, rules, context.frame)
         splash.draw(mut app.canvas)
         app.present_scene(mut runner, move context, move scene_pass)
     }
-    app.finish_saves(save_worker)
+    app.finish_saves(save_worker, validate)
 }
 
 struct Game<S: std.Storable> {
@@ -148,6 +153,7 @@ struct Game<S: std.Storable> {
     data_folder: Option<str>
     // Why the last save failed.
     save_notice: str = ""
+    save_version: u64 = 0
     // What is wrong with a data file that changed while the game ran.
     file_notice: str = ""
     // Somebody else has written the level file while the level here has changes that are not saved.
@@ -338,6 +344,16 @@ priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application
             }
             continue
         }
+        if command.name == SAVE_SLOTS_COMMAND {
+            match command.decode<SaveQuery>() {
+                .Ok(_) => {
+                    let report = save_report(app.saves.slot_list, game.save_version)
+                    app.answer(command, report)
+                }
+                .Err(reason) => app.refuse(command, reason)
+            }
+            continue
+        }
         if command.name == PLAY_WORLD_COMMAND {
             match game.play_world(command.arguments) {
                 .Ok(value) => app.answer_text(command, value)
@@ -515,11 +531,11 @@ priv fn Game.handle_save_event<S: std.Json + std.Clone + std.Storable>(mut game:
             } catch {
                 std.json.Bad { .. } => {
                     app.log.write(.Error, "slot ${slot + 1} holds another kind of state")
-                    game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now)
+                    game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now, "Saved state does not match this game")
                 }
             }
         }
-        .LoadFailed(_, _) => game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now)
+        .LoadFailed(_, reason) => game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now, reason)
         .SaveFailed(slot, reason) => { game.save_notice = "Slot ${slot + 1} could not be saved: $reason" }
     }
 }

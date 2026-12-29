@@ -1,6 +1,6 @@
 namespace save
 
-enum Request<T> { Scan, Write(u64, str, T), Read(u64) }
+enum Request<T> { Scan, Write(u64, str, T, bool), Read(u64) }
 
 pub enum Outcome<T> { Scanned, Written(u64), WriteFailed(u64), Loaded(u64, T), ReadFailed(u64) }
 
@@ -41,7 +41,7 @@ pub fn Worker.release<T: std.Portable>(move worker: Worker<T>) {
     std.sync.Channel.release(move news)
 }
 
-pub fn Worker.run<T: std.Json + std.Portable>(worker: Worker<T>, files: SlotFiles) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Worker.run<T: std.Json + std.Portable>(worker: Worker<T>, files: SlotFiles, validate: Option<fn(str) -> Option<str>> = .None) needs { std.sys.Fs, std.sys.Clock } {
     if worker.inline_files.is_some() && (worker.inline_run.load(.Acquire) != 0 || std.perf.thread_id() == worker.caller) {
         worker.inline_run.store(1, .Release)
         return
@@ -49,60 +49,53 @@ pub fn Worker.run<T: std.Json + std.Portable>(worker: Worker<T>, files: SlotFile
     let slots: Vec<Slot> = Vec.from_fn(files.slot_names.len(), { _ => Slot.Empty })
     loop {
         let order = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return }
-        worker.process(files, mut slots, move order)
+        worker.process(files, mut slots, move order, validate)
     }
 }
 
 // In the inline path the manager holds the latest slot snapshot. Publish
 // through the same response queue so normal events and ordering still apply.
-pub fn Worker.pump_inline<T: std.Json + std.Portable>(worker: Worker<T>, current: SlotList) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Worker.pump_inline<T: std.Json + std.Portable>(worker: Worker<T>, current: SlotList, validate: Option<fn(str) -> Option<str>> = .None) needs { std.sys.Fs, std.sys.Clock } {
     if worker.inline_run.load(.Acquire) == 0 { return }
     let .Some(files) = worker.inline_files else { return }
     let .Ok(order) = worker.requests.try_recv() else { return }
     let slots = current.slots.clone()
-    worker.process(files, mut slots, move order)
+    worker.process(files, mut slots, move order, validate)
 }
 
-priv fn Worker.process<T: std.Json + std.Portable>(worker: Worker<T>, files: SlotFiles, mut slots: Vec<Slot>, move order: Request<T>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn Worker.process<T: std.Json + std.Portable>(worker: Worker<T>, files: SlotFiles, mut slots: Vec<Slot>, move order: Request<T>, validate: Option<fn(str) -> Option<str>>) needs { std.sys.Fs, std.sys.Clock } {
     let begun = std.sys.Clock.now()
     let size = 0u64
     let troubles: Vec<str> = []
     let done: Outcome<T> = .Scanned
     match move order {
         .Scan => for i in 0..slots.len() {
-            let (slot, _) = to_slot_and_state<T>(files.read_slot<T>(i, mut size, mut troubles))
+            let (slot, _) = files.read_slot<T>(i, mut size, mut troubles, validate)
             slots[i] = move slot
         }
-        .Write(i, title, state) => {
-            let head = Header { title: move title, saved_at: Timestamp.now() }
+        .Write(i, title, state, automatic) => {
+            let head = Header { title: move title, saved_at: Timestamp.now(), version: files.format.version() }
             let row = head.clone()
             done = .WriteFailed(i)
-            try {
+            // Another build could have replaced the slot since the last scan.
+            if automatic {
+                let (slot, _) = files.read_slot<T>(i, mut size, mut troubles, validate)
+                slots[i] = move slot
+            }
+            if !automatic || slots[i] is .Empty || slots[i].is_valid() { try {
                 size = files.write_slot<T>(i, SaveState { header: move head, state: move state })?
                 slots[i] = .Valid(move row)
                 done = .Written(i)
             } catch {
                 std.sys.IoError { kind, path } => troubles.push("$path: ${kind.message()}")
                 InvalidState { reason: why } => troubles.push(move why)
-            }
+            } }
         }
         .Read(i) => {
-            let (slot, state) = to_slot_and_state<T>(files.read_slot<T>(i, mut size, mut troubles))
+            let (slot, state) = files.read_slot<T>(i, mut size, mut troubles, validate)
             slots[i] = move slot
             done = if move state is .Some(whole) { .Loaded(i, move whole) } else { .ReadFailed(i) }
         }
     }
     let _ = worker.responses.send(Response { outcome: move done, duration: std.sys.Clock.now() - begun, byte_count: size, errors: move troubles, slots: slots.clone() })
-}
-
-priv fn to_slot_and_state<T>(move read_result: ReadResult<T>) -> (Slot, Option<T>) {
-    match move read_result {
-        .Missing => (.Empty, .None)
-        .Corrupt => (.Corrupt, .None)
-        .Incompatible => (.Incompatible, .None)
-        .Loaded(kept) => {
-            let SaveState { header: head, state } = move kept
-            (.Valid(move head), .Some(move state))
-        }
-    }
 }

@@ -62,7 +62,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, a pointer that a stick moves, a button that tells a tap from a hold, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
-| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. Slots for autosaves. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
+| `save` | Versioned save slots with in-memory upgrades, per-slot refusal reasons and protected autosaves. A worker reads and writes one game struct per slot. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
 | `mixer` | A bus hierarchy for streaming and spatial sound, with virtual voices, distance and Doppler, headphone filters, delay and convolution reverb, ducking and sample-accurate scheduling | |
 | `acoustics` | Rooms and openings, sound absorption by walls and the path around a corner | `interfaces`, `mixer` |
 | `game_audio` | Loads and synthesises sounds, controls moving voices, streams, loops and layered playback, reports beat events, applies the room response and recovers the audio device | `acoustics`, `interfaces`, `mixer`, `platform`, `rand` |
@@ -404,19 +404,19 @@ These texts have a default value. A game in another language sets all of them:
 - `load_failed`, "This save does not load": the main page after `show_load_failure`.
 - `overwrite`, "Overwrite this save?", with `yes` and `no`: the question before a save goes over an old save.
 - `back`, "Back": the last row of each page.
-- `empty`, "Empty", `broken`, "Damaged", and `outdated`, "Old version": a slot without a save that loads.
+- `empty`, "Empty", `broken`, "Damaged", and `outdated`, "Old version": fallback labels for slots without a readable save. A specific reason from the reader takes precedence.
 
 A game without saves leaves `slot_names` out, has no `Save` and `Load` row, and passes `save.SlotList.new(0)`.
 
 - `open` shows the main menu. `open_paused` shows the pause menu over the game. There `Resume` and `Cancel` close the menu and return `Closed`.
 - `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu asks before it saves over an old save.
-- The load page also shows the autosave slots of the `save.SlotList`. The save page does not.
+- The load page includes autosaves and opens even when every occupied slot is unreadable. Continue selects only a readable slot. The save page shows only manual slots.
 - `set_row_enabled(item, false)` turns a row off, and `set_row_text(item, text)` changes its text.
 - `menus.ListPage` is a page of your own rows, for example levels. A row has a name, a detail, a value on the right, `is_enabled`, and `disabled_reason`.
 - `menus.ListScreen` shows the same rows in a panel over the game, for a shop or a job board. Its controls come from `widgets`, so one call, `update_and_draw`, reads the input and draws.
 - `main_menu.saving_locked` turns `Save` off, for example during a fight.
 - After `NewGame` and `Load` the menu shows a loading page. The game calls `main_menu.set_load_progress`, and then `close`. If `main_menu.has_loading_page` is false, the menu closes at once, for a game that loads in one frame.
-- If a save does not load, call `main_menu.show_load_failure`. It opens the main page again with the text `load_failed`.
+- If a save does not load, call `main_menu.show_load_failure`. It reopens the main page with the optional reason passed after the time, falling back to `load_failed`.
 - After `MenuEvent.MainMenu` the game ends its session and calls `open`.
 
 ## Talks

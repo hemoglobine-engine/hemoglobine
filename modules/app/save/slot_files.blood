@@ -1,11 +1,12 @@
 namespace save
 
 // A number of `max_number` or more is refused as a fault. A seed or another full u64 goes in as `JsonU64`.
-pub struct SlotFiles { pub folder: Option<str>, pub slot_names: Vec<str>, pub max_number: f64 = 1.0e8 }
+pub struct SlotFiles { pub folder: Option<str>, pub slot_names: Vec<str>, pub max_number: f64 = 1.0e8, pub format: Format = Format {} }
 
 @derive(std.Json) struct SaveState<T> { header: Header, state: T }
 
-enum ReadResult<T> { Missing, Corrupt, Incompatible, Loaded(SaveState<T>) }
+// Never decode a previous version as today's type, even when new fields have defaults.
+@derive(std.Json) priv struct Envelope { header: Header, @std.Json(raw: true) state: str }
 
 struct InvalidState { reason: str }
 
@@ -13,30 +14,54 @@ pub fn SlotFiles.add_autosave_slots(mut files: SlotFiles, count: u64) { for i in
 
 priv fn SlotFiles.slot_path(files: SlotFiles, folder: str, slot: u64) -> str { "$folder/${files.slot_names[slot]}.json" }
 
-fn SlotFiles.read_slot<T: std.Json>(files: SlotFiles, slot: u64, mut size: u64, mut troubles: Vec<str>) -> ReadResult<T> needs { std.sys.Fs } {
-    let .Some(folder) = files.folder else { return .Missing }
+fn SlotFiles.read_slot<T: std.Json>(files: SlotFiles, slot: u64, mut size: u64, mut troubles: Vec<str>, validate: Option<fn(str) -> Option<str>>) -> (Slot, Option<T>) needs { std.sys.Fs } {
+    let .Some(folder) = files.folder else { return (.Empty, .None) }
     let path = files.slot_path(folder, slot)
     let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .Missing
+        std.sys.IoError { kind: .NotFound, .. } => return (.Empty, .None)
         std.sys.IoError { kind, .. } => {
             troubles.push("$path: ${kind.message()}")
-            return .Corrupt
+            return (.Corrupt("Cannot read the file"), .None)
         }
     }
     size = bytes.len()
-    let kept = std.json.decode_bytes<SaveState<T>>(bytes) catch { std.json.Bad { field, .. } => {
+    let envelope = std.json.decode_bytes<Envelope>(bytes) catch { std.json.Bad { field, .. } => {
         let _ = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { at, .. } => {
             troubles.push("$path: no JSON at byte $at")
-            return .Corrupt
+            return (.Corrupt("Damaged file (invalid JSON)"), .None)
         } }
         troubles.push("$path: ${field ?? "the file"} does not read")
-        return .Incompatible
+        return (.Incompatible("Invalid save header or missing state"), .None)
     } }
     if find_wrong_number(bytes, files.max_number) is .Some(message) {
         troubles.push("$path: $message")
-        return .Corrupt
+        return (.Corrupt("Number outside the allowed range"), .None)
     }
-    .Loaded(move kept)
+    let Envelope { header, state } = move envelope
+    let text = match files.format.upgrade(header.version, move state) {
+        .Ok(value) => move value
+        .Err(reason) => {
+            troubles.push("$path: $reason")
+            return (.Incompatible(reason.clone()), .None)
+        }
+    }
+    if header.version != files.format.version() {
+        if find_wrong_number(std.bytes.of_str(text), files.max_number) is .Some(message) {
+            troubles.push("$path: $message")
+            return (.Incompatible("Upgrade produced an out-of-range number"), .None)
+        }
+    }
+    let loaded = std.json.decode<T>(text) catch { std.json.Bad { field, .. } => {
+        troubles.push("$path: ${field ?? "state"} does not read")
+        return (.Incompatible("Saved state does not match this game"), .None)
+    } }
+    if validate is .Some(check) {
+        if check(text) is .Some(reason) {
+            troubles.push("$path: $reason")
+            return (.Incompatible(reason.clone()), .None)
+        }
+    }
+    (.Valid(move header), .Some(move loaded))
 }
 
 fn SlotFiles.write_slot<T: std.Json>(files: SlotFiles, slot: u64, saved: SaveState<T>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, InvalidState } {
