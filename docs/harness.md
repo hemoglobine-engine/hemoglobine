@@ -60,6 +60,10 @@ The start screen (⇧⌘O) has the recent projects, the samples, and the games t
 
 Save (⌘S) submits unfinished fields together and writes the level after the game accepts them. If a value is invalid, correct it or press Escape to discard the edit. Start, Stop and opening another folder ask before discarding unsaved level changes. Only a person can repeat that action to discard them. Closing the editor window requests a final save for games it started offscreen.
 
+The Light panel reads `lamp` on each lamp group in the `level` reply. It carries `is_spot`, `reach`, `cone`, the maximum group `scale`, `solo` and `mute`. The last unfiltered page also lists `unloaded_lamps` by ID, name and kind when any exist.
+
+The editor sends `level_lamp` with a group `id` and one of `reach` (positive metres), `cone` (full spot angle strictly between 0 and 180 degrees), `solo` or `mute` (booleans). Send absolute dimensions with `is_preview` true while dragging, then the final dimension without it. Cancel with just `id` and `is_cancelled` true. A drag holds that lamp and dimension until completion. The reply reports `ids` and `undo_steps`. Mix changes share level history and stay out of saved data.
+
 The Level panel pages through filtered results in groups of 300. Selecting an item reveals its page. The editor fetches large levels from current games in batches and waits for a complete revision before replacing the hierarchy.
 
 The Animation panel keeps the row of the selected clip in view. After a click on a row, after ↑ or ↓, after the action `animation` of an agent, after a change of the search text and after a new list of clips, the list moves only as far as the row needs: a row above the view comes to its top and a row below it to its bottom, each 6 points from the edge. A row in view does not move, and the wheel scrolls freely. A search that hides the selected clip leaves the selection as it is. In the answer of `state`, the fields `list_area` and `list_offset` of the animation give the place of the list in the window and how far its rows have moved up, in points.
@@ -106,7 +110,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents

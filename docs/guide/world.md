@@ -45,13 +45,21 @@ The Level panel becomes available after the running game answers `level` with it
 
 | Project | Level commands | What works during play |
 |---|---|---|
-| [New projects](start.md#new-project-files) | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
+| [New projects](start.md#new-project-files) | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 18 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
 | [Flooded Ruin](../../samples/flooded_ruin/main.blood) | Its custom frame loop registers the `.Workbench` commands. | Level edits refresh the scene and collision data. The game can refuse changes it cannot display. |
 | [Hills](../../samples/hills/cells.blood) | Open. No level commands. | The optional stream loads three display cells. The editor cannot change or save their contents. |
 | [Room](../../samples/room/main.blood) and [Country Roads](../../samples/country_roads/main.blood) | Open. No level commands. | Room reads a scene file and Country Roads reads a road network. Neither has a Level panel for editing that source. |
 | Forest, Mountains, Outpost, Crates, Driving, Tactics, Short Story, Hello and Widget Gallery | Open. No level commands. | These samples construct their scenes in code or use game-specific data. Project panels such as Assets, Material, Terrain, Particles and Timeline can open independently of support for those files in play. |
 
 The table covers the unprotected windowed samples. [Scene Objects](../../samples/scene_objects/main.blood) is a console example that parses an embedded scene. It has no editor connection.
+
+### Edit lamps in Light
+
+Start the game and open **Light**. The list includes point and spot lamps from the whole level, regardless of the Level search. Each name has its group ID. Load an unloaded layer in Level before editing its lamps.
+
+Click a row to frame the lamp in Inspect. Drag the amber ring for reach or the blue ring for the full angle of a spot. Reach is in metres before group scale. A locked lamp needs unlocking before a drag. Press Escape to cancel or release to keep one undo step. Save the level to keep the dimensions.
+
+**Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file only keeps the shape. The sky controls work independently.
 
 ### Keep a selection through edits
 
@@ -64,6 +72,8 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 ### Connect a custom loop
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
+
+For a custom lamp renderer, read the active ID from `editor.solo_lamp()` once per frame and skip other level lamps while it is present. Skip muted IDs with `editor.is_muted(id)` alongside your usual visibility checks. [Rules game](../../modules/app/rules_game/fixtures.blood) does this automatically.
 
 Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. Check any required spawn points and paths before accepting a change.
 
