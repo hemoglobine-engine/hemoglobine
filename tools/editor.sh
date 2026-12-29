@@ -3,7 +3,7 @@
 # WORKSPACE is the folder with workspace.blood, and the current folder without it. --open starts with that game.
 # --headless draws into memory, for agents. --build only builds the program.
 # --order starts an agent with this order, as the page Agents does, and each further --order follows its answer. --model names its model.
-# --app makes "out/Hemoglobine Editor.app" in the engine, which opens with a double click.
+# --app bundles the workspace and compilers in "out/Hemoglobine Editor.app".
 # It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
 engine=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,7 +29,7 @@ program=$engine/apps/game_editor/out/editor
 mkdir -p "$(dirname "$program")"
 cd "$engine"
 if ! "$BLOOD" build game_editor.main -o "$program" >&2; then
-	if $only_build || [ ! -x "$program" ]; then
+	if $only_build || $makes_app || [ ! -x "$program" ]; then
 		echo "editor.sh: error: the editor does not build" >&2
 		exit 1
 	fi

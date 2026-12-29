@@ -203,3 +203,11 @@ An agent that opens a picture must review it before it works on. [`docs/picture_
 Do not use a `.Git` source. Blood then allows only names that start with `hemoglobine.`, and the names here do not.
 
 A game cannot read a private field of an engine type. It cannot add a method to an engine type either.
+
+## Build the Mac editor
+
+On Apple silicon, install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and [Slang 2026.24.2](https://github.com/shader-slang/slang/releases/tag/v2026.24.2). The packager looks for their extracted distributions in `~/.blood/toolchains/v0.0.26` and `~/.local/slang`. Set `BLOOD_SDK` and `SLANG_SDK` to use other folders.
+
+Run `tools/editor.sh --app` from a Git checkout to build `out/Hemoglobine Editor.app`. The packager includes the tracked workspace files, both compilers and their notices. The first launch installs a writable copy under `~/Library/Application Support/Hemoglobine/SDKs/`. Each new bundle keeps earlier workspaces intact. Building games can require Apple's command line tools and internet access to fetch locked packages.
+
+For development, `tools/editor.sh` opens the checkout directly and `tools/editor.sh --build` builds only the editor executable.
