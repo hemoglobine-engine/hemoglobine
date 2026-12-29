@@ -55,15 +55,15 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     let format = save.Format { steps: config.save_upgrades.clone() }
     let saves = application.SaveConfig { format: move format, folder_name: folder_name.clone(), slot_names: ["slot_1"], autosave: .Some(application.AutosaveConfig { interval_seconds: AUTOSAVE_SECONDS }) }
     let save_files = saves.files()
-    let watched: Vec<str> = []
-    for path in file_paths(config.folder) { watched.push(path.clone()) }
+    let watched = shared_files(config.folder)
     let audio_setup = game_audio.Setup.new()
     // Two rooms overlap while the listener crosses a zone. Reserve them in the editor before the first zone is added.
     let editing = std.sys.Env.var("HEMOGLOBINE_HARNESS").is_some()
-    if editing || level.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) {
+    let multiple = editing || levels.game_levels(config.folder)?.len() > 1
+    if multiple || level.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) {
         audio_setup.room_count = 2
     }
-    let sounds = Sounds.new(mut audio_setup, level, editing)
+    let sounds = Sounds.new(mut audio_setup, level, multiple)
     let shader_files: Vec<str> = ["falling_weather"]
     // During editing the first brush or emitter can arrive after startup.
     if editing {
@@ -75,7 +75,7 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     }
     if editing || !files.water.is_empty() { shader_files.push("lake") }
     if editing || !files.scatter.is_empty() { shader_files.push("scatter") }
-    if editing || level.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) { shader_files.push("effects_view") }
+    if multiple || level.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) { shader_files.push("effects_view") }
     let app_config = application.AppConfig {
         title: config.title.clone(), shader_files, shader_headers: [water_view.lake_shader_header(), effects_view.shader_header(), landscape_view.shader_header(), plants_view.shader_header(), weather_view.shader_header(), plants_view.canopy_shader_header(), plants_view.scatter_shader_header()], shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
     }
@@ -86,7 +86,7 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     if app_config.script.is_some() || !app.has_window() { splash.end() }
     let save_worker = application.new_scoped_save_worker(save_files)
     app.offer_commands(level_commands.commands_for(.Workbench, true))
-    app.offer_commands([play_world_info(), terrain_preview_info(), save_slots_info(), effect_info()])
+    app.offer_commands([open_level_info(), play_world_info(), terrain_preview_info(), save_slots_info(), effect_info()])
     let runner = app.start(app_config)
     let pages = PageWorker.new(editing || game.files.painted.is_some())
     scope {
@@ -146,6 +146,7 @@ struct Game<S: std.Storable> {
     editor: level_editor.Editor<str, std.json.Value>
     files: GameFiles
     tables: Option<status_effects.Tables>
+    visits: Vec<Visit<S>> = []
     round: Round<S>
     picture: Picture
     travel: Travel = Travel {}
@@ -199,7 +200,7 @@ priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.Ap
 priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, frame: platform.Frame, pages: PageWorker) -> application.ScenePass
         needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = app.frame_time.total_seconds
-    for event in app.take_save_events() { game.handle_save_event(mut app, rules, event, now) }
+    for event in app.take_save_events() { game.handle_save_event(mut app, config, rules, event, now) }
     // The editor can hold simulation time still while files change on disk.
     if !game.watched.is_empty() || !game.retry_watched.is_empty() {
         let file_time = std.sys.Clock.now().to_f64() * 1.0e-9
@@ -216,11 +217,14 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
     game.round.weather.follow_level(mut app, game.editor.level.weather)
     game.round.weather.follow_rules(game.round.shown.weather)
     app.profiler.begin("Simulation")
+    let destination: Option<str> = .None
     for _ in 0..app.steps.count {
         game.files.world.seek_movements(game.round.seconds + app.steps.seconds.to_f64())
         game.round.step(rules, game.files.world, game.files.numbers, game.commands.take_input(), app.steps.seconds)
         game.round.weather.follow_rules(game.round.shown.weather)
         game.round.weather.advance(app.steps.seconds)
+        destination = game.round.destination(game.files.world)
+        if destination.is_some() { break }
     }
     game.files.timeline.advance(mut app, before, game.round.seconds)
     app.profiler.end()
@@ -230,8 +234,12 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
         app.freeze(TAKE_FREEZE_SECONDS)
         app.shake_camera(TAKE_SHAKE_DEGREES)
     }
+    if destination is .Some(name) {
+        if game.enter(mut app, config, rules, name, .Travel, .None) is .Some(reason) { game.refuse_files(mut app, reason) }
+        else { game.files.timeline.advance(mut app, game.round.seconds, game.round.seconds) }
+    }
     // Only materialize the player inventory when a save is due.
-    if app.saves.is_autosave_due(AUTOSAVE_SECONDS) { let _ = app.autosave(game.save_title(config), game.round.saved()) }
+    if app.saves.is_autosave_due(AUTOSAVE_SECONDS) { let _ = app.autosave(game.save_title(config), game.saved()) }
     game.picture.show(mut app, game.files, game.editor, game.round, game.land, app.steps.fraction)
     let focus_point = game.focus_point(app.steps.fraction)
     let orbit = camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)
@@ -304,9 +312,11 @@ priv const PLAYER: str = "player"
 priv fn Game.publish<S: std.Storable>(game: Game<S>, mut app: application.App, focus_point: math.Vec3) {
     if !app.has_harness() { return }
     for (name, value) in game.round.shown.values { app.publish(name, value) }
+    app.publish("level_file", game.files.world.level)
     app.publish("outcome", game.round.shown.outcome.name())
     app.publish("words", game.round.shown.words)
-    app.publish("round_seconds", game.round.seconds)
+    app.publish("round_seconds", game.round.play_seconds)
+    app.publish("level_seconds", game.round.seconds)
     app.publish("holding_act", !app.is_paused() && game.commands.play.is_held(.Act))
     app.publish("sounds_begun", game.sounds.begun_count)
     app.publish("files_reloaded", game.reload_count)
@@ -335,7 +345,7 @@ priv fn Game.draw_texts<S: std.Storable>(game: Game<S>, mut app: application.App
     }
     if !game.menu.screen.is_visible(app.frame_time.total_seconds) && game.round.player is .Some(player) {
         let key = game.commands.map.key_label(.Act, app.input.last_device)
-        player.draw_status(mut app.canvas, game.round.seconds, key, mut line)
+        player.draw_status(mut app.canvas, game.round.play_seconds, key, mut line)
     }
     if game.round.shown.words != "" {
         let speech = app.canvas.subtitle(game.round.shown.speaker, game.round.shown.words, app.canvas.w - 48.0)
@@ -356,7 +366,7 @@ priv fn Game.save_title<S: std.Storable>(game: Game<S>, config: GameConfig) -> s
 }
 
 // Runs the commands of the window of the editor and of the agents on the level, and lets the round go on in the changed level.
-priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn Game.edit_level<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, asset_cache.Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !app.has_harness() { return }
     let detached = if game.land is .Some(surface) && surface.preview is .Some(owner) { !app.from_editor(owner) } else { false }
     if detached { game.clear_preview(mut app) }
@@ -387,6 +397,16 @@ priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application
                     app.answer(command, report)
                 }
                 .Err(reason) => app.refuse(command, reason)
+            }
+            continue
+        }
+        if command.name == OPEN_LEVEL {
+            match command.decode<OpenLevel>() {
+                .Err(reason) => app.refuse(command, reason)
+                .Ok(request) => {
+                    if game.enter(mut app, config, rules, request.file, .Open, .None) is .Some(reason) { app.refuse(command, reason) }
+                    else { app.answer(command, game.files.world.level) }
+                }
             }
             continue
         }
@@ -461,7 +481,7 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
     let check_prefabs = game.waits_for_level || game.file_notice != "" || app.changed_files.any({ path => path.ends_with(levels.PREFAB_ENDING) })
     game.waits_for_level = false
     try {
-        let level_path = "${config.folder}/$LEVEL_FILE"
+        let level_path = game.editor.level.file.clone()
         // A page save leaves models, shader pipelines and GPU allocations intact.
         if !check_prefabs && game.files.painted.is_some() && !app.changed_files.is_empty() &&
             app.changed_files.all({ path => path == "${config.folder}/${landscape.TERRAIN_FILE}" }) &&
@@ -474,55 +494,14 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
         // Resolve changed sizes and parent transforms on a candidate before
         // touching the current editor, its history or any live GPU group.
         let replace = is_foreign && !game.waits_for_level
-        let next = if replace { load_level(config.folder)? } else { game.editor.level.clone() }
+        let next = if replace { read_level(config.folder, game.files.world.level)? } else { game.editor.level.clone() }
         if !replace {
             next.layout = levels.Layout.load(level_path)
             if next.has_relations() && next.layout.problem != "" { fail data_tables.make_error(next.layout.problem) }
             for fault in next.arrange() { if fault.is_broken { fail data_tables.make_error(fault.message) } }
         }
         let files = GameFiles.load_around(config.folder, next)?
-        if game.tables is .Some(table) { check_effect_number(table, files.numbers)? }
-        let palette = files.palette()?
-        if app.has_harness() {
-            watched = files.linked_files(config.folder, next)
-            files.track_presets(config, mut watched)?
-        }
-        let rebuild_land = files.terrain_key != game.files.terrain_key
-        let land = if rebuild_land { files.load_ground(mut app, config, game.data_folder)? } else { Option<TerrainPicture>.None }
-        let models = KindModels.load(mut app, files, config.folder, game.picture.models.number + 1, mut watched) catch {
-            std.sys.IoError { path, kind } => {
-                release_ground(land.take())
-                fail std.sys.IoError { path, kind }
-            }
-            platform.GpuError { message } => {
-                release_ground(land.take())
-                fail platform.GpuError { message }
-            }
-        }
-        let layout = std.mem.replace(mut next.layout, levels.Layout {})
-        if replace { game.editor.replace_level(move next) }
-        game.editor.set_kinds(move palette, move layout)
-        if rebuild_land {
-            release_ground(game.land.take())
-            game.land = move land
-            app.renderer.renew_shadows()
-        }
-        // Unrelated asset reloads keep the live grid beside the same renderer.
-        if !rebuild_land && game.files.painted.is_some() {
-            files.window_at = game.files.window_at
-            files.page_reads = game.files.page_reads
-            files.scatter = std.mem.take(mut game.files.scatter)
-            files.terrain = game.files.terrain.take()
-            files.world.terrain = game.files.world.terrain.take()
-        } else if !rebuild_land && game.land is .Some(surface) && surface.edited {
-            files.world.terrain = game.files.world.terrain.take()
-        }
-        game.picture.clear(mut app)
-        game.picture = Picture.new(mut app, files, move models)
-        game.watched = move watched
-        game.retry_watched.clear()
-        game.travel.invalidate()
-        game.files = move files
+        game.install(mut app, config, move next, move files, replace, false, mut watched)?
         game.show_edits(rules)
         game.file_notice = if game.waits_for_level { "Somebody else has changed ${conflict ?? level_path}. The game keeps its own changes, and reads the file when none of them is unsaved." } else { "" }
         game.reload_count += 1
@@ -540,7 +519,7 @@ priv fn Game.refuse_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
     app.log.write(.Error, reason)
 }
 
-priv fn Game.handle_menu<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn Game.handle_menu<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, now: f64) needs { platform.Rt, asset_cache.Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if game.menu.bindings_page.is_open {
         let context = game_ui.ScreenContext.new(app.input, game.commands.menu, app.canvas.scale, now)
         let event = game.menu.bindings_page.handle_input(mut game.commands.map, context)
@@ -549,12 +528,12 @@ priv fn Game.handle_menu<S: std.Json + std.Clone + std.Storable>(mut game: Game<
     }
     match game.menu.handle_input(mut app.canvas, app.input, game.commands.menu, app.saves.slot_list, now) {
         .NewGame => {
-            game.files.world.seek_movements(0.0)
-            if begin_round(rules, game.files.world, game.files.numbers, game.tables) is .Some(round) { game.round = round }
-            else { game.files.world.seek_movements(game.round.seconds) }
-            app.renderer.auto_exposure.reset()
+            if game.enter(mut app, config, rules, "", .NewGame, .None) is .Some(reason) {
+                game.refuse_files(mut app, reason)
+                game.menu.screen.open(app.saves.slot_list, now)
+            }
         }
-        .Save(slot) => app.save(slot, game.save_title(config), game.round.saved())
+        .Save(slot) => app.save(slot, game.save_title(config), game.saved())
         .Load(slot) => app.load(slot)
         .MainMenu => game.menu.screen.open(app.saves.slot_list, now)
         .Quit => { app.input.quit_requested = true }
@@ -568,16 +547,17 @@ priv fn Game.handle_menu<S: std.Json + std.Clone + std.Storable>(mut game: Game<
     }
 }
 
-priv fn Game.handle_save_event<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, rules: game_rules.Rules<S>, event: application.SaveEvent, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn Game.handle_save_event<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, event: application.SaveEvent, now: f64) needs { platform.Rt, asset_cache.Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     match event {
         .Saved(_) => { game.save_notice = "" }
         .Loaded(slot, state) => {
             try {
                 let saved: SavedRound<S> = state.decode<SavedRound<S>>()?
-                game.files.world.seek_movements(saved.seconds)
-                let player = start_effects(game.tables, game.files.numbers, saved.effects)
-                game.round = resume_round(rules, game.files.world, game.files.numbers, saved.state.clone(), saved.seconds, move player)
-                app.renderer.auto_exposure.reset()
+                let name = saved.level.clone()
+                if game.enter(mut app, config, rules, name, .Resume, .Some(move saved)) is .Some(reason) {
+                    game.refuse_files(mut app, reason)
+                    game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now, reason)
+                }
             } catch {
                 std.json.Bad { .. } => {
                     app.log.write(.Error, "slot ${slot + 1} holds another kind of state")
@@ -604,4 +584,58 @@ priv fn Game.save_settings<S: std.Storable>(game: Game<S>, mut app: application.
 priv fn Game.save_controls<S: std.Storable>(game: Game<S>, mut app: application.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let .Some(folder) = game.data_folder else { return }
     try { game.commands.map.save("$folder/$CONTROLS_FILE")? } catch { std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}") }
+}
+
+// Both reload and travel validate the entire candidate before releasing the live resources.
+fn Game.install<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, move next: levels.Level<str, std.json.Value>, move files: GameFiles, replace: bool, switching: bool, mut watched: Vec<OptionalWatch>)
+        needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    if game.tables is .Some(table) { check_effect_number(table, files.numbers)? }
+    let palette = files.palette()?
+    if app.has_harness() {
+        watched = files.linked_files(config.folder, next)
+        files.track_presets(config, mut watched)?
+    }
+    let rebuild_land = (switching && files.painted.is_some()) || files.terrain_key != game.files.terrain_key
+    let land = if rebuild_land { files.load_ground(mut app, config, game.data_folder)? } else { Option<TerrainPicture>.None }
+    let models = KindModels.load(mut app, files, config.folder, game.picture.models.number + 1, mut watched) catch {
+        std.sys.IoError { path, kind } => {
+            release_ground(land.take())
+            fail std.sys.IoError { path, kind }
+        }
+        platform.GpuError { message } => {
+            release_ground(land.take())
+            fail platform.GpuError { message }
+        }
+    }
+    if switching {
+        let editor = level_editor.Editor.new(move next, move palette)
+        editor.revision = game.editor.revision + 1
+        editor.snapping = game.editor.snapping
+        game.editor = move editor
+    } else {
+        let layout = std.mem.replace(mut next.layout, levels.Layout {})
+        if replace { game.editor.replace_level(move next) }
+        game.editor.set_kinds(move palette, move layout)
+    }
+    if rebuild_land {
+        release_ground(game.land.take())
+        game.land = move land
+        app.renderer.renew_shadows()
+    }
+    // Unrelated asset reloads keep the live grid beside the same renderer.
+    if !rebuild_land && game.files.painted.is_some() {
+        files.window_at = game.files.window_at
+        files.page_reads = game.files.page_reads
+        files.scatter = std.mem.take(mut game.files.scatter)
+        files.terrain = game.files.terrain.take()
+        files.world.terrain = game.files.world.terrain.take()
+    } else if !rebuild_land && game.land is .Some(surface) && surface.edited {
+        files.world.terrain = game.files.world.terrain.take()
+    }
+    game.picture.clear(mut app)
+    game.picture = Picture.new(mut app, files, move models)
+    game.watched = std.mem.take(mut watched)
+    game.retry_watched.clear()
+    game.travel.invalidate()
+    game.files = move files
 }

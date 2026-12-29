@@ -28,6 +28,7 @@ from meshoptimizer._loader import lib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import gltf_model
+import gltf_character
 import model_import
 import subdivision
 import textures
@@ -327,6 +328,7 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
         m = gltf_model.read(source, model, is_plain=True, missing_normals=normals)
     else:
         settings = model_import.options(model_import.read_import(source))
+        character = gltf_character.convert(gltf_model.File(source, model), settings)
         m = gltf_model.read(source, model, scale=settings["scale"], up_axis=settings["up_axis"])
         max_texture_size = int(max_texture_size) or settings["max_texture_size"]
     m, cage = subdivision.smooth(m, source, model)
@@ -343,6 +345,8 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
         b += cage
     if m.left_out:
         print(f"levels.py: {model}: left out: {', '.join(sorted(m.left_out))}", file=sys.stderr)
+    if not is_forma and character:
+        Path(out).with_suffix(".character").write_bytes(character)
     Path(out).write_bytes(version + made_of.encode() + struct.pack("<i", len(b)) + zlib.compress(b, 9))
     print(f"{model}: {len(m.names)} parts, {' '.join(str(k // 3) for k in counts)} triangles" + ("" if is_forma else f", {len(m.materials)} materials, {len(m.pictures)} textures"))
 
@@ -350,12 +354,13 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
 if sys.argv[1] == "--hash":
     # A .gltf changes with each file that it names.
     path = Path(sys.argv[2])
-    inputs = [path, *gltf_model.File(path, path.stem).other_files(), *subdivision.settings_file(path)]
+    file = gltf_model.File(path, path.stem)
+    inputs = [path, *file.other_files(), *subdivision.settings_file(path)]
     digest = hashlib.sha256()
     for item in inputs:
         digest.update(hashlib.sha256(item.read_bytes()).digest())
     # Source locations and save metadata never affect a compiled model.
     digest.update(json.dumps(model_import.options(model_import.read_import(path)), sort_keys=True).encode())
-    print(digest.hexdigest())
+    print(digest.hexdigest(), "skin" if file.j.get("skins") else "static")
 else:
     main(*sys.argv[1:])

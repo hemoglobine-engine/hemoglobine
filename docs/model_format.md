@@ -73,6 +73,20 @@ Skinned bodies use `BDM1` files. Refinement keeps all detail levels, part names 
 
 After the regular level data, a refined body has an `SDLT` tag. For each level it stores two `u32` counts for coarse points and interpolation terms. Coarse positions and geometric normals are arrays of three floats per point, followed by four joint bytes per point and four weight bytes per point. A sparse matrix follows, with one `u32` offset per refined point and a final offset equal to the term count, then one `u32` source index per term and one `f32` factor per term. Character creation applies these rows to the combined slider deltas, so storage is independent of the number of sliders.
 
+## Imported characters
+
+For a [glTF skin](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#skins), `tools/models.sh` also builds a standalone `.character` file. Source FBX files pass through the same GLB in the editor. The character file starts with `BCH1`, a little-endian u32 JSON length and that many UTF-8 bytes. The header counts bytes, vertices and indices, lists base colours, and maps each palette slot to a rig node and a three-by-four inverse bind matrix in column order. The bind includes conversion from the packed position cube into the original mesh space and the joint's accumulated uniform scale. The skin node's transform does not act on a skinned point.
+
+After the header come the following blocks in order.
+
+- A complete BDC2 rig of `rig_bytes` bytes with parents before children, including non-joint ancestors. Its scene root changes glTF axes to the engine frame. Translation and rotation channels are baked from STEP, LINEAR and CUBICSPLINE samplers at 60 Hz or higher (WORK-5), including the end key. Playback interpolates between baked samples. A step can therefore span one sample interval.
+- One level in the layout read by `body_measure.SkinnedBody.decode`. The first byte of each four-byte tint is the colour index. Each vertex uses at most four of 256 palette slots. Weights sum to 255. The shader shares its position and normal packing with the human body.
+- For each named shape range, one little-endian float triple per vertex in the range. Deltas use mesh coordinates. Loading divides by the header's `unit` to give packed-space deltas. Multiple primitives can contribute ranges to the same shape.
+
+Load once with `character_mesh.Imported.load`. Use `skin.rig.clip_names()`, `skin.rig.get_clip(name)` and `skin.rig.duration(clip)`. On a renderer where `character_draws.available()` is true, upload with `renderer.character_draws.import_skin(renderer.gpu, skin)`. Each frame, `skin.rig.model_pose(clip, seconds)` gives joint transforms. Use `skin.matrices(frame, mut matrices)` and submit the handle and matrices as a `character_renderer.CharacterInstance`.
+
+For a second body create a mapping once with `retarget.ImportedMap.new(skin.rig, body.skeleton, skin.bounds.min.y)`. Call `mapping.pose(skin.rig, frame, body.skeleton)` at the same time and use the body's usual matrices. The mapping transfers rotations relative to rest, aligns the limb axes, scales displacement by leg length and follows the feet with the target's own joints. It assumes an upright biped in a standing reference pose. It cannot reconstruct missing motion or correct sliding in the recording.
+
 ## Materials
 
 `MATS` has a count as `i32` and the files of the pictures as texts, from the folder of the model on. Then it has a count as `i32` and the materials. Then it has for each level and each material the number of its indices as `i32`: the triangles of one material stand together in a level, in the order of the materials. The materials with one base colour texture are neighbours, and those without one come first.

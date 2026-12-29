@@ -1,0 +1,203 @@
+namespace game_editor
+
+// Each half of the comparison is a double-resolution model card.
+const CAST_HEIGHT: u64 = THUMB * 2
+const CAST_WIDTH: u64 = CAST_HEIGHT * 2
+
+@derive(std.Json) struct Take { name: str, duration: f32 }
+struct CastInfo { takes: Vec<Take> = [], reason: str = "" }
+@derive(std.Json) struct CharacterState {
+    path: str, clips: Vec<Take>, selected: u64, seconds: f32, playing: bool, side: bool, ready: bool, problem: str
+}
+
+fn AssetsPanel.character_state(panel: AssetsPanel) -> Option<CharacterState> {
+    let p: view ClipView = panel.player
+    if p.path == "" || p.path != panel.chosen { return .None }
+    .Some(CharacterState { path: p.path.clone(), clips: p.info.takes.clone(), selected: p.clip, seconds: p.seconds,
+        playing: p.playing, side: p.side, ready: p.image.is_some() && !panel.busy && !p.dirty, problem: p.info.reason.clone() })
+}
+
+struct ClipView {
+    path: str = "", stamp: str = "", info: CastInfo = CastInfo {}
+    image: Option<ui.ImageId> = .None, clip: u64 = 0, seconds: f32 = 0.0
+    side: bool = false, playing: bool = false, last: f64 = 0.0
+    dirty: bool = true, generation: u64 = 0
+}
+enum ClipAction { Choose(u64), Play(bool), Seek(f32), Side(bool), Frame }
+
+fn ClipView.receive(mut player: ClipView, move action: ClipAction) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now().to_f64() * 1.0e-9
+    let duration = if player.clip < player.info.takes.len() { player.info.takes[player.clip].duration } else { 0.0f32 }
+    match action {
+        .Choose(i) => {
+            if i >= player.info.takes.len() { return }
+            player.clip = i
+            player.seconds = 0.0
+        }
+        .Play(on) => {
+            if on && player.seconds >= duration { player.seconds = 0.0 }
+            player.playing = on && duration > 0.0
+        }
+        .Seek(t) => {
+            if !std.f32.is_finite(t) { return }
+            player.seconds = std.f32.clamp(t, 0.0, duration)
+            player.playing = false
+        }
+        .Side(side) => { player.side = side }
+        .Frame => {
+            if !player.playing { return }
+            player.seconds = std.f32.min(duration, player.seconds + (now - player.last).to_f32())
+            if player.seconds >= duration { player.playing = false }
+        }
+    }
+    player.last = now
+    player.dirty = true
+    // An older frame of the same playing take is still useful. Discard
+    // replies for a different take, scrub, view or explicit pause.
+    if !(action is .Frame) { player.generation += 1 }
+}
+
+fn AssetsPanel.reset_player(mut panel: AssetsPanel) {
+    if panel.player.image.take() is .Some(id) { panel.releases.push(id) }
+    panel.player = ClipView { generation: panel.player.generation + 1 }
+}
+
+fn Editor.draw_character(editor: Editor, mut v: ui.View<Msg>) {
+    let p: view ClipView = editor.panels.assets.player
+    if p.info.takes.len() > 0 {
+        let clip: view Take = p.info.takes[p.clip]
+        v.row("player", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            editor.draw_choice(mut v, "play", if p.playing { "Pause" } else { "Play" }, true, .Assets(.Clip(.Play(!p.playing))))
+            editor.draw_choice(mut v, "front", "Front", !p.side, .Assets(.Clip(.Side(false))))
+            editor.draw_choice(mut v, "side", "Side", p.side, .Assets(.Clip(.Side(true))))
+            word(mut v, "time", "${format.decimal(p.seconds, 2)} / ${format.decimal(clip.duration, 2)} s", SMALL_SIZE, QUIET)
+        }
+        if clip.duration > 0.0 {
+            ui.kit.slider(mut v, "position", clip.name, p.seconds, ui.kit.SliderSpec { min: 0.0, max: clip.duration, step: 1.0 / 60.0, width: CAST_HEIGHT.to_f32() }, .Dark) { t => .Assets(.Clip(.Seek(t))) }
+        }
+    }
+    if p.image is .Some(id) {
+        v.image("comparison", ui.Size { w: CAST_HEIGHT.to_f32(), h: THUMB.to_f32() }, id)
+        line_of(mut v, "legend", if p.info.reason == "" { "Imported skin                  Engine body" } else { "Imported skin" }, SMALL_SIZE, QUIET)
+        if p.info.takes.is_empty() { note(mut v, "still", "Rest pose only. Export actions with this skin to play them.") }
+    } else if p.info.reason == "" { note(mut v, "loading", "Loading character…") }
+    if p.info.reason != "" { note(mut v, "problem", p.info.reason) }
+    for i in 0..p.info.takes.len() {
+        text_button(mut v, "take$i", p.info.takes[i].name, if p.clip == i { .Strong } else { .Plain }, .Assets(.Clip(.Choose(i))), .Fill)
+    }
+}
+
+// The worker retains one source and one dressed engine body. A new source
+// replaces the same GPU slot, including when its watched file is updated.
+struct Cast {
+    key: str, source: character_mesh.Imported, handle: u64
+    map: Option<retarget.ImportedMap>, info: CastInfo
+}
+struct Mannequin { body: character_mesh.Character, handle: u64 }
+
+priv fn mannequin(engine: str, mut renderer: flat_renderer.Renderer) -> Mannequin needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    let root = "$engine/assets"
+    let rig = armature.Skeleton.load("$root/skeletons/humanoid.json")?
+    let mesh = character_mesh.BodyMesh.load("$root/bodies/human.mesh", rig)?
+    let features = character_mesh.Features.load("$root/bodies/human.features.json", rig)?
+    let clothes = character_mesh.garments("$root/clothes/clothes.json", rig, mesh)?
+    let worn: Vec<u64> = []
+    for i in 0..clothes.len() { if !worn.any({ n => clothes[n].slot == clothes[i].slot }) { worn.push(i) } }
+    let body = character_mesh.Character.new(rig, mesh, features, character_mesh.Shape {}, clothes, worn)?
+    let handle = renderer.character_draws.add(renderer.gpu, body)
+    Mannequin { body, handle }
+}
+
+priv fn upload_skin(mut renderer: flat_renderer.Renderer, skin: character_mesh.Imported, old: Option<u64>) -> u64 needs { platform.Rt } {
+    renderer.character_draws.import_skin(renderer.gpu, skin, old)
+}
+
+fn AssetPictures.compare(mut pictures: AssetPictures, request: PreviewRequest, mut info: CastInfo) -> Vec<u8> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    pictures.prepare(request.engine)?
+    if !pictures.draws[0].character_draws.available() { fail data_tables.make_error("Character preview requires Metal.") }
+    let file = "${request.project}/${request.asset.path}"
+    let key = "$file|${request.version}|${request.inputs}"
+    if pictures.cast.is_empty() || pictures.cast[0].key != key {
+        let source = character_mesh.Imported.load(file)?
+        let clips = CastInfo {}
+        for name in source.rig.clip_names() {
+            if source.rig.find_clip(name) is .Some(id) { clips.takes.push(Take { name: name.clone(), duration: source.rig.duration(id) }) }
+        }
+        let map: Option<retarget.ImportedMap> = .None
+        try {
+            if pictures.people.is_empty() { pictures.people.push(mannequin(request.engine, mut pictures.draws[0])?) }
+            map = .Some(retarget.ImportedMap.new(source.rig, pictures.people[0].body.skeleton, source.bounds.min.y)?)
+        } catch {
+            std.sys.IoError { path, kind } => { clips.reason = "$path: ${kind.message()}" }
+            data_tables.DataError { message } => { clips.reason = move message }
+        }
+        let old: Option<u64> = if pictures.cast.is_empty() { .None } else { .Some(pictures.cast[0].handle) }
+        let handle = upload_skin(mut pictures.draws[0], source, old)
+        pictures.cast.clear()
+        pictures.cast.push(Cast { key, source, handle, map, info: clips })
+    }
+    info = pictures.cast[0].info.clone()
+    pictures.cast[0].picture(request, pictures.people, mut pictures.draws[0])
+}
+
+// Preview-only camera margins and spacing have no source. Frame both bodies
+// in metres with a fixed camera so a moving hand cannot change the zoom.
+priv fn Cast.picture(cast: Cast, request: PreviewRequest, people: [Mannequin], mut renderer: flat_renderer.Renderer) -> Vec<u8> needs { platform.Rt } {
+    let rig: view skeleton.Rig = cast.source.rig
+    let frame = if request.take < cast.info.takes.len() && rig.find_clip(cast.info.takes[request.take].name) is .Some(id) {
+        rig.model_pose(id, request.seconds)
+    } else { rig.model_rest_pose.clone() }
+    let bounds = cast.source.bounds
+    let size = bounds.max.sub(bounds.min)
+    let height = std.f32.max(std.f32.max(size.x, size.y), size.z)
+    if cast.map.is_some() { height = std.f32.max(height, people[0].body.skeleton.height) }
+    let focus = math.Vec3.Y.scale(height * 0.5)
+    let cam = camera.Camera.orbit(focus, if request.side { 90.0 } else { 180.0 }, 0.0, height * 2.0, 34.0)
+    cam.ortho_half_height = height * 0.6
+    let gap = cam.right.scale(height * 0.5)
+    let offset = math.Vec3.new(bounds.center().x, bounds.min.y, bounds.center().z)
+    if cast.map.is_some() { offset = offset.add(gap) }
+    let source: Vec<f32> = []
+    cast.source.matrices(frame, mut source)
+    for i in 0..source.len() / 12 {
+        source[i * 12 + 3] -= offset.x
+        source[i * 12 + 7] -= offset.y
+        source[i * 12 + 11] -= offset.z
+    }
+    renderer.characters.push(character_renderer.CharacterInstance { model: cast.handle, matrices: move source })
+    if cast.map is .Some(map) {
+        let person: view Mannequin = people[0]
+        let pose = map.pose(rig, frame, person.body.skeleton)
+        pose.root = pose.root.add(gap)
+        person.body.skeleton.globals(mut pose)
+        let target: Vec<f32> = []
+        person.body.matrices(pose, mut target)
+        renderer.characters.push(character_renderer.CharacterInstance { model: person.handle, matrices: move target })
+    }
+    let target = renderer.gpu.create_texture(.Bgra8, CAST_WIDTH, CAST_HEIGHT, true, false)
+    let command = renderer.gpu.begin_frame()
+    renderer.set_view(cam, CAST_WIDTH, CAST_HEIGHT, 1.0, 0.0)
+    renderer.draw(command, application.card_sky(), flat_renderer.RenderSettings {}, focus, target.as_ref())
+    command.commit(true)
+    renderer.characters.clear()
+    let rgba = target.read_rgba()
+    target.free()
+    rgba
+}
+
+// Only selection and transport. Import, file edits and review stay in the window.
+fn Editor.character_action(editor: Editor, name: str, text: str) -> Result<Msg, str> {
+    let panel: view AssetsPanel = editor.panels.assets
+    if !editor.is_open(ASSETS) { return .Err("Open Assets first.") }
+    if name == "open" && panel.list.rows.any({ a => a.kind == "Characters" && a.path == text }) {
+        return .Ok(.Assets(.Pick(text.clone())))
+    }
+    if !panel.chosen.ends_with(".character") { return .Err("Choose a character in Assets.") }
+    match name {
+        "clip" => if panel.player.info.takes.find_index({ take => take.name == text }) is .Some(i) { .Ok(.Assets(.Clip(.Choose(i)))) } else { .Err("No such clip in this character.") }
+        "play" | "pause" => .Ok(.Assets(.Clip(.Play(name == "play"))))
+        "front" | "side" => .Ok(.Assets(.Clip(.Side(name == "side"))))
+        "time" => if (try { std.num.parse_f64(text)? }).ok() is .Some(t) { .Ok(.Assets(.Clip(.Seek(t.to_f32())))) } else { .Err("Give the time in seconds.") }
+        _ => .Err("Use open with a character path, clip with its name, play, pause, time, front or side.")
+    }
+}

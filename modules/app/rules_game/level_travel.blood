@@ -1,0 +1,115 @@
+namespace rules_game
+
+const OPEN_LEVEL: str = "level_open"
+@std.Json(deny_unknown_fields) @derive(std.Json) struct OpenLevel { file: str }
+@derive(Copy, Eq) enum Entry { Open, NewGame, Travel, Resume }
+
+fn open_level_info() -> harness.CommandInfo {
+    harness.CommandInfo { name: OPEN_LEVEL, about: "Open a saved scene for editing. Save current changes first.",
+        parameters: [harness.Parameter { name: "file", kind: .Text, about: "Project level filename from Assets." }] }
+}
+
+// A held rule request and a player still standing in a door must not
+// immediately send a returning player away again.
+fn Round.destination<S: std.Storable>(mut round: Round<S>, world: game_rules.World) -> Option<str> {
+    let changed = round.exits.request != round.shown.next_level
+    if changed { round.exits.request = round.shown.next_level.clone() }
+    let was = round.exits.inside.take()
+    let next: Option<str> = if changed && round.exits.request != "" { .Some(round.exits.request.clone()) } else { .None }
+    if world.triggers.is_empty() { return next }
+    let .Some(point) = round.shown.player() else { return next }
+    for door in world.triggers {
+        if door.destination == "" || round.shown.hidden.contains(door.id) || !door.contains(point) { continue }
+        round.exits.inside = .Some(door.id)
+        if next.is_none() && was != .Some(door.id) && !round.exits.spent.contains(door.id) { next = .Some(door.destination.clone()) }
+        break
+    }
+    next
+}
+
+fn Game.enter<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, requested: str, mode: Entry, move saved: Option<SavedRound<S>>) -> Option<str>
+        needs { platform.Rt, asset_cache.Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let set = levels.LevelSet.load(config.folder)?
+        let name = if mode == .NewGame { set.first.clone() } else { requested.clone() }
+        let current = game.files.world.level.clone()
+        let switching = current != name
+        if !switching && mode == .Travel { return .Some("Choose a destination other than $current.") }
+        if !switching && mode == .Open { return .None }
+        if switching {
+            if game.editor.is_dragging() || game.editor.has_unsaved_changes() { return .Some("Save $current before opening $name.") }
+            if game.land is .Some(surface) && surface.preview.is_some() { return .Some("Finish the terrain preview before opening $name.") }
+        }
+
+        let play_seconds = if mode == .Travel { game.round.play_seconds } else { 0.0 }
+        let previous: Option<Visit<S>> = .None
+        let effects: Option<SavedEffects> = .None
+        let visits: Vec<Visit<S>> = []
+        if move saved is .Some(slot) {
+            play_seconds = slot.play_seconds ?? slot.seconds
+            previous = .Some(Visit { level: name.clone(), state: slot.state.clone(), seconds: slot.seconds, exits: slot.exits.clone() })
+            effects = slot.effects.clone()
+            visits = slot.visits.clone()
+        } else if mode == .Travel {
+            effects = saved_effects(game.round.player)
+            if !set.reset_on_entry.contains(name) {
+                if game.visits.find_index({ visit => visit.level == name }) is .Some(i) { previous = .Some(game.visits[i].clone()) }
+            }
+        }
+        let seconds = if previous is .Some(visit) { visit.seconds } else { 0.0 }
+        if switching {
+            let level = read_level(config.folder, name)?
+            let files = GameFiles.load_around(config.folder, level)?
+            files.world.seek_movements(seconds)
+            let round = arrival(rules, files, game.tables, move previous, move effects)?
+            let watched: Vec<OptionalWatch> = []
+            let once = if mode == .Travel && game.round.exits.request == "" && game.round.exits.inside is .Some(id) {
+                game.files.world.triggers.any({ door => door.id == id && door.once })
+            } else { false }
+            game.install(mut app, config, move level, move files, true, true, mut watched)?
+            if mode == .Travel {
+                visits = std.mem.take(mut game.visits)
+                visits.retain({ visit => visit.level != name })
+                if !set.reset_on_entry.contains(current) {
+                    // Only a successful trip spends a one-use door.
+                    if once && game.round.exits.inside is .Some(id) { game.round.exits.spent.push(id) }
+                    visits.push(Visit { level: current, state: game.round.state.clone(), seconds: game.round.seconds, exits: game.round.exits.clone() })
+                }
+            }
+            game.round = move round
+            game.waits_for_level = false
+            game.file_notice = ""
+        } else {
+            // Starting or resuming the open scene keeps the author's draft.
+            game.files.world.seek_movements(seconds)
+            let round = arrival(rules, game.files, game.tables, move previous, move effects) catch {
+                data_tables.DataError { message } => {
+                    game.files.world.seek_movements(game.round.seconds)
+                    return .Some(message)
+                }
+            }
+            game.round = move round
+        }
+        game.round.play_seconds = play_seconds
+        game.visits = move visits
+        game.emitters.reset()
+        game.sounds.sources.stop_all(mut app)
+        app.renderer.auto_exposure.reset()
+        app.renderer.renew_shadows()
+        return .None
+    } catch {
+        std.sys.IoError { path, kind } => return .Some("$path: ${kind.message()}")
+        data_tables.DataError { message } | platform.GpuError { message } => return .Some(message)
+    }
+}
+
+priv fn arrival<S: std.Json + std.Clone + std.Storable>(rules: game_rules.Rules<S>, files: GameFiles, tables: Option<status_effects.Tables>, move previous: Option<Visit<S>>, move effects: Option<SavedEffects>) -> Round<S> fails { data_tables.DataError } {
+    if move previous is .Some(visit) {
+        let player = start_effects(tables, files.numbers, effects)
+        let round = resume_round(rules, files.world, files.numbers, visit.state.clone(), visit.seconds, move player)
+        round.exits = visit.exits.clone()
+        return move round
+    }
+    let .Some(round) = begin_round(rules, files.world, files.numbers, tables, effects) else { fail data_tables.make_error(NO_SAVED_FORM) }
+    round
+}
