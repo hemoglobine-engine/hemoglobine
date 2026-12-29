@@ -202,6 +202,24 @@ For scenery that must not open, set `app.renderer.hidden_ring` to a `flat_render
 
 In Room, start `--third --at 0.7,-3.6 --yaw 0 --pitch -12 --far 9 --shot house.png` with and without `--cutout`, `--ring` and `--whole-material NAME`. `--isometric 5 --cutout-path` shows the way around the house. In the editor, open the command `cutout` of the running game, choose what opens, and then choose **Isometric**.
 
+## Scan of hidden characters
+
+A scan shows the parts of a character that something else hides, as a grid with a bright rim and one line that sweeps down the picture. What is visible keeps its look. Turn the scan on for the whole picture and for each character:
+
+```blood
+app.renderer.instances.update(guard) { mut instance => instance.scan = .Some(model_renderer.Scan { opacity: 0.8, density: 2.0 }) }
+app.renderer.characters[player].scan = .Some(model_renderer.Scan {})
+let settings = flat_renderer.RenderSettings { scan: .Some(flat_renderer.ScanFill { color: math.Vec3.new(0.2, 0.9, 1.0) }) }
+```
+
+- `Scan` belongs to one character: `opacity` from 0 to 1, and `density` for its grid. A density of 2 has lines twice as close.
+- `ScanFill` holds for all scanned characters: `color`, `grid_spacing` in window pixels, `speed` in sweeps per second, and `rim` for the brightness of the edge of the body.
+- The grid stands still on the screen while the character moves. The line follows the time of the scene, so it stops when the game stops.
+- A character does not count as hidden by itself, for example an arm behind the own chest. Everything with the same `owner_id` is one character, so give a held weapon the same `owner_id` and a scan too. Another character in front does count.
+- Without `RenderSettings.scan`, or without a scanned character in the view, the scan runs no pass and makes no texture.
+- An object thinner than about three pixels of the scene hides nothing for the scan.
+- Try `samples/room` with `--scan`, and `samples/animation` with `--scan` for `character_renderer`.
+
 ## Lamps
 
 ```blood

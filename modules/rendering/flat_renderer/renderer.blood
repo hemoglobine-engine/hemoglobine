@@ -63,6 +63,7 @@ pub struct Renderer {
     priv lamp_glow_pipeline: platform.Pipeline
     priv material_pipelines: MaterialPipelines
     priv outlines: Outlines
+    priv scan_passes: ScanPasses
     priv scene_depth_state: platform.DepthState
     priv targets: RenderTargets
     pub shapes: Shapes
@@ -117,7 +118,7 @@ fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
     sky.free()
 }
 
-@derive(Copy) struct DrawLists { camera: u64, cascades: CascadeLists, skylight: SkyLists, lamps: LampLists, emissive: Option<u64>, mirrored: Option<u64>, outlined: Option<u64>, opening: Option<u64>, transparent: u64, has_rough_glass: bool, probed: Option<ProbeLists> }
+@derive(Copy) struct DrawLists { camera: u64, cascades: CascadeLists, skylight: SkyLists, lamps: LampLists, emissive: Option<u64>, mirrored: Option<u64>, outlined: Option<u64>, scanned: Option<ScanLists>, opening: Option<u64>, transparent: u64, has_rough_glass: bool, probed: Option<ProbeLists> }
 
 // What the passes of the engine draw. Nothing of it changes after `prepare`, so the workers can record all of them at once.
 // `is_smoothed` says that the antialiasing joins this frame with the ones before it. Without `shutter` the motion is not blurred.
@@ -161,6 +162,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let material_pipelines = MaterialPipelines.new(gpu, library)?
     let lamp_glow = lamp_glow_pipeline(gpu, library)?
     let outlines = Outlines.new(gpu, library)?
+    let scan_passes = ScanPasses.new(gpu, library)?
     let scene_depth_state = gpu.create_depth_state(.GreaterEqual, false)
     let bodies = model_renderer.Renderer.new(gpu, shaders)?
     let visibility = model_renderer.Visibility.new(gpu, shaders)?
@@ -191,7 +193,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     Renderer {
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, visibility, outdoor, character_draws: characters, decals, fog, ambient_sky: sky, atmosphere: move air, night_pipelines, surroundings, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), lamp_shadows, diffuse, near_shadows, light_pipelines, mirror, reflections, receiver_pipeline, volume_fog,
-        transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, lamp_glow_pipeline: lamp_glow, material_pipelines, outlines, scene_depth_state, targets
+        transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, lamp_glow_pipeline: lamp_glow, material_pipelines, outlines, scan_passes, scene_depth_state, targets
         shapes, auto_exposure, antialiasing, finishing, model_pictures, graph: .Some(move graph)
     }
 }
@@ -344,6 +346,7 @@ pub fn Renderer.prepare(
     let cutout: Option<model_renderer.Cutout> = if is_game_view { renderer.cutout } else { .None }
     let opens = renderer.model_draws.begin_cutout(cutout, renderer.view)
     if is_game_view && renderer.hidden_ring.is_some() && renderer.cutout_passes.is_some() { renderer.request_soft_depth() }
+    if options.scan.is_some() { renderer.model_draws.prepare_scans(renderer.instances) }
     renderer.update_cascades(frame_sky.sun_direction, focus, ground_heights)
     renderer.update_lamps(focus)
     if !renderer.drawing_local_probe {
@@ -388,6 +391,8 @@ pub fn Renderer.prepare(
     if emissive.is_some() { views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Emissive }) }
     let outlined: Option<u64> = if renderer.model_draws.outline_count() > 0 { .Some(views.len()) } else { .None }
     if outlined.is_some() { views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Outlined }) }
+    let scanned_models: Option<u64> = if renderer.model_draws.scan_count() > 0 { .Some(views.len()) } else { .None }
+    if scanned_models.is_some() { views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Scanned }) }
     let mirrored: Option<u64> = if renderer.mirror_frustum() is .Some(frustum) {
         views.push(model_renderer.CullView { frustum, draw_filter: .Visible })
         .Some(views.len() - 1)
@@ -402,6 +407,10 @@ pub fn Renderer.prepare(
     if is_smoothed || renderer.refraction.with_light { renderer.antialiasing.resize_light(renderer.gpu, renderer.targets.light.w, renderer.targets.light.h) }
     renderer.model_views = move views
     let probed = renderer.list_probed()
+    let scanned_characters: Option<u64> = if options.scan.is_some() { renderer.character_draws.list_scans(renderer.characters, camera_frustum) } else { .None }
+    // A frame in which the camera sees no scanned character runs no pass for them.
+    let seen_models: Option<u64> = if scanned_models is .Some(list) && renderer.model_draws.draw_count(list) > 0 { .Some(list) } else { .None }
+    let scanned: Option<ScanLists> = if seen_models.is_some() || scanned_characters.is_some() { .Some(ScanLists { models: seen_models, characters: scanned_characters }) } else { .None }
     if renderer.gpu_occlusion && renderer.targets.depth.samples == 1 { let _ = renderer.model_draws.list_occluders(0) }
     renderer.receiver_list = .None
     // An opened receiver has a hole. The whole surface would put its reflection into it.
@@ -429,7 +438,7 @@ pub fn Renderer.prepare(
         renderer.reflections.follow_day(frame_sky, renderer.auto_exposure.blend)
         renderer.daylight = renderer.read_daylight(frame_sky, options)
     }
-    let lists = DrawLists { camera: 0, cascades, skylight: above, lamps, emissive, mirrored, outlined, opening, transparent, has_rough_glass: renderer.model_draws.has_rough_glass(transparent), probed }
+    let lists = DrawLists { camera: 0, cascades, skylight: above, lamps, emissive, mirrored, outlined, scanned, opening, transparent, has_rough_glass: renderer.model_draws.has_rough_glass(transparent), probed }
     let prepared = renderer.record_until_scene(frame, FrameData { lists, particles, sky: frame_sky.shader_data(), lit_air: frame_sky.lit_air, settings: options.in_air(frame_sky), is_smoothed, shutter })
     if follows_last_frame { renderer.view.finish_frame() }
     prepared
