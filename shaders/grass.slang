@@ -25,8 +25,10 @@ GrassFragment grass_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV
     uint corner = vertex_id % 3;
     float blade = float(vertex_id / 3);
     float4 random = float4(hash21(float2(tuft.random * 971, blade)), hash21(float2(blade, tuft.random * 613)), hash21(float2(tuft.random * 383, blade + 7)), hash21(float2(blade + 11, tuft.random * 751)));
-    float distance = length(root.xz - view.eye.xz), last = GRASS_REACH * (0.35 + 0.65 * sqrt(tuft.random));
-    float grown = view.ortho_span > 0 ? 1 : 1 - smoothstep(0.8 * last, last, distance);
+    // The game may fill its grass grid around the player even while the editor looks elsewhere.
+    float2 center = view.ortho_span > 0 ? style.center : view.eye.xz;
+    float distance = length(root.xz - center), last = GRASS_REACH * (0.35 + 0.65 * sqrt(tuft.random));
+    float grown = 1 - smoothstep(0.8 * last, last, distance);
     GrassFragment out;
     out.position = float4(0, 0, -1, 1);
     out.normal = float3(0, 1, 0);
