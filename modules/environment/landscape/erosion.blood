@@ -1,0 +1,76 @@
+namespace landscape
+
+// A tool owns a device and its pipelines for its lifetime. No GPU state
+// crosses into the document, game, undo stack or level checker.
+pub struct Erosion {
+    priv gpu: platform.Gpu
+    priv route: platform.ComputePipeline
+    priv resolve: platform.ComputePipeline
+    priv collect: platform.ComputePipeline
+}
+
+pub fn Erosion.open(folder: str) -> Erosion needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    let gpu = platform.Gpu.open()?
+    let shaders = shader_library.Shaders.open([folder.clone()], [], [])?
+    shaders.precompile(gpu, ["erosion"])?
+    let lib = shaders.library("erosion")?
+    let route = gpu.create_compute_pipeline(lib, "erode_route")?
+    let collect = gpu.create_compute_pipeline(lib, "erode_collect")?
+    let resolve = gpu.create_compute_pipeline(lib, "erode_resolve")?
+    Erosion { gpu, route, collect, resolve }
+}
+
+// A fresh simulation always starts below hand edits, ignoring any old
+// transfer. Only publish the readback once all passes have succeeded.
+pub fn Erosion.run(solver: Erosion, stack: TerrainStack, grid: HeightGrid) -> Vec<f32> needs { platform.Rt } fails { platform.GpuError } {
+    let layer: view MountainLayer = stack.mountains
+    let n = grid.rows * grid.cols
+    if !layer.visible || layer.mask.len() != n || layer.relief.len() != n || stack.base_heights.len() != n || !layer.mask.any({ m => m > 0 }) {
+        fail platform.GpuError { message: "Generate mountains, show the layer and paint an erosion mask first." }
+    }
+    let state: Vec<f32> = Vec.filled(4 * n, 0.0)
+    for i in 0..n {
+        state[i * 4] = stack.base_heights[i] + layer.relief[i]
+        state[i * 4 + 1] = layer.mask[i].to_f32() / 255.0
+    }
+    let ground = solver.gpu.create_buffer_f32(state)
+    defer ground.free()
+    let flux = solver.gpu.create_private_buffer(n * 16) // float4
+    defer flux.free()
+    let result: Vec<f32> = Vec.filled(n, 0.0)
+    let transfer = solver.gpu.create_buffer_f32(result)
+    defer transfer.free()
+    let resolved = solver.gpu.create_buffer(n * 4) // one f32 per point
+    defer resolved.free()
+    let frame = solver.gpu.begin_frame()
+    let pass = frame.begin_compute_pass("mountain erosion")
+    let size = platform.Extent { w: grid.cols, h: grid.rows }
+    let group = platform.Extent { w: 8, h: 8 } // erosion.slang
+    let steps = 32u64 // No source for rain duration.
+    for step in 0..steps {
+        // Compute slots in docs/roadmap.md. Each source has exactly one
+        // receiver. Reading flux in the next pass needs no atomic adds.
+        pass.set_pipeline(solver.route)
+        pass.set_data(0, [grid.cols.to_f32(), grid.rows.to_f32(), grid.spacing.to_f32(), (steps - step - 1).to_f32()])
+        pass.set_buffer(1, ground, 0)
+        pass.set_buffer(2, flux, 0)
+        pass.dispatch_threads(size, group)
+        pass.memory_barrier()
+        pass.set_pipeline(solver.collect)
+        pass.set_buffer(3, transfer, 0)
+        pass.dispatch_threads(size, group)
+        pass.memory_barrier()
+    }
+    pass.set_pipeline(solver.resolve)
+    pass.set_buffer(4, resolved, 0)
+    pass.dispatch_threads(size, group)
+    pass.end()
+    if frame.commit_async().wait().error is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
+    resolved.read_f32(mut result)
+    for i in 0..n {
+        if (layer.mask[i] == 0 && result[i] != 0.0) || !(state[i * 4] + result[i]).is_finite() {
+            fail platform.GpuError { message: "Erosion returned invalid heights. The previous terrain is unchanged." }
+        }
+    }
+    result
+}

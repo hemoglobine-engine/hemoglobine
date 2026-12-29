@@ -326,6 +326,18 @@ Paint stores N premultiplied coverages. A dab multiplies all of them by the unco
 
 The workbench checks the original manifest and installs new blocks before the manifest in a guarded save. A missing or damaged block prevents loading the candidate. Previously written blocks remain on disk so old manifests can still open. Standard builds follow the referenced blocks. The existing grid limits still apply.
 
+### Generate and erode
+
+Open **Terrain → Generate and erode**. Enter a whole seed from 0 through 4294967295 and press **Generate**. The mountains scale with the shorter side of the field and fade at its edges. Generate again to replace them, keeping the mask and clearing the previous erosion. **Hide layer** restores the ground under both operations. **Show layer** brings them back together.
+
+Drag **Paint mask** over slopes on the map or in **Paint in 3D**. The blue area on the map follows the radius and soft edge of your brush. **Erase** clears a strip. Choose a contrasting material by clicking **Sediment** to cycle through the palette. It starts on gravel when available. Press **Erode mask**. On the map, dark lines show cuts and gold shows deposits. In 3D, look for channels with the chosen material on the ground below them. With only one material the shape and map still show the deposits. Add a second material for contrast in 3D. Changing the mask clears the simulation until you erode again. Undo and Redo include these changes. Save to keep the result in Play.
+
+The fixed `stack.mountains` layer sits between the base and hand edits. Its optional manifest record stores a seed, visibility, a mask digest and, after erosion, a transfer digest and zero-based sediment slot. Each block runs in row order. The mask holds one byte per vertex. Transfer holds one little-endian float per vertex in metres, negative for a cut and positive for a deposit. Positive thickness blends the selected material up to full cover at one tenth of a grid interval. Hand edits, river beds, roads and biome rules still apply above it and may cover it.
+
+Call `stack.mountains.generate(file.grid(), seed)` for seeded ridge noise. Set mask bytes from 0 to 255. Open `landscape.Erosion` with the engine shader directory on the authoring worker and call `solver.run(stack, file.grid())`. Assign the returned transfer and a valid sediment slot, then recompose the grid and refresh roads, water and biomes. Repeating starts from the same base and seed. Loading the saved result needs no compute pass.
+
+The GPU routes runoff to the steepest of eight neighbours inside the mask. Runoff that collects from multiple cells cuts channels and carries soil. A sink traps its load, and the last step settles everything still in transit. A three-sample filter spreads the change within the mask to soften sharp deposits at confluences. This is a grid approximation for shaping terrain. It cannot resolve channels narrower than the grid or carry soil across a clear mask. The ridge profile, 32 rain steps, retention, carrying capacity, cut limit, map colours and deposit coverage scale have no source.
+
 ### Road curves
 
 The optional `stack.roads` array in the manifest holds one `landscape.RoadCurve` per [editor road](start.md#roads-and-paths). Each stores `points` with world `x` and `z` in metres, positive full `width`, positive `verge` in metres and a zero-based material `channel`. A curve needs at least two distinct successive points on the grid. The authoring limits are 128 roads, 4096 points and 65536 metres of control lines in total (no source). The legacy grid and existing layer blocks need no road data.
