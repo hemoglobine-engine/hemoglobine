@@ -1,0 +1,77 @@
+namespace game_editor
+
+// The worker owns Blood Terminal's local PTY. One request at a time applies
+// backpressure to output and lets input and resize go through on every turn.
+struct ShellTurn {
+    start: Option<workbench.ProjectShell> = .None
+    stop: bool = false
+    size: vt.GridSize
+    actions: Vec<ui.terminal.PaneAction> = []
+}
+struct ShellReply { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), ended: str = "" }
+struct ShellWorker { requests: std.sync.Channel<ShellTurn>, replies: std.sync.Channel<ShellReply> }
+
+fn ShellWorker.new() -> ShellWorker { ShellWorker { requests: std.sync.Channel.new<ShellTurn>(1), replies: std.sync.Channel.new<ShellReply>(1) } }
+
+fn ShellWorker.stop(worker: ShellWorker) {
+    worker.requests.close()
+    worker.replies.close()
+}
+
+fn ShellWorker.release(move worker: ShellWorker) {
+    let ShellWorker { requests, replies } = move worker
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+fn ShellWorker.run(worker: ShellWorker) needs { pty.PtySys, std.os.Libc } {
+    loop {
+        let turn = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let .Some(shell) = turn.start.take() else { continue }
+        let child = try { ui.terminal.LocalSession.spawn_with_env(shell.program, shell.arguments.view_of(), shell.folder, turn.size, [("PWD", shell.folder.clone())])? } catch {
+            error => {
+                let _ = worker.replies.send(ShellReply { ended: "Cannot start ${shell.program} · $error" })
+                continue
+            }
+        }
+        let result = try { worker.session(mut child, move turn)? } catch { error => "Terminal I/O · $error" }
+        let status = child.close()
+        let ended = if result != "exit" { result } else {
+            match status { .Exited(code) => "Shell exited · $code", .Signaled(signal) => "Shell ended · signal $signal", .Unknown => "Shell ended" }
+        }
+        let _ = worker.replies.send(ShellReply { ended: move ended })
+    }
+}
+
+priv fn ShellWorker.session(worker: ShellWorker, mut child: ui.terminal.LocalSession, move turn: ShellTurn) -> str needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let offset = 0u64
+    loop {
+        if turn.stop { return "" }
+        for action in turn.actions {
+            match action {
+                .SendBytes(data) => child.enqueue_write(data.view_of())?
+                .ResizePty { size, pixels } => child.resize(size, pixels)?
+                _ => ()
+            }
+        }
+        if child.has_pending_tx() { let _ = child.flush_tx()? }
+        if offset == bytes.len() {
+            bytes.clear()
+            offset = 0
+            match child.poll_read(mut bytes)? {
+                .Eof => return "exit"
+                .Pending => if child.try_wait().is_some() { return "exit" }
+                .Ready(_) => ()
+            }
+        }
+        // No source for this per-frame budget. Bound the work of PaneState.feed
+        // even when a single LocalSession.poll_read returns its full 64 KiB.
+        let end = std.num.min(offset + 4096, bytes.len())
+        let reply = ShellReply {}
+        reply.bytes.push_bytes(bytes.view_range(offset, end))
+        offset = end
+        if worker.replies.send(move reply).is_err() { return "" }
+        turn = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return "" }
+    }
+}

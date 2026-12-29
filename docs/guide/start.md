@@ -263,6 +263,17 @@ engine/tools/editor.sh .
 
 It shows the running game with its objects, its light and its level, and builds it again with ⌘R. [`docs/harness.md`](../harness.md) lists what it has.
 
+### Terminal
+
+Open **Terminal** on the bottom shelf. Blood Terminal starts your interactive shell in the open project’s folder. Drag the divider up to make more room for `vim`. The shell runs with your account’s permissions. Commands typed here can change files directly. The editor’s existing review of outside changes still applies.
+
+- Click the grid to type. Control keys and Escape go to the shell. Click the stage or another panel to use its shortcuts again.
+- Use the wheel or trackpad to scroll through history. Press ⌘F and type a search. Return goes to the next match, Shift–Return to the previous one, and Escape closes Find.
+- Drag across text and press ⌘C to copy it. Press ⌘V to paste. Confirm a paste containing line breaks or control characters only after checking the text.
+- Switching tabs keeps the shell running. After `exit`, use **Restart shell**. Changing projects or closing the editor ends the session, so save work in the shell first.
+
+The editor embeds Blood’s `ui.terminal` pane. Its `LocalSession` runs on a worker. The editor presents each new game picture before passing a bounded chunk of shell output to `PaneState`. The tab supports local sessions only. It ignores clipboard requests from shell output and does not open links.
+
 ## The calls of a module
 
 ```zsh
