@@ -1,3 +1,4 @@
+#include "weather.slang"
 #include "flat_renderer_surface.slang"
 
 // As in water_waves.slang, the PCG hash from Jarzynski and Olano (2020).
@@ -110,6 +111,10 @@ void particle_simulate_cs(uint3 id : SV_DispatchThreadID) {
             float factor = drag * dt > 0.0001 ? (1 - exp(-drag * dt)) / drag : dt;
             // The drag pulls a mote toward the air. The swirls rise at their own speed, so one turns over in eddy size / speed.
             float3 air = tick.wind.xyz;
+            if (tick.field[0].w > 0) {
+                air.y = 0;
+                air.xz = wind_at(tick.field, before.xz);
+            }
             if (p.tint.w > 0) air += p.tint.w * curl_noise((p.position_age.xyz - float3(0, p.tint.w * view.time, 0)) * abs(p.size.w));
             p.velocity_life.xyz += (p.acceleration_drag.xyz + drag * (air - old_velocity)) * factor;
             p.position_age.xyz += (old_velocity + p.velocity_life.xyz) * (dt * 0.5);
