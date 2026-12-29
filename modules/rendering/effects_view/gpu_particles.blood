@@ -30,7 +30,14 @@ pub struct GpuParticles {
 // A step holds buffer references for a single frame. Keep the pool alive until
 // the frame is submitted. All dispatches use the view of this frame.
 @derive(Copy) pub struct ParticleStep {
-    priv tick: ParticleTick
+    priv elapsed: f32
+    priv reset: bool
+    priv start: u32
+    priv births: u32
+    priv burst_count: u32
+    priv capacity: u32
+    priv wind: math.Vec3
+    priv field: Option<weather.WindField>
     priv pipelines: ParticlePipelines
     pub states: platform.BufferRef
     pub order: platform.BufferRef
@@ -119,42 +126,52 @@ pub fn GpuParticles.emit(mut particles: GpuParticles, burst: effects.GpuBurst, c
 
 pub fn GpuParticles.advance(mut particles: GpuParticles, seconds: f32) -> ParticleStep needs { platform.Rt } {
     assert seconds.is_finite() && seconds >= 0.0
-    let tick = ParticleTick {
-        elapsed: seconds, reset: if particles.reset { 1 } else { 0 }
-        start: particles.cursor.to_u32(), births: particles.births.to_u32()
-        bursts: particles.pending.len().to_u32(), capacity: particles.capacity.to_u32()
-        wind: platform.float4_from(particles.wind, 0.0), field: weather.wind_rows(particles.field)
-    }
     let bytes = platform.shader_size<GpuSpawn>() * std.num.max(1, particles.pending.len())
     let upload = particles.uploads.next_buffer(bytes)
     if particles.pending.len() > 0 { upload.write_values(0, particles.pending) }
+    let step = ParticleStep {
+        elapsed: seconds, reset: particles.reset
+        start: particles.cursor.to_u32(), births: particles.births.to_u32()
+        burst_count: particles.pending.len().to_u32(), capacity: particles.capacity.to_u32()
+        wind: particles.wind, field: particles.field
+        pipelines: particles.pipelines, states: particles.states.as_ref()
+        order: particles.order.as_ref(), arguments: particles.arguments.as_ref(), bursts: upload.as_ref()
+    }
     particles.pending.clear()
     particles.cursor = (particles.cursor + particles.births) % particles.capacity
-    particles.seed = particles.seed.wrapping_add(6 * tick.births)
+    particles.seed = particles.seed.wrapping_add(6 * step.births)
     particles.births = 0
     particles.reset = false
-    ParticleStep {
-        tick, pipelines: particles.pipelines, states: particles.states.as_ref()
-        order: particles.order.as_ref(), arguments: particles.arguments.as_ref(), bursts: upload.as_ref()
+    step
+}
+
+// Prepare the upload at the pass boundary. Sort dispatches only use
+// capacity, stage and stride and do not need to pack the wind.
+priv fn ParticleStep.tick(step: ParticleStep, simulate: bool) -> ParticleTick {
+    ParticleTick {
+        elapsed: step.elapsed, reset: if step.reset { 1 } else { 0 }
+        start: step.start, births: step.births, bursts: step.burst_count, capacity: step.capacity
+        wind: platform.float4_from(step.wind, 0.0)
+        field: weather.wind_rows(if simulate { step.field } else { .None })
     }
 }
 
 pub fn ParticleStep.simulate(step: ParticleStep, pass: platform.ComputePass, view: camera.View, depth: platform.TextureRef, normal: platform.TextureRef) needs { platform.Rt } {
     pass.set_pipeline(step.pipelines.simulate)
     pass.set_data(0, view.constants)
-    pass.set_value(TICK, step.tick)
+    pass.set_value(TICK, step.tick(true))
     pass.set_buffer(BURSTS, step.bursts, 0)
     pass.set_buffer(MOTES, step.states, 0)
     pass.set_buffer(ORDER, step.order, 0)
     pass.set_texture(0, depth)
     pass.set_texture(1, normal)
-    pass.dispatch_threads(platform.Extent { w: step.tick.capacity.to_u64() }, platform.Extent { w: SORT_BLOCK / 2 })
+    pass.dispatch_threads(platform.Extent { w: step.capacity.to_u64() }, platform.Extent { w: SORT_BLOCK / 2 })
 }
 
 // First block sort and final count, plus one more cross-block compare at
 // each successive merge level and one block-local finish for each level.
 pub fn ParticleStep.sort_dispatch_count(step: ParticleStep) -> u64 {
-    let blocks = step.tick.capacity.to_u64() / SORT_BLOCK
+    let blocks = step.capacity.to_u64() / SORT_BLOCK
     let count: u64 = 2
     let per_level: u64 = 2
     while blocks > 1 {
@@ -168,7 +185,7 @@ pub fn ParticleStep.sort_dispatch_count(step: ParticleStep) -> u64 {
 // Each dispatch depends on the preceding one. A serial pass inserts barriers
 // between dispatches on both backends.
 pub fn ParticleStep.sort(step: ParticleStep, pass: platform.ComputePass) needs { platform.Rt } {
-    let tick = step.tick
+    let tick = step.tick(false)
     let groups = platform.Extent { w: tick.capacity.to_u64() / SORT_BLOCK }
     let lanes = platform.Extent { w: SORT_BLOCK / 2 }
     pass.set_pipeline(step.pipelines.block)
