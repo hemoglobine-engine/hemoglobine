@@ -221,7 +221,19 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
 | A missing system, `request_system` | what is missing and what for | names a module that does it already, or shows the request on the page Requests, where a person approves or declines |
 
-The engine remembers what it has saved in a project that New project of the editor made. A file that somebody changed with another program is listed on the page Problems, and no agent changes, starts, builds or packs the game until a person has accepted it or taken it back. The person can start it all the same. The workspace of the engine has no such record, because people develop it by hand. What Take back removes, and what the engine saves over, stays in `.hemoglobine/taken_back`, each copy in a folder with a number. While such a file waits for an answer, the engine measures no goals either, because to measure is to run the code of the game.
+### Review a terminal agent’s changes
+
+Open **Problems** to see outside changes in one list. **New project** starts a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
+
+Choose **Diff** beside a file. Red lines with a minus sign show the recorded text. Green lines with a plus sign show the text on disk. The blue header gives the old and new line ranges. A tab appears as an arrow and a carriage return as ␍. Use the arrows to move between changes and **Source** to open the current location in the code panel. A removed file has no current source.
+
+- **Accept change** updates the record with just that group of lines.
+- **Take back change** restores those lines on disk. The editor keeps the displaced file under `.hemoglobine/taken_back` in a numbered folder.
+- **Accept file** and **Take back file** decide the whole file, including empty and binary files. **Accept all** and **Take all back** apply to the full list.
+
+Unanswered changes stay visible. If either version changes before a decision, review the refreshed diff. An unsaved source draft stays in the code panel. Review compares the recorded and on-disk files only.
+
+Only a person can answer. Until the last change is resolved, the engine blocks agent edits, starts, builds, tests, packaging and goal measurements. A person can still start the game. Terminal programs retain their own file permissions.
 
 Two things stay possible, and a person should know them. The check for numbers reads the source of the rules. It follows names, constants, functions and lists, so a speed that is put together from 0 and 1 is refused, but it proves nothing about somebody who hides a number on purpose. And `apps/check_scenes --accept` is a program for the person: it writes `known_faults.json` without the engine, so in a project with a record the file shows up on the page Problems like any other change from outside, until the person accepts it.
 
