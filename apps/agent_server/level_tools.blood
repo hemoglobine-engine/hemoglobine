@@ -1,7 +1,8 @@
 namespace agent_server
 
-// The one tool with which an agent changes a level. It takes names and a count, and no coordinate: the level computes each place.
+// The tools with which an agent changes a level. They take names and a count, and no coordinate: the level computes each place, and the checks compute each repair.
 const PLACE_TOOL: str = "place"
+const REPAIR_TOOL: str = "repair_levels"
 priv const PLACE_NANOSECONDS: u64 = 15_000_000_000
 
 // How far a change of a level is. Each running game of the project is asked first which level it edits, because it may hold changes that no file has.
@@ -10,18 +11,25 @@ enum PlaceStep {
     // The games that nobody has asked yet.
     Open { games: Vec<u64> }
     Asked { game: u64, request: u64, games: Vec<u64> }
-    Sent { game: u64, request: u64 }
+    // The game makes the change, or says in a dry run if it would.
+    Sent { game: u64, request: u64, proof: LevelProof }
 }
 
-struct PlaceOrder { level: str, arguments: str, from_selection: bool = false, is_dry: bool = false }
+// What a call does with a level. Each kind of work has its own proof in `prove_level` and its own command in a running game. The way to the file and into the game is the same for all.
+@derive(Copy, Eq) enum LevelWork { Place, Repair }
+
+fn LevelWork.command(work: LevelWork) -> str { match work { .Place => level_commands.PLACE_COMMAND, .Repair => level_commands.REPAIR_COMMAND } }
+
+struct PlaceOrder { level: str, arguments: str, from_selection: bool = false, is_dry: bool = false, work: LevelWork = .Place }
 
 // A changed level that the checks have passed, with a sentence about the change and the list of what becomes different.
-struct LevelProof { text: str, words: str, plan: levels.ChangePlan }
+// `arguments` go to a running game with the command of the work, and `left` are the faults that a repair does not mend.
+struct LevelProof { text: str, words: str, plan: levels.ChangePlan, arguments: str, left: Vec<scene_checks.Finding> = [] }
 
 @derive(std.Json) priv struct SelectedGame { state: str, process: u64, level_file: str }
 @derive(std.Json) priv struct Selection { folder: str, project: str, game: Option<SelectedGame>, level_item: Option<u64>, level_items: Vec<u64> }
 
-@derive(std.Json) priv struct RunningLevel { file: str, is_saved: bool, text: Option<str> = .None }
+@derive(std.Json) priv struct RunningLevel { file: str, is_saved: bool, text: Option<str> = .None, locked: Vec<u64> = [] }
 @derive(std.Json) priv struct PlaceReply { words: str, is_saved: bool }
 
 fn level_tools(terminal: bool = false) -> Vec<agent_protocol.Tool> {
@@ -31,7 +39,13 @@ fn level_tools(terminal: bool = false) -> Vec<agent_protocol.Tool> {
     }
     parameters.push(parameter("dry_run", .Boolean, "Changes nothing. The answer lists each change that the same call would make, and says if the file would change."))
     parameters.push(parameter("level", .Text, "The level file, such as `level.json`. Only needed when the project has several."))
-    [tool(PLACE_TOOL, "Place", "Changes a level by relations: puts a new thing `on`, `against`, `beside`, `between` or `in` something, arranges many, gives a thing that is there (`id`) new relations or properties, or removes it. The engine computes the place, keeps the relation in the file, and moves the thing along when its target moves. Before anything is saved, `check_levels` proves the result. When a relation cannot be kept, nothing changes, and the answer names it and what is in the way. A game that runs and edits the level makes the change itself, so that `undo` takes it back.", move parameters, false)]
+    [
+        tool(PLACE_TOOL, "Place", "Changes a level by relations: puts a new thing `on`, `against`, `beside`, `between` or `in` something, arranges many, gives a thing that is there (`id`) new relations or properties, or removes it. The engine computes the place, keeps the relation in the file, and moves the thing along when its target moves. Before anything is saved, `check_levels` proves the result. When a relation cannot be kept, nothing changes, and the answer names it and what is in the way. A game that runs and edits the level makes the change itself, so that `undo` takes it back.", move parameters, false)
+        tool(REPAIR_TOOL, "Repair levels", "Mends the simple faults of one level together: moves what floats, sinks, stands in something else or lies outside of the field, sets a suspicious scale to 1, and removes the name of a clip that is missing. It saves once and checks again, and the answer lists each change with its old and its new value and names each fault that is left, with the reason. What belongs to a prefab or stands by a relation is not moved. A game that runs and edits the level makes the changes itself, and one `undo` takes them all back.", [
+            parameter("dry_run", .Boolean, "Changes nothing. The answer lists each change that the same call would make, and says if the file would change.")
+            parameter("level", .Text, "The level file, such as `level.json`. Only needed when the project has several.")
+        ], false)
+    ]
 }
 
 fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
@@ -62,15 +76,27 @@ fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.js
         server.refuse(call, reason)
         return
     }
+    server.begin_level_work(call, PlaceOrder { level, arguments: request, is_dry: data_flag(arguments, "dry_run") })
+}
+
+fn Server.repair_levels(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match server.find_level(data_tables.text_or(arguments, "level", "")) {
+        .Ok(level) => server.begin_level_work(call, PlaceOrder { level: level.clone(), arguments: "{}", is_dry: data_flag(arguments, "dry_run"), work: .Repair })
+        .Err(reason) => server.refuse(call, reason)
+    }
+}
+
+// Finds the running games of the project that has the level. Each of them is asked before anything changes.
+priv fn Server.begin_level_work(mut server: Server, call: agent_protocol.Call, move order: PlaceOrder) needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     server.bench.find_other_games()
-    let owner = server.owner_of(level)
+    let owner = server.owner_of(order.level)
     let games: Vec<u64> = []
     for i in 0..server.bench.games.len() {
         if server.bench.games[i].state == .Ended || server.bench.games[i].state == .Building { continue }
         if owner.is_some() && server.bench.workspace.find(server.bench.games[i].name) == owner { games.push(server.bench.games[i].number) }
     }
     for game in games { server.bench.connect_game(game) }
-    server.wait_for(call, .Place { order: PlaceOrder { level, arguments: request, is_dry: data_flag(arguments, "dry_run") }, step: .Open { games } })
+    server.wait_for(call, .Place { order: move order, step: .Open { games } })
 }
 
 // The whole path of the level that a call means.
@@ -138,10 +164,10 @@ fn Server.advance_place(mut server: Server, item: Waiting, order: PlaceOrder, st
                 return .Some(.Place { order: order.clone(), step: .Asked { game, request, games: games[k + 1..].to_vec() } })
             }
             if order.from_selection { server.refuse(item.call, "The editor's game no longer has that level open.") }
-            else { server.place_in_file(item.call, order) }
+            else { server.change_file(item.call, order) }
         }
         .Asked { game, request, games } => match hear(replies, game, request) {
-            .Says(value) => return server.place_in_game(item.call, order, game, games, value)
+            .Says(value) => return server.change_in_game(item.call, order, game, games, value)
             .Refuses(reason) => server.refuse(item.call, "${server.name_of(game)} does not give its level, so nothing was changed: $reason", .Game(game))
             .Waits => {
                 if server.has_ended(game) { return .Some(.Place { order: order.clone(), step: .Open { games: games.clone() } }) }
@@ -149,16 +175,21 @@ fn Server.advance_place(mut server: Server, item: Waiting, order: PlaceOrder, st
                 server.refuse(item.call, "${server.name_of(game)} does not say if it holds changes of the level, so nothing was changed. `stop_game` ends it.")
             }
         }
-        .Sent { game, request } => match hear(replies, game, request) {
+        .Sent { game, request, proof } => match hear(replies, game, request) {
             .Says(value) => {
                 let reply = (try { std.json.decode<PlaceReply>(value)? }).ok() ?? PlaceReply { words: value.clone(), is_saved: false }
+                if order.is_dry {
+                    server.say_dry_run(item.call, order, proof, game)
+                    return .None
+                }
                 let note = if reply.is_saved { "The game has saved it." } else { "The level of the game has other changes that are not saved, so this one is not saved either: `game_command` with `level_save` writes all of them." }
-                server.say(item.call, "${reply.words}. ${server.name_of(game)} runs and has made the change, and `undo` takes it back. $note", .Game(game))
+                let words = "${reply.words}. ${server.name_of(game)} runs and has made the change, and `undo` takes it back. $note"
+                if order.work == .Place { server.say(item.call, words, .Game(game)) } else { server.say_work(item.call, order, proof, words, reply.is_saved, .Game(game)) }
             }
             .Refuses(reason) => server.refuse(item.call, "nothing was changed: $reason", .Game(game))
             .Waits => {
-                if !server.has_ended(game) && !is_late { return .Some(.Place { order: order.clone(), step: .Sent { game, request } }) }
-                server.refuse(item.call, "${server.name_of(game)} did not say if it made the change. `check_levels` and `game_command` with `level` show the level.")
+                if !server.has_ended(game) && !is_late { return .Some(.Place { order: order.clone(), step: .Sent { game, request, proof: proof.clone() } }) }
+                if order.is_dry { server.refuse(item.call, "${server.name_of(game)} did not say if it would make the change. Nothing was changed.") } else { server.refuse(item.call, "${server.name_of(game)} did not say if it made the change. `check_levels` and `game_command` with `level` show the level.") }
             }
         }
     }
@@ -166,7 +197,7 @@ fn Server.advance_place(mut server: Server, item: Waiting, order: PlaceOrder, st
 }
 
 // The game answered which level it holds. Another level is none of its business.
-priv fn Server.place_in_game(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, game: u64, games: [u64], value: str) -> Option<Wait> needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+priv fn Server.change_in_game(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, game: u64, games: [u64], value: str) -> Option<Wait> needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let .Some(at) = server.bench.find_game(game) else { return .Some(.Place { order: order.clone(), step: .Open { games: games.to_vec() } }) }
     let name = server.bench.games[at].name.clone()
     let .Some(running) = (try { std.json.decode<RunningLevel>(value)? }).ok() else {
@@ -176,10 +207,6 @@ priv fn Server.place_in_game(mut server: Server, call: agent_protocol.Call, orde
     let index = server.game_level_index(at)
     let folder = server.game_levels[index].folder.clone()
     if std.path.normalize(if running.file.starts_with("/") { running.file.clone() } else { "$folder/${running.file}" }) != order.level { return .Some(.Place { order: order.clone(), step: .Open { games: games.to_vec() } }) }
-    if !server.bench.games[at].commands.any({ info => info.name == level_commands.PLACE_COMMAND }) {
-        server.refuse(call, "$name runs and edits this level, and its build is older than this tool, so ${if running.is_saved { "it would later write its old level over the change" } else { "changes that are not saved would be lost" }}. Nothing was changed. `start_game` brings it up to date.", .Game(game))
-        return .None
-    }
     let base = if running.text is .Some(text) { text.clone() } else {
         match read_level_file(order.level) {
             .Ok(text) => text.clone()
@@ -189,24 +216,38 @@ priv fn Server.place_in_game(mut server: Server, call: agent_protocol.Call, orde
             }
         }
     }
-    match server.prove_place(order, base) {
-        .Ok(proof) => if order.is_dry {
-            server.say_plan(call, proof, .Game(game))
-            return .None
-        }
+    let proof = match server.prove_level(order, base, running.locked) {
+        .Ok(found) => found.clone()
         .Err(reason) => {
             server.refuse(call, reason, .Game(game))
             return .None
         }
     }
-    let .Some(request) = server.bench.send(game, level_commands.PLACE_COMMAND, order.arguments) else {
+    // Without a change there is nothing that the game has to do.
+    if !proof.plan.changes_file {
+        server.say_plan(call, order, proof, "", .Game(game))
+        return .None
+    }
+    let command = order.work.command()
+    if !server.bench.games[at].commands.any({ info => info.name == command }) {
+        server.refuse(call, "$name runs and edits this level, and its build is older than this tool, so ${if running.is_saved { "it would later write its old level over the change" } else { "changes that are not saved would be lost" }}. Nothing was changed. `start_game` brings it up to date.", .Game(game))
+        return .None
+    }
+    // The game saves the change only when it holds no other ones, so with them the file stays as it is.
+    proof.plan.changes_file = running.is_saved
+    // `level_place` has no dry run. The other commands have one, because only the game knows what a person has locked and if somebody else has written its file.
+    if order.is_dry && order.work == .Place {
+        server.say_dry_run(call, order, proof, game)
+        return .None
+    }
+    let .Some(request) = server.bench.send(game, command, proof.arguments) else {
         server.refuse(call, "$name does not listen, so nothing was changed")
         return .None
     }
-    .Some(.Place { order: order.clone(), step: .Sent { game, request } })
+    .Some(.Place { order: order.clone(), step: .Sent { game, request, proof } })
 }
 
-priv fn Server.place_in_file(mut server: Server, call: agent_protocol.Call, order: PlaceOrder) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn Server.change_file(mut server: Server, call: agent_protocol.Call, order: PlaceOrder) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let base = match read_level_file(order.level) {
         .Ok(text) => text.clone()
         .Err(reason) => {
@@ -214,10 +255,10 @@ priv fn Server.place_in_file(mut server: Server, call: agent_protocol.Call, orde
             return
         }
     }
-    match server.prove_place(order, base) {
+    match server.prove_level(order, base, []) {
         .Ok(proof) => {
-            if order.is_dry {
-                server.say_plan(call, proof)
+            if order.is_dry || !proof.plan.changes_file {
+                server.say_plan(call, order, proof)
                 return
             }
             if server.bench.save_text(order.level, proof.text) is .Some(reason) {
@@ -225,7 +266,8 @@ priv fn Server.place_in_file(mut server: Server, call: agent_protocol.Call, orde
                 return
             }
             for watch in mut server.watches { watch.is_fresh = false }
-            server.say(call, "${proof.words}. Saved in ${server.short_path(order.level)}, and `check_levels` finds nothing new wrong with it.")
+            let place = "Saved in ${server.short_path(order.level)}"
+            if order.work == .Place { server.say(call, "${proof.words}. $place, and `check_levels` finds nothing new wrong with it.") } else { server.say_work(call, order, proof, "${proof.words}. $place.", true) }
         }
         .Err(reason) => server.refuse(call, reason)
     }
@@ -234,6 +276,22 @@ priv fn Server.place_in_file(mut server: Server, call: agent_protocol.Call, orde
 priv fn read_level_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return .Err("nothing was changed: $path: ${kind.message()}") }
     .Ok(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn Server.prove_level(server: Server, order: PlaceOrder, base: str, locked: [u64]) -> Result<LevelProof, str> needs { std.sys.Fs, std.sys.Clock } {
+    match order.work {
+        .Place => server.prove_place(order, base)
+        .Repair => .Ok(server.prove_repair(order, base, locked))
+    }
+}
+
+// The checks have proved a repair when they planned it: it never leaves more faults than it has found.
+priv fn Server.prove_repair(server: Server, order: PlaceOrder, base: str, locked: [u64]) -> LevelProof needs { std.sys.Fs, std.sys.Clock } {
+    let checker = scene_checks.Checker.new(server.bench.workspace.root)
+    let (repair, text) = checker.plan_repair(order.level, base, locked)
+    let count = repair.plan.changes.len()
+    let words = if count == 0 { "nothing in this level can be repaired" } else if count == 1 { "1 change repairs the level" } else { "$count changes repair the level" }
+    LevelProof { text, words: "$words, and ${if repair.left.len() == 0 { "no fault" } else { fault_words(repair.left.len()) }} ${if repair.left.len() < 2 { "is" } else { "are" }} left", plan: repair.plan.clone(), arguments: "{\"changes\":${std.json.encode(repair.plan.changes)},\"is_dry\":${order.is_dry}}", left: repair.left.clone() }
 }
 
 // The level with the change and a sentence about it. The checks compare it with the level as it was, so that an old fault does not stand in the way of a change that has nothing to do with it.
@@ -255,12 +313,42 @@ priv fn Server.prove_place(server: Server, order: PlaceOrder, base: str) -> Resu
     let _ = checker.check_text(order.level, base)
     let faults = checker.check_text(order.level, text).new_faults()
     if faults.len() > 0 { return .Err("nothing was changed, because the level would get ${if faults.len() == 1 { "a fault" } else { "faults" }}:\n${std.text.join([fault.line() for fault in faults], "\n")}") }
-    .Ok(LevelProof { plan: levels.ChangePlan.new(server.short_path(order.level), base, text), text, words })
+    .Ok(LevelProof { plan: levels.ChangePlan.new(server.short_path(order.level), base, text), text, words, arguments: order.arguments.clone() })
+}
+
+// What a call would do, or why it does nothing. `note` says what the list cannot say.
+priv fn Server.say_plan(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, proof: LevelProof, note: str = "", scope: AnswerScope = .Other) {
+    server.say_list(call, order, proof, "${if order.is_dry { "Dry run: " } else { "" }}${proof.words}.${if note == "" { "" } else { " $note" }}", scope)
+}
+
+// The dry run of a change that a running game would make.
+priv fn Server.say_dry_run(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, proof: LevelProof, game: u64) {
+    let note = if proof.plan.changes_file { "" } else { "${server.name_of(game)} runs and holds other changes of the level that are not saved, so this one would only go into the game. `game_command` with `level_save` writes all of them." }
+    server.say_plan(call, order, proof, note, .Game(game))
+}
+
+// What a call has done. The faults that are left come from the file as it is now, or from the plan when the change stands in the game alone.
+priv fn Server.say_work(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, proof: LevelProof, words: str, is_saved: bool, scope: AnswerScope = .Other) needs { std.sys.Fs, std.sys.Clock } {
+    let done = proof.clone()
+    done.plan.changes_file = is_saved
+    done.plan.is_saved = is_saved
+    if is_saved {
+        let at = server.watch_index()
+        server.watches[at].is_fresh = false
+        server.watches[at].refresh()
+        // A fault whose own repair did not help keeps the reason of the plan, or the agent would call for the same repair again.
+        done.left = [if proof.left.find_index({ known => known.rule == fault.rule && known.text == fault.text }) is .Some(i) { proof.left[i].clone() } else { fault.clone() } for fault in server.watches[at].report.faults() if fault.level == order.level]
+    }
+    server.say_list(call, order, done, words, scope)
 }
 
 // The lines are for a reader, and the same stands behind them as JSON for a program.
-priv fn Server.say_plan(mut server: Server, call: agent_protocol.Call, proof: LevelProof, scope: AnswerScope = .Other) {
-    server.answer(call, [.Text("Dry run: ${proof.words}.\n${std.text.join(proof.plan.lines(), "\n")}"), .Text(std.json.encode(proof.plan))], scope)
+priv fn Server.say_list(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, proof: LevelProof, words: str, scope: AnswerScope) {
+    let (lines, data) = if order.work == .Repair {
+        let repair = scene_checks.RepairPlan { plan: proof.plan.clone(), left: proof.left.clone() }
+        (repair.lines(), std.json.encode(repair))
+    } else { (proof.plan.lines(), std.json.encode(proof.plan)) }
+    server.answer(call, [.Text("$words\n${std.text.join(lines, "\n")}"), .Text(data)], scope)
 }
 
 fn Server.short_path(server: Server, path: str) -> str { path.replace("${server.bench.workspace.root}/", "") }
