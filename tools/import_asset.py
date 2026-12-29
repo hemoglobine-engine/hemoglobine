@@ -15,7 +15,7 @@ sys.dont_write_bytecode = True
 from model_import import options, read_import
 
 
-MODELS = {".blend", ".glb", ".gltf"}
+MODELS = {".blend", ".fbx", ".glb", ".gltf"}
 
 
 def export_blender(source, glb):
@@ -153,10 +153,16 @@ def prepare_model(source, stage, project, smoothing, overrides, automatic):
             beside = source.with_suffix(".subdivision.json")
         subdivision = beside.read_bytes() if beside.is_file() else None
     current = fingerprint(source, project, settings, subdivision)
-    if automatic and recipe == current and model.is_file() and (project / "assets/models" / (source.stem + ".body")).is_file():
+    body = Path("assets/models") / (source.stem + ".body")
+    character = body.with_suffix(".character")
+    # The fingerprint describes inputs. Keep track of outputs separately so
+    # a missing skin is rebuilt and a broken export cannot silently drop it.
+    had_skin = recipe.pop("character", False)
+    if (automatic and recipe == current and model.is_file() and (project / body).is_file()
+            and (not had_skin or (project / character).is_file())):
         return
     inputs.mkdir()
-    if source.suffix.lower() == ".blend":
+    if source.suffix.lower() in (".blend", ".fbx"):
         export_blender(source, glb)
     elif source.suffix.lower() == ".gltf":
         pack_gltf(source, glb)
@@ -167,6 +173,10 @@ def prepare_model(source, stage, project, smoothing, overrides, automatic):
     glb.with_suffix(".import.json").write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
     command = Path(__file__).resolve().with_name("models.sh")
     subprocess.run(["bash", command, inputs, stage / "assets/models", source.stem], check=True)
+    if (stage / character).is_file():
+        glb.with_suffix(".import.json").write_text(json.dumps(dict(current, character=True), indent=2) + "\n", encoding="utf-8")
+    elif had_skin or (project / character).exists():
+        raise ValueError("This linked character lost its skin. Restore the rig or use a new model name.")
     if current != fingerprint(source, project, settings, subdivision):
         raise ValueError(f"{source.name} changed during import. Retry with the latest save.")
 
@@ -176,7 +186,7 @@ def prepare(source, stage, smoothing=None, project=None, overrides=None, automat
     source = source.resolve(strict=not automatic)
     ext = source.suffix.lower()
     if source.name.startswith(".") or ext not in MODELS | {".png", ".ogg", ".wav"}:
-        raise ValueError("Choose a Blender, GLB, glTF, PNG, WAV or Ogg file")
+        raise ValueError("Choose a Blender, FBX, GLB, glTF, PNG, WAV or Ogg file")
     stage.mkdir(parents=True, exist_ok=False)
     if ext in MODELS:
         prepare_model(source, stage, project, smoothing, overrides, automatic)

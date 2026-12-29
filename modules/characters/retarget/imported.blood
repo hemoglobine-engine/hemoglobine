@@ -1,0 +1,122 @@
+namespace retarget
+
+// The imported rig keeps all authored joints. Map only recognised joints,
+// folding helpers and differing spine counts into the next matched child.
+priv fn simple_name(name: str) -> str {
+    let parts = std.text.lower(name).split(":")
+    parts[parts.len() - 1].replace("mixamorig", "").replace("_", "").replace(".", "").replace("-", "").replace(" ", "")
+}
+
+priv fn aliases(name: str) -> Vec<str> {
+    let names = [simple_name(name)]
+    match name {
+        "pelvis" => names.push("hips")
+        "spine_01" => names.push("spine")
+        "spine_03" => names.push("spine1")
+        "spine_05" => { names.push("chest"); names.push("spine2"); names.push("upperchest") }
+        "neck_01" => names.push("neck")
+        _ => {
+            for (suffix, side) in [("l", "left"), ("r", "right")] {
+                for (bone, usual, other) in [("clavicle", "shoulder", "clavicle"), ("upperarm", "arm", "upperarm"),
+                    ("lowerarm", "forearm", "lowerarm"), ("hand", "hand", "wrist"), ("thigh", "upleg", "upperleg"),
+                    ("calf", "leg", "lowerleg"), ("foot", "foot", "ankle"), ("ball", "toebase", "toes")] {
+                    if name == "${bone}_$suffix" {
+                        names.push("$side$usual")
+                        names.push("$side$other")
+                        names.push("$usual$suffix")
+                        if bone == "calf" { names.push("shin$suffix") }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+pub struct ImportedMap {
+    pub source: Vec<Option<u64>>
+    priv above: Vec<Option<u64>>
+    priv basis: Vec<math.Quat>
+    priv facing: math.Quat
+    priv pelvis: u64
+    priv scale: f32
+}
+
+pub fn ImportedMap.new(rig: skeleton.Rig, target: armature.Skeleton, floor: f32) -> ImportedMap fails { data_tables.DataError } {
+    let names = [simple_name(n) for n in rig.bone_names]
+    let source: Vec<Option<u64>> = []
+    let above: Vec<Option<u64>> = []
+    for bone in target.bones {
+        let joint: Option<u64> = .None
+        if !bone.derived() {
+            for alias in aliases(bone.name) {
+                if names.find_index({ name => name == alias }) is .Some(i) { joint = .Some(i); break }
+            }
+        }
+        let parent = bone.parent
+        while parent != armature.NONE && source[parent.to_u64()].is_none() { parent = target.bones[parent.to_u64()].parent }
+        above.push(if parent == armature.NONE { .None } else { source[parent.to_u64()] })
+        source.push(joint)
+    }
+    for name in ["pelvis", "head", "thigh_l", "calf_l", "foot_l", "thigh_r", "calf_r", "foot_r",
+        "upperarm_l", "lowerarm_l", "hand_l", "upperarm_r", "lowerarm_r", "hand_r"] {
+        if source[target.bone(name)?.to_u64()].is_none() { fail data_tables.make_error("Cannot map $name. Use engine or Mixamo bone names.") }
+    }
+    let hips = source[target.bone("pelvis")?.to_u64()] ?? 0
+    let left = source[target.bone("thigh_l")?.to_u64()] ?? 0
+    let right = source[target.bone("thigh_r")?.to_u64()] ?? 0
+    let knee = source[target.bone("calf_l")?.to_u64()] ?? 0
+    let foot = source[target.bone("foot_l")?.to_u64()] ?? 0
+    let rest: view Vec<skeleton.BoneTransform> = rig.model_rest_pose
+    let across = rest[right].position.sub(rest[left].position)
+    let forward = math.Vec3.Y.cross(across).normalize_or_zero()
+    if forward.length_sq() == 0.0 { fail data_tables.make_error("Cannot tell left and right hips apart.") }
+    let facing = armature.frame_of(forward, math.Vec3.Y).conjugate()
+    // RIG-1, RIG-9. Use articulated lengths, including the ankle height.
+    let length = rest[left].position.distance(rest[knee].position) + rest[knee].position.distance(rest[foot].position) + rest[foot].position.y - floor
+    if length <= 0.0 { fail data_tables.make_error("Cannot measure the imported leg.") }
+    let calf: view armature.Bone = target.bones[target.bone("calf_l")?.to_u64()]
+    let ankle: view armature.Bone = target.bones[target.bone("foot_l")?.to_u64()]
+    let scale = (calf.offset.length() + ankle.offset.length() + ankle.rest.y) / length
+    let basis = Vec.filled(source.len(), facing)
+    for limb in target.limbs {
+        for (a, b) in [(limb.root.to_u64(), limb.joint.to_u64()), (limb.joint.to_u64(), limb.end.to_u64())] {
+            let (Some(i), Some(j)) = (source[a], source[b]) else { continue }
+            let from = facing.mul_vec3(rest[j].position.sub(rest[i].position)).normalize_or_zero()
+            let to = target.bones[b].rest.sub(target.bones[a].rest).normalize_or_zero()
+            if from.length_sq() == 0.0 { fail data_tables.make_error("Zero length in ${limb.name}.") }
+            basis[a] = math.Quat.from_rotation_arc(from, to).mul(facing)
+        }
+    }
+    ImportedMap { source, above, basis, facing, pelvis: hips, scale }
+}
+
+priv fn delta(rig: skeleton.Rig, frame: [skeleton.BoneTransform], joint: u64) -> math.Quat {
+    frame[joint].rotation.mul(rig.model_rest_pose[joint].rotation.conjugate()).normalize_or_identity()
+}
+
+pub fn ImportedMap.pose(map: ImportedMap, rig: skeleton.Rig, frame: [skeleton.BoneTransform], target: armature.Skeleton) -> armature.Pose {
+    let out = target.rest_pose()
+    let motion = frame[map.pelvis].position.sub(rig.model_rest_pose[map.pelvis].position)
+    out.root = out.root.add(map.facing.mul_vec3(motion).scale(map.scale))
+    for i in 0..map.source.len() {
+        let .Some(j) = map.source[i] else { continue }
+        let parent = if map.above[i] is .Some(k) { delta(rig, frame, k) } else { math.Quat.IDENTITY }
+        let local = parent.conjugate().mul(delta(rig, frame, j))
+        let basis = map.basis[i]
+        out.local[i] = basis.mul(local).mul(basis.conjugate()).normalize_or_identity()
+    }
+    target.globals(mut out)
+    // RIG-9, FEET-2. Carry each foot's displacement from rest in world
+    // space. A fixed print in the source remains fixed on a different body.
+    for limb in target.limbs {
+        if !target.is_foot(limb.end) { continue }
+        let end = limb.end.to_u64()
+        let .Some(j) = map.source[end] else { continue }
+        let travel = frame[j].position.sub(rig.model_rest_pose[j].position)
+        let goal = target.bones[end].rest.add(map.facing.mul_vec3(travel).scale(map.scale))
+        let shift = goal.sub(out.global[end].p)
+        if shift.length() > 0.0001 { ik.follow_print(target, limb, mut out, shift) } // FEET-8
+    }
+    out
+}

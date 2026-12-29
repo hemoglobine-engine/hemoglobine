@@ -579,7 +579,7 @@ The model file takes over these parts of the glTF file:
 - A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
 - The editor draws thumbnails of imported materials in the same lit scene as prefab previews. The standalone `model_picture` API draws only the base colour and skips cutouts.
 - The importer names the material and map when a required UV set is missing or a sampler is invalid. The renderer uses linear magnification and trilinear minification. If a file requests another valid filter, the importer reports the substitution.
-- Vertex colours, the skeleton and unsupported material extensions appear in the list of omissions. A cutout or blended texture with no transparency produces a warning.
+- For a skinned mesh the rig and clips go into a separate [character file](start.md#play-a-character-from-another-program). Omitted vertex colours and unsupported material extensions appear in the conversion log. A cutout or blended texture with no transparency produces a warning.
 - glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
 - [The model file](../model_format.md) says what each number means.
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.

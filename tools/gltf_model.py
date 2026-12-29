@@ -18,7 +18,7 @@ import numpy as np
 import tangents
 
 NUMBERS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
-WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 GLOW, GLASS, REFRACTION, GLOSS, MOVED = "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_specular", "KHR_texture_transform"
 VOLUME, LEAF = "KHR_materials_volume", "KHR_materials_diffuse_transmission"
 EXTENSIONS = {GLOW, GLASS, REFRACTION, GLOSS, MOVED, VOLUME, LEAF}
@@ -534,8 +534,6 @@ def read(path, model, is_plain=False, missing_normals=flat_normals, scale=1, up_
         else:
             own = turn(node.get("rotation", (0, 0, 0, 1))) * np.array(node.get("scale", (1, 1, 1)))
             m, at = m @ own, m @ np.array(node.get("translation", (0, 0, 0)), float) + at
-        if "skin" in node:
-            file.left_out.add("the skeleton")
         for p in j["meshes"][node["mesh"]]["primitives"] if "mesh" in node else []:
             surface(p, m, at, part, k)
         for child in node.get("children", []):

@@ -115,13 +115,23 @@ Choose **Terrain → Paint in 3D → Biome → Alpine forest**. Set **Radius** a
 
 In `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
 
-1. Choose **Import…** for a Blender, GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
+1. Choose **Import…** for a Blender, FBX, GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
 2. Select the `.body` file and choose **Level kind and material…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
 3. Leave the material blank for the model’s original surfaces, enter a saved project path such as `materials/oak.material`, or choose **Use open material** after saving it in the Material panel. A shared material covers every surface of every instance of this kind. **Use original materials** removes the override.
 4. Choose **Review kind**. Check the change and the list of files that Build profiles would omit. Keep models, materials and textures under `assets/`, `materials/`, `levels/` or `prefabs/` for automatic packaging. Other project paths can work locally and need a custom package.
 5. Choose **Confirm changes** to update `kinds.json`. Once the game reloads, drag the model onto the scene or choose its kind in **Level**. If the model or palette changed on disk, choose **Reload sources and keep edits**, then review again. The original kind must still refer to this model.
 
 Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. Saving a material decodes its maps. Normal, metallic and roughness, occlusion and transmission maps require linear DDS data. A terrain pair needs an sRGB BC7 `_height.dds` and a linear BC7 `_roughness.dds` with the same stem. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first. Assets also keeps the three required files `level.json`, `kinds.json` and `numbers.json` at the project root.
+
+### Play a character from another program
+
+1. Export the mesh with its skeleton and actions. Use metres, Y up and +Z forward for glTF. Apply nonuniform scale to the rig before export. For FBX use Blender 4.5 or newer on the import computer. Its [native FBX importer uses ufbx](https://developer.blender.org/docs/features/code_layout/) and passes the takes through the background GLB export. Games need neither tool.
+2. In **Assets → Import…** choose the original glTF, GLB, Blender or FBX file. Review the paths and confirm. A skinned mesh adds `assets/models/NAME.character` beside the ordinary static `.body`. Keep the packed GLB and the import settings in `models/` for rebuilds and source updates.
+3. In **Assets → Characters** select the `.character` file. Choose a clip by name and press **Play**. Use **Pause**, drag the time slider or switch between **Front** and **Side**. The imported skin appears on the left and the dressed engine humanoid on the right. A skin without actions shows its rest pose.
+4. For the comparison use a biped with engine names or common humanoid names such as Hips, Head, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg and LeftFoot with matching right limbs. A Mixamo namespace is fine. Missing matches leave the source playable and the panel names the missing joint. A file with no skin makes a static model only.
+5. Use **Import settings…** to correct units or the up axis. Linked changes replace the character at its original path and reset the preview. A failed import keeps the previous files. A previously skinned source needs its skin on every save. Give a static replacement a new name.
+
+The character pass requires Metal. It draws material base colours and the strongest four weights per vertex. Textures, subdivision and distance detail settings apply to the static model. The character keeps named position shapes for future use. Shape animation, constraints, animated scale and separate rigid accessories are outside the skeletal preview. Bake constraints to bones before export. See [the runtime format and calls](../model_format.md#imported-characters).
 
 ### Keep a model linked to Blender
 

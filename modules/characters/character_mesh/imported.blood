@@ -1,0 +1,92 @@
+namespace character_mesh
+
+// BCH1 wraps a BDC2 rig and one SkinnedBody level. The palette transforms
+// packed vertices into each joint's local frame, including bind shape and scale.
+@derive(std.Json) priv struct BindData { joint: u64, matrix: Vec<f32> }
+@derive(std.Json) priv struct ShapeRange { name: str, first: u64, count: u64 }
+@derive(std.Json) priv struct ImportedHeader {
+    rig_bytes: u64, bindings: Vec<BindData>, vertices: u64, indices: u64
+    colors: Vec<Vec<f32>>, shapes: Vec<ShapeRange>, unit: f32
+}
+priv struct Binding { joint: u64, basis: math.Mat3, offset: math.Vec3 }
+pub struct Morph { pub name: str, pub first: u64, pub deltas: Vec<math.Vec3> }
+pub struct Imported {
+    pub rig: skeleton.Rig
+    pub level: Level
+    pub colors: Vec<u32>
+    pub shapes: Vec<Morph>
+    pub bounds: math.Aabb
+    priv bindings: Vec<Binding>
+}
+
+pub fn Imported.load(path: str) -> Imported needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let file = std.sys.Fs.read(path)?
+    let bad = "$path is not a complete character"
+    if file.len() < 8 || file[0] != 'B' || file[1] != 'C' || file[2] != 'H' || file[3] != '1' { fail data_tables.make_error(bad) }
+    let start = 8 + std.bytes.load_u32_le(file, 4).to_u64()
+    if start > file.len() { fail data_tables.make_error(bad) }
+    let header: ImportedHeader = std.json.decode_bytes(file.view_of()[8..start]) catch { _ => fail data_tables.make_error(bad) }
+    if header.rig_bytes > file.len() - start || header.bindings.len() == 0 || header.bindings.len() > 256 ||
+        header.colors.len() > 256 || header.vertices > file.len() / 36 || header.indices == 0 || header.indices > file.len() / 4 ||
+        header.indices % 3 != 0 || header.unit <= 0.0 { fail data_tables.make_error(bad) }
+    let at = start + header.rig_bytes
+    let rig = skeleton.Rig.decode(path, file.view_of()[start..at]) catch { skeleton.RigError { message } => fail data_tables.make_error(message) }
+    let bindings: Vec<Binding> = []
+    let palette: Vec<u32> = []
+    for item in header.bindings {
+        if item.joint >= rig.parents.len() || item.matrix.len() != 12 { fail data_tables.make_error(bad) }
+        let m: view Vec<f32> = item.matrix
+        let basis = math.Mat3 { x_axis: math.Vec3.new(m[0], m[1], m[2]), y_axis: math.Vec3.new(m[3], m[4], m[5]), z_axis: math.Vec3.new(m[6], m[7], m[8]) }
+        bindings.push(Binding { joint: item.joint, basis, offset: math.Vec3.new(m[9], m[10], m[11]) })
+        palette.push(palette.len().to_u32())
+    }
+    let n = header.vertices
+    let info = body_measure.LevelData { points: n, triangles: header.indices / 3, parts: [] }
+    let body = body_measure.SkinnedBody.decode(file, at, info, palette, path)?
+    let normals = body_measure.read_vectors(file, at + n * 12, n)
+    let colors: Vec<u32> = []
+    for c in header.colors { colors.push(packed_color(c, Material.Cloth.gloss())) }
+    let level = Level { vertices: Vec.with_capacity(n * VERTEX), indices: move body.triangles, parts: [Part { name: "Skin", mark: 0, first: 0, count: header.indices }] }
+    let bounds = math.Aabb.EMPTY
+    for i in 0..n {
+        let color = file[at + n * 32 + i * 4]
+        let p = body.points[i]
+        if color.to_u64() >= colors.len() || !p.is_finite() || !normals[i].is_finite() { fail data_tables.make_error(bad) }
+        let weights = Weights { bone: body.bones[i], share: body.shares[i] }
+        let point = math.Vec3.ZERO
+        let total: u32 = 0
+        for k in 0..4 {
+            total += file[at + n * 28 + i * 4 + k].to_u32()
+            let bind: view Binding = bindings[weights.bone[k].to_u64()]
+            let rest = rig.model_rest_pose[bind.joint]
+            let q = rest.position.add(rest.rotation.mul_vec3(bind.basis.mul_vec3(p).add(bind.offset)))
+            point = point.add(q.scale(weights.share[k]))
+        }
+        if total != 255 || !point.is_finite() { fail data_tables.make_error(bad) }
+        bounds = bounds.expand(point)
+        pack(mut level.vertices, p, normals[i], weights, color, 128)
+    }
+    at += info.bytes()
+    let shapes: Vec<Morph> = []
+    for row in header.shapes {
+        if row.first > n || row.count > n - row.first || row.count > (file.len() - at) / 12 { fail data_tables.make_error(bad) }
+        let deltas = body_measure.read_vectors(file, at, row.count)
+        for delta in mut deltas { delta = delta.scale(1.0 / header.unit) }
+        shapes.push(Morph { name: row.name.clone(), first: row.first, deltas: move deltas })
+        at += row.count * 12
+    }
+    if at != file.len() { fail data_tables.make_error(bad) }
+    Imported { rig, level, colors, shapes, bounds, bindings }
+}
+
+pub fn Imported.palette_size(skin: Imported) -> u64 { skin.bindings.len() }
+
+// glTF 3.7.3 and RIG-4. Do not multiply by the mesh node again.
+pub fn Imported.matrices(skin: Imported, pose: [skeleton.BoneTransform], mut out: Vec<f32>) {
+    out.clear()
+    for bind in skin.bindings {
+        let now = pose[bind.joint]
+        let turn = now.rotation.to_mat3()
+        models.write_transform(mut out, turn.mul(bind.basis), now.position.add(turn.mul_vec3(bind.offset)))
+    }
+}
