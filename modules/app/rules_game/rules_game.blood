@@ -42,6 +42,7 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     let _ = platform.enter_bundle_resources()
     let level = load_level(config.folder)?
     let files = GameFiles.load_around(config.folder, level)?
+    let tables = read_effects(config.folder, files.numbers)?
     let arguments = std.os.args()
     if measured_file(arguments) is .Some(goals_path) {
         let (words, code) = measure_goals(rules, files, goals_path)
@@ -79,13 +80,13 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
         title: config.title.clone(), shader_files, shader_headers: [water_view.lake_shader_header(), effects_view.shader_header(), landscape_view.shader_header(), plants_view.shader_header(), weather_view.shader_header(), plants_view.canopy_shader_header(), plants_view.scatter_shader_header()], shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
     }
     let app = application.App.new(app_config)?
-    let game = Game.new(mut app, config, rules, move level, move files, move sounds, move data_folder)?
+    let game = Game.new(mut app, config, rules, move tables, move level, move files, move sounds, move data_folder)?
     game.save_version = save_files.format.version()
     let splash = brand.SplashScreen.new()
     if app_config.script.is_some() || !app.has_window() { splash.end() }
     let save_worker = application.new_scoped_save_worker(save_files)
     app.offer_commands(level_commands.commands_for(.Workbench, true))
-    app.offer_commands([play_world_info(), terrain_preview_info(), save_slots_info()])
+    app.offer_commands([play_world_info(), terrain_preview_info(), save_slots_info(), effect_info()])
     let runner = app.start(app_config)
     let pages = PageWorker.new(editing || game.files.painted.is_some())
     scope {
@@ -144,6 +145,7 @@ struct Game<S: std.Storable> {
     // The level with the changes of the person at the window of the editor. `files` follows it.
     editor: level_editor.Editor<str, std.json.Value>
     files: GameFiles
+    tables: Option<status_effects.Tables>
     round: Round<S>
     picture: Picture
     travel: Travel = Travel {}
@@ -168,7 +170,7 @@ struct Game<S: std.Storable> {
     reload_count: u64 = 0
 }
 
-priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, move level: levels.Level<str, std.json.Value>, move files: GameFiles, move sounds: Sounds, move data_folder: Option<str>) -> Game<S>
+priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, move tables: Option<status_effects.Tables>, move level: levels.Level<str, std.json.Value>, move files: GameFiles, move sounds: Sounds, move data_folder: Option<str>) -> Game<S>
         needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
     let watched = if app.has_harness() { files.linked_files(config.folder, level) } else { Vec<OptionalWatch>.new() }
     if app.has_harness() { files.track_presets(config, mut watched)? }
@@ -187,9 +189,9 @@ priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.Ap
             data_tables.DataError { message } => app.log.write(.Error, message)
         }
     }
-    let .Some(round) = begin_round(rules, files.world, files.numbers) else { fail data_tables.make_error(NO_SAVED_FORM) }
+    let .Some(round) = begin_round(rules, files.world, files.numbers, tables) else { fail data_tables.make_error(NO_SAVED_FORM) }
     let editor = level_editor.Editor.new(move level, files.palette()?)
-    let game = Game { land: move land, watched, editor: move editor, files: move files, round: move round, picture: move picture, sounds: move sounds, commands: move commands, menu: move menu, data_folder: move data_folder }
+    let game = Game { tables: move tables, land: move land, watched, editor: move editor, files: move files, round: move round, picture: move picture, sounds: move sounds, commands: move commands, menu: move menu, data_folder: move data_folder }
     game.apply_settings(mut app)
     game
 }
@@ -228,7 +230,8 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
         app.freeze(TAKE_FREEZE_SECONDS)
         app.shake_camera(TAKE_SHAKE_DEGREES)
     }
-    let _ = app.autosave(game.save_title(config), SavedRound { state: game.round.state.clone(), seconds: game.round.seconds })
+    // Only materialize the player inventory when a save is due.
+    if app.saves.is_autosave_due(AUTOSAVE_SECONDS) { let _ = app.autosave(game.save_title(config), game.round.saved()) }
     game.picture.show(mut app, game.files, game.editor, game.round, game.land, app.steps.fraction)
     let focus_point = game.focus_point(app.steps.fraction)
     let orbit = camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)
@@ -329,6 +332,10 @@ priv fn Game.draw_texts<S: std.Storable>(game: Game<S>, mut app: application.App
         let _ = app.canvas.draw_text(24.0, line, value_text(name, value), game_ui.semibold(18.0), color, .Left)
         line += 26.0
     }
+    if !game.menu.screen.is_visible(app.frame_time.total_seconds) && game.round.player is .Some(player) {
+        let key = game.commands.map.key_label(.Act, app.input.last_device)
+        player.draw_status(mut app.canvas, game.round.seconds, key, mut line)
+    }
     if game.round.shown.words != "" {
         let speech = app.canvas.subtitle(game.round.shown.speaker, game.round.shown.words, app.canvas.w - 48.0)
         speech.draw(mut app.canvas, app.canvas.w * 0.5, line)
@@ -362,6 +369,13 @@ priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application
                     if game.preview_ground(mut app, config, command.ticket, change) is .Some(reason) { app.refuse(command, reason) }
                     else { app.answer(command, true) }
                 }
+            }
+            continue
+        }
+        if command.name == EFFECTS_COMMAND {
+            match command.decode<EffectsQuery>() {
+                .Ok(_) => app.answer(command, game.round.effect_report())
+                .Err(reason) => app.refuse(command, reason)
             }
             continue
         }
@@ -466,6 +480,7 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
             for fault in next.arrange() { if fault.is_broken { fail data_tables.make_error(fault.message) } }
         }
         let files = GameFiles.load_around(config.folder, next)?
+        if game.tables is .Some(table) { check_effect_number(table, files.numbers)? }
         let palette = files.palette()?
         if app.has_harness() {
             watched = files.linked_files(config.folder, next)
@@ -534,11 +549,11 @@ priv fn Game.handle_menu<S: std.Json + std.Clone + std.Storable>(mut game: Game<
     match game.menu.handle_input(mut app.canvas, app.input, game.commands.menu, app.saves.slot_list, now) {
         .NewGame => {
             game.files.world.seek_movements(0.0)
-            if begin_round(rules, game.files.world, game.files.numbers) is .Some(round) { game.round = round }
+            if begin_round(rules, game.files.world, game.files.numbers, game.tables) is .Some(round) { game.round = round }
             else { game.files.world.seek_movements(game.round.seconds) }
             app.renderer.auto_exposure.reset()
         }
-        .Save(slot) => app.save(slot, game.save_title(config), SavedRound { state: game.round.state.clone(), seconds: game.round.seconds })
+        .Save(slot) => app.save(slot, game.save_title(config), game.round.saved())
         .Load(slot) => app.load(slot)
         .MainMenu => game.menu.screen.open(app.saves.slot_list, now)
         .Quit => { app.input.quit_requested = true }
@@ -559,7 +574,8 @@ priv fn Game.handle_save_event<S: std.Json + std.Clone + std.Storable>(mut game:
             try {
                 let saved: SavedRound<S> = state.decode<SavedRound<S>>()?
                 game.files.world.seek_movements(saved.seconds)
-                game.round = resume_round(rules, game.files.world, game.files.numbers, saved.state.clone(), saved.seconds)
+                let player = start_effects(game.tables, game.files.numbers, saved.effects)
+                game.round = resume_round(rules, game.files.world, game.files.numbers, saved.state.clone(), saved.seconds, move player)
                 app.renderer.auto_exposure.reset()
             } catch {
                 std.json.Bad { .. } => {

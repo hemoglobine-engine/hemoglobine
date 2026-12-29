@@ -115,6 +115,10 @@ The game command `accessibility` returns `rows`, `open` and `preview`. Each row 
 
 In the editor use action `show` with name `accessibility`, then action `accessibility` with the row key as name and the exact choice label as text. The names `preview`, `hide` and `shake` operate the preview buttons.
 
+### Effects
+
+With a rules game attached, open **Effects** in the bottom panel or use the editor action `show` with name `status_effects`. The read-only game command `status_effects` takes an empty object. Without [player effects](guide/player_effects.md), `enabled` is false. Otherwise `lines` holds the HUD rows with the action called Act. The snapshot gives `seconds`, `health`, the `food` fraction, `weak`, the affected number’s `effective` value, poison `ticks`, `poison_left` and `cooldown` in seconds, current `stock` and `paid` quest titles. Reading the report never spends items or advances a timer.
+
 ### Saves
 
 With a rules game running, open **Saves** in the bottom panel or use the editor action `show` with `name` set to `saves`. The panel identifies the slot used by Continue, shows which saves will upgrade on load and gives the menu reason for each refused slot.
