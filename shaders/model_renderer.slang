@@ -16,10 +16,10 @@ CastV solid_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
 }
 
 [shader("fragment")]
-SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before), in.edges > 0.5); }
+SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
 
 [shader("fragment")]
-SurfaceOutput textured_surface_fs(TexturedVertex in) { return moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before), in.edges > 0.5); }
+SurfaceOutput textured_surface_fs(TexturedVertex in) { return moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
 
 // For a pass that has only the first two surface targets.
 struct Surface { float4 normal : SV_Target0; float4 tint : SV_Target1; };
@@ -27,7 +27,7 @@ struct Surface { float4 normal : SV_Target0; float4 tint : SV_Target1; };
 [shader("fragment")]
 Surface solid_fs(SolidV in) {
     Surface o;
-    o.normal = float4(normalize(in.n), 0);
+    o.normal = float4(normalize(in.n), normal_alpha((in.flags & INSTANCE_CHARACTER) != 0));
     o.tint = float4(in.color, in.material);
     return o;
 }
@@ -35,12 +35,12 @@ Surface solid_fs(SolidV in) {
 [shader("fragment")]
 Surface textured_solid_fs(TexturedVertex in) {
     Surface out;
-    out.normal = float4(normalize(in.normal), 0);
+    out.normal = float4(normalize(in.normal), normal_alpha((in.flags & INSTANCE_CHARACTER) != 0));
     out.tint = textured_tint(in.uv, float4(in.color, in.material));
     return out;
 }
 
-struct MaterialVertex { float4 at : SV_Position; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; float3 now : NOW; float3 before : BEFORE; nointerpolation float edges : EDGES; };
+struct MaterialVertex { float4 at : SV_Position; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; float3 now : NOW; float3 before : BEFORE; nointerpolation uint flags : FLAGS; };
 
 [shader("vertex")]
 MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -55,7 +55,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
     out.own_color = vertex_color(i);
     out.now = place_now(out.at);
     out.before = place_before(last_placed(instance, verts[i]));
-    out.edges = edge_band_flag(instance);
+    out.flags = asuint(instance.more.z);
     return out;
 }
 
@@ -63,7 +63,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 [ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
     float3 numbers = occlusion_roughness_metal(in.uv);
     // A material with a thickness gets the light through its body in `material_light_fs`, so it writes no light of a thin leaf.
-    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, in.edges > 0.5);
+    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
 }
 
 [shader("fragment")]

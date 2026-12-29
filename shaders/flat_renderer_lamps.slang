@@ -49,12 +49,13 @@ void add_panel(inout ReflectedLight sum, Panel p, SurfacePoint surface, float3 e
     uint cluster = lamp_cluster_at(surface.position), end = lamp_lists[cluster + 1];
     for (uint i = lamp_lists[cluster]; i < end; i++) {
         LightData lamp = lamp_rows[lamp_lists[i]];
+        if (!receives_lamp(lamp, surface.is_character)) continue;
         float3 from_lamp = surface.position - lamp.position_range.xyz;
         float distance = length(from_lamp);
         if (distance >= lamp.position_range.w) continue;
         float3 to_lamp = -from_lamp / max(distance, 1e-4), color = lamp.color.rgb * lamps.night * lamp_attenuation(lamp, from_lamp, distance);
         float facing = dot(surface.normal, to_lamp), on = saturate(facing);
-        if (within > 0) {
+        if (within > 0 && receives_lamp(lamp, false)) {
             float3 from_walls = lamp_light_from_walls(color, within, facing, distance) * surface.occlusion;
             sum.diffuse += from_walls;
             sum.shine += from_walls * wall_shine;
@@ -85,8 +86,8 @@ void add_panel(inout ReflectedLight sum, Panel p, SurfacePoint surface, float3 e
 }
 
 // What a pane mirrors of the lamps. `normal` is on the side of the eye.
-[ForceInline] float3 lamps_in_glass(float3 position, float3 normal, float3 to_eye) {
-    SurfacePoint pane = surface_point(position, normal, float4(0));
+[ForceInline] float3 lamps_in_glass(float3 position, float3 normal, float3 to_eye, bool is_character) {
+    SurfacePoint pane = surface_point(position, normal, float4(0), is_character);
     pane.roughness = 0;
     ReflectedLight sum = { float3(0), float3(0) };
     add_lamps(sum, pane, to_eye, open_sky_over(normal));

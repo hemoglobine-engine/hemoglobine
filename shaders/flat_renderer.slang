@@ -31,7 +31,7 @@
     float coverage;
     float3 bounced = probe_indirect(surface.position, surface.normal, coverage);
     float pool;
-    float3 color = lit_color(weathered(edged(surface, pixel), sky.all, ground_at(uint2(pixel)), pool), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), bounced, coverage, is_quick, is_person_skin(uint2(pixel)));
+    float3 color = lit_color(weathered(edged(surface, pixel), sky.all, ground_at(uint2(pixel)), pool), sky, leaf_transmission(surface_normal[uint2(pixel)].w), nearby_visibility(pixel, depth), bounced, coverage, is_quick, is_person_skin(uint2(pixel)));
     return float4(fogged(float4(color, 1), surface.position).rgb, 0);
 }
 
@@ -59,7 +59,7 @@ EmissionVertex emission_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 [shader("fragment")]
 float4 emission_fs(EmissionVertex in) : SV_Target { return fogged(instance_light(in.position, in.emissive, in.flash), in.position); }
 
-struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
 TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -71,6 +71,7 @@ TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstan
     o.color = own.rgb * unpackUnorm4x8ToFloat(s.tint).rgb;
     o.material = own.a;
     o.opacity = s.more.x;
+    o.character = character_instance(s);
     o.emissive = emissive_light(s);
     o.flash = flash_color(s);
     return o;
@@ -78,12 +79,12 @@ TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstan
 
 [shader("fragment")]
 float4 transparent_fs(TransparentV in) : SV_Target {
-    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material));
+    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material), in.character != 0);
     float4 lit = float4(lit_color(surface, open_sky_over(surface.normal)), 1);
     return fogged(with_instance_light(lit, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 
-struct TexturedTransparentVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float3 color : COLOR; float2 uv : TEXCOORD; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct TexturedTransparentVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float3 color : COLOR; float2 uv : TEXCOORD; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
 TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -96,6 +97,7 @@ TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, ui
     out.material = tint.a;
     out.uv = texture_coordinates[i];
     out.opacity = instance.more.x;
+    out.character = character_instance(instance);
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
     return out;
@@ -103,7 +105,7 @@ TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, ui
 
 [shader("fragment")]
 float4 textured_transparent_fs(TexturedTransparentVertex in) : SV_Target {
-    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)));
+    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), in.character != 0);
     float4 lit = float4(lit_color(surface, open_sky_over(surface.normal)), 1);
     return fogged(with_instance_light(lit, instance_light(in.position, in.emissive, in.flash)), in.position) * in.opacity;
 }
@@ -169,7 +171,7 @@ float4 decal_blend_fs(DecalVertex in) : SV_Target {
     return decal_overlay(in);
 }
 
-struct GlassV { float4 at : SV_Position; float3 p : POSITION; nointerpolation float3 n : NORMAL; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct GlassV { float4 at : SV_Position; float3 p : POSITION; nointerpolation float3 n : NORMAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
 GlassV glass_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -181,6 +183,7 @@ GlassV glass_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
     o.p = placed_point(s, uint(pane.b.w), corner, o.n);
     o.at = to_clip(o.p);
     o.opacity = s.more.x * share_of(pane.a.w, s.f);
+    o.character = character_instance(s);
     o.emissive = emissive_light(s);
     o.flash = flash_color(s);
     return o;
@@ -193,7 +196,7 @@ float4 glass_fs(GlassV in) : SV_Target {
     float3 to_eye = direction_to_eye(in.p), n = dot(in.n, to_eye) < 0 ? -in.n : in.n;
     float mirrored = fresnel(saturate(dot(n, to_eye)));
     float3 c = sky_with_sun(reflect(-to_eye, n), SUN_DISC_IN_GLASS);
-    float4 glass = float4(c * mirrored + lamps_in_glass(in.p, n, to_eye), mirrored + GLASS_ABSORPTION * (1 - mirrored)) * air_kept(in.p);
+    float4 glass = float4(c * mirrored + lamps_in_glass(in.p, n, to_eye, in.character != 0), mirrored + GLASS_ABSORPTION * (1 - mirrored)) * air_kept(in.p);
     return fogged(with_instance_light(glass, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 

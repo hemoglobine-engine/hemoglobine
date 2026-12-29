@@ -39,6 +39,7 @@
     float3 result = 0;
     for (uint i = lamp_lists[cluster]; i < end; i++) {
         LightData lamp = lamp_rows[lamp_lists[i]];
+        if (!receives_lamp(lamp, false)) continue;
         float3 delta = position - lamp.position_range.xyz;
         float distance = length(delta);
         if (distance >= lamp.position_range.w) continue;

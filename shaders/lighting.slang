@@ -1,6 +1,11 @@
 #include "samplers.slang"
 #include "area_lights.slang"
 
+// Only surfaces marked by a character draw can take a restricted lamp.
+[ForceInline] bool receives_lamp(LightData lamp, bool is_character) {
+    return is_character || (lamp.flags & LIGHT_CHARACTERS_ONLY) == 0;
+}
+
 // The number of the list for a point of the picture. `place` goes from 0 to 1 to the right and down, and modules/rendering/lighting/clusters.blood makes the lists.
 [ForceInline] uint lamp_cluster(float2 place, float depth) {
     float3 cluster = clamp(floor(float3(place * LIGHT_CLUSTERS.xy, log2(max(depth, 1e-4)) * lamps.slice_scale + lamps.slice_offset)), 0, LIGHT_CLUSTERS - 1);
@@ -111,7 +116,7 @@ struct LampReceiver {
     float number = light.first_tile;
     if (light.direction_cone.w == LIGHT_NO_CONE) {
         if (magnitude.y >= magnitude.x && magnitude.y >= magnitude.z) {
-            if (from_light.y > 0 && light.is_omnidirectional < 0.5) return 1;
+            if (from_light.y > 0 && (light.flags & LIGHT_OMNIDIRECTIONAL) == 0) return 1;
             number += from_light.y > 0 ? 5 : 0;
         } else if (magnitude.x >= magnitude.z) {
             number += from_light.x > 0 ? 1 : 2;

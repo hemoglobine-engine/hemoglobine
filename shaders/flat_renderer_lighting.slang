@@ -27,6 +27,6 @@
         sum.diffuse += sky_colors.sun.rgb * (transmission * back * open);
     }
     // A person has no thickness of its own, so only a shadow map gives the path.
-    if (is_skin) sum.diffuse += scattered_light(surface.position, surface.normal, skin_extinction(), -1);
+    if (is_skin) sum.diffuse += scattered_light(surface.position, surface.normal, skin_extinction(), -1, surface.is_character);
     return misted(surface.position, float4(diffuse_color(surface) * sum.diffuse + sum.shine + surface.color * surface.glow * settings.glow_strength, 1));
 }
