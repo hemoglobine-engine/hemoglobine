@@ -1,6 +1,16 @@
 namespace cutscenes
 
-@derive(Copy) pub struct Viewpoint { pub eye: math.Vec3, pub target: math.Vec3, pub fov: f32 = 40.0 }
+// `shake` is the strength in meters, `shake_speed` the swings per second.
+@derive(Copy) pub struct Viewpoint { pub eye: math.Vec3, pub target: math.Vec3, pub fov: f32 = 40.0, pub aim_item: u64 = 0, pub aim_offset: math.Vec3 = math.Vec3.ZERO, pub shake: f32 = 0.0, pub shake_speed: f32 = 12.0 }
+
+// Resolve every control point against the same world sample, including a held
+// final key. If a level is unloaded the authored fixed point is the fallback.
+pub struct CameraTargets { pub positions: Map<u64, math.Vec3> = Map.new() }
+
+fn Viewpoint.aim(v: Viewpoint, targets: CameraTargets) -> math.Vec3 {
+    if v.aim_item != 0 && targets.positions.lookup(v.aim_item) is .Some(position) { return position.add(v.aim_offset) }
+    v.target
+}
 
 @derive(Copy) pub struct Shot {
     pub start: f32
@@ -34,14 +44,16 @@ priv fn tangent(before: math.Vec3, at: math.Vec3, after: math.Vec3, span: f32) -
 }
 
 priv fn connected(a: Shot, b: Shot) -> bool {
-    a.curved && b.curved && a.duration > 0.0 && b.duration > 0.0 && a.duration == b.start - a.start && a.to.eye == b.from.eye && a.to.target == b.from.target
+    a.curved && b.curved && a.duration > 0.0 && b.duration > 0.0 && a.duration == b.start - a.start && a.to.eye == b.from.eye && a.to.target == b.from.target && a.to.aim_item == b.from.aim_item && a.to.aim_offset == b.from.aim_offset
 }
 
-fn viewpoint_at(shots: [Shot], i: u64, time: f32) -> Viewpoint {
+fn viewpoint_at(shots: [Shot], i: u64, time: f32, targets: CameraTargets = CameraTargets {}) -> Viewpoint {
     let shot = shots[i]
     let t = progress_at(time, shot.start, shot.duration)
     let share = if shot.curved { easing.Curve.EaseInOut.apply(t) } else { shot.curve.apply(t) }
-    let view_at_time = Viewpoint { eye: shot.from.eye.lerp(shot.to.eye, share), target: shot.from.target.lerp(shot.to.target, share), fov: std.f32.lerp(shot.from.fov, shot.to.fov, share) }
+    let from = shot.from.aim(targets)
+    let to = shot.to.aim(targets)
+    let view_at_time = Viewpoint { eye: shot.from.eye.lerp(shot.to.eye, share), target: from.lerp(to, share), fov: std.f32.lerp(shot.from.fov, shot.to.fov, share) }
     if !shot.curved || t <= 0.0 || t >= 1.0 { return view_at_time }
     let u = 1.0 - t
     if i > 0 && connected(shots[i - 1], shot) {
@@ -49,14 +61,14 @@ fn viewpoint_at(shots: [Shot], i: u64, time: f32) -> Viewpoint {
         let span = prev.duration + shot.duration
         let scale = t * u * u * shot.duration
         view_at_time.eye = view_at_time.eye.add(tangent(prev.from.eye, shot.from.eye, shot.to.eye, span).scale(scale))
-        view_at_time.target = view_at_time.target.add(tangent(prev.from.target, shot.from.target, shot.to.target, span).scale(scale))
+        view_at_time.target = view_at_time.target.add(tangent(prev.from.aim(targets), from, to, span).scale(scale))
     }
     if i + 1 < shots.len() && connected(shot, shots[i + 1]) {
         let next = shots[i + 1]
         let span = shot.duration + next.duration
         let scale = u * t * t * shot.duration
         view_at_time.eye = view_at_time.eye.sub(tangent(shot.from.eye, shot.to.eye, next.to.eye, span).scale(scale))
-        view_at_time.target = view_at_time.target.sub(tangent(shot.from.target, shot.to.target, next.to.target, span).scale(scale))
+        view_at_time.target = view_at_time.target.sub(tangent(from, to, next.to.aim(targets), span).scale(scale))
     }
     view_at_time
 }
@@ -79,4 +91,44 @@ priv fn camera_from_angles(eye: math.Vec3, yaw: f32, pitch: f32, tan_half_fov: f
         eye, right: math.Vec3.new(yaw_cos, 0.0, -yaw_sin), up: math.Vec3.new(-yaw_sin * pitch_sin, pitch_cos, -yaw_cos * pitch_sin), back: math.Vec3.new(yaw_sin * pitch_cos, pitch_sin, yaw_cos * pitch_cos)
         tan_half_fov, near
     }
+}
+
+// The wave of SANG with its phase for seed 0: scene_cine.blood#L298 at 5d13ed9b.
+priv const TAU: f32 = 6.2831853
+priv const SHAKE_PHASE: f32 = 5.5500054
+// The aim moves by this share of the eye, as in SANG.
+priv const AIM_SHARE: f32 = 0.35
+
+// The swings from the start of a shot until `end`. The speed eases to the next key, so this is the area below it.
+// Speed times time would skip swings while the speed changes.
+priv fn Shot.swings(shot: Shot, end: f32) -> f32 {
+    let span = std.f32.max(end - shot.start, 0.0)
+    let moving = std.f32.min(span, shot.duration)
+    let t = if shot.duration > 0.0 { moving / shot.duration } else { 0.0 }
+    let (from, to) = (shot.from.shake_speed, shot.to.shake_speed)
+    from * moving + (to - from) * shot.duration * t * t * t * (1.0 - 0.5 * t) + to * (span - moving)
+}
+
+// How far the shake moves the eye. It depends on nothing but the keys and the time.
+priv fn shake_offset(shots: [Shot], i: u64, time: f32) -> math.Vec3 {
+    let shot = shots[i]
+    let strength = std.f32.lerp(shot.from.shake, shot.to.shake, easing.Curve.EaseInOut.apply(progress_at(time, shot.start, shot.duration)))
+    if strength <= 0.0 { return math.Vec3.ZERO }
+    let swings = shots[0].start * shots[0].from.shake_speed + shot.swings(time)
+    for k in 0..i { swings += shots[k].swings(shots[k + 1].start) }
+    let w = swings * TAU
+    let p = SHAKE_PHASE
+    let x = std.f32.sin(w + p) * 0.6 + std.f32.sin(w * 1.73 + p * 1.7) * 0.4
+    let y = std.f32.sin(w * 1.31 + p * 2.3) * 0.6 + std.f32.sin(w * 2.11 + p * 0.6) * 0.4
+    let z = std.f32.sin(w * 0.93 + p * 3.1) * 0.6 + std.f32.sin(w * 1.57 + p * 2.9) * 0.4
+    math.Vec3.new(x, y, z).scale(strength)
+}
+
+fn shaken_viewpoint_at(shots: [Shot], i: u64, time: f32, targets: CameraTargets, shake_scale: f32) -> Viewpoint {
+    let shown = viewpoint_at(shots, i, time, targets)
+    if shake_scale <= 0.0 { return shown }
+    let offset = shake_offset(shots, i, time).scale(shake_scale)
+    shown.eye = shown.eye.add(offset)
+    shown.target = shown.target.add(offset.scale(AIM_SHARE))
+    shown
 }
