@@ -8,11 +8,13 @@
 
 // The same with the haze of a sky with air.
 [ForceInline] float air_kept(float3 p) {
+    if (view.ortho_span > 0) return 1;
     float kept = mist_kept(length(p - view.eye.xyz)) * fog_before(p).a;
     return has_air() ? kept * haze_before(p).a : kept;
 }
 
 [ForceInline] float3 misted(float3 p, float4 light) {
+    if (view.ortho_span > 0) return light.rgb;
     float3 ray = p - view.eye.xyz;
     float dist = length(ray), lost = 1 - mist_kept(dist);
     if (has_air()) {

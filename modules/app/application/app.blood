@@ -4,7 +4,7 @@ pub struct AppConfig {
     pub title: str
     pub shader_dirs: Vec<str>
     pub shader_files: Vec<str> = []
-    // The folder with stars.bin and moon.png, only for games that use a night sky.
+    // Override discovery of stars.bin and moon.png in project or engine assets/sky.
     pub night_sky_folder: Option<str> = .None
     pub shader_headers: Vec<platform.ShaderHeader> = []
     pub font: str
@@ -74,6 +74,7 @@ pub struct App {
     priv has_logged_atlas_limit: bool = false
     priv has_logged_probe_limit: bool = false
     listener: Option<game_audio.Listener> = .None
+    weather: SceneWeather = SceneWeather {}
     link: HarnessLink = HarnessLink {}
 }
 
@@ -86,6 +87,19 @@ pub linear struct ShadowPass { priv prepared: flat_renderer.PreparedFrame, priv 
 pub struct SurfacePass { pub pass: platform.RenderPass, priv prepared: flat_renderer.PreparedFrame }
 
 pub struct ScenePass { pub pass: platform.RenderPass, priv prepared: flat_renderer.PreparedFrame }
+
+priv fn AppConfig.night_folder(config: AppConfig, bundled: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if config.night_sky_folder is .Some(folder) { return .Some(folder.clone()) }
+    if std.sys.Fs.exists("assets/sky/stars.bin")? && std.sys.Fs.exists("assets/sky/moon.png")? { return .Some("assets/sky") }
+    // Only development paths can refer to files outside the installed game.
+    if !bundled {
+        for dir in config.shader_dirs {
+            let folder = "$dir/../assets/sky"
+            if std.sys.Fs.exists("$folder/stars.bin")? && std.sys.Fs.exists("$folder/moon.png")? { return .Some(move folder) }
+        }
+    }
+    .None
+}
 
 pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
         fails { std.sys.IoError, platform.GpuError, platform.AudioError, fonts.FontError } {
@@ -110,7 +124,9 @@ pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sy
         shaders.enable_reload()?
         for path in config.watched_files { watcher.add_file(path)? }
     }
-    shaders.precompile(gpu, config.shader_names())?
+    let names = config.shader_names()
+    if link.is_on && !names.contains("falling_weather") { names.push("falling_weather") }
+    shaders.precompile(gpu, names)?
     // A scene can switch to Highest after startup. Old bundles only carry
     // the software traversal, and must never seek a compiler for this variant.
     if gpu.supports_ray_queries() && (!is_bundled || linked_metal) {
@@ -147,7 +163,7 @@ pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sy
         if flat_renderer.Quality.parse(name) is .Some(preset) { world.set_quality(preset) }
         else { run_log.write(.Error, "Unknown graphics quality '${name.trim()}'. Expected low, medium, high or highest.") }
     }
-    if config.night_sky_folder is .Some(folder) { world.load_night_sky(folder)? }
+    if config.night_folder(is_bundled)? is .Some(folder) { world.load_night_sky(folder)? }
     let audio_player: Option<game_audio.Player> = .None
     if config.audio_setup is .Some(setup) { if config.script.is_none() && link.offscreen_size.is_none() { audio_player = .Some(game_audio.Player.open(platform.AudioStartup.begin(true), setup)?) } }
     let slot_count = if config.saves is .Some(saves) { saves.slot_names.len() } else { 0 }
@@ -223,6 +239,7 @@ fn App.update_steps(mut app: App, now: u64) {
         return
     }
     app.steps.count = app.step_clock.tick(now)
+    app.weather.advance(app.steps)
     app.saves.add_play_time(app.steps.count.to_f32() * app.steps.seconds)
     app.steps.fraction = app.step_clock.interpolation()
 }
@@ -288,13 +305,15 @@ pub fn App.begin_shadow_pass(mut app: App, frame: platform.Frame, scene: Scene) 
     assert app.has_view
     app.profiler.begin("Shadows")
     app.hold_objects()
-    if app.link.is_on { app.link.own_rendering = RenderingChange.of_game(scene.render_settings) }
+    if app.link.is_on { app.link.own_rendering = RenderingChange.of_game(scene.sky, scene.render_settings) }
     let settings = app.link.rendering.change_settings(scene.render_settings)
+    let sky = app.link.rendering.change_sky(scene.sky)
+    app.weather.apply(app.renderer.view.cam.eye, mut sky, mut settings)
     // The game focuses for the camera of the player. Another one looks at something to see its detail.
     if app.link.looks_elsewhere { settings.depth_of_field = .None }
     let hidden = app.hide_others()
     app.renderer.model_draws.trace_work = app.profiler.is_enabled()
-    let prepared = app.renderer.prepare(frame, app.link.rendering.change_sky(scene.sky), settings, scene.focus_point, scene.ground_heights, app.follows_last_frame)
+    let prepared = app.renderer.prepare(frame, sky, settings, scene.focus_point, scene.ground_heights, app.follows_last_frame)
     app.show_others(hidden)
     app.profiler.end()
     if app.profiler.is_enabled() {
@@ -380,6 +399,7 @@ pub fn App.draw_particles(app: App, scene_pass: ScenePass) needs { platform.Rt }
 
 pub fn App.finish_scene(mut app: App, frame: platform.Frame, to: platform.TextureRef, move scene_pass: ScenePass) needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     let ScenePass { pass: open_pass, prepared } = move scene_pass
+    app.draw_weather(open_pass)
     open_pass.end()
     app.profiler.begin("Overlay")
     app.renderer.draw_output(frame, prepared, to)

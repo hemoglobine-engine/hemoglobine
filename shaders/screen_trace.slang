@@ -10,6 +10,7 @@ struct ScreenHit { float2 pixel; float pixels_away; float share; };
 // `thickness` is how deep a surface goes behind what the picture shows of it, in meters.
 [ForceInline] ScreenHit trace_screen(DepthTexture2D depths, float3 origin, float3 way, float distance, uint steps, float thickness) {
     const ScreenHit NOTHING = { float2(0), 0, 0 };
+    if (view.ortho_span > 0) return NOTHING;
     float towards_camera = dot(way, view.back.xyz);
     if (towards_camera > 0) distance = min(distance, (view_depth(origin) - view.near_distance) / towards_camera);
     if (distance <= 0) return NOTHING;

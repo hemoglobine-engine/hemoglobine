@@ -257,7 +257,7 @@ float4 particle_fs(ParticleFragment in) : SV_Target {
     }
     float depth = surface_depth[uint2(in.position.xy)];
     if (depth > 0 && in.glow_soft.y > 0) {
-        float gap = view.near_distance / depth - view_depth(in.world);
+        float gap = camera_distance(depth) - view_depth(in.world);
         opacity *= saturate(gap / in.glow_soft.y);
     }
     if (opacity <= 0) discard;

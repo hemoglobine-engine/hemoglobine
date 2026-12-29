@@ -1,11 +1,16 @@
 // camera.slang holds the same for the shaders in Slang, and fullscreen.slang holds `full_vs`: change both.
 static inline float4 to_clip(constant View& view, float3 position) { return view.clip[0] * position.x + view.clip[1] * position.y + view.clip[2] * position.z + view.clip[3]; }
 
+static inline float camera_distance(constant View& view, float depth) {
+    return view.ortho_span > 0 ? view.near_distance + (1 - depth) * view.ortho_span : view.near_distance / depth;
+}
+
 static inline float3 point_at(constant View& view, float2 pixel, float depth) {
-    float distance = view.near_distance / depth;
+    float distance = camera_distance(view, depth);
+    float scale = view.ortho_span > 0 ? 1 : distance;
     pixel -= view.jitter;
     float2 ndc = float2(pixel.x * view.size.z * 2 - 1, 1 - pixel.y * view.size.w * 2);
-    return view.eye.xyz + view.right.xyz * (ndc.x * distance / view.projection_scale.x) + view.up.xyz * (ndc.y * distance / view.projection_scale.y) - view.back.xyz * distance;
+    return view.eye.xyz + view.right.xyz * (ndc.x * scale / view.projection_scale.x) + view.up.xyz * (ndc.y * scale / view.projection_scale.y) - view.back.xyz * distance;
 }
 
 // Where a point stands in the picture, for `screen_motion`. The jitter is no movement of the point, so it is taken out.
@@ -20,7 +25,7 @@ static inline float2 screen_motion(float3 now, float3 before) {
 }
 
 static inline float view_depth(constant View& view, float3 position) { return dot(view.eye.xyz - position, view.back.xyz); }
-static inline float pixels_per_meter_at(constant View& view, float distance) { return view.pixels_per_meter_at_1m / max(distance, 1e-4); }
+static inline float pixels_per_meter_at(constant View& view, float distance) { return view.ortho_span > 0 ? view.pixels_per_meter_at_1m : view.pixels_per_meter_at_1m / max(distance, 1e-4); }
 
 static inline float3 to_srgb(float3 color) { return select(1.055 * pow(max(color, 0.0), 1.0 / 2.4) - 0.055, color * 12.92, color < 0.0031308); }
 static inline float3 to_linear(float3 color) { return select(pow((color + 0.055) / 1.055, 2.4), color / 12.92, color < 0.04045); }

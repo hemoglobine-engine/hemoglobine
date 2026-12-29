@@ -42,6 +42,18 @@ let _ = app.begin_scene(shake.apply(camera))
 - Shakes add up to `max_degrees`, and the rest halves in each `half_life`. `player_scale` is for a setting of the player: 0 turns the shake off.
 - `Rig.shake` moves an overhead camera by points of the picture. Use `camera.Shake` for the other cameras.
 
+### Inspect a level in isometric view
+
+Choose **Isometric** above the running game. The stage enters Inspect and looks down a cube diagonal. The panel shows the current heading. Its arrows turn the view by 90° about the centre. Right-drag to pan across the ground and scroll to zoom. A left click still selects a thing. Left-drag on a handle to edit it, or use the Select tool to draw a selection box. Press **F** to frame the selection without changing the angle.
+
+Choose **Isometric** again or **Inspect** to restore the previous perspective orbit. **Play** hands the camera and input back to the game. These controls leave level data alone.
+
+A game can pass `camera.Camera.isometric(target, turn, half_height)` to `app.begin_scene`. Turn zero looks from positive X and Z. The heading increases by a quarter turn each step and wraps after four. A positive half height is the distance in metres from the centre to the top edge. Width follows the picture aspect ratio. The vertical pixel count divided by twice the half height gives pixels per metre at every depth. `View.screen_to_ray` moves the ray origin across the picture plane. Use that origin with the returned direction for picking.
+
+The default lens remains perspective. In the harness, pass a positive `ortho_half_height`, a `target` and an optional `turn` to `set_camera` for isometry. Use `free` to release it. The frame event and `describe` report `ortho_half_height`. The editor actions are `isometric`, `turn_left` and `turn_right`.
+
+Near and far enclose the centre symmetrically. Eye clearance is the greater of 32 metres and twice the half height (no source for this margin). Geometry beyond that depth range clips. The preview keeps directional shadows and GPU occlusion culling. It omits perspective screen reflections, the planar water mirror, ambient occlusion and contact shadows, lens and motion blur, distance mist, volume fog and lamp glow. The game keeps its settings when you switch back. Content streamed around a player still depends on what the game has loaded.
+
 ## Models and instances
 
 ```blood
@@ -512,6 +524,16 @@ The model file takes over these parts of the glTF file:
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
+### Smooth surfaces from coarse models
+
+A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
+
+Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. For Forma, edges above the chosen angle get the specified sharpness. By default the limit is 35 degrees and the sharpness is 10.
+
+For a human, dog or snake, put the same settings beside `assets/bodies/NAME.mesh` and run `assets/bodies/source/make.sh WORK NAME`. The last step needs uv. To keep the original mesh, put the settings beside a separate output and run `uv run --script assets/bodies/source/refine.py SOURCE.mesh OUTPUT.mesh`. Always start with the original mesh. Each triangle becomes six triangles in the first round. Each later round multiplies the count by four.
+
+Clothes use the Forma path. For example, put `knit_cap.subdivision.json` beside `assets/clothes/knit_cap.forma` and run `tools/models.sh assets/clothes assets/clothes knit_cap`. The engine binds the finished garment to the selected body. The body and each garment can use different settings.
+
 ### From glTF to a packaged material
 
 The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
@@ -598,17 +620,31 @@ Run `python3 -I tools/shader_cache.py` with compilers and games closed for a rea
 
 ## Sun, air, stars and moon
 
-Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
+Forest, Mountains and new rules games get a physical sky automatically. `skylight.Sky.from_day(day)` uses the sun, moon, stars and haze for that day. It starts with 0.25 cloud cover, the clear weather setting in Forest. `weather_view.sky_in(day, conditions)` takes the weather's cover instead, including zero.
 
-Set `AppConfig.night_sky_folder` to `.Some("../../assets/sky")` when launching from a sample folder. Include the two [night sky assets](../../assets/sky/SOURCES.md) at the configured path when packing the app. A game can also call `app.renderer.load_night_sky(folder)?` after startup. Without those files, leave the folder unset to keep the moonlight without drawing the disc and stars.
+In **Light**, select **Physical** or **Painted**. The preview keeps the game's clock running unless you set **Hour**. **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Give the light back to the game** clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
+
+For a custom atmosphere pass `.Some(air)` as the air argument. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air. For the keyframe colors and flat clouds use `skylight.Sky.painted(day, cover)`. Passing `.None` for air also selects the painted sky.
+
+`App.new` looks for the [star catalogue and moon texture](../../assets/sky/SOURCES.md) in `assets/sky`, then beside the engine shader directory during development. `AppConfig.night_sky_folder` takes precedence. A custom package without these files still gets moonlight but lacks the disc and stars. To replace both at runtime, call `app.renderer.load_night_sky(folder)?`.
 
 The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.
 
 ### Clouds
 
-With an atmosphere, set the cover from 0 to 1 with `Sky.with_clouds` or `RenderSettings.cloud_cover`. The larger value wins. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. With no atmosphere, both cover controls work as before.
+Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderSettings.cloud_cover` raises it. Set both to zero for a clear view. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. The Low graphics preset uses a stationary noise layer for physical skies and skips the cloud volume and its shadow map. The sun, moon and stars still shine through gaps.
 
-Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with clouds. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
+Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with volumetric clouds. The harness reports `physical_sky`, `volumetric_clouds` and the loaded star count `catalog_stars` in `describe.lighting`. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
+
+### From clear weather to a storm
+
+Open **Weather** in the editor while a game is running. Choose **Storm** once. Wind and cloud cover rise over the first four seconds, reducing the direct light. Rain and fog build from second two to second six. Water keeps accumulating after the sky settles. **Clear** eases the rain first and lets the ground dry. **Return to game weather** ends the preview immediately. Pausing the simulation holds the transition.
+
+For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Application supplies the header. Create a `weather.Front.new()` once. Call `front.change_to("storm")` or `front.change_to("clear")` on the event and `front.update(app.steps.seconds)` once per fixed step. Pass the reading at the camera's world XZ position to `app.set_weather(.Some(front.at(position)))?` before drawing the scene. Application handles the sky, mist, ground and rain draw. Avoid a second manual draw of the precipitation. Pass `.None` to release the reading. The editor preview leaves that game reading alone.
+
+`Front.new(seconds)` sets the transition duration. The leading and trailing windows each span two thirds of it. Changing target starts from the current blend. Save `front.save_state()` and load with `front.restore(saved)` to retain the transition, duration, wind travel and ground. The existing `Weather` and `WeatherSaveState` still use their original linear path and format.
+
+Wind is in metres per second, rain in millimetres per hour and fog density in inverse metres. The renderer uses shares for cloud cover, precipitation and wetness. The preview uses an artistic full rain rate of 25 mm/h and a storm fog distance of 100 metres. These and the window split have no source. At full rain the ground takes 12 seconds to go from dry to wet and 40 seconds to dry without rain, following Forest's accelerated climate. The fog uses the sky's horizon colour unless the game supplies a mist colour. Physical cloud volumes follow the wind. Painted skies and Low retain their own cloud motion. Wetness is uniform, including under cover.
 
 ## Inspect model files offline
 

@@ -14,6 +14,9 @@ struct Stage {
     pointer: Pointer = Pointer {}
     held_keys: Vec<str> = []
     orbit: Orbit = Orbit {}
+    // The saved orbit is present only while looking along a cube diagonal.
+    perspective: Option<Orbit> = .None
+    turn: u64 = 0
     // The camera goes to the object as soon as the game has said where it is.
     wants_frame: bool = false
     options: HandleOptions = HandleOptions {}
@@ -29,7 +32,7 @@ struct Stage {
     other_objects: Vec<inspection.ObjectReport> = []
 }
 
-enum StageMsg { Pointer(ui.InputEvent), SetMode(Mode), SetHandle(Handle), Option(OptionMsg), Frame }
+enum StageMsg { Pointer(ui.InputEvent), SetMode(Mode), Isometric, Quarter(bool), SetHandle(Handle), Option(OptionMsg), Frame }
 
 // The event that the game sends with each picture.
 const FRAME_EVENT: str = "frame"
@@ -42,12 +45,21 @@ const DEGREES: f32 = 57.29578
 fn Editor.receive_stage(mut editor: Editor, move msg: StageMsg) {
     match move msg {
         .Pointer(event) => editor.handle_pointer(event)
-        .SetMode(mode) => editor.set_mode(mode)
+        .SetMode(mode) => {
+            if mode == .Inspect && editor.stage.perspective.is_some() { editor.toggle_isometric() }
+            else { editor.set_mode(mode) }
+        }
+        .Isometric => editor.toggle_isometric()
+        .Quarter(right) => if editor.stage.perspective.is_some() {
+            editor.cancel_stage_gesture()
+            editor.stage.turn = (editor.stage.turn + (if right { 1 } else { 3 })) % 4
+            editor.send_camera()
+        }
         .SetHandle(handle) => {
             editor.drop_drag()
             editor.stage.handle = handle
         }
-        .Option(msg) => editor.stage.options.receive(move msg)
+        .Option(option) => editor.stage.options.receive(move option)
         .Frame => {
             editor.set_mode(.Inspect)
             editor.frame_object()
@@ -55,11 +67,50 @@ fn Editor.receive_stage(mut editor: Editor, move msg: StageMsg) {
     }
 }
 
+priv fn Editor.cancel_stage_gesture(mut editor: Editor) {
+    editor.drop_drag()
+    editor.stage.frame_from = .None
+    editor.stage.pointer.is_down = false
+}
+
+priv fn Editor.toggle_isometric(mut editor: Editor) {
+    if editor.stage.frame.is_none() || !editor.is_running() { return }
+    if !editor.takes_parameter("set_camera", "ortho_half_height") {
+        editor.say("Rebuild the game to use the isometric camera.")
+        return
+    }
+    editor.cancel_stage_gesture()
+    if editor.stage.perspective.take() is .Some(saved) {
+        editor.stage.orbit = saved
+    } else {
+        let was_playing = editor.stage.mode == .Play
+        editor.set_mode(.Inspect)
+        editor.stage.perspective = .Some(editor.stage.orbit)
+        editor.stage.turn = 0
+        // Start at the selected thing, or where the centre of a downward game view meets Y=0.
+        // Reuse the orbit wheel limits. An existing Inspect orbit already has a pivot.
+        if editor.selected != "" && editor.object is .Some(object) && object.is_on_screen {
+            editor.stage.orbit.target = inspection.to_point(object.center)
+        } else if was_playing {
+            let cam = editor.stage.view.cam
+            if cam.back.y > 0.0 {
+                let distance = cam.eye.y / cam.back.y
+                if distance >= 0.1 && distance <= 5000.0 {
+                    editor.stage.orbit.distance = distance
+                    editor.stage.orbit.target = cam.eye.sub(cam.back.scale(distance))
+                }
+            }
+        }
+    }
+    editor.send_camera()
+}
+
 priv fn Editor.set_mode(mut editor: Editor, mode: Mode) {
     if editor.stage.mode == mode { return }
-    editor.drop_drag()
+    editor.cancel_stage_gesture()
+    if mode == .Inspect { editor.release_keys() }
     editor.stage.mode = mode
-    editor.stage.frame_from = .None
+    editor.stage.perspective = .None
     if mode == .Inspect { editor.take_camera() } else { editor.ask("set_camera", "{\"free\":true}", .Quiet) }
 }
 
@@ -93,10 +144,10 @@ fn Editor.set_view(mut editor: Editor) {
     if editor.stage.frame is .Some(frame) { editor.stage.view.set(frame.camera.to_camera(), math.Vec3.Y, 0.0, area.w.to_u64(), area.h.to_u64(), 1.0, 0.0) }
 }
 
-// The place on the picture in points. `.None` for a point behind the camera.
+// The place on the picture in points. `.None` for a point outside the depth range.
 fn Editor.project(editor: Editor, point: math.Vec3) -> Option<(f32, f32)> {
     let place = editor.stage.view.world_to_screen(point)
-    if place.z <= editor.stage.view.cam.near { .None } else { .Some((place.x, place.y)) }
+    if !editor.stage.view.cam.contains_depth(place.z) { .None } else { .Some((place.x, place.y)) }
 }
 
 // Left, top, right and bottom of the box that a drag draws, in points of the picture.
@@ -132,6 +183,11 @@ fn Editor.take_camera(mut editor: Editor) {
 
 fn Editor.send_camera(mut editor: Editor) {
     let orbit = editor.stage.orbit
+    if editor.stage.perspective.is_some() {
+        let half = orbit.distance * std.f32.tan(orbit.fov * 0.5 / DEGREES)
+        editor.ask("set_camera", "{\"target\":[${orbit.target.x},${orbit.target.y},${orbit.target.z}],\"turn\":${editor.stage.turn},\"ortho_half_height\":$half}", .Quiet)
+        return
+    }
     editor.ask("set_camera", "{\"target\":[${orbit.target.x},${orbit.target.y},${orbit.target.z}],\"heading\":${orbit.heading},\"pitch\":${orbit.pitch},\"distance\":${orbit.distance},\"fov\":${orbit.fov}}", .Quiet)
 }
 
@@ -181,6 +237,7 @@ fn Editor.draw_stage(editor: Editor, mut v: ui.View<Msg>) {
             editor.draw_marks(mut v, place, size)
             v.col("handles", ui.Box { style: place, w: .Fill, h: .Fill }) { mut v => v.canvas("canvas", size) { mut canvas, _ => editor.draw_handles(mut canvas) } }
             if editor.stage.handle != .Select { v.row("tools", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), w: .Hug, h: .Hug }) { mut v => editor.draw_tools(mut v) } }
+            if editor.stage.perspective.is_some() { editor.draw_isometric_panel(mut v, stage) }
             let text = editor.drag_text()
             if text != "" {
                 v.row("drag", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 50.0, right: 12.0, bottom: 0.0 } }), h: .Hug }) { mut v =>
@@ -188,9 +245,25 @@ fn Editor.draw_stage(editor: Editor, mut v: ui.View<Msg>) {
                 }
             }
         }
-        let _ = stage
     }
     if editor.is_running() { v.on_input({ move event => editor.stage_reply(move event) }) }
+}
+
+// Place the view controls opposite the handles toolbar. Padding, radius and tint follow draw_tools.
+priv fn Editor.draw_isometric_panel(editor: Editor, mut v: ui.View<Msg>, stage: ui.Rect) {
+    // The bottom offset leaves room for the game's own help line. No source.
+    let padding = ui.Insets { left: 8.0, top: std.f32.max(0.0, stage.h - 72.0), right: 0.0, bottom: 0.0 }
+    v.row("projection", ui.Box { style: v.style(ui.Style { pad: padding }), w: .Hug, h: .Hug }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(faded(WINDOW, 0.86)), radius: 8.0, pad: ui.Insets.xy(6.0, 4.0) })
+        v.row("controls", ui.Box { style: bar, w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            symbol_button(mut v, "left", "rotate.left", "Turn left by 90°", false, true, .Stage(.Quarter(false)))
+            word(mut v, "heading", "${45 + editor.stage.turn * 90}°", TEXT_SIZE, INK, ui.FACE_TABULAR_MONO)
+            symbol_button(mut v, "right", "rotate.right", "Turn right by 90°", false, true, .Stage(.Quarter(true)))
+            upright_hairline(mut v, "divider", .Fixed { pt: 18.0 })
+            word(mut v, "pan", "Right-drag to pan · Scroll to zoom", SMALL_SIZE, INK)
+        }
+        v.on_input({ move event => if event.kind is .Down { .. } { .Take } else { .Pass } })
+    }
 }
 
 // The arrow tool leaves the keys to the window, all but Backspace. A key of the whole window comes before the text field that has the focus,

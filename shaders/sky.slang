@@ -6,6 +6,8 @@ struct Open { float3 light; float all; };
 // The last number of each cloud texel is the share of the sky behind it that shows through.
 [ForceInline] float3 sky_with_air(float3 direction) {
     float4 cloud = clouds_to(direction);
+    // sky_colors_cs stores the ambient cloud brightness in horizon.w.
+    if (air.ground_color.w <= 0) cloud.rgb = CLOUD_COLOR * sky_colors.horizon.w * (1 - cloud.a);
     float3 behind = lerp(clear_sky(direction), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
     return cloud.rgb + cloud.a * behind;
 }
@@ -31,7 +33,7 @@ struct Open { float3 light; float all; };
     [ForceUnroll] for (int k = 0; k < 4; k++) {
         uint2 full_texel = min(2 * min(uint2(half_cell) + uint2(k & 1, k >> 1), last_texel), uint2(view.size.xy) - 1);
         float2 seen = (float2(full_texel) + 0.5 - view.jitter) * view.size.zw * float2(2, -2) + float2(-1, 1);
-        offsets[k] = view.near_distance / max(depth[full_texel], 1e-20) * (dot(seen, across) - back) - plane;
+        offsets[k] = view.ortho_span > 0 ? dot(seen, across) - back * camera_distance(depth[full_texel]) - plane : view.near_distance / max(depth[full_texel], 1e-20) * (dot(seen, across) - back) - plane;
     }
     // Most pixels lie on a flat part, and there one linear read gives the same.
     if (all(abs(offsets) < 0.002 * distance)) {

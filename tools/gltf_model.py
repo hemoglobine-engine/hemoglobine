@@ -90,6 +90,8 @@ class Model:
     json_materials: list
     pictures: dict
     left_out: set = field(default_factory=set)
+    # The sharpness of the edge from each corner to the next one, from _CREASE, and -1 where the file has none.
+    creases: np.ndarray = None
 
 
 def turn(q):
@@ -181,7 +183,12 @@ class File:
             stop(self.model, f"{label} needs a dense accessor. Export a complete buffer view")
         texcoord, colour = name.startswith("TEXCOORD_"), name.startswith("COLOR_")
         kind, normalized = accessor.get("componentType"), accessor.get("normalized", False)
-        if name == "indices":
+        # glTF 2.0 FLOAT (5126), SCALAR.
+        if name == "_CREASE":
+            shape = "SCALAR"
+            if kind != 5126 or normalized:
+                stop(self.model, f"{label} must use floats")
+        elif name == "indices":
             shape = "SCALAR"
             if kind not in (5121, 5123, 5125) or normalized:
                 stop(self.model, f"{label} must use unsigned integers without normalization")
@@ -397,7 +404,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
     file = File(path, model)
     j, originals, variants = file.j, {}, {}
     made, json_materials = [], []
-    columns = {name: [] for name in ("places", "normals", "tangents", "coordinates", "material", "part", "colours")}
+    columns = {name: [] for name in ("places", "normals", "tangents", "coordinates", "material", "part", "colours", "creases")}
 
     # A shared material in the editor can use UVs even if the original material had no images.
     # A single file can reuse a material on primitives with different vertex attributes.
@@ -462,6 +469,14 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
                 colours = given[corners, :3].clip(0, 1)
                 material.has_colours = True
         columns["colours"].append(colours)
+        # OpenSubdiv sharpness range and glTF triangle winding.
+        creases = np.full(len(corners), -1.0)
+        if "_CREASE" in attributes and not is_plain:
+            creases = file.vertex_attribute(attributes, "_CREASE", len(own), piece)[corners, 0].astype(float).clip(0, 10)
+            if is_mirrored:
+                # The corners c, b, a have the edges cb, ba and ac, which the corners b, a and c name.
+                creases = creases.reshape(-1, 3)[:, [1, 2, 0]].reshape(-1)
+        columns["creases"].append(creases)
         if is_plain:
             return
         sources = material.sets

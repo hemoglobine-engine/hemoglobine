@@ -39,7 +39,7 @@ struct GroundProjection { float3 p, dx, dy, axes; };
     paint *= step(1e-8, scale);
     float total = dot(paint, float4(1));
     // No source. Fade fine detail to the landscape's macro color over the near LOD.
-    float detail = saturate(total) * (1 - smoothstep(0.4 * LAND_NEAR, LAND_NEAR, distance(view.eye.xyz, world)));
+    float detail = saturate(total) * (1 - smoothstep(0.4 * LAND_NEAR, LAND_NEAR, view.ortho_span > 0 ? 1 : distance(view.eye.xyz, world)));
     if (detail <= 0) return surface_output(normal, far_color, 1);
     paint /= total;
     // Avoid sampling the two vertical planes on level ground.

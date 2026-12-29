@@ -182,7 +182,7 @@ CardVertex canopy_vs(uint id : SV_VulkanVertexID, uint instance : SV_VulkanInsta
     float height = tree.foot.w * card_heights[uint(tree.variant)];
     bool shadow = canopy.limits.w > 0;
     float reach = max(0.001, min(canopy.limits.x, height * canopy.limits.y));
-    float range = distance(view.eye.xyz, root) / reach;
+    float range = (view.ortho_span > 0 ? 1 : distance(view.eye.xyz, root)) / reach;
     float fade = shadow ? 1 : smoothstep(0.72, 1.0, range);
     float size = size_at(view.eye.xyz, root, height);
     CardVertex out = {};
@@ -209,7 +209,7 @@ CardVertex canopy_vs(uint id : SV_VulkanVertexID, uint instance : SV_VulkanInsta
         CrownPoint v;
         float growth = 1;
         float old_growth = 1;
-        float old_range = distance(canopy.last_eye.xyz, root) / reach;
+        float old_range = view.ortho_span > 0 ? range : distance(canopy.last_eye.xyz, root) / reach;
         if (blade) {
             old_growth = 1 - smoothstep(LEAF_REACH * 0.65, LEAF_REACH, old_range);
             growth = 1 - smoothstep(LEAF_REACH * 0.65, LEAF_REACH, range);
@@ -245,7 +245,7 @@ CardVertex canopy_vs(uint id : SV_VulkanVertexID, uint instance : SV_VulkanInsta
         // Its eye and back fields still belong to the perspective camera.
         float3 light = float3(view.clip[0].z, view.clip[1].z, view.clip[2].z);
         float3 mid = float3(0, 0.5, 0);
-        float3 toward = shadow ? normalize(light) : view.eye.xyz - root - mid * size;
+        float3 toward = shadow ? normalize(light) : view.ortho_span > 0 ? view.back.xyz : view.eye.xyz - root - mid * size;
         float2 angle = angles(toward);
         Axes frame = basis(angle.x, angle.y);
         float2 xy = float2(id == 0 || id == 3 ? -0.5 : 0.5, id < 2 ? -0.5 : 0.5);
@@ -258,7 +258,7 @@ CardVertex canopy_vs(uint id : SV_VulkanVertexID, uint instance : SV_VulkanInsta
         p += frame.back * plane.y * SPAN * frame.back.y / max(0.62, frame.up.y * frame.up.y);
         before = p;
         if (!shadow) {
-            float2 last = angles(canopy.last_eye.xyz - root - mid * old_size);
+            float2 last = view.ortho_span > 0 ? angle : angles(canopy.last_eye.xyz - root - mid * old_size);
             Axes old = basis(last.x, last.y);
             // At the poles the billboard turns about its own normal.
             // Track material motion there, not the spinning quad corners.

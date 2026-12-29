@@ -27,12 +27,13 @@ from meshoptimizer._loader import lib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import gltf_model
+import subdivision
 import textures
 
 SHADER_DATA = Path(__file__).resolve().parent.parent / "modules/rendering/model_renderer/shader_data.blood"
 DETAIL_PIXELS = float(re.search(r"DETAIL_PIXELS: f32 = ([\d.]+)", SHADER_DATA.read_text())[1])
 MISS_PX = 0.5
-SHARP = np.cos(np.radians(35))
+SHARP = np.cos(np.radians(subdivision.SHARP_ANGLE))
 FIRST, MOST_LEVELS, SAVES = 0.02, 12, 0.12
 SAME_PLANE, SAME_AREA = 0.0003, 1e-5
 SMALLEST_UV_AREA, STRONGEST_UV = 1e-6, 100.0
@@ -321,6 +322,7 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
     model = Path(out).stem
     is_forma = kind == "forma"
     m = gltf_model.read(source, model, is_plain=True, missing_normals=normals) if is_forma else gltf_model.read(source, model)
+    m, cage = subdivision.smooth(m, source, model)
     if flat := shared(m.places, np.array([tint(x) for x in m.json_materials], "<i8")[m.material] if is_forma else m.material, m.part, m.names):
         print("\n".join(f"levels.py: {'error' if is_forma else 'warning'}: {model}: {a} and {b} share {area * 1e4:.1f} cm2 of one plane and would flicker" for a, b, area in flat), file=sys.stderr)
         if is_forma:
@@ -328,6 +330,10 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
     if not is_forma:
         m.pictures = textures.compress(m, Path(out).parent / "textures", model, int(max_texture_size))
     version, b, counts = with_colours(m) if is_forma else with_materials(m)
+    # SUBD is a version 3 section. Forma keeps TINT and PART without material maps.
+    if cage:
+        version = b"BOD3"
+        b += cage
     if m.left_out:
         print(f"levels.py: {model}: left out: {', '.join(sorted(m.left_out))}", file=sys.stderr)
     Path(out).write_bytes(version + made_of.encode() + struct.pack("<i", len(b)) + zlib.compress(b, 9))
@@ -336,6 +342,6 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
 
 if sys.argv[1] == "--hash":
     # A .gltf changes with each file that it names.
-    print(hashlib.sha256(b"".join(hashlib.sha256(x.read_bytes()).digest() for x in [Path(sys.argv[2]), *gltf_model.File(sys.argv[2], Path(sys.argv[2]).stem).other_files()])).hexdigest())
+    print(hashlib.sha256(b"".join(hashlib.sha256(x.read_bytes()).digest() for x in [Path(sys.argv[2]), *gltf_model.File(sys.argv[2], Path(sys.argv[2]).stem).other_files(), *subdivision.settings_file(sys.argv[2])])).hexdigest())
 else:
     main(*sys.argv[1:])

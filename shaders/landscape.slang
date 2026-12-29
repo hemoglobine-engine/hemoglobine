@@ -145,7 +145,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
 
 [ForceInline] GroundSample sample_backdrop(float2 eye, float2 position, bool smooth_shading) {
     float blend;
-    int stride = lod_stride(distance(eye, position), blend);
+    int stride = lod_stride(view.ortho_span > 0 ? 1 : distance(eye, position), blend);
     int2 size = int2(land_data.backdrop_size);
     float2 grid_position = clamp((position - land_data.backdrop_origin) / land_data.backdrop_spacing, float2(0), float2(size) - 1.001);
     int step = max(1, stride / 4);
@@ -214,7 +214,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
 [ForceInline] GroundSample sample_landscape(float2 eye, float2 position, bool smooth_shading, bool has_backdrop = true, bool has_trenches = true) {
     if (has_backdrop && land_data.backdrop_size.x > 0 && (any(position < land_data.origin) || any(position > land_data.origin + land_data.extent))) return sample_backdrop(eye, position, smooth_shading);
     float blend;
-    int stride = lod_stride(distance(eye, position), blend);
+    int stride = lod_stride(view.ortho_span > 0 ? 1 : distance(eye, position), blend);
     GroundSample out = sample_heights(position, stride, smooth_shading && stride == 1);
     if (blend > 0) {
         GroundSample coarse = sample_heights(position, stride * 2, false);
@@ -239,7 +239,8 @@ struct PatchVertex { float3 position; float2 ground_position; };
     float2 grid_cell = round(patch.origin / patch.cell_size) + patch_cell;
     float2 ground_position = clamp(grid_cell * patch.cell_size, area_min, area_max);
     float height = sample_landscape(view.eye.xz, ground_position, false).height;
-    float morph = saturate((distance(view.eye.xyz, float3(ground_position.x, height, ground_position.y)) / patch.range - 0.75) / 0.2);
+    float range = view.ortho_span > 0 ? 1 : distance(view.eye.xyz, float3(ground_position.x, height, ground_position.y));
+    float morph = saturate((range / patch.range - 0.75) / 0.2);
     if (morph > 0) {
         ground_position = clamp((grid_cell - fmod(patch_cell, 2.0) * morph) * patch.cell_size, area_min, area_max);
         height = sample_landscape(view.eye.xz, ground_position, false).height;

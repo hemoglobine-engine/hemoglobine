@@ -70,6 +70,14 @@ A clip that plays with a second person shows both bodies while the tab Animation
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
+### Weather preview
+
+Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear` or `reset` uses the same controls as the panel. Changes are temporary and leave the level and the Light panel settings intact.
+
+Send `preview_weather` to the game with `{"target":"storm"}` to start a transition. Target `clear` changes back gradually. Target `reset` immediately hands the picture back to the game. Use `weather` to read the last rendered scene. When `active` is false the game is drawing its own scene without a weather reading. When `preview` is true, `towards_storm` distinguishes the two targets.
+
+The reply reports elapsed simulation seconds, transition progress, cloud cover, horizontal wind in XZ, rainfall in mm/h, streak count and XYZ velocity, fog contribution and total mist density per metre, wetness, and the magnitude of the direct light colour. Speeds are in m/s. Use `hold` and `step` for repeatable observations. A look consumes no step.
+
 ## An agent of the editor
 
 On the page Agents a person writes an order. The editor starts `claude` with the tools of this server and nothing else: no shell, no files, no settings and no other server. The first message of the program lists its tools. If it lists a foreign one, the editor ends it at once and names the tool. It does the same when the program calls a foreign tool later, or speaks before it has listed any. The page shows what the agent says, calls and gets back. The person can write again, or stop it, and it ends when they open another project.
