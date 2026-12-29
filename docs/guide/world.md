@@ -299,7 +299,7 @@ The optional `stack.roads` array in the manifest holds one `landscape.RoadCurve`
 
 After changing the vectors, check `stack.road_problem(file.grid())`. After editing lower layers, compose the changed samples first. Call `stack.rebuild_roads(mut file)` in either case. It restores the previous footprint from the stack and returns those indices. The new indices are in `stack.road_samples`. Refresh both sets. Loading through `build_layers` already performs these steps.
 
-`join_roads` rounds the control lines and brings nearby ends together. The road beds sample the same lower ground and ramp to meetings. At each grid point the closest section of each road gives its grade and a smooth fade from the edge of the bed through the verge, including around free ends. Overlaps average the profiles and materials by their coverage, with the strongest coverage controlling the blend against the ground. The output is one surface at terrain resolution. Keep paths wide enough for the grid to resolve them. No traffic network is generated.
+A centripetal Catmull–Rom curve interpolates the points. `join_roads` smooths the sampled line and brings nearby ends together. The editor draws the resulting `stack.courses` over the surface. The road beds sample the same lower ground and ramp to meetings. At each grid point the closest section of each road gives its grade and a smooth fade from the edge of the bed through the verge, including around free ends. Overlaps average the profiles and materials by their coverage, with the strongest coverage controlling the blend against the ground. The output is one surface at terrain resolution. Keep paths wide enough for the grid to resolve them. No traffic network is generated.
 
 ### Stream a forest
 
