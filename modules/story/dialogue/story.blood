@@ -2,7 +2,8 @@ namespace dialogue
 
 pub struct SpokenLine { pub speaker: str, pub text: str }
 pub struct ChoiceText { pub text: str, pub skill: str = "", pub difficulty: u64 = 0 }
-pub enum FlagChange { Set(str, f64), Add(str, f64) }
+@derive(Eq) pub struct Action { pub name: str, pub args: Vec<str> = [] }
+pub enum FlagChange { Set(str, f64), Add(str, f64), Call(Action) }
 pub struct ChoiceOption { pub choice_index: u64, pub text: str, pub skill: str, pub difficulty: u64 }
 @derive(Copy) pub struct CheckResult { pub roll: u64, pub bonus: i64, pub difficulty: u64, pub succeeded: bool }
 pub struct ValueChange { pub name: str, pub old_value: f64, pub new_value: f64 }
@@ -15,6 +16,9 @@ impl interfaces.ValueSource<str> for NoGameValues { fn find_value(values: NoGame
 pub struct Story {
     pub conversations: Vec<Conversation<str, FlagChange, SpokenLine, ChoiceText>>
     pub interjections: Vec<Interjection<str, FlagChange, SpokenLine>>
+    pub speakers: Vec<(str, Vec<str>)> = []
+    pub actions: Vec<(str, u64)> = []
+    priv calls: Vec<Action> = []
     pub memory: Memory
     pub player: u64 = 0
     priv conversation_index: u64 = 0
@@ -23,19 +27,50 @@ pub struct Story {
     priv pending_line: Option<SpokenLine> = .None
 }
 
-@derive(Copy) priv struct DefaultParser {}
+priv struct DefaultParser {
+    speakers: Vec<(str, Vec<str>)> = []
+    // A standalone entry has no declarations. A whole file always checks them.
+    actions: Option<Vec<(str, u64)>> = .None
+}
+
+// The same named conditions for other tables that share the values of a story.
+pub fn value_conditions(value: std.json.Value, key: str, at: str) -> Vec<Condition<str>> fails { data_tables.DataError } {
+    parse_conditions(DefaultParser {}, value, key, at)?
+}
+
+priv fn DefaultParser.action(parser: DefaultParser, value: std.json.Value, at: str) -> Action fails { data_tables.DataError } {
+    data_tables.check_known_keys(value, ["action", "args"], at)?
+    let name = data_tables.require_text(value, "action", at)?
+    let args: Vec<str> = []
+    if value.get_view("args") is .Some(list) {
+        if !list.is_array() { fail data_tables.make_error("$at: args must be a list") }
+        for i in 0..list.len() { if list.at_view(i) is .Some(arg) {
+            let .Some(word) = arg.as_str() else { fail data_tables.make_error("$at: each argument must be a text") }
+            args.push(move word)
+        } }
+    }
+    if parser.actions is .Some(declared) {
+        let .Some(i) = declared.find_index({ pair => pair.0 == name }) else { fail data_tables.make_error("$at: no action $name") }
+        if args.len() != declared[i].1 { fail data_tables.make_error("$at: $name needs ${declared[i].1} arguments") }
+    }
+    Action { name, args }
+}
 
 impl Parser<str, FlagChange, SpokenLine, ChoiceText> for DefaultParser {
     fn allowed_keys(parser: DefaultParser, record_kind: RecordKind) -> Vec<str> { match record_kind { .Node => ["who", "text", "tags"], .Choice => ["text", "roll", "needs"], .Interjection => ["who", "text", "on"] } }
     fn parse_fact(parser: DefaultParser, name: str, at: str) -> str fails { data_tables.DataError } { name.clone() }
     fn parse_action(parser: DefaultParser, value: std.json.Value, at: str) -> FlagChange fails { data_tables.DataError } {
+        if value.get_view("action").is_some() { return .Call(parser.action(value, at)?) }
         data_tables.check_known_keys(value, ["set", "add", "value"], at)?
+        if value.get_view("set").is_some() && value.get_view("add").is_some() { fail data_tables.make_error("$at: use only one of set and add") }
         let n = data_tables.require_number(value, "value", at)?
         if value.get_view("set").is_some() { .Set(data_tables.require_text(value, "set", at)?, n) } else { .Add(data_tables.require_text(value, "add", at)?, n) }
     }
     fn parse_node(parser: DefaultParser, value: std.json.Value, at: str) -> ParsedLine<str, SpokenLine> fails { data_tables.DataError } {
         let tags: Vec<str> = if value.get_view("tags") is .Some(all) { data_tables.parse_text_list(all, at)? } else { [] }
-        ParsedLine { line: SpokenLine { speaker: data_tables.require_text(value, "who", at)?, text: data_tables.require_text(value, "text", at)? }, tags }
+        let speaker = data_tables.require_text(value, "who", at)?
+        for (who, more) in parser.speakers { if speaker == who { for tag in more { tags.push(tag.clone()) } } }
+        ParsedLine { line: SpokenLine { speaker, text: data_tables.require_text(value, "text", at)? }, tags }
     }
     fn parse_choice(parser: DefaultParser, value: std.json.Value, at: str) -> ChoiceText fails { data_tables.DataError } {
         let needs: u64 = if value.get_view("needs").is_some() { data_tables.require_integer(value, "needs", 2.0, 99.0, at)?.to_u64() } else { 0 }
@@ -48,17 +83,59 @@ impl Parser<str, FlagChange, SpokenLine, ChoiceText> for DefaultParser {
     }
 }
 
-pub fn Story.load(path: str, seed: u64) -> Story needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
-    let file = data_tables.read_json(path)?
+priv fn Story.from_value(file: std.json.Value, seed: u64) -> Story fails { data_tables.DataError } {
     let story = Story { conversations: [], interjections: [], memory: Memory.new(seed) }
+    if file.get_view("actions") is .Some(all) {
+        if !all.is_object() { fail data_tables.make_error("actions must be an object") }
+        for name in data_tables.object_keys(all) { if all.get_view(name) is .Some(count) {
+            let .Some(n) = count.as_u64() else { fail data_tables.make_error("action $name needs a whole argument count") }
+            if name.trim() == "" || story.actions.any({ pair => pair.0 == name }) { fail data_tables.make_error("empty or repeated action $name") }
+            story.actions.push((name.clone(), n))
+        } }
+    }
+    if file.get_view("speakers") is .Some(all) {
+        if !all.is_object() { fail data_tables.make_error("speakers must be an object") }
+        for name in data_tables.object_keys(all) { if all.get_view(name) is .Some(tags) {
+            story.speakers.push((name.clone(), data_tables.parse_text_list(tags, "speaker $name")?))
+        } }
+    }
+    let parser = DefaultParser { speakers: story.speakers.clone(), actions: .Some(story.actions.clone()) }
     if file.get_view("talks") is .Some(all) {
-        for id in data_tables.object_keys(all) { if all.get_view(id) is .Some(own) { story.conversations.push(Conversation.parse(DefaultParser {}, own, id)?) } }
+        for id in data_tables.object_keys(all) { if all.get_view(id) is .Some(own) { story.conversations.push(Conversation.parse(parser, own, id)?) } }
     }
     if file.get_view("asides") is .Some(all) {
-        for id in data_tables.object_keys(all) { if all.get_view(id) is .Some(own) { story.interjections.push(Interjection.parse(DefaultParser {}, own, id)?) } }
+        for id in data_tables.object_keys(all) { if all.get_view(id) is .Some(own) { story.interjections.push(Interjection.parse(parser, own, id)?) } }
     }
     story
 }
+
+pub fn Story.load(path: str, seed: u64) -> Story needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    Story.from_value(data_tables.read_json(path)?, seed)?
+}
+
+// Reads a whole dialogue file from its text, as Story.load reads it from a path. `name` stands in the message when the text is no JSON.
+pub fn Story.parse(text: str, name: str, seed: u64) -> Story fails { data_tables.DataError } {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail data_tables.make_error("$name is no JSON") }
+    Story.from_value(value, seed)?
+}
+
+// Reads the JSON text of one talk as Story.load reads it. `.Err` holds the message of the parser.
+// `.Ok` holds the ids of the lines that no way from the start reaches.
+pub fn check_talk(text: str, id: str) -> Result<Vec<str>, str> {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("$id is no JSON") }
+    let talk = Conversation.parse(DefaultParser {}, value, id) catch { data_tables.DataError { message } => return .Err(message) }
+    .Ok([talk.nodes[i].id.clone() for i in talk.find_unreachable()])
+}
+
+// Reads the JSON text of one aside as Story.load reads it. `.Some` holds the message of the parser.
+pub fn check_aside(text: str, id: str) -> Option<str> {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Some("$id is no JSON") }
+    let _ = Interjection.parse(DefaultParser {}, value, id) catch { data_tables.DataError { message } => return .Some(message) }
+    .None
+}
+
+// Games using next_event take the calls in file order after each event, including Ended.
+pub fn Story.take_actions(mut story: Story) -> Vec<Action> { std.mem.take(mut story.calls) }
 
 priv fn Memory.current_value<V: interfaces.ValueSource<str>>(memory: Memory, name: str, player: u64, game_values: V) -> f64 { game_values.find_value(player, name) ?? memory.flag(name) }
 
@@ -77,7 +154,14 @@ pub fn Story.start<V: interfaces.ValueSource<str>>(mut story: Story, id: str, ga
 priv fn Story.apply_pending_change<V: interfaces.ValueSource<str>>(mut story: Story, game_values: V) -> Option<ValueChange> {
     while story.pending_changes.len() > 0 {
         let change = story.pending_changes.remove(0) catch { std.NotFound { .. } => return .None }
-        let (name, amount, is_added) = match move change { .Set(name, value) => (name, value, false), .Add(name, value) => (name, value, true) }
+        let (name, amount, is_added) = match move change {
+            .Set(name, value) => (name, value, false)
+            .Add(name, value) => (name, value, true)
+            .Call(action) => {
+                story.calls.push(move action)
+                continue
+            }
+        }
         let game_value = game_values.find_value(story.player, name)
         let old_value = game_value ?? story.memory.flag(name)
         let new_value = if is_added { old_value + amount } else { amount }
