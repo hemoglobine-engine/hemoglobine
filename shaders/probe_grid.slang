@@ -125,16 +125,26 @@ float3 probe_lamps(float3 hit, float3 normal, float3 to_probe) {
 }
 
 // The same direct radiance calculation serves both hits and both traversals.
-float3 surface_radiance(float3 hit, float3 n, float3 ray, ProbeTriangle t, float3 albedo) {
+float3 surface_radiance(float3 hit, float3 n, float3 ray, ProbeTriangle t, float3 albedo, float3 sky_sample) {
     float3 sun = probe_grid.sun_distance.xyz;
     float cosine = saturate(dot(n, sun));
     if (cosine > 0) {
         uint blocker;
         if (probe_hit(hit + 0.002 * n, sun, probe_grid.sun_distance.w, true, 0, blocker) < probe_grid.sun_distance.w) cosine = 0;
     }
-    float3 incident = cosine * probe_grid.light_nodes.xyz + saturate(n.y) * probe_grid.sky_first.xyz;
+    float3 incident = cosine * probe_grid.light_nodes.xyz;
+    // The same cosine sampling as the second bounce, with axes permuted.
+    // A vertical face can see the sky. A ceiling blocks it in a closed room.
+    float3 up = n + sky_sample;
+    if (up.y > 0 && dot(up, up) > 1e-9) {
+        uint blocker;
+        if (probe_hit(hit + 0.002 * n, normalize(up), probe_grid.sun_distance.w, true, 0, blocker) >= probe_grid.sun_distance.w)
+            incident += probe_grid.sky_first.xyz;
+    }
     incident += probe_lamps(hit, n, -ray);
-    return t.emission.xyz + albedo * incident * (1 / 3.14159265);
+    // add_light and add_panel express incident light as white diffuse
+    // response. The normalized cosine average already divides by pi.
+    return t.emission.xyz + albedo * incident;
 }
 
 // Spherical Fibonacci directions. As before, no source for the ray budget.
@@ -159,17 +169,20 @@ float3 relocation(float3 origin, uint lane) {
         float3 direction = 0;
         direction[lane / 2] = (lane & 1) == 0 ? 1 : -1;
         uint face;
-        float d = probe_hit(origin, direction, limit, false, 0, face);
+        // Begin just behind the point to catch a surface coincident with
+        // the lattice. Stop the same clearance beyond the outward crossing.
+        float d = probe_hit(origin - 0.05 * step * direction, direction, limit, false, 0, face);
         if (d < limit) {
             ProbeTriangle t = probe_triangle(face);
-            if (dot(cross(t.ab_g.xyz, t.ac_b.xyz), direction) <= 0) d = limit;
+            // Model fronts are clockwise (docs/model_format.md).
+            if (dot(cross(t.ac_b.xyz, t.ab_g.xyz), direction) <= 0) d = limit;
         }
         exits[lane] = float4(direction, d);
     }
     GroupMemoryBarrierWithGroupSync();
     float4 best = float4(0, 0, 0, limit);
     [unroll] for (uint i = 0; i < 6; ++i) if (exits[i].w < best.w) best = exits[i];
-    return best.xyz * (best.w / step + 0.05);
+    return best.xyz * (best.w / step);
 }
 
 [shader("compute")]
@@ -184,6 +197,8 @@ void trace_probes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     float3 offset = relocation(origin, lane);
     origin += offset * probe_grid.origin_step.w;
     float3 primary = probe_direction(lane);
+    // Reverse the six lane bits to decorrelate samples without temporal noise.
+    float3 sample_vector = probe_direction(reversebits(lane) >> 26);
     float3 ray = primary;
     float3 light = 0;
     float3 throughput = 1;
@@ -198,12 +213,11 @@ void trace_probes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         if (dot(n, ray) > 0) n = -n;
         float3 hit = origin + ray * distance;
         float3 albedo = float3(t.a_r.w, t.ab_g.w, t.ac_b.w);
-        light += throughput * surface_radiance(hit, n, ray, t, albedo);
+        light += throughput * surface_radiance(hit, n, ray, t, albedo, sample_vector.zxy);
         if (bounce != 0 || probe_grid.wrap_bounces.w < 2) break;
         // Normal plus a uniform sphere vector samples cos(theta)/pi, so
-        // Lambert's cosine and 1/pi cancel the PDF. Reverse the six lane
-        // bits to decorrelate the two samples without temporal noise.
-        float3 secondary = n + probe_direction(reversebits(lane) >> 26);
+        // Lambert's cosine and 1/pi cancel the PDF.
+        float3 secondary = n + sample_vector;
         if (dot(secondary, secondary) < 1e-9) break;
         ray = normalize(secondary);
         origin = hit + 0.002 * n;

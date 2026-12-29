@@ -9,6 +9,7 @@ struct ProbeGrid {
     float4 light_nodes;
     float4 sky_first;
     float4 wrap_bounces;
+    float4 focus_cell;
 };
 [[vk::binding(30, 0)]] ConstantBuffer<ProbeGrid> probe_grid : register(b30);
 [[vk::binding(42, 1)]] Texture2D<float4> probe_colors : register(t42);
@@ -28,11 +29,21 @@ struct ProbeGrid {
     float3 end = probe_grid.size_strength.xyz - 1;
     float3 grid = (world - probe_grid.origin_step.xyz) / probe_grid.origin_step.w;
     float3 margin = saturate(min(grid + 1, end - grid + 1));
+    float3 sample_grid = grid;
+    if (probe_grid.focus_cell.w > 0) {
+        // Scroll at the half-cell. At that instant both lattices cover
+        // this inner interval, so even the last sample is continuous.
+        // Move its one-cell falloff with the focus, never in whole steps.
+        float3 radius = 0.5 * (end - 1);
+        float3 relative = grid - probe_grid.focus_cell.xyz;
+        margin = saturate(radius + 1 - abs(relative));
+        sample_grid = probe_grid.focus_cell.xyz + clamp(relative, -radius, radius);
+    }
     float fade = margin.x * margin.y * margin.z;
     if (fade <= 0) return float3(0);
     coverage = saturate(probe_grid.size_strength.w * fade);
-    float3 cell = min(floor(max(grid, 0)), end - 1);
-    float3 f = saturate(grid - cell);
+    float3 cell = min(floor(max(sample_grid, 0)), end - 1);
+    float3 f = saturate(sample_grid - cell);
     float3 result = 0;
     float weight = 0;
     [loop] for (uint i = 0; i < 8; ++i) {
