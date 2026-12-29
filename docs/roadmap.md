@@ -210,7 +210,7 @@ Fragment textures:
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
-| 1, 2 to 5, 6 to 9 | Ground weights, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
+| 1 to 4, 19 to 34, 35 to 50 | Ground weights in RGBA groups, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
 | 4, 5, 6 | Wave field and opaque color and depth copies | `water_view` | `lake` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |

@@ -12,10 +12,10 @@ pub const MAX_EDITS: u64 = 8
 }
 
 // A height sample transforms h to keep * h + value[0]. Paint stores
-// premultiplied cover in TerrainFile's four channels. Missing means identity.
-@derive(Copy, Eq) pub struct LayerSample {
+// premultiplied cover in palette order. Missing means identity.
+@derive(Eq) pub struct LayerSample {
     keep: f32 = 1.0
-    value: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    value: [f32; 16] = [0.0; 16] // MAX_MATERIALS
 }
 
 pub struct EditLayer {
@@ -44,19 +44,22 @@ pub fn TerrainStack.new(file: TerrainFile) -> TerrainStack {
 
 pub fn EditLayer.writable(layer: EditLayer) -> bool { layer.settings.visible && !layer.settings.locked }
 
-pub fn EditLayer.sample(layer: EditLayer, i: u64) -> LayerSample { layer.samples.lookup(i) ?? LayerSample {} }
+pub fn EditLayer.sample(layer: EditLayer, i: u64) -> LayerSample {
+    if layer.samples.get_view(i) is .Some(mark) { return LayerSample { keep: mark.keep, value: mark.value } }
+    LayerSample {}
+}
 
 // History exchanges the original mark, never a rounded result from a higher layer.
-pub fn EditLayer.restore(mut layer: EditLayer, i: u64, mark: LayerSample) {
+pub fn EditLayer.restore(mut layer: EditLayer, i: u64, move mark: LayerSample) {
     if mark == (LayerSample {}) { let _ = layer.samples.remove(i) }
-    else { layer.samples.insert(i, mark) }
+    else { layer.samples.insert(i, move mark) }
 }
 
 pub fn EditLayer.raise(mut layer: EditLayer, i: u64, metres: f32) {
     if !layer.writable() || layer.settings.paint { return }
     let mark = layer.sample(i)
     mark.value[0] += metres
-    layer.restore(i, mark)
+    layer.restore(i, move mark)
 }
 
 pub fn EditLayer.flatten(mut layer: EditLayer, i: u64, target: f32, amount: f32) {
@@ -64,15 +67,15 @@ pub fn EditLayer.flatten(mut layer: EditLayer, i: u64, target: f32, amount: f32)
     let mark = layer.sample(i)
     mark.keep *= 1.0 - amount
     mark.value[0] = std.f32.lerp(mark.value[0], target, amount)
-    layer.restore(i, mark)
+    layer.restore(i, move mark)
 }
 
 pub fn EditLayer.paint(mut layer: EditLayer, i: u64, channel: u64, amount: f32) {
-    if !layer.writable() || !layer.settings.paint || channel >= TERRAIN_LAYERS { return }
+    if !layer.writable() || !layer.settings.paint || channel >= MAX_MATERIALS { return }
     let mark = layer.sample(i)
-    for c in 0..TERRAIN_LAYERS { mark.value[c] *= 1.0 - amount }
+    for c in 0..MAX_MATERIALS { mark.value[c] *= 1.0 - amount }
     mark.value[channel] += amount
-    layer.restore(i, mark)
+    layer.restore(i, move mark)
 }
 
 priv fn LayerSample.height(mark: LayerSample, below: f32, strength: f32) -> f32 {
@@ -86,7 +89,7 @@ pub fn TerrainStack.sculpt_height(stack: TerrainStack, index: u64, i: u64) -> f3
         let layer: view EditLayer = stack.edits[k]
         let s = layer.settings
         if s.paint || !s.visible { continue }
-        if layer.samples.lookup(i) is .Some(mark) {
+        if layer.samples.get_view(i) is .Some(mark) {
             height = mark.height(height, if k == index { 1.0 } else { s.strength })
         }
     }
@@ -95,33 +98,78 @@ pub fn TerrainStack.sculpt_height(stack: TerrainStack, index: u64, i: u64) -> f3
 
 // Round cumulative channel boundaries. Adjacent differences are nonnegative
 // and telescope to the byte sum 255, including on partially covered samples.
-fn LayerSample.mix(mark: LayerSample, mut weights: Vec<u8>, start: u64, strength: f32) {
+fn LayerSample.mix(mark: LayerSample, mut weights: Vec<u8>, i: u64, channels: u64, strength: f32) {
+    let start = i * channels
     let cover = 0.0f32
-    for v in mark.value { cover += v }
+    for c in 0..channels { cover += mark.value[c] }
     if cover == 0.0 { return }
     let alpha = std.f32.min(1.0, cover) * strength
     let sum = 0.0f32
     let previous = 0u64
-    for c in 0..TERRAIN_LAYERS - 1 {
+    for c in 0..channels - 1 {
         sum += std.f32.lerp(weights[start + c].to_f32(), mark.value[c] / cover * 255.0, alpha)
         let edge = std.num.min(255u64, sum.round().to_u64())
         weights[start + c] = (edge - previous).to_u8()
         previous = edge
     }
-    weights[start + TERRAIN_LAYERS - 1] = (255 - previous).to_u8()
+    weights[start + channels - 1] = (255 - previous).to_u8()
 }
 
 pub fn TerrainStack.compose(stack: TerrainStack, mut file: TerrainFile, i: u64) {
-    let first = i * TERRAIN_LAYERS
+    let channels = file.layers.len()
+    let first = i * channels
     file.heights[i] = stack.base_heights[i]
-    for c in 0..TERRAIN_LAYERS { file.weights[first + c] = stack.base_weights[first + c] }
+    for c in 0..channels { file.weights[first + c] = stack.base_weights[first + c] }
     for layer in stack.edits {
         let s = layer.settings
         if !s.visible || s.strength == 0.0 { continue }
-        let .Some(mark) = layer.samples.lookup(i) else { continue }
-        if s.paint { mark.mix(mut file.weights, first, s.strength) }
+        let .Some(mark) = layer.samples.get_view(i) else { continue }
+        if s.paint { mark.mix(mut file.weights, i, channels, s.strength) }
         else { file.heights[i] = mark.height(file.heights[i], s.strength) }
     }
 }
 
 pub fn EditLayer.indices(layer: EditLayer) -> Vec<u64> { layer.samples.keys() }
+
+// Repack only the two dense grids. Sparse marks have room for the whole
+// palette, so their indices and the editor's existing history stay valid.
+priv fn repack_weights(weights: [u8], count: u64, before: u64, after: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count * after, 0)
+    let keep = std.num.min(before, after)
+    for i in 0..count {
+        for c in 0..keep { out[i * after + c] = weights[i * before + c] }
+    }
+    out
+}
+
+priv fn TerrainStack.resize_palette(mut stack: TerrainStack, mut file: TerrainFile, channels: u64) {
+    let count = file.heights.len()
+    let before = file.layers.len()
+    stack.base_weights = repack_weights(stack.base_weights, count, before, channels)
+    file.weights = repack_weights(file.weights, count, before, channels)
+}
+
+pub fn TerrainStack.add_material(mut stack: TerrainStack, mut file: TerrainFile, name: str) -> bool {
+    if file.layers.len() >= MAX_MATERIALS { return false }
+    let channels = file.layers.len() + 1
+    stack.resize_palette(mut file, channels)
+    file.layers.push(name.clone())
+    true
+}
+
+// Undo only an unused addition. Hidden paint and road surfaces count too.
+pub fn TerrainStack.undo_material(mut stack: TerrainStack, mut file: TerrainFile) -> bool {
+    let channels = file.layers.len()
+    if channels <= 1 { return false }
+    let last = channels - 1
+    if stack.roads.any({ road => road.channel == last }) { return false }
+    for layer in stack.edits {
+        if layer.settings.paint && layer.samples.values_view().any({ mark => mark.value[last] != 0.0 }) { return false }
+    }
+    for i in 0..file.heights.len() {
+        if stack.base_weights[i * channels + last] != 0 { return false }
+    }
+    stack.resize_palette(mut file, last)
+    file.layers.truncate(last)
+    true
+}

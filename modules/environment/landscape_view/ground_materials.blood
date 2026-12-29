@@ -4,9 +4,10 @@ namespace landscape_view
 // every layer can have its own size, compression and mip chain.
 const GROUND_MATERIAL_SLOT: u64 = 3
 const GROUND_WEIGHT_SLOT: u64 = 1
-const ALBEDO_HEIGHT_SLOT: u64 = 2
-const NORMAL_ROUGHNESS_SLOT: u64 = 6
-const GROUND_LAYERS: u64 = 4
+// Group four channels per RGBA8 texture. The pairs follow land_backdrop.
+const WEIGHT_MAPS: u64 = landscape.MAX_MATERIALS / 4
+const ALBEDO_HEIGHT_SLOT: u64 = BACKDROP_SLOT + 1
+const NORMAL_ROUGHNESS_SLOT: u64 = ALBEDO_HEIGHT_SLOT + landscape.MAX_MATERIALS
 // Same limit as model_renderer.MAX_TEXTURE_SIDE.
 priv const MAX_WEIGHT_SIDE: u64 = 16384
 
@@ -38,7 +39,10 @@ pub fn GroundMaterial.free(move material: GroundMaterial) needs { platform.Rt } 
 
 // Each row holds the linear tint and the number of repeats per metre. An unused row is zero.
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData)
-struct GroundLayers { rows: [simd<f32, 4>; 4], brush: simd<f32, 4> }
+struct GroundLayers {
+    rows: [simd<f32, 4>; 16] // landscape.MAX_MATERIALS
+    brush: simd<f32, 4>
+}
 
 // In world metres on the XZ plane. Zero radius clears the cursor.
 pub fn LandscapeGround.set_brush(mut ground: LandscapeGround, center: math.Vec2, radius: f32) {
@@ -50,36 +54,51 @@ pub fn LandscapeGround.set_brush(mut ground: LandscapeGround, center: math.Vec2,
 }
 
 fn ground_header() -> str {
-    let text = "${platform.shader_struct<GroundLayers>()}\n${platform.slang_constants("GroundLayers", "ground_layers", GROUND_MATERIAL_SLOT)}\n${platform.slang_texture("Texture2D<float4>", "ground_weights", GROUND_WEIGHT_SLOT)}\n"
-    for i in 0..GROUND_LAYERS {
+    let text = "${platform.shader_struct<GroundLayers>()}\n${platform.slang_constants("GroundLayers", "ground_layers", GROUND_MATERIAL_SLOT)}\n"
+    for i in 0..WEIGHT_MAPS {
+        text = "$text${platform.slang_texture("Texture2D<float4>", "ground_weights_$i", GROUND_WEIGHT_SLOT + i)}\n"
+    }
+    for i in 0..landscape.MAX_MATERIALS {
         text = "$text${platform.slang_texture("Texture2D<float4>", "albedo_height_$i", ALBEDO_HEIGHT_SLOT + i)}\n${platform.slang_texture("Texture2D<float4>", "normal_roughness_$i", NORMAL_ROUGHNESS_SLOT + i)}\n"
     }
     text
 }
 
+struct WeightMap {
+    texture: platform.Texture
+    pixels: Vec<u8>
+}
+
 struct GroundPaint {
     layers: Vec<GroundMaterial>
     constants: GroundLayers
-    weights: platform.Texture
-    pixels: Vec<u8>
+    maps: Vec<WeightMap>
+    stride: u64
     dirty: bool = false
 }
 
 pub fn LandscapeGround.clear_materials(mut ground: LandscapeGround) needs { platform.Rt } {
     if ground.paint.take() is .Some(taken) {
         let paint = move taken
-        paint.weights.free()
+        for map in move paint.maps { map.texture.free() }
         for layer in move paint.layers { layer.free() }
     }
 }
 
-// RGBA8 weights follow x along a row and z from one row to the next across the
+// One interleaved byte per material. Keep accepting RGBA input when fewer
+// than four layers are bound. Weights follow x along a row and z across the
 // terrain extent. A pixel of all zeros shows the original color_at callback.
 pub fn LandscapeGround.set_materials(
     mut ground: LandscapeGround, gpu: platform.Gpu, move layers: Vec<GroundMaterial>, width: u64, height: u64, weights: [u8]
 ) needs { platform.Rt } fails { platform.GpuError } {
-    let valid = layers.len() > 0 && layers.len() <= GROUND_LAYERS && width > 0 && height > 0 && width <= MAX_WEIGHT_SIDE && height <= MAX_WEIGHT_SIDE && weights.len() == width * height * 4
-    let constants = GroundLayers { rows: [platform.float4(0.0, 0.0, 0.0, 0.0); 4], brush: platform.float4(0.0, 0.0, 0.0, 0.0) }
+    let valid = layers.len() > 0 && layers.len() <= landscape.MAX_MATERIALS && width > 0 && height > 0 && width <= MAX_WEIGHT_SIDE && height <= MAX_WEIGHT_SIDE
+    let stride = layers.len()
+    if valid {
+        let count = width * height
+        if stride < 4 && weights.len() == count * 4 { stride = 4 }
+        valid = weights.len() == count * stride
+    }
+    let constants = GroundLayers { rows: [platform.float4(0.0, 0.0, 0.0, 0.0); 16], brush: platform.float4(0.0, 0.0, 0.0, 0.0) }
     if valid {
         for i in 0..layers.len() {
             let layer: view GroundMaterial = layers[i]
@@ -89,12 +108,30 @@ pub fn LandscapeGround.set_materials(
     }
     if !valid {
         for layer in move layers { layer.free() }
-        fail platform.GpuError { message: "expected one to four terrain layers with positive scales and an RGBA weight map" }
+        fail platform.GpuError { message: "expected 1 to ${landscape.MAX_MATERIALS} terrain materials with positive scales and one weight byte per material" }
     }
-    let texture = gpu.create_texture(.Rgba8, width, height, false, false)
-    texture.write_level(0, width, height, weights)
+    let maps: Vec<WeightMap> = []
+    for first in 0..WEIGHT_MAPS {
+        if first * 4 >= layers.len() { break }
+        let texture = gpu.create_texture(.Rgba8, width, height, false, false)
+        let map = WeightMap { texture, pixels: Vec.filled(width * height * 4, 0) }
+        map.write(first * 4, stride, 0, 0, width, height, weights)
+        map.texture.write_level(0, width, height, map.pixels)
+        maps.push(move map)
+    }
     ground.clear_materials()
-    ground.paint = .Some(GroundPaint { layers: move layers, constants, weights: move texture, pixels: weights.to_vec() })
+    ground.paint = .Some(GroundPaint { layers: move layers, constants, maps, stride })
+}
+
+priv fn WeightMap.write(mut map: WeightMap, first: u64, stride: u64, x: u64, y: u64, width: u64, height: u64, weights: [u8]) {
+    let count = std.num.min(4u64, stride - first)
+    for row in 0..height {
+        let base = ((y + row) * map.texture.w + x) * 4
+        for col in 0..width {
+            let src = (row * width + col) * stride + first
+            for c in 0..count { map.pixels[base + col * 4 + c] = weights[src + c] }
+        }
+    }
 }
 
 // Accumulate brush strokes on the CPU. The next update orders the upload after
@@ -102,22 +139,22 @@ pub fn LandscapeGround.set_materials(
 pub fn LandscapeGround.update_weights(mut ground: LandscapeGround, x: u64, y: u64, width: u64, height: u64, weights: [u8]) fails { platform.GpuError } {
     let .Some(taken) = ground.paint.take() else { fail platform.GpuError { message: "set ground materials before painting" } }
     let paint = move taken
-    if x > paint.weights.w || y > paint.weights.h || width > paint.weights.w - x || height > paint.weights.h - y || weights.len() != width * height * 4 {
+    let (w, h) = (paint.maps[0].texture.w, paint.maps[0].texture.h)
+    if x > w || y > h || width > w - x || height > h - y || weights.len() != width * height * paint.stride {
         ground.paint = .Some(move paint)
-        fail platform.GpuError { message: "the terrain brush needs a rectangle inside the RGBA weight map" }
+        fail platform.GpuError { message: "the terrain brush needs a rectangle inside the weight map with the original byte stride" }
     }
-    for row in 0..height {
-        let base = ((y + row) * paint.weights.w + x) * 4
-        for i in 0..width * 4 { paint.pixels[base + i] = weights[row * width * 4 + i] }
-    }
+    for i in 0..paint.maps.len() { paint.maps[i].write(i * 4, paint.stride, x, y, width, height, weights) }
     paint.dirty = true
     ground.paint = .Some(move paint)
 }
 
 fn GroundPaint.bind(paint: GroundPaint, pass: platform.RenderPass) needs { platform.Rt } {
-    pass.set_fragment_texture(GROUND_WEIGHT_SLOT, paint.weights)
+    for i in 0..WEIGHT_MAPS {
+        pass.set_fragment_texture(GROUND_WEIGHT_SLOT + i, paint.maps[std.num.min(i, paint.maps.len() - 1)].texture)
+    }
     pass.set_fragment_value(GROUND_MATERIAL_SLOT, paint.constants)
-    for i in 0..GROUND_LAYERS {
+    for i in 0..landscape.MAX_MATERIALS {
         let layer: view GroundMaterial = paint.layers[std.num.min(i, paint.layers.len() - 1)]
         pass.set_fragment_texture(ALBEDO_HEIGHT_SLOT + i, layer.albedo_height)
         pass.set_fragment_texture(NORMAL_ROUGHNESS_SLOT + i, layer.normal_roughness)

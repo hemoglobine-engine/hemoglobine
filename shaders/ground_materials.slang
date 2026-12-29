@@ -3,9 +3,8 @@
 struct GroundLayerSample { float4 color_height; float3 slope; float roughness; };
 struct GroundProjection { float3 p, dx, dy, axes; };
 
-[ForceInline] GroundLayerSample ground_layer(Texture2D<float4> albedo, Texture2D<float4> bump, GroundProjection place, float4 row, float paint) {
+[ForceInline] GroundLayerSample ground_layer(Texture2D<float4> albedo, Texture2D<float4> bump, GroundProjection place, float4 row) {
     GroundLayerSample layer = { float4(0), float3(0), 0 };
-    if (paint <= 0) return layer;
     float3 p = place.p * row.w, dx = place.dx * row.w, dy = place.dy * row.w;
     float3 axes = place.axes;
     // Texture v increases downward. A positive normal-map y points up the texture.
@@ -33,24 +32,80 @@ struct GroundProjection { float3 p, dx, dy, axes; };
     return layer;
 }
 
-[ForceInline] SurfaceOutput painted_ground(float3 world, float3 normal, float3 far_color, float4 paint) {
+// Insert in palette order. Only strictly smaller entries move down, so
+// lower slot numbers win ties. Four retained entries match the original
+// height blend. Filter weights before ranking, never material numbers.
+[ForceInline] void consider_ground(inout float4 best, inout uint4 slots, float weight, uint slot) {
+    bool4 shift = best < weight;
+    bool4 carry = bool4(false, shift.xyz);
+    best = select(carry, best.xxyz, max(best, weight));
+    slots = select(carry, slots.xxyz, select(shift, uint4(slot), slots));
+}
+
+[ForceInline] void consider_group(inout float4 best, inout uint4 slots, float4 group, uint base) {
+    [unroll] for (uint i = 0; i < 4; ++i) consider_ground(best, slots, group[i], base + i);
+}
+
+// Explicit bindings keep independent sizes and mip chains on both targets.
+[ForceInline] GroundLayerSample ground_at_slot(uint slot, GroundProjection place, float paint) {
+    GroundLayerSample empty = { float4(0), float3(0), 0 };
+    if (paint <= 0) return empty;
+    float4 row = ground_layers.rows[slot];
+    switch (slot) {
+        case 0: return ground_layer(albedo_height_0, normal_roughness_0, place, row);
+        case 1: return ground_layer(albedo_height_1, normal_roughness_1, place, row);
+        case 2: return ground_layer(albedo_height_2, normal_roughness_2, place, row);
+        case 3: return ground_layer(albedo_height_3, normal_roughness_3, place, row);
+        case 4: return ground_layer(albedo_height_4, normal_roughness_4, place, row);
+        case 5: return ground_layer(albedo_height_5, normal_roughness_5, place, row);
+        case 6: return ground_layer(albedo_height_6, normal_roughness_6, place, row);
+        case 7: return ground_layer(albedo_height_7, normal_roughness_7, place, row);
+        case 8: return ground_layer(albedo_height_8, normal_roughness_8, place, row);
+        case 9: return ground_layer(albedo_height_9, normal_roughness_9, place, row);
+        case 10: return ground_layer(albedo_height_10, normal_roughness_10, place, row);
+        case 11: return ground_layer(albedo_height_11, normal_roughness_11, place, row);
+        case 12: return ground_layer(albedo_height_12, normal_roughness_12, place, row);
+        case 13: return ground_layer(albedo_height_13, normal_roughness_13, place, row);
+        case 14: return ground_layer(albedo_height_14, normal_roughness_14, place, row);
+        case 15: return ground_layer(albedo_height_15, normal_roughness_15, place, row);
+    }
+    return empty;
+}
+
+[ForceInline] SurfaceOutput painted_ground(float3 world, float3 normal, float3 far_color, float2 uv) {
     float3 dx = ddx(world) * exp2(view.texture_bias), dy = ddy(world) * exp2(view.texture_bias);
-    float4 scale = float4(ground_layers.rows[0].w, ground_layers.rows[1].w, ground_layers.rows[2].w, ground_layers.rows[3].w);
-    paint *= step(1e-8, scale);
-    float total = dot(paint, float4(1));
+    float4 paint = sample_linear(ground_weights_0, uv);
+    uint4 slots = uint4(0, 1, 2, 3);
+    // A palette of four or fewer needs no ranking. An unused row has zero scale.
+    float total;
+    if (ground_layers.rows[4].w == 0) {
+        float4 scale = float4(ground_layers.rows[0].w, ground_layers.rows[1].w, ground_layers.rows[2].w, ground_layers.rows[3].w);
+        paint = select(scale > 0, paint, float4(0));
+        total = dot(paint, float4(1));
+    } else {
+        float4 first = paint;
+        float4 second = sample_linear(ground_weights_1, uv);
+        float4 third = ground_layers.rows[8].w > 0 ? sample_linear(ground_weights_2, uv) : float4(0);
+        float4 fourth = ground_layers.rows[12].w > 0 ? sample_linear(ground_weights_3, uv) : float4(0);
+        total = dot(first + second + third + fourth, float4(1));
+        paint = float4(0);
+        consider_group(paint, slots, first, 0);
+        consider_group(paint, slots, second, 4);
+        consider_group(paint, slots, third, 8);
+        consider_group(paint, slots, fourth, 12);
+    }
     // No source. Fade fine detail to the landscape's macro color over the near LOD.
     float detail = saturate(total) * (1 - smoothstep(0.4 * LAND_NEAR, LAND_NEAR, view.ortho_span > 0 ? 1 : distance(view.eye.xyz, world)));
     if (detail <= 0) return surface_output(normal, far_color, 1);
-    paint /= total;
+    paint /= dot(paint, float4(1));
     // Avoid sampling the two vertical planes on level ground.
     float3 axes = max(abs(normal) - 0.2, 0);
     axes *= axes;
     axes *= axes;
     GroundProjection place = { world, dx, dy, axes / dot(axes, float3(1)) };
-    GroundLayerSample a = ground_layer(albedo_height_0, normal_roughness_0, place, ground_layers.rows[0], paint.x);
-    GroundLayerSample b = ground_layer(albedo_height_1, normal_roughness_1, place, ground_layers.rows[1], paint.y);
-    GroundLayerSample c = ground_layer(albedo_height_2, normal_roughness_2, place, ground_layers.rows[2], paint.z);
-    GroundLayerSample d = ground_layer(albedo_height_3, normal_roughness_3, place, ground_layers.rows[3], paint.w);
+    GroundLayerSample layers[4];
+    [loop] for (uint i = 0; i < 4; ++i) layers[i] = ground_at_slot(slots[i], place, paint[i]);
+    GroundLayerSample a = layers[0], b = layers[1], c = layers[2], d = layers[3];
     // No source. Raised features stay visible longer at a brush transition.
     float4 level = paint + float4(a.color_height.w, b.color_height.w, c.color_height.w, d.color_height.w);
     float highest = max(max(level.x, level.y), max(level.z, level.w));
