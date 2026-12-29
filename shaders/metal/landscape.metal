@@ -236,6 +236,13 @@ template <bool HAS_BACKDROP = true, bool HAS_TRENCHES = true> static inline Grou
 
 struct PatchVertex { float3 position; float2 ground_position; float height_offset; };
 
+static inline bool touches_finer_patch(uint finer_sides, uint2 cell) {
+    bool2 is_low = cell == 0, is_high = cell == PATCH_POINTS - 1;
+    uint sides = (is_low.x ? 1 : 0) | (is_high.x ? 2 : 0) | (is_low.y ? 4 : 0) | (is_high.y ? 8 : 0);
+    if (all(is_low || is_high)) sides |= 16u << (uint(is_high.x) + 2 * uint(is_high.y));
+    return (finer_sides & sides) != 0;
+}
+
 static inline PatchVertex patch_vertex(constant View& view, constant LandscapeData& data, LandscapeTextures textures, constant LandscapePatch& patch, uint vertex_index) {
     float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = data.backdrop_size.x > 0 ? data.backdrop_origin : float2(0);
     float2 area_max = data.backdrop_size.x > 0 ? area_min + (data.backdrop_size - 1) * data.backdrop_spacing : data.extent;
@@ -243,6 +250,7 @@ static inline PatchVertex patch_vertex(constant View& view, constant LandscapeDa
     float2 ground_position = clamp(grid_cell * patch.cell_size, area_min, area_max);
     float height = sample_landscape(data, textures, view.eye.xz, ground_position, false).height;
     float morph = saturate((distance(view.eye.xyz, float3(ground_position.x, height, ground_position.y)) / patch.range - 0.75) / 0.2);
+    if (touches_finer_patch(patch.finer_sides, uint2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS))) morph = 0;
     if (morph > 0) {
         ground_position = clamp((grid_cell - fmod(patch_cell, 2.0) * morph) * patch.cell_size, area_min, area_max);
         height = sample_landscape(data, textures, view.eye.xz, ground_position, false).height;

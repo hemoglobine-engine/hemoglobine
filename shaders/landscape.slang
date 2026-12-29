@@ -239,6 +239,13 @@ struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; 
 
 struct PatchVertex { float3 position; float2 ground_position; float height_offset; };
 
+[ForceInline] bool touches_finer_patch(uint finer_sides, uint2 cell) {
+    bool2 is_low = cell == 0, is_high = cell == PATCH_POINTS - 1;
+    uint sides = (is_low.x ? 1 : 0) | (is_high.x ? 2 : 0) | (is_low.y ? 4 : 0) | (is_high.y ? 8 : 0);
+    if ((is_low.x || is_high.x) && (is_low.y || is_high.y)) sides |= 16u << ((is_high.x ? 1 : 0) + (is_high.y ? 2 : 0));
+    return (finer_sides & sides) != 0;
+}
+
 [ForceInline] PatchVertex patch_vertex(LandscapePatch patch, uint vertex_index) {
     float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = land_data.backdrop_size.x > 0 ? land_data.backdrop_origin : land_data.origin;
     float2 area_max = land_data.backdrop_size.x > 0 ? area_min + (land_data.backdrop_size - 1) * land_data.backdrop_spacing : area_min + land_data.extent;
@@ -247,6 +254,7 @@ struct PatchVertex { float3 position; float2 ground_position; float height_offse
     float height = sample_landscape(view.eye.xz, ground_position, false).height;
     float range = view.ortho_span > 0 ? 1 : distance(view.eye.xyz, float3(ground_position.x, height, ground_position.y));
     float morph = saturate((range / patch.range - 0.75) / 0.2);
+    if (touches_finer_patch(patch.finer_sides, uint2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS))) morph = 0;
     if (morph > 0) {
         ground_position = clamp((grid_cell - fmod(patch_cell, 2.0) * morph) * patch.cell_size, area_min, area_max);
         height = sample_landscape(view.eye.xz, ground_position, false).height;
