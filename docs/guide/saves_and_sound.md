@@ -26,11 +26,25 @@ save.Worker.release(move save_worker)
 - `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
 - A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
 - `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
-- `save.SlotFiles.add_autosave_slots(count)` and `save.Manager.new(slot_count, autosave_count)` add slots for autosaves after the slots of the player. `Manager.is_autosave_due(interval_seconds)` tells when to save, and `slot_list.next_autosave_slot()` gives the unused slot or the oldest one.
+- `save.SlotFiles.add_autosave_slots(count)` and `save.Manager.new(slot_count, autosave_count)` add slots for autosaves after the slots of the player. `Manager.is_autosave_due(interval_seconds)` tells when to save, and `slot_list.next_autosave_slot()` gives an empty slot or the oldest readable one. It returns None when all automatic slots are unreadable.
 
-- `SaveConfig.autosave` adds slots after the slots of the player. Call `app.autosave(title, state)` once in each frame. It saves when `interval_seconds` of play are over since the last save, first into an unused slot and then over the oldest one. It is off without that field.
+- `SaveConfig.autosave` adds slots after the slots of the player. Call `app.autosave(title, state)` once in each frame. It saves when `interval_seconds` of play are over since the last save, first into an empty slot and then over the oldest readable one. It is off without that field.
 - `samples/room` shows it with the save states of the journal, the map, the stats, the dialogue, the music, the radio and the camera.
 - `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
+
+### Loading saves after an update
+
+Open **Load** to see why a slot cannot load, even if no slot can be used. **Continue** selects the newest readable save. The game scans the files before opening its menu and reads the chosen file again on load. Neither operation writes the file. The worker upgrades a temporary copy in memory. A later save writes the current format atomically. Automatic saves skip unreadable slots and check again before replacing a file. The manual save page still asks for confirmation before replacing an occupied slot.
+
+A slot stores its format in `header.version`. An absent version means zero. Application games start at version one. The engine removes the former `json` wrapper from the version-zero payload. A rules game then has a round with `seconds` and `state`, where `state` is the game's own value. The worker checks the whole round against the current rules type before marking it readable.
+
+When a field changes name, append a step to `rules_game.GameConfig` in `save_upgrades`. To read an old field called `coins` as `gold`, use `.Rename { path: ["state"], old: "coins", new: "gold" }`. Each path element names an object field, starting at the round. An empty path targets the round itself. The path and old field must exist and the new field must be absent. `.Unwrap("key")` takes the named value as the entire next state. One step advances one version. Keep released steps in their original order. A file at the current version skips all steps.
+
+For a custom application, set the `format` field in `application.SaveConfig` to a `save.Format` with your own `steps`. Those paths start at the value given to `app.save`. To check that type during a scan, pass the same optional validator to `worker.run`, `app.update_saves` and `app.finish_saves`. It takes the upgraded JSON and returns a short refusal or None. Construct the function in each task. A direct typed worker uses the format in `save.SlotFiles` without the application step and decodes its own type.
+
+Custom menus that match `save.Slot` should now match `.Corrupt(reason)` and `.Incompatible(reason)`. Use `slot.reason()` for the message alone. When storing `save.EncodedState` outside application slots, account for its new JSON representation. It encodes the payload directly.
+
+The reader refuses newer versions, missing or conflicting fields, invalid JSON, unsafe numbers and states that fail decoding. No step guesses the meaning of a field or converts units or array elements. Use the **Saves** tab in the editor to inspect the running rules game's decisions.
 
 ## Sound
 

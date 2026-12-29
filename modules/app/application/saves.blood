@@ -1,6 +1,6 @@
 namespace application
 
-pub struct SaveConfig { pub folder_name: str, pub slot_names: Vec<str>, pub autosave: Option<AutosaveConfig> = .None }
+pub struct SaveConfig { pub folder_name: str, pub slot_names: Vec<str>, pub autosave: Option<AutosaveConfig> = .None, pub format: save.Format = save.Format {} }
 
 @derive(Copy) pub struct AutosaveConfig { pub interval_seconds: f64 = 300.0, pub slot_count: u64 = 1 }
 
@@ -10,7 +10,10 @@ enum SaveRequest { Save(u64, str, save.EncodedState), Load(u64) }
 
 pub fn SaveConfig.files(config: SaveConfig) -> save.SlotFiles needs { std.sys.Env } {
     let folder: Option<str> = if platform.data_folder(config.folder_name) is .Some(data_folder) { .Some("$data_folder/saves") } else { .None }
-    let files = save.SlotFiles { folder, slot_names: config.slot_names.clone() }
+    // Before slots had versions, the application stored the raw state inside an extra object.
+    let format = save.Format { steps: [.Unwrap("json")] }
+    format.steps.append_cloned(config.format.steps)
+    let files = save.SlotFiles { folder, slot_names: config.slot_names.clone(), format: move format }
     if config.autosave is .Some(autosave) { files.add_autosave_slots(autosave.slot_count) }
     files
 }
@@ -47,16 +50,16 @@ pub fn App.take_save_events(mut app: App) -> Vec<SaveEvent> {
     std.mem.take(mut app.save_events)
 }
 
-pub fn App.update_saves(mut app: App, worker: save.Worker<save.EncodedState>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    app.receive_save_response(worker, false)
+pub fn App.update_saves(mut app: App, worker: save.Worker<save.EncodedState>, validate: Option<fn(str) -> Option<str>> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    app.receive_save_response(worker, false, validate)
     app.send_save_request(worker)
-    if app.is_scripted { app.finish_saves(worker) }
+    if app.is_scripted { app.finish_saves(worker, validate) }
 }
 
 // Call it before `Worker.stop`, or the last save is lost.
-pub fn App.finish_saves(mut app: App, worker: save.Worker<save.EncodedState>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn App.finish_saves(mut app: App, worker: save.Worker<save.EncodedState>, validate: Option<fn(str) -> Option<str>> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     while app.saves.is_waiting() || app.save_requests.len() > 0 {
-        app.receive_save_response(worker, true)
+        app.receive_save_response(worker, true, validate)
         app.send_save_request(worker)
     }
 }
@@ -72,7 +75,9 @@ priv fn App.send_save_request(mut app: App, worker: save.Worker<save.EncodedStat
     let .Some(request) = app.save_requests.try_remove(0) else { return }
     match move request {
         .Save(slot, title, state) => app.saves.save(worker, slot, title, move state)
-        .Load(slot) => if app.saves.request_load(worker, slot) is .Some(error) { app.save_events.push(.LoadFailed(slot, load_error_text(error))) }
+        .Load(slot) => if app.saves.request_load(worker, slot) is .Some(error) {
+            app.save_events.push(.LoadFailed(slot, app.saves.slot_list.slots[slot].reason() ?? load_error_text(error)))
+        }
     }
 }
 
@@ -85,8 +90,8 @@ priv fn load_error_text(error: save.LoadError) -> str {
     }
 }
 
-priv fn App.receive_save_response(mut app: App, worker: save.Worker<save.EncodedState>, wait: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if app.saves.is_waiting() { worker.pump_inline(app.saves.slot_list) }
+priv fn App.receive_save_response(mut app: App, worker: save.Worker<save.EncodedState>, wait: bool, validate: Option<fn(str) -> Option<str>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if app.saves.is_waiting() { worker.pump_inline(app.saves.slot_list, validate) }
     let .Some(response) = app.saves.receive_response(worker, wait) else { return }
     for message in response.errors { app.log.write(.Error, message) }
     let reason = std.text.join(response.errors, ", ")
@@ -95,6 +100,6 @@ priv fn App.receive_save_response(mut app: App, worker: save.Worker<save.Encoded
         .Written(slot) => app.save_events.push(.Saved(slot))
         .WriteFailed(slot) => app.save_events.push(.SaveFailed(slot, move reason))
         .Loaded(slot, state) => app.save_events.push(.Loaded(slot, move state))
-        .ReadFailed(slot) => app.save_events.push(.LoadFailed(slot, move reason))
+        .ReadFailed(slot) => app.save_events.push(.LoadFailed(slot, app.saves.slot_list.slots[slot].reason() ?? "The save is no longer there"))
     }
 }
