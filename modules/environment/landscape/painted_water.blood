@@ -1,0 +1,149 @@
+namespace landscape
+
+// A lake has one seed and an absolute elevation. A river has a course,
+// a full channel width and a centre depth below the falling surface.
+@std.Json(deny_unknown_fields) @derive(std.Json)
+pub struct WaterShape {
+    pub points: Vec<RoadPoint>
+    pub level: Option<f32> = .None
+    pub width: f32 = 0.0
+    pub depth: f32 = 0.0
+}
+
+// Along and across are metres in the local frame of the river, with
+// along increasing downstream. No level means dry ground.
+@std.Json(deny_unknown_fields) @derive(Copy, Eq, std.Json)
+pub struct WaterCell {
+    pub level: Option<f32> = .None
+    pub river: bool = false
+    pub along: f32 = 0.0
+    pub across: f32 = 0.0
+    pub wet: u8 = 0
+}
+
+pub fn TerrainStack.water_problem(stack: TerrainStack, grid: HeightGrid) -> Option<str> {
+    if stack.waters.len() > MAX_CURVES { return .Some("Use at most $MAX_CURVES water bodies.") }
+    let hi = grid.max_corner()
+    let count = 0u64
+    let total = 0.0f32
+    for body in stack.waters {
+        count += body.points.len()
+        if count > MAX_ROAD_POINTS { return .Some("Use at most $MAX_ROAD_POINTS water points.") }
+        if body.level is .Some(h) {
+            if !h.is_finite() || body.points.len() != 1 { return .Some("A lake needs a finite level and one seed.") }
+        } else {
+            // At least one grid interval on either side of the centre.
+            if body.points.len() < 2 || body.width < grid.spacing.to_f32() * 2.0 || body.depth <= 0.0 ||
+                !(body.width + body.depth).is_finite() { return .Some("A river needs two points, two cells of width and positive depth.") }
+        }
+        for i in 0..body.points.len() {
+            let p = body.points[i]
+            if !p.x.is_finite() || !p.z.is_finite() || p.x < grid.origin.x || p.x > hi.x || p.z < grid.origin.y || p.z > hi.y {
+                return .Some("A water point lies outside the terrain.")
+            }
+            if i == 0 { continue }
+            let length = p.position().distance(body.points[i - 1].position())
+            if length < 0.001 { return .Some("Separate neighbouring river points.") } // RoadPoint spacing
+            total += length
+        }
+    }
+    if total > MAX_ROAD_LENGTH { return .Some("Keep the total river length within $MAX_ROAD_LENGTH metres.") }
+    .None
+}
+
+@derive(Copy) priv struct RiverSection { distance: f32, level: f32, along: f32, across: f32 }
+
+// Sample the uncut ground once for the whole reach. Never force water
+// back uphill at a ridge. No source for the minimum grade of 1 in 1000
+// or the half-depth clearance between the land and the water surface.
+priv fn WaterShape.sections(body: WaterShape, grid: HeightGrid, heights: [f32]) -> Map<u64, RiverSection> {
+    let line = smooth_course(body.points)
+    if grid.sample(heights, line[0]) < grid.sample(heights, line[line.len() - 1]) { line.reverse() }
+    let along = polygons.cumulative_lengths(line)
+    let level = grid.sample(heights, line[0]) - body.depth * 0.5
+    let nearest: Map<u64, RiverSection> = Map.new()
+    let margin = math.Vec2.splat(body.width)
+    for k in 1..line.len() {
+        let (a, b) = (line[k - 1], line[k])
+        let length = along[k] - along[k - 1]
+        if length <= 0.0 { continue }
+        let start = level
+        level = std.f32.min(start - length * 0.001, grid.sample(heights, b) - body.depth * 0.5)
+        let span = grid.cells_in(a.min(b).sub(margin), a.max(b).add(margin))
+        let d = b.sub(a).normalize_or_zero()
+        for row in span.first_row..span.last_row + 1 { for col in span.first_col..span.last_col + 1 {
+            let i = row * grid.cols + col
+            let p = grid.point(col, row)
+            let t = polygons.segment_fraction(p, a, b)
+            let offset = p.sub(a.lerp(b, t))
+            let distance = offset.length()
+            if distance >= body.width { continue }
+            if nearest.lookup(i) is .Some(old) && old.distance <= distance { continue }
+            nearest.insert(i, RiverSection {
+                distance, level: std.f32.lerp(start, level, t), along: along[k - 1] + length * t
+                across: offset.dot(math.Vec2.new(-d.y, d.x))
+            })
+        } }
+    }
+    nearest
+}
+
+fn TerrainStack.cut_rivers(mut stack: TerrainStack, mut file: TerrainFile) {
+    stack.river_samples.clear()
+    if stack.waters.is_empty() { stack.water.clear(); return }
+    stack.water = Vec.filled(file.heights.len(), WaterCell {})
+    let grid = file.grid()
+    // Resolve overlapping cuts against the same original relief.
+    let cuts: Map<u64, f32> = Map.new()
+    for body in stack.waters {
+        if body.level.is_some() { continue }
+        let nearest = body.sections(grid, file.heights)
+        let radius = body.width * 0.5
+        for i in nearest.keys_view() {
+            let .Some(s) = nearest.lookup(i) else { continue }
+            // A smooth bowl meets the water line at radius, then a
+            // shoulder one radius wide fades the cut and the wet film.
+            let bank = geometry.smoothstep(radius, body.width, s.distance)
+            let depth = body.depth * (1.0 - geometry.smoothstep(0.0, radius, s.distance))
+            let target = std.f32.lerp(s.level - depth, file.heights[i], bank)
+            let cut = std.f32.min(file.heights[i], target)
+            if cuts.lookup(i) is .Some(old) && old <= cut { continue }
+            cuts.insert(i, cut)
+            stack.water[i] = WaterCell {
+                level: if depth > 0.0 { .Some(s.level) } else { .None }, river: true
+                along: s.along, across: s.across, wet: ((1.0 - bank) * 255.0).round().to_u8()
+            }
+        }
+    }
+    stack.river_samples = cuts.keys()
+    for i in stack.river_samples { file.heights[i] = cuts.lookup(i) ?? file.heights[i] }
+}
+
+// Orthogonal neighbours only. A single diagonal between two high
+// samples cannot drain a basin. Mark on enqueue, including the seed.
+fn TerrainStack.fill_lakes(mut stack: TerrainStack, file: TerrainFile) {
+    for body in stack.waters {
+        let .Some(level) = body.level else { continue }
+        let p = body.points[0].position().sub(file.grid().origin).scale(1.0 / file.spacing)
+        let seed = std.num.min(p.y.round().to_u64(), file.rows - 1) * file.cols + std.num.min(p.x.round().to_u64(), file.cols - 1)
+        if file.heights[seed] >= level { continue }
+        let queue: Vec<u64> = [seed]
+        let seen: Vec<bool> = Vec.filled(file.heights.len(), false)
+        seen[seed] = true
+        let next = 0u64
+        while next < queue.len() {
+            let i = queue[next]
+            next += 1
+            if (stack.water[i].level ?? level) <= level {
+                stack.water[i] = WaterCell { level: .Some(level), wet: stack.water[i].wet }
+            }
+            let (x, z) = (i % file.cols, i / file.cols)
+            for j in [if x > 0 { i - 1 } else { i }, if x + 1 < file.cols { i + 1 } else { i },
+                      if z > 0 { i - file.cols } else { i }, if z + 1 < file.rows { i + file.cols } else { i }] {
+                if seen[j] || file.heights[j] >= level { continue }
+                seen[j] = true
+                queue.push(j)
+            }
+        }
+    }
+}
