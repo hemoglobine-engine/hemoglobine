@@ -19,7 +19,7 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 [ForceInline] float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
 
 // Original shape and erosion repeats from clouds.slang (no source).
-static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_PERIOD = 32768;
+static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 3072, WEATHER_PERIOD = 32768;
 
 // A ground observer cannot see the layer by looking down. Spend the
 // same texels on the visible hemisphere. Keep both poles from inside.
@@ -37,46 +37,7 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_
     return float2(around, clamp(up, 0.5 / rows, 1 - 0.5 / rows));
 }
 
-// Reconstruct the fine boundary at the actual shading sample, outside
-// history. The detail follows the same wind as density_at. Use the
-// lower quarter of the layer as the proxy for visible edges (no source).
-[ForceInline] float4 resolved_cloud(float3 direction, float rows, out float opening) {
-    float strength = air.cloud_detail.z;
-    if (strength <= 0) {
-        float4 plain = sample_tile_base(cloud_view, cloud_place(direction, rows));
-        opening = plain.a;
-        return plain;
-    }
-
-    float height = CLOUD_BASE + 0.25 * CLOUD_THICKNESS - (view.eye.y + air.moon_light.w * 1000);
-    // Stereographic projection about the zenith. A plane sampled at
-    // height / y stretches without bound near the horizon. The local
-    // scale here is between height and twice height in every direction.
-    float scale = 2 * abs(height) / (1 + abs(direction.y));
-    float2 point = view.eye.xz - air.cloud_detail.xy + direction.xz * scale;
-    // Advect two scales of angular displacement. Move the integrated
-    // radiance and transmission together so thin strands take on the
-    // light of their parent billow. No source for scale or amplitude.
-    float2 uv = point / CLOUD_ROUGH_SCALE;
-    float pixels = view.pixels_per_meter_at_1m / max(scale, 1.0);
-    float2 coarse = sample_tile_base(cloud_shape, uv).zw;
-    float2 fine = sample_tile_base(cloud_shape, uv * 3 + coarse / 32).zw;
-    float samples = (CLOUD_ROUGH_SCALE / 64) * pixels;
-    float rough = dot(fine, saturate(samples * float2(2, 1) / 3 - 1));
-    float2 curl = float2(coarse.x + coarse.y, fine.x + fine.y) * saturate(samples - 1);
-    float3 tangent = normalize(cross(direction, float3(0, 1, 0)) + float3(1e-6, 0, 0));
-    float3 displaced = normalize(direction + (tangent * curl.x + cross(tangent, direction) * curl.y) *
-        (strength * 0.006 * smoothstep(0.0, 0.22, abs(direction.y))));
-    float4 cloud = sample_tile_base(cloud_view, cloud_place(displaced, rows));
-    opening = cloud.a;
-    // Smoothstep plus erosion, with opacity factored out so there
-    // is no division by zero in empty sky. No source for erosion gain.
-    float opacity = 1 - cloud.a;
-    float gain = max(0.0, 1 + strength * cloud.a * (1.2 * rough + 1.5 * opacity - 0.75));
-    float edge = min(opacity * gain, 1.0);
-    return float4(cloud.rgb * min(gain, 1 / max(opacity, 1e-6)), 1 - edge);
-}
-
+// Density, fine erosion and optical depth are integrated together.
 // RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
 [ForceInline] float4 lower_clouds(float3 direction, out float opening) {
     opening = 1;
@@ -94,12 +55,12 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_
     // Near the horizon one angular row can span kilometres of the flat
     // layer. The broadest noise has four cells per repeat. Project one
     // cell at the layer entrance and fade below two angular samples.
-    // Apply this after detail so the fade itself never grows wisps.
     float2 latitude = cloud_latitudes();
     if ((latitude.x == 0 && direction.y <= 0) || (latitude.x + latitude.y == 0 && direction.y >= 0)) return float4(0, 0, 0, 1);
     uint w, rows;
     cloud_view.GetDimensions(w, rows);
-    float4 cloud = resolved_cloud(direction, float(rows), opening);
+    float4 cloud = sample_tile_base(cloud_view, cloud_place(direction, float(rows)));
+    opening = cloud.a;
     float height = view.eye.y + air.moon_light.w * 1000;
     float gap = max(CLOUD_BASE - height, height - (CLOUD_BASE + CLOUD_THICKNESS));
     if (gap <= 0) return cloud;

@@ -48,6 +48,12 @@ struct CloudFrame { float phase; float steps; float stride; float reuse; float4 
     return 1 - sqrt(nearest);
 }
 
+// Schneider, Nubis (2017), slides 34, 36 and 40. Moving the lower
+// endpoint erodes the boundary while keeping the upper endpoint dense.
+[ForceInline] float remap_cloud(float value, float lower) {
+    return saturate((value - lower) / max(1 - lower, 1e-5));
+}
+
 // No source for the frequencies, weights or dimensions of this particular sky.
 [shader("compute")]
 [numthreads(4, 4, 4)]
@@ -56,8 +62,9 @@ void cloud_noise_cs(uint3 cell : SV_DispatchThreadID) {
     noise_out.GetDimensions(w, h, d);
     float3 uv = (float3(cell) + 0.5) / float3(w, h, d);
     float rounded = cells(uv, 4), medium = cells(uv, 8), small = cells(uv, 16);
-    float shape = saturate(0.5 + gradient_noise(uv, 4) + 0.5 * gradient_noise(uv, 8));
-    noise_out.Store(cell, float4(lerp(rounded, 1.0, shape), rounded, medium, small));
+    float perlin = saturate(0.82 + 0.55 * gradient_noise(uv, 4) + 0.22 * gradient_noise(uv, 8));
+    float perlinWorley = remap_cloud(perlin, 1 - rounded);
+    noise_out.Store(cell, float4(perlinWorley, rounded, medium, small));
 }
 
 [shader("compute")]
@@ -90,74 +97,63 @@ void cloud_weather_cs(uint2 cell : SV_DispatchThreadID) {
 // All positions are in metres. No source for the legacy extinction and noise scales.
 static const float CLOUD_EXTINCTION = 0.008;
 
-// Schneider, Nubis (2017), density model. Follow the WMO Cloud Atlas
-// descriptions of Cu, Sc, St and Cb. No source for these art weights,
-// shears, noise scales or thresholds.
-[ForceInline] float density_at(float3 position, float detail) {
+[ForceInline] float cloud_density(float3 position, bool detail, out float bulk) {
+    bulk = 0;
     float height = (position.y - CLOUD_BASE) / CLOUD_THICKNESS;
-    float4 profile = cloud_frame.profile;
-    bool authored = profile.z > 0;
-    if (height <= 0 || height >= (authored ? profile.y : 1)) return 0;
-    float amount = air.night_light.w;
-    float mask = 1;
-    // The painted columns stay fixed in the world as the interior moves.
-    if (profile.w > 0) {
-        mask = sample_tile_base(coverage_map, position.xz / air.ground_color.w + 0.5).x;
-        if (mask <= 0) return 0;
-        mask = saturate(mask * amount / profile.z);
-        amount = profile.z;
-    }
+    if (height <= 0 || height >= 1) return 0;
+    float2 ground = position.xz;
     position.xz -= air.cloud_detail.xy;
-    float2 weather = profile.w > 0 ? float2(0.5) : sample_tile_base(weather_map, position.xz / WEATHER_PERIOD).xy;
-    float bank = profile.w > 0 ? 0.18 : (amount - 0.52) * 0.85 + (weather.x - 0.5) * 0.76;
-    // The unpainted sky varies across the weather map. Blend the floor
-    // and cap heights so a wind shift never switches a whole bank.
-    float top = authored ? profile.y : lerp(0.40, 1.0, weather.y);
-    float h = height / top;
-    if (h >= 1) return 0;
-    float deck = smoothstep(0.56, 0.87, amount) * (1 - smoothstep(0.28, 0.64, weather.y));
-    float storm = smoothstep(0.52, 0.88, amount) * smoothstep(0.36, 0.78, weather.y);
-    float fair = 1 - smoothstep(0.25, 0.49, amount);
+    // The same height profile and coverage shape camera, light and
+    // ground rays. Only camera rays need fine surface erosion.
+    float4 shape = cloud_frame.profile;
+    float top = shape.y, shoulder = shape.x;
+    float amount = air.night_light.w;
+    float cover;
+    if (shape.z <= 0) {
+        float2 weather = sample_tile_base(weather_map, position.xz / WEATHER_PERIOD).xy;
+        cover = smoothstep(0.80, 1.12, amount + weather.x);
+        top = lerp(0.25, 1.0, weather.y);
+        shoulder = 0.5 * top;
+    } else {
+        if (height >= top) return 0;
+        if (shape.w > 0) {
+            // Paint stays fixed over the ground as the interior moves.
+            float mask = sample_tile_base(coverage_map, ground / air.ground_color.w + 0.5).x;
+            cover = saturate(mask * amount / shape.z);
+        } else if (amount >= 1) {
+            cover = 1;
+        } else {
+            float weather = sample_tile_base(weather_map, position.xz / WEATHER_PERIOD).x;
+            float band = min(0.16, 1 - amount);
+            cover = smoothstep(1 - band, 1 + band, amount + weather);
+        }
+    }
+    if (cover <= 0 || height >= top) return 0;
 
-    // Compact cumulus, shallow wind-stretched stratus, broken banks
-    // and sheared towers. Only the upper part of a tower fans out.
-    float3 p = position;
-    if (authored) {
-        deck = profile.y < 0.4 ? 1 : 0;
-        fair = profile.y == 0.5 ? 1 : 0;
-        storm = profile.y == 1 ? 1 : 0;
-        if (fair > 0) p.xz *= 1.55;
-        else if (deck > 0) {
-            p.xz *= float2(0.46, 1.9);
-            p.y *= 2;
-        } else if (storm == 0) p.xz *= float2(0.85, 1.25);
-    }
-    float cap = smoothstep(0.60, 0.86, h);
-    float roughness = 1 - 0.68 * deck + 0.4 * storm;
-    bank += 0.12 * fair + 0.12 * deck - (0.13 - 0.12 * cap) * storm;
-    // Shear relative to the base, avoiding a shift of the entire field.
-    p.x += 940 * h * h * storm;
-    p.y -= (p.y - CLOUD_BASE) * 0.45 * storm;
-    float4 base = repeat_volume(cloud_noise, p / CLOUD_SHAPE_PERIOD);
-    float body = bank + 0.67 * (base.x - 0.74) + 0.27 * (base.y - 0.5);
-    // Condensation sets a common floor. Taper individual shoulders
-    // with altitude. A deck undulates gently across a much wider base.
-    float floor_loss = 0.36 * (1 - smoothstep(0.0, 0.28, h));
-    float shoulder = authored ? profile.x / top : 0.28;
-    float taper = 0.49 * smoothstep(shoulder, 1.0, h);
-    taper *= 1 - 0.45 * storm;
-    taper = lerp(taper, 0.39 * smoothstep(0.48, 1.0, h), deck);
-    body -= floor_loss + taper;
-    // The remaining octaves are centred and bounded. Skip the 3D
-    // fetches in clear air, and skip erosion in an opaque core.
-    if (body < -0.32 - 0.123 * roughness) return 0;
-    float4 lobes = repeat_volume(cloud_noise, p.zxy / 3072 + base.yzw * 0.14);
-    body += dot(lobes.yzw - 0.5, float3(0.36, 0.19, 0.09));
-    if (detail > 0 && body > -0.123 * roughness && body < 0.334 + 0.123 * roughness) {
-        float3 rough = repeat_volume(cloud_noise, p / CLOUD_ROUGH_SCALE + lobes.yzw * 0.12).yzw;
-        body += detail * roughness * dot(rough - 0.5, float3(0.14, 0.07, 0.035));
-    }
-    return mask * saturate(3.0 * body) * smoothstep(0.0, 0.12, h) * (1 - smoothstep(0.75, 1.0, h));
+    // Schneider and Vos (2015), Modeling. Use the three Worley
+    // octaves to remap the low-frequency Perlin-Worley field. Frequency
+    // weights follow the original cloud shader. No source for strengths.
+    float3 weights = float3(0.625, 0.25, 0.125);
+    float4 noise = repeat_volume(cloud_noise, position / CLOUD_SHAPE_PERIOD);
+    float worley = dot(noise.yzw, weights);
+    float base = remap_cloud(noise.x, 0.45 * (1 - worley));
+    // A stratus deck has a continuous base. Broken and fair follow
+    // the local weather threshold. The top of each turret thins first.
+    if (shape.z >= 1) base = lerp(base, 1, 0.48);
+    float profile = saturate(height / 0.1) * saturate((top - height) / (top - shoulder));
+    bulk = remap_cloud(base * profile, 1 - cover) * cover;
+    if (!detail || bulk <= 0 || air.cloud_detail.z <= 0) return bulk;
+
+    // Finer 3D Worley erodes the existing volume. It cannot add a
+    // disconnected wisp outside it. No projected noise at the pixel.
+    float3 fine = repeat_volume(cloud_noise, position / CLOUD_ROUGH_SCALE).yzw;
+    float erosion = 1 - dot(fine, weights);
+    return remap_cloud(bulk, 0.21 * air.cloud_detail.z * erosion);
+}
+
+[ForceInline] float bulk_density(float3 point) {
+    float bulk;
+    return cloud_density(point, false, bulk);
 }
 
 // Integrate from the bottom of the layer along the direction that casts shadows.
@@ -177,7 +173,7 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     float depth = 0;
     float extinction = length(step) * CLOUD_EXTINCTION;
     for (int i = 0; i < 12; i++) {
-        depth += density_at(start + (i + 0.5) * step, 0) * extinction;
+        depth += bulk_density(start + (i + 0.5) * step) * extinction;
         if (depth > 8) break; // Transmission below one part in 2,980.
     }
     float through = exp(-depth);
@@ -207,7 +203,7 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     float depth = 0, distance = 0;
     for (int i = 0; i < 5; i++) {
         float step = 64 << i;
-        depth += density_at(point + direction * (distance + 0.5 * step), 0) * step;
+        depth += bulk_density(point + direction * (distance + 0.5 * step)) * step;
         distance += step;
     }
     float quarter = exp(-depth * CLOUD_EXTINCTION * 0.25);
@@ -246,16 +242,26 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     for (int i = 0; i < samples; i++) {
         float distance = first + (i + 0.5) * step;
         float3 point = eye + direction * distance;
-        float density = density_at(point, resolve_detail);
+        float bulk;
+        float density = cloud_density(point, resolve_detail > 0, bulk);
         if (density <= 0) continue;
         float at = distance / 1000;
         float place = height_after(height, direction.y, at);
         // Approximate diffuse fill between ground-reflected sky at the
         // base and the unobstructed hemisphere at the top.
         float level = (point.y - CLOUD_BASE) / CLOUD_THICKNESS;
-        float3 incoming = sky * lerp(air.ground_color.rgb, 1.0, level);
-        incoming += direct_cloud_light(sun, sun_phase, air.sun.xyz, point, height, place, at);
-        incoming += direct_cloud_light(moon, moon_phase, air.moon.xyz, point, height, place, at);
+        // Skylight fills the shadowed side, with a cooler base and a
+        // brighter exposed crown. No source for these artistic weights.
+        float rise = saturate(level / (cloud_frame.profile.z > 0 ? cloud_frame.profile.y : 1));
+        float3 incoming = sky * lerp(0.34 + 0.5 * air.ground_color.rgb, 1.1, rise);
+        // Nubis 2017 slides 90–92. Use local bulk density for the
+        // in-scattering probability and reduce it near the cloud base.
+        float depthPower = lerp(0.5, 2.0, saturate((rise - 0.3) / 0.55));
+        float vertical = pow(lerp(0.1, 1.0, saturate((rise - 0.07) / 0.07)), 0.8);
+        float scatter = (0.05 + pow(bulk, depthPower)) * vertical;
+        float3 beam = direct_cloud_light(sun, sun_phase, air.sun.xyz, point, height, place, at);
+        beam += direct_cloud_light(moon, moon_phase, air.moon.xyz, point, height, place, at);
+        incoming += beam * scatter;
         float kept = exp(-density * CLOUD_EXTINCTION * step);
         float weight = through * (1 - kept);
         light += weight * incoming;
