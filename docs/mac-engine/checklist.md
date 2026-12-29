@@ -152,5 +152,5 @@ If a check fails, repeat only the affected captures and verify that retained evi
 
 - Spread reflection probe faces across frames if the measured refresh cost justifies it.
 - Draw terrain into early depth so hills can also hide models submitted earlier.
-- Add a streaming memory history panel to the editor.
+- Streaming memory history: the [Memory tab](../guide/streaming.md#watch-memory-in-the-editor) of the editor. Built from de224bab. Live session L1 of `/Users/alex/Documents/projects/hemoglobine/plans/10-memory-history.md` is owed.
 - Add public distribution with Developer ID and notarization if external distribution becomes a goal. The packaging check here covers local Mac delivery.
