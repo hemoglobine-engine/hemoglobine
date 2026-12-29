@@ -27,3 +27,14 @@
     color = (color * (color + 0.0245786) - 0.000090537) / (color * (0.983729 * color + 0.4329510) + 0.238081);
     return saturate(float3(dot(color, float3(1.60475, -0.53108, -0.07367)), dot(color, float3(-0.10208, 1.10813, -0.00605)), dot(color, float3(-0.00327, -0.07276, 1.07602))));
 }
+
+// SANG hdr_filmic_fit (5d13ed9), the soft toe on the Narkowicz ACES fit.
+// Map the strongest channel and give the others the same gain. This keeps
+// their ratios and puts every channel in range without clipping any one.
+[ForceInline] float3 soft_toe(float3 color) {
+    color = max(color, 0.0);
+    float v = max(color.r, max(color.g, color.b));
+    if (v == 0) return 0;
+    float mapped = saturate(v * (2.51 * v + 0.14) / (v * (2.43 * v + 0.67) + 0.22));
+    return color * (mapped / v);
+}
