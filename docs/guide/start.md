@@ -54,7 +54,7 @@ When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` be
 
 Start a rules game and open **Terrain**. For a flat project choose **Create terrain** once and let the game load the grid. Choose **Paint in 3D** to enter Inspect. Move over the ground to see the brush radius in metres. Hold the left button to raise a hill, or drag to shape a ridge. Select Lower, Smooth, Flatten, Noise or Paint to use the other ground tools. The brush targets terrain, even behind a model. Only visible ground shows the rim.
 
-Release for one **Undo** step. Escape cancels the current stroke. **Stop painting in 3D** returns to the map and **Play** restores the saved ground in the game. Both keep the draft in the panel. **Reset** discards the draft. **Save** writes `terrain.json` beside the level, exits the tool and lets the game reload it. Use the overhead map to place plants and assign materials. Save those changes before previewing them in the picture.
+Release for one **Undo** step. Escape cancels the current stroke. **Stop painting in 3D** returns to the map and **Play** restores the saved ground in the game. Both keep the draft in the panel. **Reset** discards the draft. **Save** writes `terrain.json` beside the level, exits the tool and lets the game reload it. Use the overhead map to place individual trees and assign materials. Save those changes before previewing them in the picture.
 
 ### Height and paint layers
 
@@ -79,6 +79,12 @@ Start a rules game with saved terrain. In **Terrain**, choose **Roads and paths*
 - Use **Width** for the full bed and **Verge** for the fade on each side. Each click changes the measurement by one grid step. Narrow the bed for a path. Pick one of the four terrain materials for its surface.
 - Choose **New road** to start another curve. Cross the first road, end near its centre or Shift-click an existing ring to join it. The engine rebuilds junctions from the current positions. The two roads keep separate control points.
 - **Remove road** reveals the layers below. **Finish roads** returns to the map with the changes in your draft. **Save** keeps the [editable curves](world.md#road-curves) and reloads the game. An isolated first point stays outside the saved data.
+
+### Grass and scatter
+
+In **Terrain** choose **Paint in 3D**, then **Scatter**. Select **Grass**, **Flowers** or **Rocks** and **Paint**. Set **Radius** and **Density**, then drag on the ground. The patch fills as you drag and thins at its edges. Painting again keeps the greater density at each point. Choose **Erase** to clear just the selected kind across the brush, even where several kinds overlap.
+
+Escape cancels the stroke. Undo and Redo each move one stroke. **Ground** returns to the height and paint layers. On the overhead map you can also draw scatter strokes and see their coverage on release. **Trees** edits individual trees separately. **Save** keeps the [density map](world.md#scatter-placement) with the landscape. The same densities reproduce the same placement when the game opens.
 
 ### Add a model or change its material
 
