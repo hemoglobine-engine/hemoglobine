@@ -382,6 +382,10 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ### Volumetric fog
 
+[Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
+
+Level fog uses the renderer defaults for base height (0 m), anisotropy and history. Its height is the scale height. Low approximates enabled level fog with simple distance mist using its density and colour. Medium uses 32-pixel tiles up to 80 × 45, and Scene, High and Highest use 16-pixel tiles up to 160 × 90. Both grids have 48 depth layers. A near plane beyond the fog range leaves the grid empty.
+
 `RenderSettings.mist_density` is the thin mist of the whole scene. It takes the colour of the sky behind it. Below trees, in a cave or in a deep valley the mist gets less light than that: `mist_color` sets its light then.
 
 `RenderSettings.lamp_glow` lets the air around a lamp shine, as around a torch in a damp vault. 0, the ready value, turns it off, and 1 is a strong glow. The mist dims it with the distance, and what stands in front of the lamp hides it. A lamp with a cone has no glow. Each lamp costs only the pixels around it.
@@ -662,12 +666,12 @@ Interactive Room then loads its saved settings, including the quality choice whe
 - `--goal MS` lets the game lower the scale and recover up to the chosen limit. The frame time goal remains active across menu changes.
 - `--fps` turns on the counter for this launch. Editing other settings leaves the saved counter preference alone. Changing the counter in the menu or with P saves that choice.
 
-| Preset | Sun cascade side | Sky directions refreshed per frame | Initial render scale | Cloud volume | Diffuse probes and volume fog |
-|---|---:|---:|---:|---|---|
-| Low | 512 px | 1 | 62.5% | Off | Off |
-| Medium | 1024 px | 2 | 75% | Available | Off |
-| High | 1536 px | 3 | 87.5% | Available | Available |
-| Highest | 2048 px | 6 | 100% | Available | Available |
+| Preset | Sun cascade side | Sky directions refreshed per frame | Initial render scale | Cloud volume | Diffuse probes | Volume fog |
+|---|---:|---:|---:|---|---|---|
+| Low | 512 px | 1 | 62.5% | Off | Off | Level mist |
+| Medium | 1024 px | 2 | 75% | Available | Off | Coarse |
+| High | 1536 px | 3 | 87.5% | Available | Available | Full |
+| Highest | 2048 px | 6 | 100% | Available | Available | Full |
 
 Low and Medium also use a shorter light: shadows of the sun and of lamps have a border of one width, and each lamp takes four samples of its shadow map. The other presets widen the border with the distance from what casts it.
 

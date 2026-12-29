@@ -74,6 +74,18 @@ A clip that plays with a second person shows both bodies while the tab Animation
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
+### Level fog
+
+Use the same `fog` object in the level's `light` table, the temporary `set_rendering` command and the person-only `level_light` command. The latter replaces the full light table, so include any other choices to keep. An empty `set_rendering` clears preview. An empty `level_light` returns all lighting to the game.
+
+```json
+{"fog":{"enabled":true,"density":0.018,"height":12,"color":{"red":0.85,"green":0.9,"blue":0.95},"distance":120}}
+```
+
+Omit `fog` to inherit the game's choice and preserve any legacy `mist_density`. Within the object, `enabled` defaults to false and the numbers default to the example above. Density ranges from 0 to 0.2 per metre, scale height from 0.1 to 120 m, distance from 1 to 1200 m and linear RGB components from 0 to 1. Invalid values refuse the entire change.
+
+The `rendering` reply includes the game's request in `game`, preview in `changed`, render size in `view` and actual cell counts in `fog_grid` (columns, rows, layers). All three counts are zero when the volume is inactive. The editor action `light` accepts numeric text with `fog_enabled` (0 or 1), `fog_density`, `fog_height`, `fog_distance`, `fog_red`, `fog_green` and `fog_blue` for preview.
+
 ### Weather preview
 
 Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear` or `reset` uses the same controls as the panel. Changes are temporary and leave the level and the Light panel settings intact.
