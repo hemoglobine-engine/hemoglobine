@@ -1,0 +1,142 @@
+namespace shadows
+
+// A single persistent map around the focus and a tight map of nearby movers.
+// Fit and bias settings come from the two-map renderer at 571cf876.
+priv const MIN_HALF_EXTENT: f32 = 4.0
+priv const FOCUSED_EDGE_TEXELS: f32 = 24.0
+priv const CENTER_STEP_TEXELS: f32 = 32.0
+
+const FOCUSED_DATA_SLOT: u64 = 12
+const FOCUSED_STATIC_MAP_SLOT: u64 = 15
+const FOCUSED_DYNAMIC_MAP_SLOT: u64 = 17
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData)
+pub struct FocusedSunData {
+    pub static_matrix: [simd<f32, 4>; 4]
+    pub static_texel: f32
+    pub static_bias: f32
+    pub static_range: f32
+    pub uv_texel: f32
+    pub dynamic_matrix: [simd<f32, 4>; 4]
+    pub dynamic_texel: f32
+    pub dynamic_depth: f32
+    pub dynamic_bias: f32
+    pub has_dynamic: f32
+}
+
+pub fn focused_shader_header() -> platform.ShaderHeader {
+    platform.ShaderHeader {
+        shader: "shadows"
+        text: "${platform.shader_struct<FocusedSunData>()}\ntypedef FocusedSunData SunShadowData;\n#define SUN_ARGS constant FocusedSunData& sun [[buffer(${FOCUSED_DATA_SLOT})]], depth2d<float> sun_static_map [[texture(${FOCUSED_STATIC_MAP_SLOT})]], depth2d<float> sun_dynamic_map [[texture(${FOCUSED_DYNAMIC_MAP_SLOT})]]\n"
+    }
+}
+
+pub struct FocusedSun {
+    pub static_map: platform.Texture
+    pub dynamic_map: platform.Texture
+    pub moving_view: camera.View
+    pub max_depth: f32 = -1.0e9
+    priv data: FocusedSunData
+}
+
+pub fn FocusedSun.new(gpu: platform.Gpu) -> FocusedSun needs { platform.Rt } {
+    FocusedSun {
+        static_map: gpu.create_texture(.Depth32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, true, false, .Private),
+        dynamic_map: gpu.create_texture(.Depth32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, true, false, .Private),
+        moving_view: camera.View.new(), data: FocusedSunData {
+            static_matrix: NO_MATRIX, static_texel: 0.0, static_bias: 0.0, static_range: 0.0, uv_texel: 1.0 / SHADOW_MAP_SIZE.to_f32(),
+            dynamic_matrix: NO_MATRIX, dynamic_texel: 0.0, dynamic_depth: 0.0, dynamic_bias: 0.0, has_dynamic: 0.0
+        }
+    }
+}
+
+pub fn FocusedSun.bind(sun_shadows: FocusedSun, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_value(FOCUSED_DATA_SLOT, sun_shadows.data)
+    pass.set_fragment_texture(FOCUSED_STATIC_MAP_SLOT, sun_shadows.static_map)
+    pass.set_fragment_texture(FOCUSED_DYNAMIC_MAP_SLOT, sun_shadows.dynamic_map)
+}
+
+pub fn static_reach(view: camera.View, focus: math.Vec3, min_reach: f32) -> f32 {
+    round_up_size(std.f32.clamp(1.6 * view.cam.eye.sub(focus).length(), min_reach, 420.0))
+}
+
+pub fn FocusedSun.update_static_view(mut sun_shadows: FocusedSun, mut out: camera.View, view: camera.View, sun: math.Vec3, focus: math.Vec3, min_reach: f32 = 60.0, heights: Option<HeightRange> = .None) {
+    let reach = static_reach(view, focus, min_reach)
+    let radius = 0.74 * reach
+    let step = radius / 8.0
+    let half = radius + step
+    let back = sun
+    let right = math.Vec3.Y.cross(back).normalize_or_zero()
+    let up = back.cross(right)
+    let cx = (focus.dot(right) / step).round() * step
+    let cy = (focus.dot(up) / step).round() * step
+    let stretch: f32 = 1.0
+    if heights is .Some(range) {
+        let low = std.f32.clamp(range.min - focus.y, -radius, 0.0) * up.y
+        let high = std.f32.clamp(range.max - focus.y, 0.0, radius) * up.y
+        let center_step = CENTER_STEP_TEXELS / SHADOW_MAP_SIZE.to_f32()
+        let needed_half = (radius * std.f32.abs(sun.y) + (high - low) * 0.5) / (1.0 - center_step)
+        let vertical_half = std.f32.min(round_up_size(needed_half), half)
+        let vertical_step = 2.0 * vertical_half * center_step
+        cy = ((focus.dot(up) + (low + high) * 0.5) / vertical_step).round() * vertical_step
+        stretch = half / vertical_half
+    }
+    let room = radius * 2.0 + 60.0
+    let cz = (focus.dot(back) / step).round() * step
+    let texel = 2.0 * half / SHADOW_MAP_SIZE.to_f32()
+    out.cam = view.cam
+    out.w = SHADOW_MAP_SIZE.to_f32()
+    out.h = SHADOW_MAP_SIZE.to_f32()
+    sun_shadows.data.static_matrix = shadow_map_matrix(out.set_orthographic(view, camera.OrthographicVolume {
+        right, up: up.scale(stretch), back, center: math.Vec2.new(cx, cy * stretch), half_size: half, depth: 2.0 * room, depth_offset: 0.5 - cz / (2.0 * room)
+    }))
+    let k = std.f32.clamp(0.5 / std.f32.max(sun.y, 0.001), 1.0, 4.0)
+    sun_shadows.data.static_texel = texel
+    sun_shadows.data.static_bias = 0.03 * k / 100.0 * (2.0 * radius + 20.0) * 1.5 / (2.0 * room)
+    sun_shadows.data.static_range = reach
+}
+
+pub fn FocusedSun.texel_size(sun_shadows: FocusedSun) -> f32 { sun_shadows.data.static_texel }
+
+pub fn FocusedSun.update_moving_view(mut sun_shadows: FocusedSun, mut dynamic_casters: DynamicCasters, view: camera.View, light: camera.View, sun: math.Vec3) {
+    sun_shadows.max_depth = -1.0e9
+    sun_shadows.moving_view.cam = view.cam
+    sun_shadows.moving_view.w = SHADOW_MAP_SIZE.to_f32()
+    sun_shadows.moving_view.h = SHADOW_MAP_SIZE.to_f32()
+    sun_shadows.data.has_dynamic = 0.0
+    if dynamic_casters.spheres.len() == 0 || sun.y <= 0.0 { return }
+    dynamic_casters.spheres.sort_by { a, b => std.Ord.cmp((a.0 * 1000.0).to_i64(), (b.0 * 1000.0).to_i64()) }
+    let right = math.Vec3.Y.cross(sun).normalize_or_zero()
+    let up = sun.cross(right)
+    let lo = math.Vec3.new(1.0e9, 1.0e9, 1.0e9)
+    let hi = lo.scale(-1.0)
+    let half: f32 = 0.0
+    let free = 1.0 - 2.0 * FOCUSED_EDGE_TEXELS / SHADOW_MAP_SIZE.to_f32()
+    for i in 0..dynamic_casters.spheres.len() {
+        let (depth, b) = dynamic_casters.spheres[i]
+        let c = math.Vec3.new(b.x, b.y, b.z)
+        let p = math.Vec3.new(c.dot(right), c.dot(up), c.dot(sun))
+        let r = math.Vec3.new(b.w, b.w, b.w)
+        let a = lo.min(p.sub(r))
+        let z = hi.max(p.add(r))
+        let need = std.f32.max(std.f32.max(z.x - a.x, z.y - a.y) * 0.5 / free, MIN_HALF_EXTENT)
+        let most = std.f32.max(0.01, 1.0 / view.pixels_per_meter(std.f32.max(dynamic_casters.spheres[0].0, 0.5))) * SHADOW_MAP_SIZE.to_f32() * 0.5
+        if i > 0 && need > most { break }
+        lo = a
+        hi = z
+        half = need
+        sun_shadows.max_depth = depth
+    }
+    half = std.f32.exp((std.f32.ln(half) / 0.1735).ceil() * 0.1735)
+    let texel = 2.0 * half / SHADOW_MAP_SIZE.to_f32()
+    let cx = ((lo.x + hi.x) * 0.5 / texel).round() * texel
+    let cy = ((lo.y + hi.y) * 0.5 / texel).round() * texel
+    let depth = hi.z - lo.z
+    sun_shadows.data.dynamic_matrix = shadow_map_matrix(sun_shadows.moving_view.set_orthographic(light, camera.OrthographicVolume {
+        right, up, back: sun, center: math.Vec2.new(cx, cy), half_size: half, depth, depth_offset: -lo.z / depth
+    }))
+    sun_shadows.data.dynamic_texel = texel
+    sun_shadows.data.dynamic_depth = depth
+    sun_shadows.data.dynamic_bias = 0.015 + texel * std.f32.clamp(1.0 / std.f32.max(sun.y, 0.001), 1.0, 6.0)
+    sun_shadows.data.has_dynamic = 1.0
+}
