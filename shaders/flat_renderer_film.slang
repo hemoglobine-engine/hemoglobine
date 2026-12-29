@@ -113,3 +113,34 @@ float4 show_fs(Full in) : SV_Target { return on_screen(to_srgb(fits(exposed_ligh
 
 [shader("fragment")]
 float4 show_graded_fs(Full in) : SV_Target { return on_screen(in_film_table(exposed_light(in.at.xy)), in.at.xy); }
+
+// Use the film for the colour, including its table, grain and display effects.
+// Exposed light still distinguishes intensities that the SDR shoulder merges.
+// Reinhard on the excess above paper, scaled to the available extra range:
+// at zero excess the gain is one, at infinity it tends to headroom.
+[ForceInline] float4 linear_output(float3 light, float3 color, float2 pixel) {
+    float3 base = to_linear(saturate(on_screen(color, pixel).rgb));
+    float room = film.display.y - 1;
+    float excess = max(max(light.r, max(light.g, light.b)) - 1, 0.0);
+    float gain = room > 0 ? 1 + room * (excess / (room + excess)) : 1;
+    return float4(base * gain * film.display.x, 1);
+}
+
+[shader("fragment")]
+float4 show_linear_fs(Full in) : SV_Target {
+    float3 light = exposed_light(in.at.xy);
+    return linear_output(light, to_srgb(fits(light)), in.at.xy);
+}
+
+[shader("fragment")]
+float4 show_graded_linear_fs(Full in) : SV_Target {
+    float3 light = exposed_light(in.at.xy);
+    return linear_output(light, in_film_table(light), in.at.xy);
+}
+
+// A linear inspection target uses 1 for paper. The uncompressed original
+// remains available separately, including all values above paper.
+[shader("fragment")]
+float4 preview_linear_fs(Full in) : SV_Target {
+    return float4(to_srgb(fits(lit_picture[uint2(in.at.xy)].rgb)), 1);
+}

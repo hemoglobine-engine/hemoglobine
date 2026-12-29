@@ -4,7 +4,7 @@
 // Only the Metal entry reads the ordered color attachment.
 [[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> ui_below;
 
-struct UiFragment { float4 position : SV_Position; float2 uv : TEXCOORD; float2 size : SIZE; float4 color : COLOR; nointerpolation uint kind : KIND; };
+struct UiFragment { float4 position : SV_Position; float2 uv : TEXCOORD; float2 size : SIZE; float4 color : COLOR; nointerpolation uint kind : KIND; nointerpolation float paper : PAPER; };
 
 [shader("vertex")]
 UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
@@ -17,12 +17,16 @@ UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
     out.size = float2(corner.a, corner.b);
     out.color = unpackUnorm4x8ToFloat(corner.color) * placement.tint;
     out.kind = corner.kind;
+    out.paper = placement.display.x;
     return out;
 }
 
 #include "ui_icons.slang"
 
 [ForceInline] float4 ui_color(UiFragment in, float4 background) {
+    // Cached icons, custom art and colours are authored in sRGB. Metal's
+    // ordered fetch sees the linear scene on an extended drawable.
+    if (in.paper > 0) background.rgb = to_srgb(saturate(background.rgb / in.paper));
     float4 color = in.color;
     float coverage = 1;
     switch (in.kind) {
@@ -52,6 +56,7 @@ UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
         }
         default: if (in.kind >= UI_FIRST_CUSTOM) color = draw_custom_kind(in.kind, color, in.uv, in.size, picture, background); break;
     }
+    if (in.paper > 0) color.rgb = to_linear(saturate(color.rgb)) * in.paper;
     return float4(color.rgb, color.a * coverage);
 }
 
@@ -65,5 +70,6 @@ float4 ui_fs(UiFragment in) : SV_Target {
 // All kinds retain the regular alpha blend against the real destination.
 [shader("fragment")]
 float4 ui_blend_fs(UiFragment in) : SV_Target {
-    return ui_color(in, float4(0.5, 0.5, 0.5, 1.0));
+    float3 grey = in.paper > 0 ? to_linear(float3(0.5)) * in.paper : float3(0.5);
+    return ui_color(in, float4(grey, 1.0));
 }
