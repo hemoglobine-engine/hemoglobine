@@ -1,0 +1,148 @@
+namespace lighting
+
+// Single-pass Metal renderers can give point lights and spots a fixed tile budget.
+// Each lamp gets every face it needs or none. The shader fits twelve lamps in one constant buffer.
+@derive(Copy) pub struct AtlasBudget { pub cell_size: u64, pub static_lamps: u64, pub moving_lamps: u64 }
+
+const SHADOW_CELL_COLUMNS: u64 = 4
+const SHADOW_CELL_ROWS: u64 = 3
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+pub struct AtlasLightData {
+    pub position_range: simd<f32, 4>
+    pub direction_cone: simd<f32, 4>
+    pub side: simd<f32, 4>
+    pub color: simd<f32, 4>
+    pub shadow_tan_half: f32
+    pub first_shadow_cell: f32
+    pub is_fire: f32
+    pub is_omnidirectional: f32
+}
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData)
+pub struct AtlasLightList {
+    pub count: f32
+    pub night: f32
+    pub uv_texel: f32
+    pub reserved: f32
+    pub all: [AtlasLightData; 12]
+}
+
+const NO_ATLAS_LIGHT: AtlasLightData = AtlasLightData {
+    position_range: std.simd.f32x4.splat(0.0), direction_cone: std.simd.f32x4.splat(0.0), side: std.simd.f32x4.splat(0.0), color: std.simd.f32x4.splat(0.0),
+    shadow_tan_half: 0.0, first_shadow_cell: 0.0, is_fire: 0.0, is_omnidirectional: 0.0
+}
+
+pub fn atlas_shader_header() -> platform.ShaderHeader {
+    platform.ShaderHeader {
+        shader: "lighting"
+        text: "${platform.shader_struct<AtlasLightData>()}\n${platform.shader_struct<AtlasLightList>()}\ntypedef AtlasLightData LightData;\ntypedef AtlasLightList LightList;\n#define LAMP_ARGS constant AtlasLightList& lamps [[buffer(${GRID_SLOT})]], depth2d<float> lamp_map [[texture(${STILL_MAP_SLOT})]]\nconstant float LIGHT_SHADOW_NEAR = ${SHADOW_NEAR};\nconstant float LIGHT_NO_CONE = ${NO_CONE_COSINE};\nconstant float2 LIGHT_SHADOW_CELLS = float2(${SHADOW_CELL_COLUMNS}, ${SHADOW_CELL_ROWS});\n"
+    }
+}
+
+pub struct LampAtlas {
+    priv budget: AtlasBudget
+    priv static_lights: Vec<Light>
+    priv static_ids: Vec<str>
+    priv static_enabled: Vec<bool>
+    priv dynamic_lights: Vec<Light>
+    priv sorted_lights: Vec<(f32, Light)>
+    pub shadow_cells: Vec<ShadowCell>
+    priv data: AtlasLightList
+    pub shadow_map: platform.Texture
+    pub used_cells: u64
+    pub dropped_count: u64 = 0
+    pub enabled: bool
+}
+
+pub fn LampAtlas.new(gpu: platform.Gpu, budget: AtlasBudget) -> LampAtlas needs { platform.Rt } {
+    assert budget.cell_size > 0
+    let lights = LampAtlas {
+        budget,
+        static_lights: [], static_ids: [], static_enabled: [], dynamic_lights: Vec.with_capacity(64), sorted_lights: Vec.with_capacity(128), shadow_cells: [],
+        data: AtlasLightList { count: 0.0, night: 0.0, uv_texel: 1.0 / budget.cell_size.to_f32(), reserved: 0.0, all: [NO_ATLAS_LIGHT; 12] },
+        shadow_map: gpu.create_texture(.Depth32F, budget.cell_size * SHADOW_CELL_COLUMNS, budget.cell_size * SHADOW_CELL_ROWS, true, false, .Private), used_cells: 0, enabled: true
+    }
+    for k in 0..SHADOW_CELL_COLUMNS * SHADOW_CELL_ROWS {
+        lights.shadow_cells.push(
+            ShadowCell { size: budget.cell_size, view: camera.View.new(), position: math.Vec3.ZERO, range: 0.0, owner_id: 0, x: k % SHADOW_CELL_COLUMNS * budget.cell_size, y: k / SHADOW_CELL_COLUMNS * budget.cell_size }
+        )
+    }
+    lights
+}
+
+pub fn LampAtlas.is_empty(lights: LampAtlas) -> bool { lights.data.count < 1.0 }
+
+pub fn LampAtlas.bind(lights: LampAtlas, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_value(GRID_SLOT, lights.data)
+    pass.set_fragment_texture(STILL_MAP_SLOT, lights.shadow_map)
+}
+
+pub fn LampAtlas.add_static(mut lights: LampAtlas, id: str, light: Light) {
+    lights.static_lights.push(Light { is_static: true, ..light.resolved() })
+    lights.static_ids.push(id.clone())
+    lights.static_enabled.push(true)
+}
+
+pub fn LampAtlas.set_enabled(mut lights: LampAtlas, id: str, on: bool) { for i in 0..lights.static_ids.len() { if lights.static_ids[i] == id { lights.static_enabled[i] = on } } }
+
+pub fn LampAtlas.add_dynamic(mut lights: LampAtlas, light: Light) { lights.dynamic_lights.push(light.resolved()) }
+
+pub fn LampAtlas.update(mut lights: LampAtlas, view: camera.View, focus: math.Vec3, night: f32) {
+    lights.used_cells = 0
+    lights.dropped_count = 0
+    lights.data.count = 0.0
+    lights.data.night = night
+    lights.sorted_lights.clear()
+    if lights.enabled && night > 0.001 {
+        let see = view.frustum()
+        for i in 0..lights.static_lights.len() + lights.dynamic_lights.len() {
+            if i < lights.static_lights.len() && !lights.static_enabled[i] { continue }
+            let x = if i < lights.static_lights.len() { lights.static_lights[i] } else { lights.dynamic_lights[i - lights.static_lights.len()] }
+            let (c, r) = x.bounding_ball()
+            let e = math.Vec3.new(r, r, r)
+            if !see.intersects_box(c.sub(e), c.add(e)) { continue }
+            lights.sorted_lights.push((math.Vec2.new(x.position.x - focus.x, x.position.z - focus.z).length(), x))
+        }
+    }
+    lights.dynamic_lights.clear()
+    if lights.sorted_lights.len() == 0 { return }
+    let limit = lights.data.all.len()
+    if lights.sorted_lights.len() > limit {
+        lights.dropped_count = lights.sorted_lights.len() - limit
+        lights.sorted_lights.sort_by { a, b => std.Ord.cmp((b.1.importance(focus) * 1.0e6).to_i64(), (a.1.importance(focus) * 1.0e6).to_i64()) }
+        lights.sorted_lights.truncate(limit)
+    }
+    lights.sorted_lights.sort_by { a, b => std.Ord.cmp((a.0 * 100.0).to_i64(), (b.0 * 100.0).to_i64()) }
+    let n = lights.sorted_lights.len()
+    lights.data.count = n.to_f32()
+    let lamps: u64 = 0
+    let beams: u64 = 0
+    for i in 0..n {
+        let (_, x) = lights.sorted_lights[i]
+        let first = -1.0
+        let side = math.Vec3.X
+        let wide = x.tan_half()
+        let room = lights.used_cells + x.tile_count() <= lights.shadow_cells.len()
+        let shaded = room && !x.is_fire && (if x.is_static { lamps < lights.budget.static_lamps } else { beams < lights.budget.moving_lamps })
+        if x.cone_angle > 0.0 { side = x.tile_axes(0).0 }
+        if shaded {
+            first = lights.used_cells.to_f32()
+            for face in 0..x.tile_count() {
+                let used = lights.used_cells
+                lights.shadow_cells[used].position = x.position
+                lights.shadow_cells[used].range = x.range
+                lights.shadow_cells[used].owner_id = x.owner_id
+                lights.shadow_cells[used].view.set_shadow_camera(x.tile_camera(face), view, lights.budget.cell_size)
+                lights.used_cells += 1
+            }
+        }
+        if shaded { if x.is_static { lamps += 1 } else { beams += 1 } }
+        lights.data.all[i] = AtlasLightData {
+            position_range: platform.float4_from(x.position, x.range)
+            direction_cone: platform.float4_from(x.direction, if x.cone_angle > 0.0 { std.f32.cos(x.cone_angle) } else { NO_CONE_COSINE })
+            side: platform.float4_from(side, 0.0), color: platform.float4_from(x.color, 0.0), shadow_tan_half: wide, first_shadow_cell: first
+            is_fire: if x.is_fire { 1.0 } else { 0.0 }, is_omnidirectional: if x.is_omnidirectional { 1.0 } else { 0.0 }
+        }
+    }
+}
