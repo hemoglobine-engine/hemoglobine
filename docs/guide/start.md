@@ -115,13 +115,28 @@ Choose **Terrain → Paint in 3D → Biome → Alpine forest**. Set **Radius** a
 
 In `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
 
-1. Choose **Import…** for a GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
+1. Choose **Import…** for a Blender, GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
 2. Select the `.body` file and choose **Level kind and material…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
 3. Leave the material blank for the model’s original surfaces, enter a saved project path such as `materials/oak.material`, or choose **Use open material** after saving it in the Material panel. A shared material covers every surface of every instance of this kind. **Use original materials** removes the override.
 4. Choose **Review kind**. Check the change and the list of files that Build profiles would omit. Keep models, materials and textures under `assets/`, `materials/`, `levels/` or `prefabs/` for automatic packaging. Other project paths can work locally and need a custom package.
 5. Choose **Confirm changes** to update `kinds.json`. Once the game reloads, drag the model onto the scene or choose its kind in **Level**. If the model or palette changed on disk, choose **Reload sources and keep edits**, then review again. The original kind must still refer to this model.
 
 Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. Saving a material decodes its maps. Normal, metallic and roughness, occlusion and transmission maps require linear DDS data. A terrain pair needs an sRGB BC7 `_height.dds` and a linear BC7 `_roughness.dds` with the same stem. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first. Assets also keeps the three required files `level.json`, `kinds.json` and `numbers.json` at the project root.
+
+### Keep a model linked to Blender
+
+In **Assets → Import…**, choose the original `.blend` file, review the paths and choose **Confirm changes**. Use a different filename for each model. Importing another source with the same stem replaces the link after review. The editor uses Blender on the PATH or in `/Applications/Blender.app`. Set `BLENDER` to a different executable, or set `HEMOGLOBINE_BLENDER_PYTHON` to Python with Blender’s `bpy` installed. The background export disables automatic scripts. GLB and glTF imports skip Blender.
+
+Select the packed GLB in `models/` or its compiled body in `assets/models/`. Open **Import settings…**, edit the fields, choose **Reimport…** and confirm the changes.
+
+- **Scale** multiplies all dimensions. Use 1 for the original size.
+- **Y up** keeps the standard glTF orientation, including Blender’s normal export. **Z up** turns an already Z-up file so its Z axis points up in the game.
+- **Texture limit** caps the longest side in pixels by discarding larger mip levels. Use 0 to keep the original size.
+- **Automatic** builds distance-based levels of detail. **Full** keeps the original triangle count at all distances. **Smooth surface…** still uses the separate subdivision settings.
+
+Save the original while the project is open in the desktop editor. The editor watches the source even with another tab selected. It also tracks the local buffers and images of a glTF import. For a Blender model, save the blend file again after changing external textures. The converter stages the new files before replacing the body at the same path. Kinds, placements and material overrides stay in place. If conversion fails, check **Assets**, fix the source and save again. The last good model stays in the running game.
+
+Keep `models/NAME.import.json` beside `models/NAME.glb`. It records the settings and the last imported content fingerprint. A source inside the project uses a relative path. A source outside uses an absolute path, so import it again from its new location if you move it. The desktop editor checks for changes when a project reopens. A game running alone reads compiled assets. To rebuild from the packed GLB without the original, run `tools/models.sh models assets/models NAME` from the engine with the project paths adjusted as needed.
 
 ### Refresh previews and linked files
 

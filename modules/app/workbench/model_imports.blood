@@ -1,0 +1,116 @@
+namespace workbench
+
+// Keep text until the converter validates the draft. Defaults match tools/model_import.py.
+pub struct ModelSettings {
+    pub source: str = ""
+    pub scale: str = "1"
+    pub axis: str = "Y"
+    pub pixels: str = "0"
+    pub detail: str = "auto"
+}
+
+pub fn Project.model_settings(project: Project, stem: str) -> Result<ModelSettings, str> needs { std.sys.Fs } {
+    let path = "${project.folder}/models/$stem.import.json"
+    try {
+        let data = data_tables.read_json(path)?
+        let settings = ModelSettings {
+            source: data_tables.text_or(data, "source", "")
+            axis: data_tables.text_or(data, "up_axis", "Y")
+            detail: data_tables.text_or(data, "detail", "auto")
+        }
+        if data.get_view("scale") is .Some(scale) { settings.scale = scale.encode() }
+        if data.get_view("max_texture_size") is .Some(limit) { settings.pixels = limit.encode() }
+        .Ok(move settings)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(ModelSettings {})
+        std.sys.IoError { kind, .. } => .Err("$path: ${kind.message()}")
+        data_tables.DataError { message } => .Err(move message)
+    }
+}
+
+struct LinkedModel {
+    stem: str
+    files: file_watch.FileWatcher = file_watch.FileWatcher.new()
+    pending: bool = true
+}
+
+fn linked_model(project: Project, stem: str) -> LinkedModel needs { std.sys.Fs } {
+    let item = LinkedModel { stem: stem.clone() }
+    let path = "${project.folder}/models/$stem.import.json"
+    item.files.track_file(path)
+    item.files.track_file("${project.folder}/models/$stem.subdivision.json")
+    let .Some(data) = (try { data_tables.read_json(path)? }).ok() else { return item }
+    let inputs: Vec<str> = [data_tables.text_or(data, "source", "")]
+    if data.get_view("dependencies") is .Some(deps) {
+        for i in 0..deps.len() {
+            if deps.at_view(i) is .Some(dep) { inputs.push(dep.as_str() ?? "") }
+        }
+    }
+    for input in inputs {
+        if input != "" {
+            item.files.track_file(if input.starts_with("/") { input.clone() } else { "${project.folder}/$input" })
+        }
+    }
+    item
+}
+
+// A single converter per project. The first check also catches saves made
+// while the editor was closed. Only the worker reads source bytes.
+pub struct ModelImports {
+    priv models: Vec<LinkedModel> = []
+    priv running: Option<AssetImport> = .None
+}
+
+pub fn ModelImports.new() -> ModelImports { ModelImports {} }
+
+priv fn ModelImports.discover(mut imports: ModelImports, project: Project) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("${project.folder}/models") catch { std.sys.IoError { .. } => [] }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind != .File || entry.name.starts_with(".") { continue }
+        if (try entry.name.strip_suffix(".import.json")).ok() is .Some(stem) { names.push(stem.clone()) }
+    }
+    imports.models.retain({ item => names.contains(item.stem) })
+    for name in names {
+        if !imports.models.any({ item => item.stem == name }) { imports.models.push(linked_model(project, name)) }
+    }
+    for item in mut imports.models {
+        if !item.files.refresh().is_empty() { item = linked_model(project, item.stem) }
+    }
+}
+
+// Never let a late job overwrite a newer source, a changed recipe or a
+// different project. A failure is reported once, until the next change.
+pub fn ModelImports.poll(mut imports: ModelImports, mut bench: Workbench, project: Project) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    imports.discover(project)
+    if imports.running is .Some(job) {
+        let .Some(at) = bench.find_job(job.number) else { imports.running = .None; return .Err("The model import job is missing.") }
+        if bench.jobs[at].is_running() { return .Ok(.None) }
+        let finished = job.clone()
+        imports.running = .None
+        let stem = finished.linked.clone()
+        if !imports.models.any({ item => item.stem == stem && !item.pending }) { return .Ok(.None) }
+        if bench.jobs[at].state != .Passed { return .Err("$stem: ${bench.jobs[at].output}") }
+        let staged = bench.import_plan(project, finished)
+        // The plan owns the converted bytes. Repeated saves of a large
+        // model must not leave a second copy of every bake under out/.
+        let _ = (try { std.sys.Fs.remove_tree(finished.stage)? }).ok()
+        let plan = match move staged {
+            .Err(reason) => return .Err(move reason)
+            .Ok(plan) => move plan
+        }
+        if plan.changes.is_empty() { return .Ok(.None) }
+        for item in mut imports.models {
+            if item.stem == stem && !item.files.refresh().is_empty() { item.pending = true; return .Ok(.None) }
+        }
+        if plan.apply() is .Some(reason) { return .Err(move reason) }
+        return .Ok(.Some(move stem))
+    }
+    for item in mut imports.models {
+        if !item.pending { continue }
+        item.pending = false
+        imports.running = .Some(bench.import_asset(project, "${project.folder}/models/${item.stem}.glb", .None, .None, true))
+        break
+    }
+    .Ok(.None)
+}
