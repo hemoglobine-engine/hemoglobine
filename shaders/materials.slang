@@ -48,7 +48,7 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
 [ForceInline] bool has_map(uint number) { return (material_data.flags >> number & 1) != 0; }
 
 [ForceInline] float4 sample_map(Texture2D<float4> map, uint number, float2 place) {
-    return (material_data.flags >> (MATERIAL_SAMPLER_BIT + number) & 1) != 0 ? map.Sample(second_material_sampler, place) : map.Sample(material_sampler, place);
+    return (material_data.flags >> (MATERIAL_SAMPLER_BIT + number) & 1) != 0 ? map.SampleBias(second_material_sampler, place, view.texture_bias) : map.SampleBias(material_sampler, place, view.texture_bias);
 }
 
 [ForceInline] float2 place_on_map(uint number, float4 uv) {

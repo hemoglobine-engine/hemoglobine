@@ -17,7 +17,7 @@ pub struct Renderer {
     pub dynamic_resolution: resolution_scale.DynamicResolution
     pub full_display: bool = false
     pub model_draws: model_renderer.Renderer
-    preset: Quality = .Scene
+    graphics: GraphicsQuality = GraphicsQuality {}
     pub gpu_occlusion: bool = true
     // With a value, the worn edges and the grime in joints take these strengths in every frame, whatever the game asks for.
     pub edge_band_override: Option<EdgeBandOverride> = .None
@@ -193,7 +193,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
 
 pub fn Renderer.build_probes(mut renderer: Renderer, grid: probe_light.Grid) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
     renderer.prepare_probe_shapes()?
-    renderer.diffuse.build(grid, renderer.gpu, renderer.model_draws, renderer.instances, renderer.preset == .Highest)?
+    renderer.diffuse.build(grid, renderer.gpu, renderer.model_draws, renderer.instances, renderer.light_quality().full_probes())?
 }
 
 pub fn Renderer.load_models(mut renderer: Renderer, group: str, move models: Vec<models.Model>, textures: Vec<model_renderer.TextureImage> = [], keep_probe_geometry: bool = false) -> Vec<model_renderer.ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
@@ -231,8 +231,16 @@ pub fn Renderer.set_view(mut renderer: Renderer, camera: camera.Camera, width: u
     // Resolve the lock here, before camera jitter and render target sizing.
     if renderer.full_display { renderer.dynamic_resolution = resolution_scale.DynamicResolution.new(1.0, .None) }
     renderer.view.render_scale = renderer.dynamic_resolution.scale
+    // Depth and the material targets must agree pixel for pixel. Supersample
+    // only below the existing 2160p display ceiling. No source for 1.25.
+    if !renderer.full_display && renderer.graphics.resolve(renderer.graphics.depth) == .Extreme {
+        let extra = std.f32.min(3840.0 / width.to_f32(), 2160.0 / height.to_f32())
+        renderer.view.render_scale *= std.f32.clamp(extra, 1.0, 1.25)
+    }
     renderer.view.set(camera, math.Vec3.ZERO, 1.0, width, height, scale, seconds)
 }
+
+pub fn Renderer.shadow_pixels(renderer: Renderer) -> u64 { renderer.sun_shadows.still_maps.w }
 
 pub fn Renderer.depth_texture(renderer: Renderer) -> platform.TextureRef { renderer.targets.depth.as_ref() }
 
@@ -271,10 +279,10 @@ pub fn Renderer.draw(mut renderer: Renderer, frame: platform.Frame, sky: skyligh
 pub fn Renderer.prepare(
     mut renderer: Renderer, frame: platform.Frame, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3, ground_heights: Option<shadows.HeightRange> = .None, follows_last_frame: bool = false
 ) -> PreparedFrame needs { platform.Rt, std.tasks.Tasks } {
-    let options = renderer.preset.settings(render_settings)
+    let options = renderer.graphics.settings(render_settings)
     // A placement needs a grid even in clear air. Never add its density
     // to Low's uniform mist or to the background outside the fixture.
-    if options.volume_fog.is_none() && renderer.preset.budget().volume && renderer.volume_fog.has_regions() {
+    if options.volume_fog.is_none() && renderer.graphics.resolve(renderer.graphics.fog).budget().volume && renderer.volume_fog.has_regions() {
         options.volume_fog = .Some(volumetric_fog.Settings { density: 0.0 })
     }
     let frame_sky = if options.sun_lux is .Some(lux) { sky.with_sun_lux(lux) } else { sky }
@@ -295,18 +303,18 @@ pub fn Renderer.prepare(
         if forced.everywhere { options.edge_bands_everywhere = true }
     }
     if !renderer.subsurface { options.subsurface = 0.0 }
-    let shadow_quality = if renderer.drawing_local_probe { Quality.Low } else { renderer.preset }
+    let shadow_quality = if renderer.drawing_local_probe { Detail.Low } else { renderer.light_quality() }
     renderer.sun_shadows.resize(renderer.gpu, shadow_quality.budget().shadow_pixels)
     renderer.view.set_sun(frame_sky.sun_direction, 1.0)
     let has_jumped = renderer.begin_history(follows_last_frame)
     if has_jumped { renderer.view.reset_motion() }
-    let is_smoothed = renderer.antialiasing.begin_frame(mut renderer.view, follows_last_frame, has_jumped, renderer.refraction.requested || renderer.refraction.with_light)
+    let is_smoothed = renderer.antialiasing.begin_frame(mut renderer.view, follows_last_frame, has_jumped, renderer.refraction.requested || renderer.refraction.with_light, renderer.graphics.texture_bias())
     let shutter = renderer.finishing.motion_blur.begin_frame(renderer.view, options.motion_blur, follows_last_frame, has_jumped)
     renderer.resize_targets()
     renderer.prepare_mirror(frame_sky.sun_direction)
     // A custom near plane can exclude the entire authored depth range.
     if options.volume_fog is .Some(fog) && fog.distance <= renderer.view.cam.near { options.volume_fog = .None }
-    let grid = if renderer.preset == .Medium { volumetric_fog.GridSize.Coarse } else { volumetric_fog.GridSize.Standard }
+    let grid = renderer.graphics.grid(options.volume_fog)
     renderer.volume_fog.prepare(renderer.gpu, options.volume_fog, renderer.view, follows_last_frame, has_jumped, grid, options.fog_motion ?? volumetric_fog.Motion {})
     renderer.near_shadows.prepare(renderer.gpu, renderer.targets.depth.as_ref(), options.ambient_occlusion, follows_last_frame && !has_jumped)
     renderer.reflection_rect = .None
@@ -323,15 +331,16 @@ pub fn Renderer.prepare(
     renderer.update_lamps(focus)
     if !renderer.drawing_local_probe {
         renderer.select_bounces(options.bounces)
-        renderer.diffuse.prepare_frame(frame_sky, follows_last_frame, renderer.model_draws, renderer.instances, renderer.lights, renderer.gpu, frame, renderer.preset == .Highest, focus)
+        renderer.diffuse.prepare_frame(frame_sky, follows_last_frame, renderer.model_draws, renderer.instances, renderer.lights, renderer.gpu, frame, renderer.light_quality().full_probes(), focus)
     }
     let above = renderer.plan_sky_shadows(focus, follows_last_frame)
     let cover = std.f32.clamp(std.f32.max(frame_sky.cloud_cover, options.cloud_cover), 0.0, 1.0)
     // A turn, even a cut to the opposite sky, leaves the world map valid.
     // Clouds check eye translation and weather in their own coordinates.
     options.cloud_cover = cover
-    let volume = renderer.preset.budget().clouds
-    renderer.atmosphere.prepare(frame_sky.air_data(cover, volume), renderer.gpu, renderer.view, frame_sky.lit_air, if volume { cover } else { 0.0 }, renderer.preset.budget().cloud_quality, options.cloud_detail, follows_last_frame, options.high_clouds)
+    let clouds = renderer.graphics.resolve(renderer.graphics.clouds).budget()
+    let volume = clouds.clouds
+    renderer.atmosphere.prepare(frame_sky.air_data(cover, volume), renderer.gpu, renderer.view, frame_sky.lit_air, if volume { cover } else { 0.0 }, clouds.cloud_quality, options.cloud_detail, follows_last_frame, options.high_clouds)
     if !renderer.drawing_local_probe {
         if !follows_last_frame { renderer.surroundings.light.hurry() }
         renderer.plan_surroundings(frame_sky, options, particles.is_some())

@@ -2,7 +2,44 @@ namespace flat_renderer
 
 // No source for the budgets. These are starting points for profiling.
 // Scene retains the individual choices of games that predate presets.
+// Keep existing games with exhaustive preset matches source compatible.
 @derive(Copy, Eq) pub enum Quality { Scene, Low, Medium, High, Highest }
+@derive(Copy, Eq, std.Json) pub enum Detail { Scene, Low, Medium, High, Highest, Extreme }
+
+// Scene on a channel inherits the preset. A Scene preset preserves a
+// game's own choices. These are device preferences, independent of a level.
+@std.Json(deny_unknown_fields) @derive(Copy, Eq, std.Json) pub struct GraphicsQuality {
+    pub preset: Detail = .Scene
+    pub lighting: Detail = .Scene
+    pub textures: Detail = .Scene
+    pub depth: Detail = .Scene
+    pub fog: Detail = .Scene
+    pub clouds: Detail = .Scene
+    pub effects: Detail = .Scene
+}
+
+fn GraphicsQuality.resolve(q: GraphicsQuality, channel: Detail) -> Detail {
+    if channel == .Scene { q.preset } else { channel }
+}
+
+// Mip offsets in stops. Coarser levels fetch smaller maps. No source for
+// the choices. Keep the original native detail in Scene and High.
+fn GraphicsQuality.texture_bias(q: GraphicsQuality) -> f32 {
+    match q.resolve(q.textures) {
+        .Low => 2.0, .Medium => 1.0, .Scene | .High => 0.0, .Highest => -0.25, .Extreme => -0.5
+    }
+}
+
+fn GraphicsQuality.grid(q: GraphicsQuality, fog: Option<volumetric_fog.Settings>) -> volumetric_fog.GridSize {
+    let quality = q.resolve(q.fog)
+    if quality == .Medium { return .Coarse }
+    if quality == .Extreme { return .Extreme }
+    // Keep the cost of old uniform volumes unless a finer grid was requested.
+    if q.fog == .Scene && fog is .Some(config) && config.wisps == 0.0 && config.pooling == 0.0 { return .Standard }
+    if quality == .Highest { .Fine } else { .Standard }
+}
+
+fn Detail.full_probes(quality: Detail) -> bool { quality == .Highest || quality == .Extreme }
 
 @derive(Copy) pub struct Budget {
     pub shadow_pixels: u64
@@ -16,6 +53,12 @@ namespace flat_renderer
     pub volume: bool = true
 }
 
+pub fn Detail.parse(text: str) -> Option<Detail> {
+    if text.trim() == "extreme" { return .Some(.Extreme) }
+    if Quality.parse(text) is .Some(choice) { return .Some(choice.detail()) }
+    .None
+}
+
 pub fn Quality.parse(text: str) -> Option<Quality> {
     let name = text.trim()
     if name == "low" { return .Some(.Low) }
@@ -25,36 +68,63 @@ pub fn Quality.parse(text: str) -> Option<Quality> {
     .None
 }
 
-pub fn Quality.budget(quality: Quality) -> Budget {
+fn Quality.detail(quality: Quality) -> Detail {
+    match quality { .Scene => .Scene, .Low => .Low, .Medium => .Medium, .High => .High, .Highest => .Highest }
+}
+
+pub fn Quality.budget(quality: Quality) -> Budget { quality.detail().budget() }
+
+pub fn Detail.budget(quality: Detail) -> Budget {
     match quality {
         .Scene => Budget { shadow_pixels: shadows.SHADOW_MAP_SIZE, sky_directions: 3, scale: 1.0 }
         .Low => Budget { shadow_pixels: 512, sky_directions: 1, scale: 0.625, clouds: false, bounce: false, volume: false }
         .Medium => Budget { shadow_pixels: 1024, sky_directions: 2, scale: 0.75, cloud_quality: .Some(.Low), bounce: false }
         .High => Budget { shadow_pixels: 1536, sky_directions: 3, scale: 0.875, cloud_quality: .Some(.Medium) }
+        // Extra shadow resolution and sky work only on explicit request. No source.
+        .Extreme => Budget { shadow_pixels: 3072, sky_directions: 8, scale: 1.0, cloud_quality: .Some(.Highest) }
         .Highest => Budget { shadow_pixels: 2048, sky_directions: 6, scale: 1.0, cloud_quality: .Some(.High) }
     }
 }
 
 pub fn Renderer.cloud_status(renderer: Renderer) -> Option<atmosphere.CloudView> { renderer.atmosphere.cloud_status() }
 
-pub fn Renderer.quality(renderer: Renderer) -> Quality { renderer.preset }
-
-// Menus may request a quality change between frames. Allocate new maps
-// in prepare, before culling, with no open pass reading the old ones.
-pub fn Renderer.set_quality(mut renderer: Renderer, quality: Quality) {
-    if renderer.preset == quality { return }
-    renderer.preset = quality
-    let budget = quality.budget()
-    renderer.dynamic_resolution = if renderer.full_display { resolution_scale.DynamicResolution.new(1.0, .None) }
-        else { resolution_scale.DynamicResolution.new(budget.scale, renderer.dynamic_resolution.target_frame_time) }
-    renderer.ambient_sky.directions_per_frame = budget.sky_directions
-    renderer.ambient_sky.use_linear_filter(quality.has_quick_shadows())
-    renderer.diffuse.set_enabled(budget.bounce)
-    renderer.reset_history()
+pub fn Renderer.quality(renderer: Renderer) -> Quality {
+    match renderer.graphics.preset {
+        .Scene => .Scene, .Low => .Low, .Medium => .Medium, .High => .High, .Highest | .Extreme => .Highest
+    }
 }
 
+pub fn Renderer.graphics_quality(renderer: Renderer) -> GraphicsQuality { renderer.graphics }
+
+pub fn Renderer.set_quality(mut renderer: Renderer, quality: Quality) {
+    renderer.set_graphics_quality(GraphicsQuality { preset: quality.detail() })
+}
+
+// Apply before set_view. A texture or fog edit must not reset dynamic
+// resolution or force a lighting rebuild. Targets resize on demand.
+pub fn Renderer.set_graphics_quality(mut renderer: Renderer, q: GraphicsQuality) {
+    let previous = renderer.graphics
+    if previous == q { return }
+    renderer.graphics = q
+    let depth = q.resolve(q.depth)
+    if previous.resolve(previous.depth) != depth {
+        renderer.dynamic_resolution = if renderer.full_display { resolution_scale.DynamicResolution.new(1.0, .None) }
+            else { resolution_scale.DynamicResolution.new(depth.budget().scale, renderer.dynamic_resolution.target_frame_time) }
+    }
+    let light = q.resolve(q.lighting)
+    if previous.resolve(previous.lighting) != light {
+        let budget = light.budget()
+        renderer.ambient_sky.directions_per_frame = budget.sky_directions
+        renderer.ambient_sky.use_linear_filter(light.has_quick_shadows())
+        renderer.diffuse.set_enabled(budget.bounce)
+    }
+    renderer.reset_view_history()
+}
+
+fn Renderer.light_quality(renderer: Renderer) -> Detail { renderer.graphics.resolve(renderer.graphics.lighting) }
+
 // One filtered comparison for the sky, a fixed sun edge and fewer samples for lamp shadows.
-fn Quality.has_quick_shadows(quality: Quality) -> bool { quality == .Low || quality == .Medium }
+fn Detail.has_quick_shadows(quality: Detail) -> bool { quality == .Low || quality == .Medium }
 
 // A level needs no authored box. Keep a lattice around the player at
 // every bounce-capable preset. No source for the spacing, phase or extent.
@@ -75,9 +145,10 @@ fn Renderer.select_bounces(mut renderer: Renderer, choice: Option<u64>) needs { 
     }
 }
 
-fn Quality.settings(quality: Quality, requested: RenderSettings) -> RenderSettings {
+fn GraphicsQuality.settings(q: GraphicsQuality, requested: RenderSettings) -> RenderSettings {
     let result = requested
-    if !quality.budget().volume {
+    let quality = q.resolve(q.effects)
+    if !q.resolve(q.fog).budget().volume {
         if result.level_fog && result.volume_fog is .Some(fog) {
             // Weather may have added its own mist since the level was applied.
             result.mist_density += fog.density
@@ -89,6 +160,11 @@ fn Quality.settings(quality: Quality, requested: RenderSettings) -> RenderSettin
         result.reflections = .None
         result.motion_blur = .None
         result.depth_of_field = .None
+    }
+    if (quality == .Highest || quality == .Extreme) && result.reflections is .Some(reflection) {
+        // One and a half or twice the default 48 steps. No source for the multipliers.
+        let steps = if quality == .Extreme { 96u32 } else { 72u32 }
+        if reflection.steps < steps { result.reflections = .Some(Reflections { steps, ..reflection }) }
     }
     if quality == .Low {
         result.bloom = .None

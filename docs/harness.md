@@ -143,6 +143,10 @@ Omit `fog` to inherit the game's choice and preserve any legacy `mist_density`. 
 
 The optional fog fields `wisps` and `pooling` range from 0 to 1 and default to zero. `wisp_size` ranges from 0.1 to 120 m and defaults to 6 m. `pool_level` ranges from −120 to 120 m in world Y and defaults to 1 m. For the editor action `light`, use `fog_wisps`, `fog_wisp_size`, `fog_pooling` and `fog_pool_level`. In `describe`, `rendering.fog_travel` gives the prepared horizontal [X, Z] wind displacement in metres before any local gust. It reads zero with an inactive grid.
 
+Use `set_quality` to replace the running game's graphics profile. For example, send `{"preset":"Medium","textures":"High","fog":"Extreme"}`. Fields are `preset`, `lighting`, `textures`, `depth`, `fog`, `clouds` and `effects`. Each accepts `Scene`, `Low`, `Medium`, `High`, `Highest` or `Extreme` in that order. Send an empty object to restore Scene. Omitted overrides inherit the preset. Invalid names or values reject the entire update. These settings do not edit the level. The editor action `light` accepts a single name such as `quality_fog` with numeric text from 0 to 5 in the same order.
+
+Read the requested profile in `rendering.quality` and the current depth target dimensions, sun map side and view mip bias in `depth_size`, `shadow_pixels` and `texture_bias` after a frame.
+
 The `rendering` reply includes the game's request in `game`, preview in `changed`, render size in `view` and actual cell counts in `fog_grid` (columns, rows, layers). All three counts are zero when the volume is inactive. The editor action `light` accepts numeric text with `fog_enabled` (0 or 1), `fog_density`, `fog_height`, `fog_distance`, `fog_red`, `fog_green` and `fog_blue` for preview.
 
 ### Weather preview and level settings
