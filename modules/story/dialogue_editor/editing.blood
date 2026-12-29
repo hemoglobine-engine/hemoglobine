@@ -1,0 +1,442 @@
+namespace dialogue_editor
+
+// 300 steps of undo, as the talk tool keeps (TT:wwwroot/js/store.js:87).
+pub const UNDO_STEPS: u64 = 300
+
+// What a person has chosen. The number of an answer counts from 0.
+@derive(Eq) pub enum Target { Talk(str), Line(str, str), Answer(str, str, u64), Aside(str) }
+
+pub struct Editing {
+    pub document: Document
+    priv undone: Vec<Document> = []
+    priv redone: Vec<Document> = []
+    priv undo_names: Vec<Names> = []
+    priv redo_names: Vec<Names> = []
+    // Lines and talks that were made here and still have the id that they got. Their id follows their first words.
+    priv made_lines: Vec<(str, str)> = []
+    priv made_talks: Vec<str> = []
+}
+
+priv struct Names { lines: Vec<(str, str)>, talks: Vec<str> }
+priv const MISSING: str = "There is no such entry."
+priv const UNREADABLE: str = "This entry holds something that the tabs cannot edit. Change the file in a text editor."
+
+pub fn Editing.open(text: str) -> Result<Editing, str> {
+    match Document.read(text) { .Err(reason) => .Err(reason), .Ok(document) => .Ok(Editing { document }) }
+}
+
+pub fn Editing.can_undo(editing: Editing) -> bool { !editing.undone.is_empty() }
+pub fn Editing.can_redo(editing: Editing) -> bool { !editing.redone.is_empty() }
+
+priv fn Editing.names(e: Editing) -> Names { Names { lines: e.made_lines.clone(), talks: e.made_talks.clone() } }
+
+priv fn Editing.remember(mut e: Editing) {
+    let names = e.names()
+    e.undone.push(e.document.clone())
+    e.undo_names.push(move names)
+    if e.undone.len() > UNDO_STEPS {
+        let _ = (try e.undone.remove(0)).ok()
+        let _ = (try e.undo_names.remove(0)).ok()
+    }
+    e.redone.clear()
+    e.redo_names.clear()
+}
+
+pub fn Editing.undo(mut editing: Editing) -> bool {
+    let .Some(previous) = (try editing.undone.pop()).ok() else { return false }
+    let .Some(names) = (try editing.undo_names.pop()).ok() else { return false }
+    let current = editing.names()
+    editing.redone.push(editing.document.clone())
+    editing.redo_names.push(move current)
+    editing.document = move previous
+    editing.made_lines = names.lines
+    editing.made_talks = names.talks
+    true
+}
+
+pub fn Editing.redo(mut editing: Editing) -> bool {
+    let .Some(next) = (try editing.redone.pop()).ok() else { return false }
+    let .Some(names) = (try editing.redo_names.pop()).ok() else { return false }
+    let current = editing.names()
+    editing.undone.push(editing.document.clone())
+    editing.undo_names.push(move current)
+    editing.document = move next
+    editing.made_lines = names.lines
+    editing.made_talks = names.talks
+    true
+}
+
+// Positions in the appropriate section. Line and answer indexes are used only for those targets.
+@derive(Copy) priv struct Position { entry: u64, line: u64 = 0, answer: u64 = 0 }
+
+priv fn Editing.locate(e: Editing, target: Target) -> Option<Position> {
+    match target {
+        .Aside(id) => .Some(Position { entry: e.document.asides.find_index({ a => a.id == id })? })
+        .Talk(id) => .Some(Position { entry: e.document.talks.find_index({ a => a.id == id })? })
+        .Line(id, line) | .Answer(id, line, _) => {
+            let entry = e.document.talks.find_index({ a => a.id == id })?
+            let .Some(t) = e.document.talks[entry].talk else { return .None }
+            let i = t.lines.find_index({ l => l.id == line })?
+            if target is .Answer(_, _, n) {
+                if n >= t.lines[i].answers.len() { return .None }
+                return .Some(Position { entry, line: i, answer: n })
+            }
+            .Some(Position { entry, line: i })
+        }
+    }
+}
+
+pub fn Editing.has(editing: Editing, target: Target) -> bool { editing.locate(target).is_some() }
+
+pub fn Editing.field_names(editing: Editing, target: Target) -> Vec<str> {
+    let .Some(p) = editing.locate(target) else { return [] }
+    if target is .Aside(_) {
+        if editing.document.asides[p.entry].aside.is_none() { return [] }
+        return ["id", "on", "who", "text", "if", "do"]
+    }
+    let .Some(t) = editing.document.talks[p.entry].talk else { return [] }
+    if target is .Talk(_) { return ["id", "start", "actions", "speakers"] }
+    if target is .Line(_, _) { return ["id", "who", "text", "tags", "if", "do", "next"] }
+    let fields: Vec<str> = ["text", "roll", "needs", "if", "do", "next", "fail"]
+    if t.lines[p.line].answers[p.answer].fail.is_some() {
+        fields.push("fail_next")
+        fields.push("fail_do")
+    }
+    fields
+}
+
+priv fn Answer.field(a: Answer, field: str) -> str {
+    match field {
+        "text" => a.text.clone()
+        "roll" => a.roll.clone()
+        "needs" => if a.needed == 0 { "" } else { "${a.needed}" }
+        "if" => conditions_text(a.conditions)
+        "do" => effects_text(a.effects)
+        "next" => way_text(a.next)
+        "fail" => if a.fail.is_some() { "on" } else { "off" }
+        "fail_next" => if a.fail is .Some(f) { way_text(f.next) } else { "" }
+        "fail_do" => if a.fail is .Some(f) { effects_text(f.effects) } else { "" }
+        _ => ""
+    }
+}
+
+pub fn Editing.field_text(editing: Editing, target: Target, field: str) -> str {
+    let .Some(p) = editing.locate(target) else { return "" }
+    if target is .Aside(id) {
+        let .Some(a) = editing.document.asides[p.entry].aside else { return "" }
+        return match field {
+            "id" => id.clone()
+            "on" => tags_text(a.on)
+            "who" => a.who.clone()
+            "text" => a.text.clone()
+            "if" => conditions_text(a.conditions)
+            "do" => effects_text(a.effects)
+            _ => ""
+        }
+    }
+    let .Some(t) = editing.document.talks[p.entry].talk else { return "" }
+    if target is .Talk(id) {
+        return match field {
+            "id" => id.clone()
+            "start" => way_text(t.start)
+            "actions" => editing.document.actions.clone()
+            "speakers" => editing.document.speakers.clone()
+            _ => ""
+        }
+    }
+    let l: view Line = t.lines[p.line]
+    if target is .Answer(_, _, _) { return l.answers[p.answer].field(field) }
+    match field {
+        "id" => l.id.clone()
+        "who" => l.who.clone()
+        "text" => l.text.clone()
+        "tags" => tags_text(l.tags)
+        "if" => conditions_text(l.conditions)
+        "do" => effects_text(l.effects)
+        "next" => way_text(l.next)
+        _ => ""
+    }
+}
+
+// Redirect every way, including failure paths. Empty target means remove the branch (TT:talk.js:64-97).
+priv fn Way.redirect(mut way: Way, old: str, to: str) {
+    if to == "" { way.branches.retain { b => b.to != old } }
+    else { for b in mut way.branches { if b.to == old { b.to = to.clone() } } }
+}
+
+priv fn Talk.redirect(mut talk: Talk, old: str, to: str) {
+    talk.start.redirect(old, to)
+    for l in mut talk.lines {
+        l.next.redirect(old, to)
+        for a in mut l.answers {
+            a.next.redirect(old, to)
+            if a.fail.take() is .Some(f) {
+                f.next.redirect(old, to)
+                a.fail = .Some(move f)
+            }
+        }
+    }
+}
+
+priv fn Editing.rename_talk(mut e: Editing, index: u64, id: str) {
+    let old = e.document.talks[index].id.clone()
+    e.made_talks.retain { name => name != old }
+    for pair in mut e.made_lines { if pair.0 == old { pair.0 = id.clone() } }
+    e.document.talks[index].id = id.clone()
+}
+
+priv fn Editing.other_talks(e: Editing, index: u64) -> Vec<str> {
+    [e.document.talks[i].id.clone() for i in 0..e.document.talks.len() if i != index]
+}
+
+priv fn Talk.other_lines(t: Talk, index: u64) -> Vec<str> { [t.lines[i].id.clone() for i in 0..t.lines.len() if i != index] }
+
+priv fn Editing.name_line(mut e: Editing, mut t: Talk, p: Position, id: str, from_words: bool) -> Target {
+    let old = t.lines[p.line].id.clone()
+    let talk = e.document.talks[p.entry].id.clone()
+    let name = id.clone()
+    if from_words {
+        // First speaker word and three text words (TT:talk.js:100-105,694-713).
+        let base = slug(t.lines[p.line].who, 1)
+        if base == "" { base = "line" }
+        let words = slug(t.lines[p.line].text, 3)
+        if words != "" { base.push("_$words") }
+        name = free_id(base, t.other_lines(p.line))
+        if e.made_talks.contains(talk) && t.start.branches.len() == 1 && t.start.branches[0].to == old {
+            let new_id = free_id(base, e.other_talks(p.entry))
+            e.rename_talk(p.entry, new_id)
+            talk = move new_id
+        }
+    }
+    e.made_lines.retain { pair => pair.0 != talk || pair.1 != old }
+    t.lines[p.line].id = name.clone()
+    t.redirect(old, name)
+    .Line(talk, name)
+}
+
+priv fn Answer.set(mut a: Answer, field: str, text: str, move list: Vec<Effect>) -> Option<str> {
+    match field {
+        "text" => a.text = text.clone()
+        "roll" => a.roll = text.clone()
+        "needs" => {
+            if text == "" { a.needed = 0 }
+            else {
+                let .Some(n) = (try { std.num.parse_u64(text)? }).ok() else { return .Some("needs is a whole number, or empty.") }
+                a.needed = n
+            }
+        }
+        "if" => a.conditions = parse_conditions(text)
+        "do" => a.effects = move list
+        "next" => a.next = parse_way(text)
+        "fail" => {
+            if text == "off" { a.fail = .None }
+            else if text != "on" { return .Some("fail is on or off.") }
+            else if a.fail.is_none() { a.fail = .Some(Fail {}) }
+        }
+        _ => {
+            let .Some(f) = a.fail.take() else { return .Some("Turn fail on first.") }
+            if field == "fail_do" { f.effects = move list } else { f.next = parse_way(text) }
+            a.fail = .Some(move f)
+        }
+    }
+    .None
+}
+
+pub fn Editing.set_field(mut editing: Editing, target: Target, field: str, text: str) -> Result<Target, str> {
+    let .Some(p) = editing.locate(target) else { return .Err(MISSING) }
+    let names = editing.field_names(target)
+    if names.is_empty() { return .Err(UNREADABLE) }
+    if !names.contains(field) {
+        if target is .Answer(_, _, _) && (field == "fail_next" || field == "fail_do") { return .Err("Turn fail on first.") }
+        return .Err("There is no field $field here.")
+    }
+    let list: Vec<Effect> = []
+    if field == "do" || field == "fail_do" {
+        list = match parse_effects(text) { .Ok(effects) => effects, .Err(reason) => return .Err(reason) }
+    }
+    let id = text.trim()
+    if field == "id" && (id == "" || id.contains(" ")) { return .Err("An id holds no space and is not empty.") }
+    let duplicate = "Another one has the id $id."
+    let next = target.clone()
+    if target is .Aside(old) {
+        let .Some(a) = editing.document.asides[p.entry].aside.clone() else { return .Err(UNREADABLE) }
+        match field {
+            "id" => {
+                if id != old && editing.has(.Aside(id.clone())) { return .Err(duplicate) }
+                next = .Aside(id.clone())
+            }
+            "who" => a.who = text.clone()
+            "text" => a.text = text.clone()
+            "on" => a.on = parse_tags(text)
+            "if" => a.conditions = parse_conditions(text)
+            _ => a.effects = move list
+        }
+        editing.remember()
+        if field == "id" { editing.document.asides[p.entry].id = move id }
+        editing.document.asides[p.entry].aside = .Some(move a)
+        return .Ok(next)
+    }
+    let .Some(t) = editing.document.talks[p.entry].talk.clone() else { return .Err(UNREADABLE) }
+    match target {
+        .Talk(_) => {
+            if field == "id" && editing.other_talks(p.entry).contains(id) { return .Err(duplicate) }
+            if field == "actions" || field == "speakers" {
+                if !((try { std.json.Value.parse(id)? }).ok() is .Some(v) && v.is_object()) { return .Err("$field must be an object") }
+            }
+            editing.remember()
+            match field {
+                "id" => {
+                    editing.rename_talk(p.entry, id)
+                    next = .Talk(id.clone())
+                }
+                "actions" => editing.document.actions = id.clone()
+                "speakers" => editing.document.speakers = id.clone()
+                _ => t.start = parse_way(text)
+            }
+        }
+        .Line(talk, line) => {
+            if field == "id" && t.other_lines(p.line).contains(id) { return .Err(duplicate) }
+            editing.remember()
+            match field {
+                "id" => next = editing.name_line(mut t, p, id, false)
+                "who" => t.lines[p.line].who = text.clone()
+                "text" => {
+                    t.lines[p.line].text = text.clone()
+                    if id != "" && editing.made_lines.contains((talk.clone(), line.clone())) { next = editing.name_line(mut t, p, id, true) }
+                }
+                "tags" => t.lines[p.line].tags = parse_tags(text)
+                "if" => t.lines[p.line].conditions = parse_conditions(text)
+                "do" => t.lines[p.line].effects = move list
+                _ => t.lines[p.line].next = parse_way(text)
+            }
+        }
+        .Answer(_, _, _) => {
+            if t.lines[p.line].answers[p.answer].set(field, text, move list) is .Some(reason) { return .Err(reason) }
+            editing.remember()
+        }
+        .Aside(_) => return .Err(MISSING)
+    }
+    editing.document.talks[p.entry].talk = .Some(move t)
+    .Ok(next)
+}
+
+priv fn to_line(id: str) -> Way { Way { branches: [Branch { to: id.clone() }] } }
+priv fn fresh(indent: str) -> Source { Source { lead: "\n$indent", indent: indent.clone() } }
+
+pub fn Editing.add_talk(mut editing: Editing) -> Target {
+    let id = free_id("talk", [e.id.clone() for e in editing.document.talks])
+    let t = Talk { start: to_line("line"), lines: [Line { id: "line" }] }
+    let source = fresh(editing.document.talks_indent)
+    editing.remember()
+    editing.document.talks.push(TalkEntry { id: id.clone(), talk: .Some(t), read: .None, source })
+    editing.made_talks.push(id.clone())
+    editing.made_lines.push((id.clone(), "line"))
+    .Line(id, "line")
+}
+
+// TT:voices.js:78-88. Use the first tag, or make one from one speaker word and two line words.
+priv fn Editing.line_tag(mut e: Editing, target: Target) -> Option<str> {
+    if target is .Talk(_) || target is .Aside(_) { return .None }
+    let p = e.locate(target)?
+    let .Some(t) = e.document.talks[p.entry].talk.clone() else { return .None }
+    if !t.lines[p.line].tags.is_empty() { return .Some(t.lines[p.line].tags[0].clone()) }
+    let taken: Vec<str> = []
+    for entry in e.document.asides { if entry.aside is .Some(a) { for tag in a.on { taken.push(tag.clone()) } } }
+    let words = slug(t.lines[p.line].text, 2)
+    let tag = free_id("${slug(t.lines[p.line].who, 1)}_${if words == "" { t.lines[p.line].id.clone() } else { words }}", taken)
+    t.lines[p.line].tags.push(tag.clone())
+    e.document.talks[p.entry].talk = .Some(move t)
+    .Some(tag)
+}
+
+pub fn Editing.add_aside(mut editing: Editing, target: Option<Target>) -> Target {
+    editing.remember()
+    let a = Aside {}
+    let base = "aside"
+    if target is .Some(chosen) { if editing.line_tag(chosen) is .Some(tag) {
+        a.on.push(tag.clone())
+        base = "aside_$tag"
+    } }
+    let id = free_id(base, [e.id.clone() for e in editing.document.asides])
+    let source = fresh(editing.document.asides_indent)
+    editing.document.asides.push(AsideEntry { id: id.clone(), aside: .Some(a), read: .None, source })
+    .Aside(id)
+}
+
+pub fn Editing.add_line(mut editing: Editing, target: Target) -> Result<Target, str> {
+    if target is .Aside(_) { return .Err("Choose a talk first.") }
+    let .Some(p) = editing.locate(target) else { return .Err(MISSING) }
+    let .Some(t) = editing.document.talks[p.entry].talk.clone() else { return .Err(UNREADABLE) }
+    let talk = editing.document.talks[p.entry].id.clone()
+    let id = free_id("line", [l.id.clone() for l in t.lines])
+    let line = Line { id: id.clone() }
+    if target is .Talk(_) {
+        if t.start.branches.is_empty() { t.start = to_line(id) }
+        t.lines.push(move line)
+    } else {
+        line.who = t.lines[p.line].who.clone()
+        if target is .Answer(_, _, n) {
+            line.next = std.mem.replace(mut t.lines[p.line].answers[n].next, to_line(id))
+        } else {
+            if !t.lines[p.line].answers.is_empty() { return .Err("Choose the answer that leads to the new line.") }
+            line.next = std.mem.replace(mut t.lines[p.line].next, to_line(id))
+        }
+        let _ = (try t.lines.insert(p.line + 1, move line)).ok()
+    }
+    editing.remember()
+    editing.document.talks[p.entry].talk = .Some(move t)
+    editing.made_lines.push((talk.clone(), id.clone()))
+    .Ok(.Line(talk, id))
+}
+
+pub fn Editing.add_answer(mut editing: Editing, target: Target) -> Result<Target, str> {
+    if target is .Aside(_) || target is .Talk(_) { return .Err("Choose a line first.") }
+    let .Some(p) = editing.locate(target) else { return .Err(MISSING) }
+    let .Some(t) = editing.document.talks[p.entry].talk.clone() else { return .Err(UNREADABLE) }
+    let answer = Answer {}
+    let n = t.lines[p.line].answers.len()
+    if n == 0 && t.lines[p.line].conditions.is_empty() {
+        answer.next = std.mem.replace(mut t.lines[p.line].next, Way {})
+    }
+    t.lines[p.line].answers.push(move answer)
+    editing.remember()
+    let next = Target.Answer(editing.document.talks[p.entry].id.clone(), t.lines[p.line].id.clone(), n)
+    editing.document.talks[p.entry].talk = .Some(move t)
+    .Ok(next)
+}
+
+pub fn Editing.remove(mut editing: Editing, target: Target) -> Option<str> {
+    let .Some(p) = editing.locate(target) else { return .Some(MISSING) }
+    match target {
+        .Talk(id) => {
+            editing.remember()
+            editing.made_talks.retain { name => name != id }
+            editing.made_lines.retain { pair => pair.0 != id }
+            let _ = (try editing.document.talks.remove(p.entry)).ok()
+        }
+        .Aside(_) => {
+            editing.remember()
+            let _ = (try editing.document.asides.remove(p.entry)).ok()
+        }
+        _ => {
+            let .Some(t) = editing.document.talks[p.entry].talk.clone() else { return .Some(UNREADABLE) }
+            if target is .Line(talk, line) {
+                if t.lines.len() == 1 { return .Some("A talk needs a line.") }
+                editing.remember()
+                editing.made_lines.retain { pair => pair.0 != talk || pair.1 != line }
+                let to = ""
+                if t.lines[p.line].answers.is_empty() && t.lines[p.line].next.branches.len() == 1 {
+                    let b: view Branch = t.lines[p.line].next.branches[0]
+                    if b.conditions.is_empty() && b.to != line { to = b.to.clone() }
+                }
+                let _ = (try t.lines.remove(p.line)).ok()
+                t.redirect(line, to)
+            } else {
+                editing.remember()
+                let _ = (try t.lines[p.line].answers.remove(p.answer)).ok()
+            }
+            editing.document.talks[p.entry].talk = .Some(move t)
+        }
+    }
+    .None
+}
