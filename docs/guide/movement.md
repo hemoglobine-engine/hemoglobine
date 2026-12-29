@@ -50,6 +50,10 @@ let moved = state.guard.step(world, movement, input, seconds)
 if moved.hit_wall { state.bump_count += 1 }
 ```
 
+### How deep a body sticks
+
+`world.for_body(move_config, body_height).penetration(feet)?` returns the deepest overlap of the standing body with a solid or with the ground, in metres. Ask it at any place, also before the next step pushes the body out. A body that stands free or touches a wall gets 0, apart from rounding. A step that the body can climb counts only as far as its top lies above the feet. The question moves nothing. A size or a place that no body can have fails with `static_world.BodyError`, whose `message` names the problem. Room and Hills publish the depth as `player_penetration`.
+
 A body with `turn_rate` gains speed on a path, rounds the corners and slows for a sharp turn and for the end. It stays on the path where the inside of a corner is not free. `corner_radius` is how far before a corner the turn starts. `MoveEvent.distance` always counts the length of the path.
 
 A person of the game with an own position and an own path takes the same motion from `PathMotion`, without a `CharacterBody`:
