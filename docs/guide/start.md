@@ -263,6 +263,12 @@ engine/tools/editor.sh .
 
 It shows the running game with its objects, its light and its level, and builds it again with ⌘R. [`docs/harness.md`](../harness.md) lists what it has.
 
+### Source files
+
+Click a folder in **Files** to expand it, then click a text file. The centre shows a read-only copy with line numbers and syntax colours. Scroll sideways with a trackpad or Shift and the wheel. Click a blue compiler location in **Problems** to open the file and highlight the line. The local source link in **Log** uses the same view.
+
+Press ⌘J to switch between code and the game. Click the file again to read it from disk. To edit, choose **Open in external editor** from ⌘K. The view reads UTF-8 files up to 8 MB. File types unknown to the Blood syntax package use plain text.
+
 ### Terminal
 
 Open **Terminal** on the bottom shelf. Blood Terminal starts your interactive shell in the open project’s folder. Drag the divider up to make more room for `vim`. The shell runs with your account’s permissions. Commands typed here can change files directly. The editor’s existing review of outside changes still applies.

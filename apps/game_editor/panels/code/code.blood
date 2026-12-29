@@ -1,0 +1,144 @@
+namespace game_editor
+
+// Keep the document and scroll position when the stage switches back to the game.
+struct CodePanel {
+    place: SourcePlace = SourcePlace { file: "" }
+    source: code_view.Source = code_view.Source {}
+    shown: bool = false
+    target: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+enum CodeMsg { Show(bool), External, Scroll { x: f32, y: f32 } }
+
+@derive(std.Json) struct CodeState { file: str, lines: u64, line: u64, shown: bool }
+
+fn CodePanel.state(panel: CodePanel) -> Option<CodeState> {
+    if panel.place.file == "" { return .None }
+    .Some(CodeState { file: panel.place.file.clone(), lines: panel.source.lines.len(), line: panel.target, shown: panel.shown })
+}
+
+// Same line pitch as line_of in look.blood and same header height as tab_row.
+priv const PITCH: f32 = TEXT_SIZE + 6.0
+priv const HEAD: f32 = 34.0
+
+priv fn Editor.show_code(mut editor: Editor) {
+    editor.release_keys()
+    editor.cancel_stage_gesture()
+    editor.panels.code.shown = true
+}
+
+fn Editor.open_source(mut editor: Editor, move place: SourcePlace) needs { std.sys.Fs } {
+    // Build output can include a path outside the workspace. A local user
+    // can follow it, but a remote request must stay in the open workspace.
+    if editor.serves_agent {
+        try {
+            let root = std.sys.Fs.resolve(editor.root)?
+            let actual = std.sys.Fs.resolve(place.file)?
+            if !actual.starts_with("$root/") { return editor.refuse("This file is outside the open workspace.") }
+            place.file = move actual
+        } catch { std.sys.IoError { kind, path } => return editor.refuse("$path: ${kind.message()}") }
+    }
+    let source = match code_view.Source.read(place.file) {
+        .Ok(source) => move source
+        .Err(reason) => { editor.refuse(reason); return }
+    }
+    let target = (try { std.num.parse_u64(place.line)? }).ok() ?? 0
+    if target > source.lines.len() {
+        editor.say("Line $target is no longer in this file.")
+        target = 0
+    }
+    // Centre the line in the viewport. Clamp at both ends when drawing.
+    let height = editor.stage_area().h - HEAD
+    let y = if target == 0 { 0.0 } else { std.f32.max(0.0, (target.to_f32() - 0.5) * PITCH - height * 0.5) }
+    editor.panels.code = CodePanel { place: move place, source: move source, target, y }
+    editor.show_code()
+}
+
+fn Editor.receive_code(mut editor: Editor, mut bench: workbench.Workbench, move msg: CodeMsg) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Show(shown) => if shown {
+            if !editor.panels.code.shown && editor.panels.code.place.file != "" { editor.show_code() }
+        } else { editor.panels.code.shown = false }
+        .External => editor.open_external(mut bench)
+        .Scroll { x, y } => {
+            editor.panels.code.x = x
+            editor.panels.code.y = y
+        }
+    }
+}
+
+fn Editor.draw_code(editor: Editor, mut v: ui.View<Msg>) {
+    let panel: view CodePanel = editor.panels.code
+    let stage = editor.stage_area()
+    let count = panel.source.lines.len()
+    let path = panel.place.file
+    let name = if path.starts_with("${editor.root}/") { path[editor.root.len() + 1..].clone() } else { path.clone() }
+    v.col("code", ui.Box { style: filled(mut v, WINDOW), h: .Fill }) { mut v =>
+        v.row("header", ui.Box { style: filled(mut v, RAISED, ui.Insets.xy(8.0, 0.0)), h: .Fixed { pt: HEAD }, gap: 8.0, align: .Center }) { mut v =>
+            line_of(mut v, "path", name, TEXT_SIZE, INK, ui.FACE_MONO)
+            if panel.target > 0 { word(mut v, "place", "Line ${panel.target}", TEXT_SIZE, AMBER) }
+            word(mut v, "readonly", "Read only", SMALL_SIZE, QUIET)
+            text_button(mut v, "game", "Game  ⌘J", .Plain, .Code(.Show(false)))
+        }
+        let font = ui.Font.sized(TEXT_SIZE, ui.FACE_MONO)
+        let cell = v.measure_text("0", font)
+        // One cell on either side of the numbers, one before the source.
+        let gutter = ("${count}".len() + 2).to_f32() * cell
+        let width = std.f32.max(0.0, stage.w - gutter - cell)
+        let height = std.f32.max(PITCH, stage.h - HEAD)
+        let max_x = std.f32.max(0.0, panel.source.columns.to_f32() * cell - width)
+        let max_y = std.f32.max(0.0, count.to_f32() * PITCH - height)
+        let x = std.f32.min(panel.x, max_x)
+        let y = std.f32.min(panel.y, max_y)
+        let first = (y / PITCH).floor().to_u64()
+        let end = std.num.min(count, ((y + height) / PITCH).ceil().to_u64())
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * PITCH - y, sticky: .None, count }
+        v.list("lines", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
+            for i in first..end {
+                let selected = i + 1 == panel.target
+                v.row_ix(i, ui.Box { h: .Fixed { pt: PITCH }, gap: cell, style: filled(mut v, if selected { LIFTED } else { WINDOW }) }) { mut v =>
+                    let numbers = v.style(ui.Style { font: ui.Font.aligned(TEXT_SIZE, ui.FACE_MONO, .Right), color: .Some(color(if selected { AMBER } else { FAINT })), bg: .Some(color(if selected { LIFTED } else { PANEL })), pad: ui.Insets.xy(cell, 0.0) })
+                    v.text_box("number", "${i + 1}", .Fixed { pt: gutter }, .Fill, numbers)
+                    v.col("text", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        draw_source_line(mut v, panel.source.lines[i], font, cell, x, width)
+                    }
+                }
+            }
+        }
+        v.on_input({ move event =>
+            if event.kind is .Wheel { dx, dy, .. } {
+                let sideways = event.mods.shift && dx == 0.0
+                let left = std.f32.clamp(x + (if sideways { dy } else { dx }), 0.0, max_x)
+                let top = std.f32.clamp(y + (if sideways { 0.0 } else { dy }), 0.0, max_y)
+                return .Send(.Code(.Scroll { x: left, y: top }))
+            }
+            .Pass
+        })
+    }
+}
+
+priv fn draw_source_line(mut v: ui.View<Msg>, line: code_view.Line, font: ui.Font, cell: f32, offset: f32, width: f32) {
+    let x = -offset
+    for span in line.spans {
+        if x >= width { break }
+        let text = line.text[span.start..span.end]
+        let advance = v.measure_text(text, font)
+        if span.tone != .Space && x + advance > 0.0 {
+            let rgb = match span.tone {
+                .Keyword | .Info => BLUE
+                .StringLit | .Addition => GREEN
+                .Number | .Constant | .Type => AMBER
+                .Comment => FAINT
+                .Operator | .Punctuation => QUIET
+                .Deletion => RED
+                _ => INK
+            }
+            // Leave room for glyph overhang without moving the next token.
+            let rect = ui.Rect { x, y: 0.0, w: advance + cell, h: PITCH }
+            let _ = v.paint_text(text, ui.PaintText { at: rect, color: color(rgb), font })
+        }
+        x += advance
+    }
+}
