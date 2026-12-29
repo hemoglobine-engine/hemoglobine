@@ -2,34 +2,186 @@ namespace game_editor
 
 const LOG: str = "log"
 
-@derive(std.Json) struct LogLine { number: u64, level: str, text: str }
+// Raw events stay newest first. The displayed groups are a projection of the current window.
+struct LogPanel {
+    lines: Vec<game_log.LogLine> = []
+    revision: u64 = 1
+    level: str = ""
+    search: str = ""
+    collapse: bool = false
+    pause: bool = false
+    source: u64 = 0
+}
 
-// What the game has written, with the newest line first.
-struct LogPanel { lines: Vec<LogLine> = [], revision: u64 = 1 }
+enum LogMsg { Level(str), Search(str), Collapse, Pause, Source(u64), Object(u64) }
 
-fn log_panel() -> Panel { Panel { name: LOG, place: .Bottom, label: { _ => "Log" }, draw: Editor.draw_log, event: "log", hear: .Some(Editor.hear_log), forget_game: .Some(Editor.forget_log) } }
+fn log_panel() -> Panel {
+    Panel { name: LOG, place: .Bottom, label: { _ => "Log" }, draw: Editor.draw_log, event: "log", hear: .Some(Editor.hear_log), take: .Some(Editor.take_log), forget_game: .Some(Editor.forget_log) }
+}
+
+// The game's event cursor is shared by all watchers. A returning editor also asks for retained history.
+priv fn Editor.take_log(mut editor: Editor, answer: Answer) {
+    if answer.is_refusal { return }
+    let .Some(lines) = (try { std.json.decode<Vec<game_log.LogLine>>(answer.text)? }).ok() else { return }
+    for line in move lines { editor.add_log_line(move line, false) }
+}
 
 priv fn Editor.hear_log(mut editor: Editor, value: str) {
-    let .Some(line) = (try { std.json.decode<LogLine>(value)? }).ok() else { return }
+    let .Some(line) = (try { std.json.decode<game_log.LogLine>(value)? }).ok() else { return }
+    editor.add_log_line(move line, true)
+}
+
+priv fn Editor.add_log_line(mut editor: Editor, move line: game_log.LogLine, live: bool) {
+    if !editor.panels.log.lines.is_empty() && line.number <= editor.panels.log.lines[0].number { return }
+    if line.level == "WARN" { line.level = "WARNING" }
+    // Pause independently of which tab, severity and search are visible. Never toggle a held clock.
+    if live && editor.panels.log.pause && line.level == "ERROR" && !editor.is_held {
+        editor.hold_game(true)
+        editor.say("Paused on error. See Log for details.")
+    }
     put_first(mut editor.panels.log.lines, move line)
     editor.panels.log.revision += 1
 }
 
 priv fn Editor.forget_log(mut editor: Editor) {
     editor.panels.log.lines.clear()
+    editor.panels.log.source = 0
     editor.panels.log.revision += 1
 }
 
-priv fn Editor.draw_log(editor: Editor, mut v: ui.View<Msg>) { v.col_rev("log", editor.panels.log.revision, ui.Box { gap: 1.0 }) { mut v => editor.draw_log_lines(mut v) } }
-
-priv fn Editor.draw_log_lines(editor: Editor, mut v: ui.View<Msg>) {
-    if editor.panels.log.lines.len() == 0 { note(mut v, "none", "The game has written nothing.") }
-    for i in 0..editor.panels.log.lines.len() {
-        let line: view LogLine = editor.panels.log.lines[i]
-        let rgb = match line.level { "ERROR" => RED, "WARN" | "WARNING" => AMBER, _ => QUIET }
-        v.row_ix(i, ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
-            v.col("level", ui.Box { w: .Fixed { pt: 44.0 }, h: .Hug }) { mut v => line_of(mut v, "text", line.level, SMALL_SIZE, rgb, ui.FACE_MONO) }
-            line_of(mut v, "text", line.text, SMALL_SIZE, INK, ui.FACE_MONO)
+fn Editor.receive_log(mut editor: Editor, mut bench: workbench.Workbench, move msg: LogMsg) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Search(text) => { editor.panels.log.search = move text }
+        .Level(level) => { editor.panels.log.level = move level }
+        .Collapse => { editor.panels.log.collapse = !editor.panels.log.collapse }
+        .Pause => { editor.panels.log.pause = !editor.panels.log.pause }
+        .Source(number) => {
+            let .Some(at) = editor.panels.log.lines.find_index({ row => row.number == number }) else { return editor.refuse("This log entry has expired.") }
+            let cause = editor.panels.log.lines[at].cause.clone()
+            if !has_source(cause) { return editor.refuse("This message has no source position.") }
+            editor.panels.log.source = number
+            // A remote request may reveal the captured line, never launch another program.
+            if !editor.serves_agent && !editor.is_headless {
+                let base = if editor.project is .Some(index) { editor.projects[index].folder.clone() } else { editor.root.clone() }
+                let path = workbench.whole_path(cause.file, base)
+                editor.open_place(mut bench, "$path:${cause.line}:${cause.column}")
+            }
+        }
+        .Object(number) => {
+            if editor.serves_agent && editor.is_typing() { return editor.refuse("Finish the current edit before selecting another object.") }
+            let .Some(at) = editor.panels.log.lines.find_index({ row => row.number == number }) else { return editor.refuse("This log entry has expired.") }
+            let cause = editor.panels.log.lines[at].cause.clone()
+            if !editor.is_running() { return editor.refuse("This game is no longer running.") }
+            if cause.item != 0 {
+                if !(editor.panels.level.list is .Some(list) && list.items.any({ item => item.id == cause.item })) { return editor.refuse("This item is absent from the current level.") }
+                editor.select_item(cause.item, .Only)
+            } else if cause.object != "" { editor.select(cause.object) }
+            else { return editor.refuse("This message has no object.") }
+            editor.open_panel(OBJECT)
         }
     }
+    editor.panels.log.revision += 1
+}
+
+fn log_action(name: str, text: str) -> Result<Msg, str> {
+    match name {
+        "search" => .Ok(.Log(.Search(text.clone())))
+        "level" => match std.text.lower(text) {
+            "all" => .Ok(.Log(.Level("")))
+            "info" => .Ok(.Log(.Level("INFO")))
+            "warning" | "warn" => .Ok(.Log(.Level("WARNING")))
+            "error" => .Ok(.Log(.Level("ERROR")))
+            _ => .Err("Choose all, info, warning or error.")
+        }
+        "collapse" => .Ok(.Log(.Collapse))
+        "pause" => .Ok(.Log(.Pause))
+        "object" | "source" => {
+            let .Some(number) = (try { std.num.parse_u64(text)? }).ok() else { return .Err("Supply the log entry number.") }
+            .Ok(.Log(if name == "source" { .Source(number) } else { .Object(number) }))
+        }
+        _ => .Err("Choose level, search, collapse, pause, source or object.")
+    }
+}
+
+priv fn has_source(cause: game_log.Cause) -> bool { cause.file != "" && cause.line > 0 && cause.column > 0 }
+
+priv struct LogRow { index: u64, count: u64 = 1 }
+
+priv fn LogPanel.rows(panel: LogPanel) -> Vec<LogRow> {
+    let query = std.text.lower(panel.search.trim())
+    let rows: Vec<LogRow> = []
+    for i in 0..panel.lines.len() {
+        let line: view game_log.LogLine = panel.lines[i]
+        if panel.level != "" && panel.level != line.level { continue }
+        if query != "" && !std.text.lower(line.text).contains(query) && !std.text.lower(line.cause.file).contains(query) && !std.text.lower(line.cause.object).contains(query) { continue }
+        if panel.collapse {
+            if rows.find_index({ row =>
+                let previous: view game_log.LogLine = panel.lines[row.index]
+                previous.level == line.level && previous.text == line.text && previous.cause == line.cause
+            }) is .Some(at) {
+                rows[at].count += 1
+                continue
+            }
+        }
+        rows.push(LogRow { index: i })
+    }
+    rows
+}
+
+fn Editor.draw_log_controls(editor: Editor, mut v: ui.View<Msg>) {
+    let panel: view LogPanel = editor.panels.log
+    // Below this width use the same compact symbol buttons as the main toolbar. Breakpoint has no source.
+    let compact = editor.stage_area().w < 640.0
+    v.row("log_controls", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) }), h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        for (level, label, icon, tint) in [("", "All", "list.bullet", INK), ("INFO", "Info", "info.circle", QUIET), ("WARNING", "Warning", "exclamationmark.triangle", AMBER), ("ERROR", "Error", "xmark.octagon", RED)] {
+            let action = Msg.Log(.Level(level.clone()))
+            if compact { symbol_button(mut v, label, icon, label, panel.level == level, true, move action, "", tint) }
+            else { text_button(mut v, label, label, if panel.level == level { .Plain } else { .Quiet }, move action) }
+        }
+        let spec = field_style(mut v, panel.search)
+        v.field("search", "Search log", panel.search, spec) { move text => .Log(.Search(move text)) }
+        if compact {
+            symbol_button(mut v, "collapse", "square.stack", "Collapse repeats", panel.collapse, true, .Log(.Collapse))
+            symbol_button(mut v, "pause", "pause.fill", "Pause on error", panel.pause, true, .Log(.Pause))
+        } else {
+            text_button(mut v, "collapse", "Collapse", if panel.collapse { .Plain } else { .Quiet }, .Log(.Collapse))
+            text_button(mut v, "pause", "Pause on error", if panel.pause { .Strong } else { .Quiet }, .Log(.Pause))
+        }
+    }
+}
+
+priv fn Editor.draw_log(editor: Editor, mut v: ui.View<Msg>) {
+    v.col_rev("log", editor.panels.log.revision, ui.Box { gap: 1.0 }) { mut v =>
+        let panel: view LogPanel = editor.panels.log
+        let rows = panel.rows()
+        if rows.is_empty() { note(mut v, "none", if panel.lines.is_empty() { "The game has written nothing." } else { "No messages match these filters." }) }
+        for row in rows {
+            let line: view game_log.LogLine = panel.lines[row.index]
+            let cause: view game_log.Cause = line.cause
+            let rgb = match line.level { "ERROR" => RED, "WARNING" => AMBER, _ => QUIET }
+            v.col_ix(line.number, ui.Box { h: .Hug }) { mut v =>
+                v.row("line", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    word(mut v, "level", line.level, SMALL_SIZE, rgb, ui.FACE_MONO)
+                    if row.count > 1 { word(mut v, "count", "×${row.count}", SMALL_SIZE, INK, ui.FACE_MEDIUM) }
+                    line_of(mut v, "text", line.text, SMALL_SIZE, INK, ui.FACE_MONO)
+                    if has_source(cause) {
+                        let parts = std.text.split(cause.file.replace("\\", "/"), "/")
+                        log_link(mut v, "source", "${parts[parts.len() - 1]}:${cause.line}:${cause.column}", .Source(line.number))
+                    }
+                    if cause.item != 0 || cause.object != "" {
+                        log_link(mut v, "object", if cause.item != 0 { "Item ${cause.item}" } else { cause.object.clone() }, .Object(line.number))
+                    }
+                }
+                if panel.source == line.number {
+                    line_of(mut v, "excerpt", "${cause.file}:${cause.line}:${cause.column}   ${cause.excerpt}", SMALL_SIZE, AMBER, ui.FACE_MONO)
+                }
+            }
+        }
+    }
+}
+
+priv fn log_link(mut v: ui.View<Msg>, key: str, text: str, move action: LogMsg) {
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style { font: ui.Font.sized(SMALL_SIZE, ui.FACE_MONO), color: .Some(color(BLUE)), hover_color: .Some(color(INK)), bg: .Some(ui.Color.clear()), hover_bg: .Some(color(RAISED)), pad: ui.Insets.zero(), focus_for: id })
+    v.button_box(key, text, .Hug, .Fixed { pt: SMALL_SIZE + 6.0 }, style, .Log(move action))
 }

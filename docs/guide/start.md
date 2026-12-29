@@ -358,6 +358,20 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
+### Follow an error in Log
+
+Open **Log** below the game. Choose **All**, **Info**, **Warning** or **Error** and type part of a message, source path or object name. Search ignores case. **Collapse** groups matching messages with the same severity and cause, even if another message came between them. The count covers the recent entries in the panel. Turn it off to see each occurrence again.
+
+**Pause on error** asks the running game to hold its clock when the editor receives a new error, even if the current filter hides it. It starts off. Use **Go on** (⌘P) to resume. Changing filters or replaying history does not pause the game.
+
+Click the blue source location to see the line captured at the fault and open the current file in the same editor used by Problems. The two can differ after a reload. Click the item ID or object name to select it in Object. For example, a malformed particle curve file links to the JSON error and the emitter that uses it.
+
+Games can supply either link or both as the optional fourth argument of `app.log.write`. Use a project-relative or absolute file path and one-based line and column. Use `item` for a level ID or `object` for a runtime inspection name. For a parser that returns a byte offset, `game_log.Cause.at_byte(path, bytes, offset)` captures the line from those bytes.
+
+```blood
+app.log.write(.Error, message, game_log.Cause { file: path, line: line, column: column, item: id })
+```
+
 ## Where to look
 
 | You want | File |
