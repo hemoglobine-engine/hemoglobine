@@ -10,14 +10,14 @@ namespace water_view
     pub foam: f32 = 1.0
     pub shore_foam: water.Foam = water.Foam {}
     pub caustics: f32 = 1.0
-    // How far `draw_waves` looks through the picture for things that the water mirrors, in meters. With 0 it mirrors the sky alone. After `request_mirror` it does not count.
+    // How far the water looks through the picture for things that it mirrors, in meters. With 0 `draw_waves` mirrors the sky alone, and after its `request_mirror` this does not count.
     pub mirror_distance: f32 = 0.0
 }
 
 @derive(Copy) pub struct LakeArea { pub min: math.Vec2, pub max: math.Vec2, pub spacing: f32 = 1.0 }
 
-// `look` belongs to all water of a game, so give each lake the same one, and ask `needs_rebuild` after a change of its wave. `current` lets the ripples ride a flow map. `foams` holds the bodies of painted water. Without them `style` counts.
-pub struct Lake { pub style: LakeStyle, pub look: water.WaterLook = water.WaterLook {}, pub current: Option<LakeCurrent> = .None, foams: Vec<water.Foam> = [], wave_grid: WaveGrid = WaveGrid {}, priv vertex_buffer: platform.Buffer, priv vertex_count: u64, priv indices: Vec<platform.Buffer> = [], priv level: Option<f32>, priv pipeline: platform.Pipeline, priv depth_state: platform.DepthState, priv rolling_depth_state: platform.DepthState }
+// `look` belongs to all water of a game, so give each lake the same one with `set_look`, and ask `needs_rebuild` after a change of its wave. `current` lets the ripples ride a flow map. `foams` and `still` hold the bodies of painted water. Without them `style` and `level` count.
+pub struct Lake { pub style: LakeStyle, pub look: water.WaterLook = water.WaterLook {}, pub current: Option<LakeCurrent> = .None, foams: Vec<water.Foam> = [], still: Vec<StillWater> = [], wave_grid: WaveGrid = WaveGrid {}, priv vertex_buffer: platform.Buffer, priv vertex_count: u64, priv indices: Vec<platform.Buffer> = [], priv level: Option<f32>, priv pipeline: platform.Pipeline, priv clear_pipeline: platform.Pipeline, priv mirror_pipeline: platform.Pipeline, priv depth_state: platform.DepthState, priv rolling_depth_state: platform.DepthState }
 
 @derive(Copy) priv struct WaterSample { level: Option<f32>, depth: f32 }
 
@@ -50,6 +50,7 @@ fn Lake.from_vertices(gpu: platform.Gpu, shaders: shader_library.Shaders, vertic
     }
     Lake {
         style, vertex_buffer: gpu.create_buffer_of(vertices), vertex_count: vertices.len(), level: flat_level(vertices), pipeline: gpu.create_pipeline(shaders.library("lake")?, descriptor)?
+        clear_pipeline: look_pipeline(gpu, shaders, "clear_lake_fs")?, mirror_pipeline: look_pipeline(gpu, shaders, "clear_mirror_lake_fs")?
         depth_state: gpu.create_depth_state(.GreaterEqual, false), rolling_depth_state: gpu.create_depth_state(.GreaterEqual, true)
     }
 }
@@ -71,21 +72,27 @@ pub fn Lake.draw_pictures(lake: Lake, ripples: RipplePictures, pass: platform.Re
     lake.draw_surface(pass, view, wind, rain)
 }
 
-// Lets the water of `draw_waves` mirror the models themselves, also what is outside of the picture. The renderer draws the solid models a second time for it. Call it in each frame after `app.begin_scene` and before the first surface or shadow pass. It needs a lake with one height, and a frame has a mirror for one height only. Without it `mirror_distance` counts.
-pub fn Lake.request_mirror(lake: Lake, mut renderer: flat_renderer.Renderer) { if lake.level is .Some(level) { renderer.request_mirror(level) } }
+// Lets the water of `draw_waves` mirror the models themselves, also what is outside of the picture. The renderer draws the solid models a second time for it. Call it in each frame after `app.begin_scene` and before the first surface or shadow pass. It needs a lake with one height, and a frame has a mirror for one height only. Without it `mirror_distance` counts. A look with a mirror gives its size, and a look without one asks for nothing.
+pub fn Lake.request_mirror(lake: Lake, mut renderer: flat_renderer.Renderer) {
+    if lake.is_without_mirror() { return }
+    if lake.level is .Some(level) { renderer.request_mirror(level, lake.look.mirror ?? flat_renderer.MIRROR_PART) }
+}
 
 // After Waves.update and the opaque passes. The color and depth are copies,
-// so neither stage samples an attachment of the current pass.
+// so neither stage samples an attachment of the current pass. A look without
+// the view through the water has no waves either: `draw` shows its water.
 pub fn Lake.draw_waves(lake: Lake, waves: Waves, pass: platform.RenderPass, renderer: flat_renderer.Renderer, wind: math.Vec2, rain: f32) needs { platform.Rt } {
     if lake.vertex_count == 0 { return }
-    let .Some(behind) = renderer.refraction_view() else {
+    let copies = if lake.look.see_through == .Some(false) { Option<flat_renderer.RefractionView>.None } else { renderer.refraction_view() }
+    let .Some(behind) = copies else {
         lake.draw(pass, renderer.view, wind, rain)
         return
     }
-    let mirrored: Option<platform.TextureRef> = if lake.level is .Some(level) { renderer.mirror_picture(level) } else { .None }
+    let mirrored: Option<platform.TextureRef> = if !lake.is_without_mirror() && lake.level is .Some(level) { renderer.mirror_picture(level) } else { .None }
     let settings = WaterOptics {
         absorption: platform.float4_from(lake.style.absorption, 1.0 / waves.style.tile_meters)
-        foam: lake.style.foam, caustics: lake.style.caustics, mirror_distance: lake.style.mirror_distance, mirror_height: lake.level ?? 0.0
+        foam: lake.style.foam, caustics: lake.style.caustics, mirror_distance: if lake.is_without_mirror() { 0.0 } else { lake.style.mirror_distance }, mirror_height: lake.level ?? 0.0
+        sees_through: 1.0, reserved: 0.0, more: platform.float2(0.0, 0.0)
     }
     if lake.current is .Some(current) {
         pass.set_pipeline(if mirrored.is_some() { current.mirror_pipeline } else { current.wave_pipeline })
@@ -103,14 +110,14 @@ pub fn Lake.draw_waves(lake: Lake, waves: Waves, pass: platform.RenderPass, rend
     lake.draw_surface(pass, renderer.view, wind, rain)
 }
 
-priv fn Lake.draw_surface(lake: Lake, pass: platform.RenderPass, view: camera.View, wind: math.Vec2, rain: f32) needs { platform.Rt } {
+fn Lake.draw_surface(lake: Lake, pass: platform.RenderPass, view: camera.View, wind: math.Vec2, rain: f32) needs { platform.Rt } {
     lake.bind_wave(pass, view.time)
     pass.set_cull_mode(.None)
     pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
     pass.set_vertex_buffer(LAKE_VERTEX_SLOT, lake.vertex_buffer, 0)
     pass.set_vertex_value(FOAM_SLOT, lake.foam_data())
     pass.set_fragment_value(LAKE_SLOT, LakeData {
-        shallow_color: platform.float4_from(lake.style.shallow_color, 0.0), deep_color: platform.float4_from(lake.style.deep_color, 0.0), wind: platform.float2(wind.x, wind.y), rain, clear_depth: lake.style.clear_depth
+        shallow_color: platform.float4_from(lake.style.shallow_color, 0.0), deep_color: platform.float4_from(lake.style.deep_color, 0.0), wind: platform.float2(wind.x, wind.y), rain, clear_depth: lake.style.clear_depth / std.f32.max(lake.look.darkening, 1.0e-3)
         foam: lake.style.foam, foam_irregularity: lake.look.foam_irregularity, reserved: platform.float2(0.0, 0.0)
     })
     if lake.current is .Some(current) {

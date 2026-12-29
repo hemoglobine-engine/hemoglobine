@@ -121,6 +121,8 @@ Choose **New lake** and click inside a depression. **Level** sets the surface el
 
 **Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam). **Flow cycles** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps). **Wave height** also counts for all water. Above 0 it rolls one [large wave](water.md#large-wave) through it and shows the direction, length, speed, sharpness and fineness of the wave.
 
+**Current**, **Stylized** and **Realistic** below **All water** set the whole look of the water at once. **Mirror**, **View through the water** and **Darkening with depth** can change after that. See [Water styles](water.md#water-styles).
+
 Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. **Finish water** leaves the draft in Terrain and returns the game to its saved ground. **Save** keeps the [water shapes](world.md#painted-water) for play.
 
 ### Grass and scatter
