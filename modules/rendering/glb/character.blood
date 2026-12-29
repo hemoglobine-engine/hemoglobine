@@ -2,6 +2,7 @@ namespace glb
 
 // A character as `tools/gltf_character.py` bakes it into a `.character` file: the skeleton, the clips at 60 frames each second, the step keys and the skin.
 // `character_mesh.Imported.from_parts` makes the finished character of both, so a runtime file passes the same checks.
+// The import leaves the pictures of a character to its `.body`. Here they come with the skin.
 
 // Rules WORK-5 and TIME-5 of the animation compendium, as in the importer.
 priv const FRAMES_PER_SECOND: f64 = 60.0
@@ -297,8 +298,11 @@ priv fn smooth_normals(places: [math.DVec3], corners: [u32]) -> Vec<math.DVec3> 
     [normal.scale(1.0 / std.f64.max(normal.length(), 1.0e-9)) for normal in out]
 }
 
-// `numbers` has the number in the file for each of `materials`.
-priv struct Skin { binds: Vec<Bind> = [], materials: Vec<character_mesh.SkinMaterialData> = [], numbers: Vec<Option<u64>> = [], points: Vec<SkinPoint> = [], corners: Vec<u32> = [], shapes: Vec<ShapeDeltas> = [] }
+// The skin, and the textures in the order of `skin.pictures.names`. Give both to `import_pictured_skin` of the renderer.
+pub struct SkinnedModel { pub skin: character_mesh.Imported, pub textures: Vec<model_renderer.TextureImage> }
+
+// `numbers` has the number in the file for each of `materials`, and `surfaces` its maps. `uvs` and `tangents` have a row for each point.
+priv struct Skin { binds: Vec<Bind> = [], materials: Vec<character_mesh.SkinMaterialData> = [], numbers: Vec<Option<u64>> = [], surfaces: Vec<Surface> = [], uvs: Vec<[math.DVec2; 2]> = [], tangents: Vec<u32> = [], points: Vec<SkinPoint> = [], corners: Vec<u32> = [], shapes: Vec<ShapeDeltas> = [] }
 
 // The first slot of the skin in the palette, and its number of joints. A slot belongs to a joint and its bind pose, so two skins can share a joint and bind it in different ways.
 priv fn Source.add_palette(source: Source, mut skin: Skin, row: std.json.DocNode, bones: [Bone], numbers: [u64]) -> (u64, u64) fails { data_tables.DataError } {
@@ -335,6 +339,7 @@ priv fn Source.skin_row(source: Source, mut skin: Skin, primitive: std.json.DocN
     let node: Option<std.json.DocNode> = if number is .Some(index) { .Some(source.row("materials", index, user)?) } else { .None }
     skin.numbers.push(number)
     skin.materials.push(source.skin_material(node, user)?)
+    skin.surfaces.push(source.skin_surface(node, user)?)
     skin.materials.len() - 1
 }
 
@@ -352,22 +357,85 @@ priv fn Source.add_skin(source: Source, mut skin: Skin, mesh: std.json.DocNode, 
         let influences = source.influences(attributes, count, first_slot, joint_count, user)?
         let material = source.skin_row(mut skin, primitive, user)?
         let start = skin.points.len()
-        for k in 0..count { skin.points.push(SkinPoint { place: places[k], normal: normals[k], slots: influences[k].0, shares: influences[k].1, material }) }
+        let sets = skin.surfaces[material].sets.clone()
+        let uvs: Vec<Vec<math.DVec2>> = []
+        for set in sets { uvs.push(source.uv_set(attributes, set, count, user)?) }
+        // `order` names the point of the file for each point of the skin.
+        let order = [k.to_u32() for k in 0..count]
+        let words: Vec<u32> = Vec.filled(count, 0)
+        if skin.surfaces[material].maps[NORMAL].is_some() {
+            let tangents = source.corner_tangents(attributes, places, normals, corners, sets, uvs, skin.surfaces[material].maps[NORMAL], false, user)?
+            split_points(tangents, normals, mut corners, mut order, mut words)
+        }
+        for k in 0..order.len() {
+            let point = order[k].to_u64()
+            skin.points.push(SkinPoint { place: places[point], normal: normals[point], slots: influences[point].0, shares: influences[point].1, material })
+            skin.uvs.push([if uvs.len() > 0 { uvs[0][point] } else { math.DVec2.ZERO }, if uvs.len() > 1 { uvs[1][point] } else { math.DVec2.ZERO }])
+            skin.tangents.push(words[k])
+        }
         for corner in corners { skin.corners.push(start.to_u32() + corner) }
         let .Some(targets) = primitive.get("targets") else { continue }
         for k in 0..targets.len() {
             let .Some(target) = targets.at(k) else { continue }
             if target.get("POSITION").is_none() { continue }
             let name = if k < names.len() { names[k].clone() } else { "Shape ${k + 1}" }
-            skin.shapes.push(ShapeDeltas { name, first: start, deltas: source.shape_deltas(source.whole(target, "POSITION", user)?, count, user)? })
+            let deltas = source.shape_deltas(source.whole(target, "POSITION", user)?, count, user)?
+            skin.shapes.push(ShapeDeltas { name, first: start, deltas: [deltas[point.to_u64()] for point in order] })
         }
     }
+}
+
+priv fn tangent_word(along: math.DVec3, side: f64) -> u32 {
+    let (x, y) = octahedral(along)
+    two_halves(x, y - (y & 1) + (if side > 0.0 { 1 } else { 0 }))
+}
+
+// Two triangles can have other tangents at one point, for example where a picture lies mirrored. Such a point stands in the skin once for each tangent, as it does in a still model.
+priv fn split_points(tangents: [Tangent], normals: [math.DVec3], mut corners: Vec<u32>, mut order: Vec<u32>, mut words: Vec<u32>) {
+    let known: Map<u64, u32> = Map.with_capacity(corners.len())
+    let is_taken: Vec<bool> = Vec.filled(order.len(), false)
+    for i in 0..corners.len() {
+        let point = corners[i].to_u64()
+        let along = unit(tangents[i].along)
+        if normals[point].cross(along).length() < LOST_TANGENT { along = across(normals[point]) }
+        let word = tangent_word(along, tangents[i].side)
+        let key = corners[i].to_u64() << 32 | word.to_u64()
+        if known.lookup(key) is .Some(number) {
+            corners[i] = number
+            continue
+        }
+        let number = corners[i]
+        if is_taken[point] {
+            number = order.len().to_u32()
+            order.push(corners[i])
+            words.push(word)
+        } else {
+            is_taken[point] = true
+            words[point] = word
+        }
+        known.insert(key, number)
+        corners[i] = number
+    }
+}
+
+// The maps of all materials with their textures, or nothing for a character without pictures.
+priv fn Source.skin_pictures(source: Source, mut skin: Skin) -> (character_mesh.SkinPictures, Vec<model_renderer.TextureImage>) needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let recipes = Recipes {}
+    let pictures = source.decode_pictures(skin.surfaces)?
+    for surface in mut skin.surfaces { surface.choose_textures(mut recipes) }
+    if recipes.list.is_empty() { return (character_mesh.SkinPictures {}, []) }
+    let out = character_mesh.SkinPictures { materials: [surface.finished() for surface in skin.surfaces], names: recipes.names.clone(), coordinates: [], second_coordinates: [], tangents: skin.tangents.clone() }
+    for uv in skin.uvs {
+        for x in [uv[0].x, uv[0].y] { out.coordinates.push(x.to_f32()) }
+        for x in [uv[1].x, uv[1].y] { out.second_coordinates.push(x.to_f32()) }
+    }
+    (out, recipes.make_all(pictures))
 }
 
 priv fn push_vector(mut out: std.bytes.Bytes, v: math.Vec3) { for x in [v.x, v.y, v.z] { out.push_u32_le(x.to_bits()) } }
 
 // The blocks after the rig of a `.character` file, docs/model_format.md. The places move into the packed cube, and each bind pose takes the way back, so a small body uses all bits too.
-priv fn Source.finish_character(source: Source, move skin: Skin, move rig: skeleton.Rig) -> character_mesh.Imported fails { data_tables.DataError } {
+priv fn Source.finish_character(source: Source, move skin: Skin, move rig: skeleton.Rig, pictures: character_mesh.SkinPictures) -> character_mesh.Imported fails { data_tables.DataError } {
     let Skin { binds, materials, points, corners, shapes, .. } = move skin
     if points.is_empty() || corners.is_empty() { fail source.error("its skin has no triangles.") }
     let low = points[0].place
@@ -404,11 +472,11 @@ priv fn Source.finish_character(source: Source, move skin: Skin, move rig: skele
         header.shapes.push(character_mesh.ShapeRange { name: shape.name.clone(), first: shape.first, count: shape.deltas.len() })
         for delta in shape.deltas { push_vector(mut blocks, delta.to_f32()) }
     }
-    character_mesh.Imported.from_parts(source.name, header, move rig, blocks.view_of())?
+    character_mesh.Imported.from_parts(source.name, header, move rig, blocks.view_of(), pictures)?
 }
 
 // Like a still model it is there only when all of it is read.
-fn Source.read_character(source: Source) -> character_mesh.Imported fails { data_tables.DataError } {
+fn Source.read_character(source: Source) -> SkinnedModel needs { std.tasks.Tasks } fails { data_tables.DataError } {
     if !source.has_skeleton()? { fail source.error("it has no skeleton. Load it as a still model.") }
     let stands = source.stands()?
     let bones = source.bones(stands)?
@@ -426,5 +494,6 @@ fn Source.read_character(source: Source) -> character_mesh.Imported fails { data
         let name = text_of(node, "name")
         source.add_skin(mut skin, source.row("meshes", source.whole(node, "mesh", "the scene")?, "the scene")?, palette.0, palette.1, if name == "" { "the skin ${stand.node}" } else { "the skin $name" })?
     }
-    source.finish_character(move skin, move rig)?
+    let (pictures, textures) = source.skin_pictures(mut skin)?
+    SkinnedModel { skin: source.finish_character(move skin, move rig, pictures)?, textures }
 }

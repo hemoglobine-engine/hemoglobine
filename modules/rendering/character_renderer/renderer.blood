@@ -15,7 +15,13 @@ pub struct CharacterInstance {
 
 @derive(Copy) priv struct PartRange { first_index: u64, index_count: u64, mark: u32 }
 
-priv struct Model { vertex_buffer: platform.Buffer, index_buffer: platform.Buffer, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64 }
+// The triangles of one material with pictures.
+@derive(Copy) priv struct PictureRange { material: u64, first_index: u64, index_count: u64 }
+
+// The first `plain_count` indices belong to materials without pictures, and the pipeline of those draws them.
+priv struct PicturedSkin { set: model_renderer.MaterialSet, plain_count: u64, ranges: Vec<PictureRange> }
+
+priv struct Model { vertex_buffer: platform.Buffer, index_buffer: platform.Buffer, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], pictured: Vec<PicturedSkin> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64 }
 
 @derive(Copy) priv struct CullEntry { lod_key: u32, min: math.Vec3, max: math.Vec3, distance: f32, hidden_parts: u32, is_visible: bool, casts_shadow: bool, is_moving: bool, owner_id: u32 }
 
@@ -27,6 +33,9 @@ pub struct Renderer {
     priv surface_pipeline: platform.Pipeline
     // For the models with materials. It writes all targets of `shader_library.SURFACE_COLOR_FORMATS`.
     priv material_pipeline: platform.Pipeline
+    // For the materials with pictures, into the same targets.
+    priv picture_pipeline: platform.Pipeline
+    priv kit: model_renderer.MaterialKit
     priv shadow_pipeline: platform.Pipeline
     priv depth_state: platform.DepthState
     priv models: Vec<Model>
@@ -56,10 +65,11 @@ pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Rende
     let library = shaders.library("character_renderer")?
     let surface = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_vs", fragment_function: "character_fs", color_formats: [.Rgba16F, .Rgba8], depth_format: .Some(.Depth32F) })?
     let materials = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_material_vs", fragment_function: "character_material_fs", color_formats: shader_library.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(.Depth32F) })?
+    let pictures = gpu.create_pipeline(shaders.library("character_pictures")?, platform.PipelineDescriptor { vertex_function: "character_picture_vs", fragment_function: "character_picture_fs", color_formats: shader_library.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(.Depth32F) })?
     let shadow = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_cast_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
     let room: u64 = 4096
     Renderer {
-        surface_pipeline: surface, material_pipeline: materials, shadow_pipeline: shadow, depth_state: gpu.create_depth_state(.Greater, true), models: [], instance_rows: [], bone_rows: [], color_rows: [], cull_entries: [], sorted_instances: [], visible_instances: [], draw_calls: [], list_ends: [], shows_materials: false,
+        surface_pipeline: surface, material_pipeline: materials, picture_pipeline: pictures, kit: model_renderer.MaterialKit.new(gpu), shadow_pipeline: shadow, depth_state: gpu.create_depth_state(.Greater, true), models: [], instance_rows: [], bone_rows: [], color_rows: [], cull_entries: [], sorted_instances: [], visible_instances: [], draw_calls: [], list_ends: [], shows_materials: false,
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), color_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
     }
 }
@@ -88,17 +98,65 @@ priv fn Model.new(gpu: platform.Gpu, made: character_mesh.Character) -> Model ne
 // Imported skins have a joint palette independent of the engine armature.
 // Reuse the same GPU layout and passes. The first skin matrix moves the
 // centre of the packed cube (character_mesh and character_renderer.metal).
+// It draws no pictures. `import_pictured_skin` does.
 pub fn Renderer.import_skin(mut renderer: Renderer, gpu: platform.Gpu, skin: character_mesh.Imported, replace: Option<u64> = .None) -> u64 needs { platform.Rt } {
+    renderer.place_skin(gpu, skin, skin.level.indices, [], replace)
+}
+
+// The skin with the pictures on its materials. `textures` are those that came with it. A skin without pictures becomes what `import_skin` makes.
+pub fn Renderer.import_pictured_skin(mut renderer: Renderer, gpu: platform.Gpu, skin: character_mesh.Imported, textures: [model_renderer.TextureImage], replace: Option<u64> = .None) -> u64 needs { platform.Rt } fails { platform.GpuError } {
+    let pictures: view character_mesh.SkinPictures = skin.pictures
+    if pictures.is_empty() { return renderer.import_skin(gpu, skin, replace) }
+    let corners: Vec<model_renderer.MaterialCorner> = []
+    for i in 0..pictures.tangents.len() {
+        corners.push(model_renderer.MaterialCorner { normal: 0, tangent: pictures.tangents[i], second_uv: platform.float2(pictures.second_coordinates[i * 2], pictures.second_coordinates[i * 2 + 1]) })
+    }
+    let set = model_renderer.MaterialSet.new(gpu, renderer.kit, pictures.materials, pictures.names, textures, pictures.coordinates, corners)?
+    let (indices, plain_count, ranges) = split_by_picture(skin)
+    renderer.place_skin(gpu, skin, indices, [PicturedSkin { set: move set, plain_count, ranges }], replace)
+}
+
+// First the triangles of the materials without pictures, in their order, and then those of each other material.
+priv fn split_by_picture(skin: character_mesh.Imported) -> (Vec<u32>, u64, Vec<PictureRange>) {
+    let lists: Vec<Vec<u32>> = [[] for _ in 0..skin.pictures.materials.len() + 1]
+    let has_picture = [false for _ in 0..skin.pictures.materials.len()]
+    for i in 0..has_picture.len() { for map in skin.pictures.materials[i].maps() { if map.is_some() { has_picture[i] = true } } }
+    let corners: view Vec<u32> = skin.level.indices
+    for triangle in 0..corners.len() / 3 {
+        // The third byte of the second word, see `pack` in modules/characters/character_mesh/character.blood.
+        let material = (skin.level.vertices[corners[triangle * 3].to_u64() * character_mesh.VERTEX + 1] >> 16 & 255).to_u64()
+        let list = if has_picture[material] { material + 1 } else { 0u64 }
+        for k in 0..3 { lists[list].push(corners[triangle * 3 + k]) }
+    }
+    let plain_count = lists[0].len()
+    let indices: Vec<u32> = []
+    let ranges: Vec<PictureRange> = []
+    for list in 0..lists.len() {
+        if list > 0 && !lists[list].is_empty() { ranges.push(PictureRange { material: list - 1, first_index: indices.len(), index_count: lists[list].len() }) }
+        indices.append_copy(lists[list])
+    }
+    (indices, plain_count, ranges)
+}
+
+priv fn Model.free(move model: Model) needs { platform.Rt } {
+    let Model { vertex_buffer, index_buffer, pictured, .. } = move model
+    vertex_buffer.free()
+    index_buffer.free()
+    for own in move pictured {
+        let PicturedSkin { set, .. } = move own
+        set.free()
+    }
+}
+
+priv fn Renderer.place_skin(mut renderer: Renderer, gpu: platform.Gpu, skin: character_mesh.Imported, indices: [u32], move pictured: Vec<PicturedSkin>, replace: Option<u64>) -> u64 needs { platform.Rt } {
     let size = skin.bounds.max.sub(skin.bounds.min)
     let model = Model {
-        vertex_buffer: gpu.create_buffer_u32(skin.level.vertices), index_buffer: gpu.create_buffer_u32(skin.level.indices),
-        vertex_offsets: [0], parts: [[PartRange { first_index: 0, index_count: skin.level.indices.len(), mark: 0 }]],
-        colors: skin.colors.clone(), materials: skin.dress().values(), center: math.Vec3.Y, radius: size.length(), height: std.f32.max(size.y, std.f32.max(size.x, size.z)), bone_count: skin.palette_size()
+        vertex_buffer: gpu.create_buffer_u32(skin.level.vertices), index_buffer: gpu.create_buffer_u32(indices),
+        vertex_offsets: [0], parts: [[PartRange { first_index: 0, index_count: indices.len(), mark: 0 }]],
+        colors: skin.colors.clone(), materials: skin.dress().values(), pictured: move pictured, center: math.Vec3.Y, radius: size.length(), height: std.f32.max(size.y, std.f32.max(size.x, size.z)), bone_count: skin.palette_size()
     }
     if replace is .Some(i) {
-        renderer.models[i].vertex_buffer.free()
-        renderer.models[i].index_buffer.free()
-        renderer.models[i] = move model
+        std.mem.replace(mut renderer.models[i], move model).free()
         return i
     }
     renderer.models.push(move model)
@@ -111,9 +169,7 @@ pub fn Renderer.add(mut renderer: Renderer, gpu: platform.Gpu, made: character_m
 }
 
 pub fn Renderer.replace(mut renderer: Renderer, gpu: platform.Gpu, model: u64, made: character_mesh.Character) needs { platform.Rt } {
-    renderer.models[model].vertex_buffer.free()
-    renderer.models[model].index_buffer.free()
-    renderer.models[model] = Model.new(gpu, made)
+    std.mem.replace(mut renderer.models[model], Model.new(gpu, made)).free()
 }
 
 priv fn Model.find_lod(model: Model, px: f32) -> u64 {
@@ -306,6 +362,22 @@ pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera
         if !shadow && renderer.models[model].materials.is_empty() == materials { continue }
         pass.set_vertex_buffer(VERTEX_SLOT, renderer.models[model].vertex_buffer, call.vertex_offset)
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), call.first_instance * 4)
-        pass.draw_indexed(renderer.models[model].index_buffer, call.first_index, call.index_count, call.instance_count)
+        if !materials || renderer.models[model].pictured.is_empty() { pass.draw_indexed(renderer.models[model].index_buffer, call.first_index, call.index_count, call.instance_count) }
+        else { renderer.draw_pictured(pass, view, model, call.instance_count) }
     }
+}
+
+// An imported skin is one part in one level, so its ranges cover the whole draw. The points and bones are bound already, and the pipeline afterwards is the one from before.
+priv fn Renderer.draw_pictured(renderer: Renderer, pass: platform.RenderPass, view: camera.View, model: u64, instance_count: u64) needs { platform.Rt } {
+    let indices: view platform.Buffer = renderer.models[model].index_buffer
+    let own: view PicturedSkin = renderer.models[model].pictured[0]
+    if own.plain_count > 0 { pass.draw_indexed(indices, 0, own.plain_count, instance_count) }
+    pass.set_pipeline(renderer.picture_pipeline)
+    pass.set_fragment_data(0, view.constants)
+    own.set.bind_points(pass)
+    for range in own.ranges {
+        own.set.bind(renderer.kit, pass, range.material)
+        pass.draw_indexed(indices, range.first_index, range.index_count, instance_count)
+    }
+    pass.set_pipeline(renderer.material_pipeline)
 }
