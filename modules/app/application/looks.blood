@@ -5,15 +5,16 @@ priv const MAX_LOOK_OBJECTS: u64 = 12
 priv struct LookSubject { name: str, others: u64, target: flat_renderer.ProbeTarget }
 
 // A picture that the graphics processor still draws.
-struct DrawnLook { ticket: harness.Ticket, pending: platform.PendingFrame, surface: u64, crop: Vec<u64>, eye: math.Vec3, objects: Vec<inspection.ObjectReport>, subject: Option<LookSubject> }
+struct DrawnLook { linear: Option<platform.Texture>, ticket: harness.Ticket, pending: platform.PendingFrame, surface: u64, crop: Vec<u64>, eye: math.Vec3, objects: Vec<inspection.ObjectReport>, subject: Option<LookSubject> }
 
 @derive(std.Json) priv struct SubjectReport { name: str, others_with_this_name: u64, visible_pixels: u64, visible_share: f64, summary: str }
 
 @derive(std.Json) priv struct LookAnswer { surface: u32, width: u64, height: u64, crop: Vec<u64>, eye: Vec<f32>, subject: Option<SubjectReport>, objects: Vec<inspection.ObjectReport> }
 
 fn DrawnLook.drop(move look: DrawnLook) needs { platform.Rt } {
-    let DrawnLook { pending, .. } = move look
+    let DrawnLook { pending, linear, .. } = move look
     let _ = pending.wait()
+    if move linear is .Some(texture) { texture.free() }
 }
 
 // Begins an extra frame of the game with no time in it. `.None` when the look has to wait or was refused.
@@ -65,16 +66,24 @@ fn App.begin_look(mut app: App, mut run: HarnessRun, now: u64) -> Option<FrameCo
         run.probe_use = .Look
         if options.alone { app.link.shown_alone = .Some(chosen.target.clone()) }
     }
-    app.link.look = .Some(LookDraft { ticket: job.ticket, surface, crop: move crop, subject: move subject })
+    let target = run.surfaces[surface].shared.texture.as_ref()
+    let linear: Option<platform.Texture> = .None
+    if options.hdr_headroom is .Some(headroom) {
+        let texture = app.renderer.gpu.create_texture(.Rgba16F, width, height, true, false)
+        target = texture.as_ref()
+        target.display = platform.DisplayRange { headroom }
+        linear = .Some(move texture)
+    }
+    app.link.look = .Some(LookDraft { linear: move linear, ticket: job.ticket, surface, crop: move crop, subject: move subject })
     app.renderer.renew_all_shadows()
     app.input.begin_frame()
     app.steps.count = 0
     app.frame_time.seconds = 0.0
     app.begin_frame(width, height, app.link.last_scale, app.frame_time.total_seconds.to_f32())
-    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target: run.surfaces[surface].shared.texture.as_ref(), dt: 0.0, total_time: app.frame_time.total_seconds })
+    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target, dt: 0.0, total_time: app.frame_time.total_seconds })
 }
 
-struct LookDraft { ticket: harness.Ticket, surface: u64, crop: Vec<u64>, subject: Option<LookSubject> }
+struct LookDraft { linear: Option<platform.Texture>, ticket: harness.Ticket, surface: u64, crop: Vec<u64>, subject: Option<LookSubject> }
 
 priv fn share_of_picture(area: [f32], width: u64, height: u64) -> Vec<u64> {
     let (w, h) = (width.to_f32(), height.to_f32())
@@ -85,6 +94,9 @@ priv fn share_of_picture(area: [f32], width: u64, height: u64) -> Vec<u64> {
 
 // Sends the frame of a look away and gives the game its own camera back.
 fn App.end_look(mut app: App, mut run: HarnessRun, move frame: platform.Frame) needs { platform.Rt } {
+    if app.link.look is .Some(draft) && draft.linear is .Some(texture) {
+        app.renderer.preview_linear(frame, texture.as_ref(), run.surfaces[draft.surface].shared.texture.as_ref())
+    }
     let pending = frame.commit_async()
     let objects = inspection.list_objects(app.renderer, app.link.labels, inspection.ObjectQuery { only_on_screen: true, limit: MAX_LOOK_OBJECTS }).objects
     let eye = app.renderer.view.cam.eye
@@ -99,25 +111,39 @@ fn App.end_look(mut app: App, mut run: HarnessRun, move frame: platform.Frame) n
         let _ = pending.wait()
         return
     }
-    let LookDraft { ticket, surface, crop, subject } = move draft
-    run.set_drawn_look(DrawnLook { ticket, pending: move pending, surface, crop: move crop, eye, objects: move objects, subject: move subject })
+    let LookDraft { ticket, surface, crop, subject, linear } = move draft
+    run.set_drawn_look(DrawnLook { linear: move linear, ticket, pending: move pending, surface, crop: move crop, eye, objects: move objects, subject: move subject })
 }
 
-fn App.finish_look(mut app: App, mut run: HarnessRun, waits: bool) needs { platform.Rt } {
+fn App.finish_look(mut app: App, mut run: HarnessRun, waits: bool) needs { platform.Rt, std.sys.Fs } {
     let .Some(taken) = run.drawn_look.take() else { return }
     let look = move taken
     if !waits && !look.pending.is_completed() {
         run.set_drawn_look(move look)
         return
     }
-    let DrawnLook { ticket, pending, surface, crop, eye, objects, subject } = move look
-    let _ = pending.wait()
+    let DrawnLook { ticket, pending, surface, crop, eye, objects, subject, linear } = move look
+    let completion = pending.wait()
     let report: Option<SubjectReport> = .None
     if subject is .Some(chosen) {
         run.free_probe()
         if app.renderer.read_probe() is .Some(result) {
             let share = if result.alone_pixels == 0 { 0.0 } else { result.visible_pixels.to_f64() / result.alone_pixels.to_f64() }
             report = .Some(SubjectReport { name: chosen.name.clone(), others_with_this_name: chosen.others, visible_pixels: result.visible_pixels, visible_share: share, summary: app.describe_probe(result, chosen.name) })
+        }
+    }
+    if move linear is .Some(texture) {
+        defer texture.free()
+        if completion.error is .Some(reason) {
+            run.surfaces[surface].holder = .None
+            return run.server.refuse(ticket, reason)
+        }
+        if app.link.hdr_capture is .Some(path) {
+            try { std.sys.Fs.write_atomic(path, texture.read_region(0, 0, texture.w, texture.h))? }
+            catch { std.sys.IoError { kind, .. } => {
+                run.surfaces[surface].holder = .None
+                return run.server.refuse(ticket, "HDR capture: $path: ${kind.message()}")
+            } }
         }
     }
     let shared: view platform.SharedTexture = run.surfaces[surface].shared
