@@ -38,7 +38,7 @@ The walking body sweeps each horizontal move to the first blocking side, then sw
 
 `MoveEvent.contacts`, `CharacterBody.contacts` and the rule walker's `Moved.contacts` hold the first four distinct contacts of the last step. Read `items[0]` through `items[count - 1]` in encounter order. Each item gives a unit `normal` pointing away from the surface and its `id` in the world, or `.None` on terrain. The sweep records sides and steps as it reaches them. The controller also records overlap corrections deeper than 0.1 mm, head impacts and the final supporting floor.
 
-The `kind` is `.Ground` on flat support, `.Slope` up to the world's walkable limit, `.Steep` above it, `.Ceiling` from 30 degrees downward and `.Wall` on the remaining sides. Room and Hills publish `player_contacts` for the harness's `values` command. In a game, call `app.publish_contacts("player_contacts", moved.contacts)` to expose the same ordered list.
+The `kind` is `.Ground` on flat support, `.Slope` up to the world's walkable limit, `.Steep` above it, `.Ceiling` from 30 degrees downward and `.Wall` on the remaining sides. Room and Hills publish `player_contacts` for the harness's `values` command. In a game, call `app.publish("player_contacts", moved.contacts.report())` while `app.has_harness()` to expose the same ordered list.
 
 `MoveEvent` and the rule walker's `Moved` also answer two questions about the step:
 
