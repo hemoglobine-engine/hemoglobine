@@ -1,3 +1,4 @@
+#include "weather.slang"
 #include "flat_renderer_surface.slang"
 
 static const float GRASS_ROUGHNESS = 0.9;
@@ -6,7 +7,8 @@ static const float GRASS_ROUGHNESS = 0.9;
 struct GrassFragment { float4 position : SV_Position; float3 normal : NORMAL; float3 color : COLOR; float3 now : NOW; float3 before : BEFORE; };
 
 // How far the tip of a blade leans to the side, as a share of its height. `wind` is that of GrassStyleData.
-[ForceInline] float2 blade_lean(float2 root, float2 lean_at_rest, float random, float4 wind, float time) {
+[ForceInline] float2 blade_lean(float2 root, float2 lean_at_rest, float random, float4 wind, float time, float4 field[3]) {
+    if (field[0].w > 0) return lean_at_rest + wind_at(field, root) / WIND_REFERENCE;
     float gust = noise2((root - wind.zw) * 0.16), flutter = 0.12 * sin(time * 6.1 + random * 40);
     return lean_at_rest + wind.xy * (0.25 + 1.3 * gust + flutter);
 }
@@ -42,9 +44,9 @@ GrassFragment grass_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV
     float2 lean_at_rest = facing * (0.25 + 0.35 * random.w), from_middle = (corner == 2 ? 0 : (corner == 0 ? -half_width : half_width)) * side;
     float share = corner == 2 ? 1 : 0;
     float3 ground_normal = normalize(float3(-tuft.slope.x, 1, -tuft.slope.y));
-    out.position = to_clip(on_blade(root, blade_lean(root.xz, lean_at_rest, tuft.random, style.wind, view.time), from_middle, height, share));
+    out.position = to_clip(on_blade(root, blade_lean(root.xz, lean_at_rest, tuft.random, style.wind, view.time, style.field), from_middle, height, share));
     out.now = place_now(out.position);
-    out.before = place_before(on_blade(root, blade_lean(root.xz, lean_at_rest, tuft.random, style.last_wind, view.last_time), from_middle, height, share));
+    out.before = place_before(on_blade(root, blade_lean(root.xz, lean_at_rest, tuft.random, style.last_wind, view.last_time, style.last_field), from_middle, height, share));
     out.normal = normalize(ground_normal + 0.35 * float3(facing.x, 0, facing.y));
     out.color = lerp(style.root_color.rgb, style.tip_color.rgb, share) * (0.88 + 0.24 * tuft.random);
     return out;

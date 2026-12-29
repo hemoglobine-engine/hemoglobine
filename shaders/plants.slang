@@ -16,7 +16,12 @@
 }
 
 [ForceInline] float tree_flexibility(float height) { return min(height * 0.4, 1.5); }
-[ForceInline] float3 tree_sway(float4 wind, float time, float2 ground_position, float height) {
+[ForceInline] float3 tree_sway(float4 wind, float time, float2 ground_position, float height, float4 field[3]) {
+    if (field[0].w > 0) {
+        float bend = tree_flexibility(height);
+        float2 flow = wind_at(field, ground_position) / WIND_REFERENCE;
+        return float3(flow.x, 0, flow.y) * (3.5 / 16.0 * bend * (0.35 + 0.65 * bend));
+    }
     if (wind.z <= 0) return 0;
     float2 point = ground_position * 16;
     float flexibility = tree_flexibility(height), gust = wind_gust(wind, time, point);

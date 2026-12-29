@@ -107,13 +107,17 @@ The `rendering` reply includes the game's request in `game`, preview in `changed
 
 ### Weather preview and level settings
 
-Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear` or `reset` uses the same controls as the panel. These actions only preview. In rules games a person can drag **Transition time**, choose **Keep in level**, then save. **Remove level weather** clears the starting choice. Each edit takes one step in level history and leaves Light intact.
+Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear`, `gust` or `reset` uses the same controls as the panel. These actions only preview. In rules games a person can drag **Transition time**, choose **Keep in level**, then save. **Remove level weather** clears the starting choice. Each edit takes one step in level history and leaves Light intact.
 
 The person-only `level_weather` command accepts `{"preset":"storm","seconds":6}` or `{}` to remove the pair. A full `level` reply includes `weather`. The preset is `clear` or `storm`. Seconds must be finite and in [0, 60]. Only games offering the command can keep weather.
 
 Send `preview_weather` to the game with `{"target":"storm"}` to start a transition. Target `clear` changes back gradually. Target `reset` immediately hands the picture back to the game. Use `weather` to read the last rendered scene. When `active` is false the game is drawing its own scene without a weather reading. For active weather, `towards_storm` identifies the target, `seconds` gives the whole duration, `progress` the completed fraction and `preview` the override status. An optional `seconds` on `preview_weather` adjusts the pace at the current fraction. Zero finishes immediately. Omit the time on reset.
 
 The reply reports elapsed simulation seconds, transition progress, cloud cover, horizontal wind in XZ, rainfall in mm/h, streak count and XYZ velocity, fog contribution and total mist density per metre, wetness, and the magnitude of the direct light colour. Speeds are in m/s. Use `hold` and `step` for repeatable observations. A look consumes no step.
+
+Use `send_gust` with `{}` to move a local gust through the view. To aim at world coordinates, supply both `x` and `z` in metres. The gust travels along the prevailing wind, reaches the chosen point after two simulation seconds and ends after four. The game refuses an incomplete point or a second gust while the first is active. Starting a gust forks the game weather if needed, starting from Clear when there is no reading. Use `preview_weather` with target `reset` to leave the preview.
+
+The `weather` reply includes `gust_active` throughout the crossing and `gust_m_s` for the local contribution in m/s. The signed `wind_x` and `wind_z` include that contribution. The rain velocity describes a reference streak at the same reading position. Each visible drop samples its own world position. No level edit is sent.
 
 ## An agent of the editor
 
