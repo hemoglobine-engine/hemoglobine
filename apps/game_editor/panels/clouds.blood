@@ -1,0 +1,166 @@
+namespace game_editor
+
+// Radius in coverage cells. No source for two cells or the half-tile limit.
+priv const MAX_RADIUS: f32 = 8.0
+struct CloudBrush {
+    open: bool = false
+    erase: bool = false
+    radius: f32 = 2.0
+    last: Option<math.Vec2> = .None
+    pending: Option<weather.CloudMask> = .None
+}
+
+enum CloudEdit {
+    Open(bool), Pick(weather.CloudType), Erase(bool), Radius(f32), Clear, Automatic
+    Pointer(ui.DragKind, f32, f32)
+}
+
+fn CloudBrush.cancel(mut brush: CloudBrush) {
+    brush.last = .None
+    brush.pending = .None
+}
+
+priv fn LightPanel.cloud_choice(panel: LightPanel) -> Option<weather.CloudField> {
+    if panel.chosen.cloud_field.is_some() { panel.chosen.cloud_field } else { panel.live.game.cloud_field }
+}
+
+// Preview one complete stroke on release, just like the Terrain overview.
+// Use max/min so extra pointer events cannot build up density.
+fn LightPanel.edit_clouds(mut panel: LightPanel, move edit: CloudEdit) -> bool {
+    let current = panel.cloud_choice()
+    let field = current ?? weather.CloudField { kind: .Broken }
+    if !(edit is .Pointer(_, _, _)) { panel.brush.cancel() }
+    match move edit {
+        .Open(on) => { panel.brush.open = on; return false }
+        .Erase(erase) => { panel.brush.erase = erase; return false }
+        .Radius(value) => { panel.brush.radius = value; return false }
+        .Pick(kind) => {
+            field.kind = kind
+            panel.chosen.cloud_cover = .Some(kind.cover())
+        }
+        .Clear => { field.mask = .Some(weather.CloudMask {}) }
+        .Automatic => { field.mask = .None; panel.brush.erase = false }
+        .Pointer(kind, x, z) => {
+            if kind == .Cancel { panel.brush.cancel(); return false }
+            if kind == .Start {
+                panel.brush.cancel()
+                if panel.brush.erase && field.mask.is_none() { return false }
+                panel.brush.pending = .Some(field.mask ?? weather.CloudMask {})
+            }
+            let .Some(before) = panel.brush.pending else { return false }
+            let mask = before
+            let side = weather.CLOUD_SIDE
+            let end = math.Vec2.new(x * side.to_f32() - 0.5, z * side.to_f32() - 0.5)
+            let influence = brush_influence([panel.brush.last ?? end, end], panel.brush.radius, side, side)
+            for i in influence.keys_view() {
+                let amount = ((influence.lookup(i) ?? 0.0) * 255.0).round().to_u8()
+                mask.cells[i] = if panel.brush.erase { std.num.min(mask.cells[i], 255 - amount) } else { std.num.max(mask.cells[i], amount) }
+            }
+            if kind != .End {
+                panel.brush.last = .Some(end)
+                panel.brush.pending = .Some(mask)
+                return false
+            }
+            panel.brush.cancel()
+            field.mask = .Some(mask)
+        }
+    }
+    panel.chosen.cloud_field = .Some(field)
+    if current.is_none() { panel.chosen.cloud_cover = .Some(field.kind.cover()) }
+    true
+}
+
+fn LightPanel.draw_clouds(panel: LightPanel, mut v: ui.View<Msg>, width: f32) {
+    let choice = panel.cloud_choice()
+    let field = choice ?? weather.CloudField { kind: .Broken }
+    let brush = panel.brush
+    let style = panel.chosen.sky_style ?? (panel.live.game.sky_style ?? levels.SkyStyle.Physical)
+    if style == .Painted {
+        note(mut v, "style", "Cloud maps need a physical sky.")
+        text_button(mut v, "physical", "Use physical sky", .Strong, .Light(.Sky(.Physical)), .Fill)
+    } else if panel.live.clouds.is_none() {
+        note(mut v, "inactive", "Cloud volume inactive. Check cover and quality.")
+    }
+    heading(mut v, "types", "Cloud type", 0.0)
+    for (key, left, a, right, b) in [
+        ("scattered", "Fair", weather.CloudType.Fair, "Broken", weather.CloudType.Broken)
+        ("dense", "Overcast", weather.CloudType.Overcast, "Storm", weather.CloudType.Storm)
+    ] {
+        v.row(key, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            text_button(mut v, "left", left, if choice.is_some() && field.kind == a { .Strong } else { .Plain }, .Light(.Cloud(.Pick(a))), .Fill)
+            text_button(mut v, "right", right, if choice.is_some() && field.kind == b { .Strong } else { .Plain }, .Light(.Cloud(.Pick(b))), .Fill)
+        }
+    }
+    let amount = panel.chosen.cover(panel.live.game.cloud_cover ?? 0.0)
+    light_slider(mut v, width, "cloud_cover", "Cover", amount, 0.0, 1.0, 1.0 / 200.0, 2)
+    panel.highlight_slider(mut v, width)
+    hairline(mut v, "before_map")
+    let manual = field.mask.is_some() || brush.pending.is_some()
+    heading(mut v, "map", if manual { "Cloud map · Painted" } else { "Cloud map · Automatic" }, 0.0)
+    tab_row(mut v, "tool", [
+        ("Paint", !brush.erase, Msg.Light(.Cloud(.Erase(false))))
+        ("Erase", brush.erase, Msg.Light(.Cloud(.Erase(true))))
+    ], true)
+    let side = weather.CLOUD_SIDE.to_f32()
+    let radius = brush.radius * atmosphere.SHADOW_WIDTH / side
+    v.row("brush_size", ui.Box { h: .Hug }) { mut v =>
+        line_of(mut v, "title", "Brush radius", SMALL_SIZE, INK)
+        word(mut v, "value", "${format.decimal(radius, 0)} m", SMALL_SIZE, INK, ui.FACE_TABULAR_MONO)
+    }
+    let spec = ui.kit.SliderSpec { min: 1.0, max: MAX_RADIUS, step: 1.0, width }
+    ui.kit.slider(mut v, "radius", "Radius · ${format.decimal(radius, 0)} m", brush.radius, spec, .Dark) { n => .Light(.Cloud(.Radius(n))) }
+    let mask = brush.pending ?? (field.mask ?? weather.CloudMask {})
+    let size = std.f32.min(width, MAP_SIDE.to_f32())
+    let cell = size / side
+    v.canvas("coverage", ui.Size { w: size, h: size }) { mut canvas, _ =>
+        // One stroke per cell fits ui.canvas.CTX_STROKES. Use the
+        // existing palette and mark the four cells around world zero.
+        for i in 0..weather.CLOUD_CELLS {
+            let x = (i % weather.CLOUD_SIDE).to_f32()
+            let z = (i / weather.CLOUD_SIDE).to_f32()
+            let origin = (x + 0.5 - side / 2.0).abs() < 1.0 && (z + 0.5 - side / 2.0).abs() < 1.0
+            let low = color(if origin { BLUE } else { LIFTED })
+            let ink = low.mix_srgb(color(INK), mask.cells[i].to_f32() / 255.0)
+            let y = (z + 0.5) * cell
+            canvas.line(point((x * cell, y)), point(((x + 1.0) * cell, y)), ui.canvas.StrokeStyle { width: cell - 1.0, ink })
+        }
+    }
+    v.on_drag({ event => .Some(.Light(.Cloud(.Pointer(event.kind, event.ratio_x(), event.ratio_y())))) })
+    line_of(mut v, "extent", "North ↑  ·  ${format.decimal(atmosphere.SHADOW_WIDTH, 0)} m  ·  Origin at centre", SMALL_SIZE, QUIET)
+    if manual {
+        v.row("distribution", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            text_button(mut v, "clear", "Clear map", .Plain, .Light(.Cloud(.Clear)), .Fill)
+            text_button(mut v, "auto", "Automatic", .Plain, .Light(.Cloud(.Automatic)), .Fill)
+        }
+    } else {
+        note(mut v, "hint", "Drag to replace automatic cover. White marks clouds.")
+    }
+}
+
+// The headless editor sends the same preview events in normalized map
+// coordinates. Keeping a level still requires a person.
+fn cloud_action(name: str, text: str) -> Result<Msg, str> {
+    if name == "cloud_type" {
+        let kind = (try { std.json.decode<weather.CloudType>(std.json.encode(text))? }).ok()
+        if kind is .Some(value) { return .Ok(.Light(.Cloud(.Pick(value)))) }
+        return .Err("Choose Fair, Broken, Overcast or Storm.")
+    }
+    if name == "cloud_map" {
+        return match text {
+            "Open" => .Ok(.Light(.Cloud(.Open(true))))
+            "Close" => .Ok(.Light(.Cloud(.Open(false))))
+            "Automatic" => .Ok(.Light(.Cloud(.Automatic)))
+            "Clear" => .Ok(.Light(.Cloud(.Clear)))
+            "Paint" | "Erase" => .Ok(.Light(.Cloud(.Erase(text == "Erase"))))
+            _ => .Err("Choose Open, Close, Automatic, Clear, Paint or Erase.")
+        }
+    }
+    if name == "cloud_start" || name == "cloud_move" || name == "cloud_end" {
+        let kind = if name == "cloud_start" { ui.DragKind.Start } else if name == "cloud_end" { ui.DragKind.End } else { ui.DragKind.Move }
+        if (try { std.json.decode<Vec<f32>>(text)? }).ok() is .Some(p) && p.len() == 2 && p.all({ n => n >= 0.0 && n <= 1.0 }) {
+            return .Ok(.Light(.Cloud(.Pointer(kind, p[0], p[1]))))
+        }
+        return .Err("Send [x,z] in the range 0 to 1.")
+    }
+    .Err("Unknown cloud control.")
+}

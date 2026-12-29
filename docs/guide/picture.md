@@ -718,6 +718,16 @@ All shadow cascades follow each change of direction together. A change in daylig
 
 Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderSettings.cloud_cover` raises it. Set both to zero for a clear view. `Air.cloud_wind` gives the velocity along x and z in meters per second.
 
+### Cloud types and cloud map
+
+Open **Light → Clouds** while the game runs. Use a physical sky. In **Light → Quality**, set Clouds to Medium or higher for spatial coverage and ground shadows. Choose **Fair** for scattered small clouds, **Broken** for larger banks with gaps, **Overcast** for a low blanket or **Storm** for tall, dense clouds. Each choice sets an initial **Cover**. Moving that slider keeps the type. A running weather front controls the amount while active. The type alone starts no rain.
+
+To place a bank, select **Paint**, choose a radius and drag across the map. Release to see the result. The first stroke replaces the automatic distribution with the painted area. With no prior type it uses Broken. Lighter cells have more cloud. **Erase** cuts holes, **Clear map** removes all lower clouds and **Automatic** restores the procedural distribution for the selected type. Switching type keeps the mask. High streaks have a separate control under **Lighting**.
+
+The map spans 8192 meters and repeats from the world origin at its center. North is up, east increases X and south increases Z. Wind moves detail through each bank. The renderer looks up the same coverage and height profile along camera and light rays. At noon with an overhead sun, shade falls under the bank. As the sun drops, shadows extend away from it. The local shadow map fades to average shade at its perimeter. Low and Painted keep their flat clouds and use only the amount.
+
+For a rules game, choose **Keep in level**, then save. Undo or redo changes all the kept light values together. A game can pass `weather.CloudField` in `RenderSettings.cloud_field` and use `CloudType.cover()` for the sky and settings. An absent field keeps the old procedural sky. [Schneider, Nubis 2017, slide 29](https://www.advances.realtimerendering.com/s2017/Nubis%20-%20Authoring%20Realtime%20Volumetric%20Cloudscapes%20with%20the%20Decima%20Engine%20-%20Final%20.pdf#page=29) supplies the height remapping method and stratus profile. The other height ranges and the map resolution are artistic choices with no source.
+
 ### Cloud lighting
 
 In **Light → Physical**, set some cloud cover and scrub past sunset. Watch **Cloud base** and **Cloud tops** as the ground loses direct light. The sun can still reach the underside of the layer through a long path of air that filters out most of the blue. As it sinks lower, the base goes dark before the tops. Try a moonlit night, then raise **Haze** and look at the distant banks near the horizon.
@@ -738,13 +748,28 @@ The renderer samples a thin sheet behind the lower clouds, following [Schneider 
 
 ### Cloud detail
 
+In **Light → Clouds** or **Light → Lighting → Physical**, **Cloud highlights** controls the forward peak of sunlight in the lower clouds. Try 0 for the softest highlights, 0.65 for the default or 1 for the full scattering peak. It leaves the ground light, sky exposure, haze, moon and cirrus alone. Use **Keep in level** and save to retain it. The engine field is `RenderSettings.cloud_highlights`. The default and the shape of the rolloff have no source.
+
 In **Light → Physical**, move **Cloud detail** to adjust fine wisps without changing the weather or ground shadows. The readout shows the strength and current ray step count. **Inactive** means the game has no cloud volume. In a rules game, use **Keep in level** and save to retain the choice. The equivalent fields are `RenderSettings.cloud_detail` and the optional `LevelLight.cloud_detail`. At 0 you see the underlying cloud march. At 1 (the default) the renderer resolves the fine edges at each shading sample.
+
+**Light → Quality** reports the cloud view, ray steps and ground shadow size. The authored map stays at 16 × 16 across tiers.
 
 Medium, High, Highest and Extreme cloud settings march up to 16, 32, 64 and 96 steps per ray respectively. Scene follows `Air.cloud_quality` with 16 for Low, 32 for Medium (the default), 64 for High and 96 for Highest. The Low graphics preset uses a stationary layer and skips the volume and its shadows. The sun, moon and stars still shine through gaps.
 
-The 1024 × 512 map covers every direction, including outside the display. Following [Schneider and Vos](https://www.advances.realtimerendering.com/s2015/The%20Real-time%20Volumetric%20Cloudscapes%20of%20Horizon%20-%20Zero%20Dawn%20-%20ARTR.pdf), a continuous frame updates one ray in each 4 × 4 tile. Camera turns reuse world directions, so a newly visible gap between trees already has sky behind it. Reprojection approximates wind and eye translation using the middle of the ray segment. The weather map stores fine turbulence in its two spare channels. Shading projects this texture around the zenith at an estimated cloud height, using the same wind offset as the volume. Small features fade below pixel resolution. This approximation is intended for views from the ground.
+Cloud banks use the [Nubis density model](https://d3d3g8mu99pzk9.cloudfront.net/AndrewSchneider/Nubis-Authoring-Realtime-Volumetric-Cloudscapes-with-the-Decima-Engine-Final.pdf#page=36) as a starting point. Moisture and the weather map set the height and mass of the bank. Large cells form domes, smaller warped cells cut into their shoulders, and fine noise erodes their surfaces. The view, self-shadow rays and ground shadows use the same underlying volume. Long ray steps omit unresolved fine noise. The renderer computes the three scattering weights once per ray for each light. The shapes follow [WMO Cloud Atlas](https://cloudatlas.wmo.int/en/definition-cumulus-cu.html) visual descriptions. They approximate cloud appearance within the existing layer. The artistic weights and the following budgets have no source.
 
-Look for **cloud noise** and **cloud weather** at initialization, then **cloud shadows** and **cloud view**. **Cloud resolve** combines fresh rays and history. Standalone pictures trace the complete map directly. The first frame and invalid history start from 512 × 256 current rays. Those samples fill the first four offsets of each 4 × 4 tile. The next frame resumes the normal budget at the first missing offset. A change in cover starts fresh to prevent a grid of mixed weather values. During a gradual cover change High spends 16 steps per ray on this denser update and returns to 32 when cover settles. Sum the cloud rows within each completed GPU frame to compare with the 2 ms High target. Shared lighting also samples the cloud map and fine noise. The harness reports active `clouds` in `rendering`, including detail, steps, stride and phase. `describe.lighting` reports `physical_sky`, `volumetric_clouds` and the loaded star count `catalog_stars`.
+| Cloud quality in Air | Direction map | Ground shadow side | Maximum steps |
+|---|---:|---:|---:|
+| Low | 768 × 192 | 192 | 16 |
+| Medium | 1536 × 384 | 384 | 32 |
+| High | 2048 × 512 | 512 | 64 |
+| Highest | 4096 × 1024 | 1024 | 96 |
+
+The map covers all azimuths, including behind the camera. From below it covers the upper hemisphere. From above it covers the lower hemisphere. Inside the layer it covers both. Crossing a boundary or changing the map size invalidates history. Changing quality replaces the resolution-dependent targets and keeps the noise volume and weather tile.
+
+Following [Schneider and Vos](https://www.advances.realtimerendering.com/s2015/The%20Real-time%20Volumetric%20Cloudscapes%20of%20Horizon%20-%20Zero%20Dawn%20-%20ARTR.pdf), a continuous frame updates one ray in each 4 × 4 tile. Camera turns reuse world directions, so a newly visible gap between trees already has sky behind it. Reprojection approximates wind and eye translation using the middle of the ray segment. The weather map stores fine turbulence in its two spare channels. Shading projects this texture around the zenith at an estimated cloud height, using the same wind offset as the volume. Small features fade below pixel resolution. This approximation is intended for views from the ground.
+
+Look for **cloud noise** and **cloud weather** at initialization, then **cloud shadows** and **cloud view**. A stationary camera can turn without recomputing the ground shadows if the wind, field and casting light stay fixed. **Cloud resolve** combines fresh rays and history. Standalone pictures trace the complete map directly. The first frame and invalid history trace half the map width and height. Those samples fill the first four offsets of each 4 × 4 tile. The next frame resumes the normal budget at the first missing offset. A change in cover starts fresh to prevent a grid of mixed weather values. During a gradual cover change High spends 16 steps per ray on this denser update and returns to 32 when cover settles. Sum the cloud rows within each completed GPU frame to compare with the 2 ms High target. Shared lighting also samples the cloud map and fine noise. The harness reports active `clouds` in `rendering`, including width, height, shadow_size, detail, steps, stride and phase. `describe.lighting` reports `physical_sky`, `volumetric_clouds` and the loaded star count `catalog_stars`.
 
 ### From clear weather to a storm
 
@@ -825,7 +850,7 @@ The inspector loads the models and decodes each distinct texture with the same r
 
 A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high`, `highest` and `extreme`. Without a preset it uses `Scene`.
 
-In the editor, open **Light → Graphics quality** with a game running. Pick the preset and override individual sliders. Move a slider all the way left for Auto. Changing the preset leaves explicit overrides in place. The readouts show the last prepared frame. These preferences last for the session and stay separate from **Keep in level**.
+In the editor, open **Light → Quality** with a game running. Pick the preset and override individual sliders. Move a slider all the way left for Auto. Changing the preset leaves explicit overrides in place. The readouts show the last prepared frame. These preferences last for the session and stay separate from **Keep in level**.
 
 For a game, call `app.renderer.set_graphics_quality(flat_renderer.GraphicsQuality { preset: .High, fog: .Extreme, depth: .Highest })` before setting the view. Read it with `graphics_quality()`. The existing `set_quality` API resets overrides and `quality()` reports Extreme as Highest to older menus. A game that reapplies its menu at startup may replace the launch profile.
 
