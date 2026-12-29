@@ -94,6 +94,14 @@ In **Terrain** choose **Paint in 3D**, then **Scatter**. Select **Grass**, **Flo
 
 Escape cancels the stroke. Undo and Redo each move one stroke. **Ground** returns to the height and paint layers. On the overhead map you can also draw scatter strokes and see their coverage on release. **Trees** edits individual trees separately. **Save** keeps the [density map](world.md#scatter-placement) with the landscape. The same densities reproduce the same placement when the game opens.
 
+### Alpine forest
+
+Choose **Terrain → Paint in 3D → Biome → Alpine forest**. Set **Radius** and drag once from a flat onto a hillside. Look for grass blades and firs on the lower ground and exposed rock on steep faces. Switch to **Ground → Raise** on a height layer. The forest follows the hill as you sculpt. Hide the layer to see the old forest again.
+
+- **Steep** and **Flats** cycle through the ground palette. Choosing the other rule’s material swaps the two. Start with `cliff_side` and `leafy_grass`. Add a second slot first if the project has just one.
+- **Rock from** sets the slope angle in degrees. **Firs below** sets an absolute height in metres. Choose **Apply rules to forest** to update the whole patch. A small brush can miss all tree sites.
+- **Erase** reveals the ground underneath. Hand trees and hand-painted scatter stay in place. The overhead map also accepts biome strokes. Escape cancels a picture stroke. Undo and Redo restore strokes and rule changes. **Save** keeps the [recipe and mask](world.md#biome-rules).
+
 ### Add a model or change its material
 
 In `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.

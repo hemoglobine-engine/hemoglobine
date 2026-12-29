@@ -1,0 +1,115 @@
+namespace game_editor
+
+// A slope reads one sample to each side. Mark every intersecting tile,
+// including the one across a tile boundary, before rebuilding any slopes.
+fn TerrainDocument.queue_relief(mut doc: TerrainDocument, i: u64) {
+    doc.queue_sample(i)
+    if doc.stack.alpine.mask.is_empty() { return }
+    let cols = doc.file.cols
+    let (x, z) = (i % cols, i / cols)
+    let left = std.num.max(1u64, x) - 1
+    let right = std.num.min(x + 1, cols - 1)
+    let top = std.num.max(1u64, z) - 1
+    let bottom = std.num.min(z + 1, doc.file.rows - 1)
+    for r in top / TILE..bottom / TILE + 1 { for c in left / TILE..right / TILE + 1 {
+        doc.biome_tiles.insert((r * cols + c) * TILE, true)
+    } }
+}
+
+fn TerrainDocument.refresh_biome(mut doc: TerrainDocument) {
+    for key in std.mem.take(mut doc.biome_tiles).keys_view() {
+        let (x, z) = (key % doc.file.cols, key / doc.file.cols)
+        for row in z..std.num.min(z + TILE, doc.file.rows) {
+            for col in x..std.num.min(x + TILE, doc.file.cols) {
+                doc.stack.apply_biome(mut doc.file, row * doc.file.cols + col)
+            }
+        }
+        doc.queue_sample(key)
+    }
+}
+
+@derive(Copy) struct RecipeChange { before: Option<landscape.AlpineRules> }
+
+fn TerrainEdit.exchange_biome(mut edit: TerrainEdit, mut doc: TerrainDocument) {
+    if edit.recipe is .Some(change) {
+        let before = change.before
+        edit.recipe = .Some(RecipeChange { before: doc.stack.alpine.rules })
+        doc.stack.alpine.rules = before
+    }
+    if edit.biome.is_empty() {
+        // A rule change can affect every painted site, even off screen.
+        for i in 0..doc.stack.alpine.mask.len() {
+            if doc.stack.alpine.mask[i] == 0 { continue }
+            doc.stack.apply_biome(mut doc.file, i)
+            doc.queue_sample(i)
+        }
+        return
+    }
+    for i in edit.biome.keys() {
+        let current = doc.stack.alpine.mask[i]
+        doc.stack.alpine.mask[i] = edit.biome.lookup(i) ?? 0
+        edit.biome.insert(i, current)
+        doc.rebuild(i)
+    }
+    doc.lay_roads()
+}
+
+fn TerrainBrush.biome_dab(brush: TerrainBrush, mut doc: TerrainDocument, influence: Map<u64, f32>, mut edit: TerrainEdit) {
+    let rules = doc.stack.alpine.recipe(doc.file)
+    if rules.problem(doc.file.layers.len()).is_some() || (brush.clear_biome && doc.stack.alpine.mask.is_empty()) { return }
+    doc.stack.alpine.prepare(doc.file.heights.len())
+    let changed = false
+    for i in influence.keys_view() {
+        let old = doc.stack.alpine.mask[i]
+        let target = (255.0 * (influence.lookup(i) ?? 0.0)).round().to_u8()
+        let value = if brush.clear_biome { 0u8 } else { std.num.max(old, target) }
+        if old == value { continue }
+        if !edit.biome.contains(i) { edit.biome.insert(i, old) }
+        doc.stack.alpine.mask[i] = value
+        doc.rebuild(i)
+        changed = true
+    }
+    if !changed { return }
+    if doc.stack.alpine.rules.is_none() {
+        edit.recipe = .Some(RecipeChange { before: .None })
+        doc.stack.alpine.rules = .Some(rules)
+    }
+    doc.lay_roads()
+}
+
+// Keep live slider readings in the panel until Apply, as for layer strength.
+// Cycle the material slots. Selecting the other rule's slot swaps them.
+priv fn next_slot(rules: landscape.AlpineRules, count: u64, rock: bool) -> landscape.AlpineRules {
+    let next = rules
+    if rock {
+        next.rock = (rules.rock + 1) % count
+        if next.rock == rules.grass { next.grass = rules.rock }
+    } else {
+        next.grass = (rules.grass + 1) % count
+        if next.grass == rules.rock { next.rock = rules.grass }
+    }
+    next
+}
+
+fn TerrainPanel.draw_biome(panel: TerrainPanel, mut v: ui.View<Msg>, doc: TerrainDocument, width: f32) {
+    let current = doc.stack.alpine.recipe(doc.file)
+    let rules = panel.recipe ?? current
+    let count = doc.file.layers.len()
+    if rules.problem(count) is .Some(reason) { return note(mut v, "palette", reason) }
+    let clear = panel.brush.clear_biome
+    // Button gaps and slider steps follow Ground and the Trees brush.
+    v.row("forest", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        text_button(mut v, "paint", "Alpine forest", if !clear { .Strong } else { .Plain }, .Terrain(.Forest(false)), .Fill)
+        text_button(mut v, "erase", "Erase", if clear { .Strong } else { .Plain }, .Terrain(.Forest(true)), .Fill)
+    }
+    if clear { return note(mut v, "clear", "Erase the biome and reveal the original ground.") }
+    let slope = rules.steep
+    let line = rules.tree_line
+    text_button(mut v, "rock", "Steep · ${doc.file.layers[rules.rock]}", .Plain, .Terrain(.Recipe(next_slot(rules, count, true))), .Fill)
+    text_button(mut v, "grass", "Flats · ${doc.file.layers[rules.grass]}", .Plain, .Terrain(.Recipe(next_slot(rules, count, false))), .Fill)
+    terrain_slider(mut v, "slope", "Rock from", "${format.decimal(slope, 0)}°", slope, ui.kit.SliderSpec { min: 1.0, max: 90.0, step: 1.0, width }) { value => .Terrain(.Recipe(landscape.AlpineRules { steep: value, ..rules })) }
+    terrain_slider(mut v, "limit", "Firs below", "${format.decimal(line, 1)} m", line, ui.kit.SliderSpec { min: std.f32.min(-50.0, line), max: std.f32.max(50.0, line), step: 0.1, width }) { value => .Terrain(.Recipe(landscape.AlpineRules { tree_line: value, ..rules })) }
+    if current != rules {
+        text_button(mut v, "apply", "Apply rules to forest", .Strong, .Terrain(.ApplyRecipe(rules)), .Fill)
+    } else { note(mut v, "rules", "Click a material to cycle slots. Firs grow on grass below the tree line.") }
+}

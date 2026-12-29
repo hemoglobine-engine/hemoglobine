@@ -1,0 +1,124 @@
+namespace landscape
+
+// One painted biome, with separate inputs and rebuildable outputs. Material
+// numbers are palette slots. Defaults follow PlantBrush and TERRAIN_PRESETS.
+// No source for a 2 m tree line on a new, flat level.
+@std.Json(deny_unknown_fields) @derive(Copy, Eq, std.Json) pub struct AlpineRules {
+    pub rock: u64
+    pub grass: u64
+    pub steep: f32 = 35.0
+    pub tree_line: f32 = 2.0
+}
+
+pub fn AlpineRules.problem(rules: AlpineRules, channels: u64) -> Option<str> {
+    if rules.rock >= channels || rules.grass >= channels || rules.rock == rules.grass { return .Some("Choose separate rock and grass materials for Alpine forest.") }
+    if !rules.steep.is_finite() || rules.steep <= 0.0 || rules.steep > 90.0 { return .Some("Choose a rock slope above zero and up to 90 degrees.") }
+    if !rules.tree_line.is_finite() { return .Some("Choose a finite tree line in metres.") }
+    .None
+}
+
+pub struct AlpineForest {
+    pub rules: Option<AlpineRules> = .None
+    pub mask: Vec<u8> = []
+    // One byte of grass density and one fir flag per vertex.
+    pub grass: Vec<u8> = []
+    pub firs: Vec<u8> = []
+}
+
+pub fn AlpineForest.recipe(forest: AlpineForest, file: TerrainFile) -> AlpineRules {
+    if forest.rules is .Some(rules) { return rules }
+    let grass = file.layers.find_index({ name => name == "leafy_grass" }) ?? 0
+    let rock = file.layers.find_index({ name => name == "cliff_side" }) ?? std.num.min(2u64, file.layers.len() - 1)
+    if rock == grass && file.layers.len() > 1 { rock = (grass + 1) % file.layers.len() }
+    AlpineRules { rock, grass }
+}
+
+pub fn AlpineForest.prepare(mut forest: AlpineForest, count: u64) {
+    if forest.mask.is_empty() { forest.mask = Vec.filled(count, 0) }
+    if forest.grass.is_empty() {
+        forest.grass = Vec.filled(count, 0)
+        forest.firs = Vec.filled(count, 0)
+    }
+}
+
+// A centred difference at interior samples, a one-sided one at the edges.
+// Row stride never substitutes for horizontal metres.
+pub fn TerrainFile.slope_degrees(file: TerrainFile, i: u64) -> f32 {
+    let (x, z) = (i % file.cols, i / file.cols)
+    let left = std.num.max(1u64, x) - 1
+    let right = std.num.min(x + 1, file.cols - 1)
+    let top = std.num.max(1u64, z) - 1
+    let bottom = std.num.min(z + 1, file.rows - 1)
+    let dx = (file.heights[z * file.cols + right] - file.heights[z * file.cols + left]) / (right - left).to_f32()
+    let dz = (file.heights[bottom * file.cols + x] - file.heights[top * file.cols + x]) / (bottom - top).to_f32()
+    std.f32.atan(math.Vec2.new(dx, dz).length() / file.spacing) * (180.0 / std.f32.PI)
+}
+
+// One site per cell, snapped to the terrain grid. Horizon's tree blocks in
+// Landscape painter are 128 m for 64 sites. Jitter and scale use PlantBrush's
+// ranges. Independent hash lanes select X, Z, coverage and tree size.
+priv fn fir_site(file: TerrainFile, i: u64, strength: f32) -> bool {
+    let pitch = std.f32.clamp((2.0 / file.spacing).round(), 1.0, std.num.max(file.cols, file.rows).to_f32()).to_u64()
+    let (x, z) = (i % file.cols, i / file.cols)
+    let (c, r) = ((x / pitch).to_u32(), (z / pitch).to_u32())
+    let u = (0.15 + 0.7 * rand.hash_triple(c, r, 0)) * pitch.to_f32()
+    let v = (0.15 + 0.7 * rand.hash_triple(c, r, 1)) * pitch.to_f32()
+    x % pitch == u.to_u64() && z % pitch == v.to_u64() && rand.hash_triple(c, r, 2) < strength
+}
+
+// Apply after layers and roads. Recompose the paint from its source every
+// time so partial coverage cannot accumulate when the height changes.
+pub fn TerrainStack.apply_biome(mut stack: TerrainStack, mut file: TerrainFile, i: u64) {
+    if stack.alpine.mask.is_empty() { return }
+    let amount = stack.alpine.mask[i]
+    stack.alpine.grass[i] = 0
+    stack.alpine.firs[i] = 0
+    if amount == 0 || stack.road_cover.contains(i) { return }
+    let rules = stack.alpine.recipe(file)
+    let steep = file.slope_degrees(i) >= rules.steep
+    let strength = amount.to_f32() / 255.0
+    stack.compose(mut file, i)
+    let paint = LayerSample {}
+    paint.value[if steep { rules.rock } else { rules.grass }] = strength
+    paint.mix(mut file.weights, i, file.layers.len(), 1.0)
+    if !steep {
+        stack.alpine.grass[i] = amount
+        if file.heights[i] < rules.tree_line && fir_site(file, i, strength) { stack.alpine.firs[i] = 1 }
+    }
+}
+
+// Hand painting stays independent. Only grass takes the maximum of two
+// densities. Flowers and stones pass through unchanged.
+pub fn TerrainStack.density(stack: TerrainStack, i: u64, kind: u64) -> u8 {
+    let hand = if stack.scatter.is_empty() { 0u8 } else { stack.scatter[i * SCATTER_KINDS + kind] }
+    if kind == 0 && !stack.alpine.grass.is_empty() { return std.num.max(hand, stack.alpine.grass[i]) }
+    hand
+}
+
+pub fn TerrainStack.take_scatter(mut stack: TerrainStack) -> Vec<u8> {
+    if !stack.alpine.grass.is_empty() {
+        if stack.scatter.is_empty() { stack.scatter = Vec.filled(stack.alpine.grass.len() * SCATTER_KINDS, 0) }
+        for i in 0..stack.alpine.grass.len() {
+            let value = stack.density(i, 0)
+            stack.scatter[i * SCATTER_KINDS] = value
+        }
+    }
+    std.mem.take(mut stack.scatter)
+}
+
+// The same row-major order for map, preview and play. Reserve space for
+// hand planting first, even on a full terrain.
+pub fn TerrainFile.conifers(file: TerrainFile, firs: [u8]) -> Vec<TerrainTree> {
+    let room = MAX_TERRAIN_TREES - file.tree_count()
+    let grid = file.grid()
+    let trees: Vec<TerrainTree> = []
+    for i in 0..firs.len {
+        if trees.len() == room { break }
+        if firs[i] == 0 { continue }
+        let (x, z) = (i % grid.cols, i / grid.cols)
+        let p = grid.point(x, z)
+        let scale = 0.35 * (0.75 + 0.25 * rand.hash_triple(x.to_u32(), z.to_u32(), 3))
+        trees.push(TerrainTree { x: p.x, z: p.y, scale, conifer: true })
+    }
+    trees
+}
