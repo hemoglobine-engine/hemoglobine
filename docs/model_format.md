@@ -101,6 +101,8 @@ A clip of the BDC2 rig can have the field `steps`, a list of `{"joint": 5, "path
 
 In memory they are `skeleton.StepTrack`. `Rig.step_tracks(clip)` names the bones that switch, and a rig made in code takes them in `ClipDefinition.steps`.
 
+A game that opens a GLB while it runs makes these blocks in memory and gives them to `character_mesh.Imported.from_parts`. See [a GLB in a running game](guide/picture.md#a-glb-in-a-running-game).
+
 Load once with `character_mesh.Imported.load`. Use `skin.rig.clip_names()`, `skin.rig.get_clip(name)` and `skin.rig.duration(clip)`. On a renderer where `character_draws.available()` is true, upload with `renderer.character_draws.import_skin(renderer.gpu, skin)`. Each frame, `skin.rig.model_pose(clip, seconds)` gives joint transforms. Use `skin.matrices(frame, mut matrices)` and submit the handle and matrices as a `character_renderer.CharacterInstance`.
 
 For a second body create a mapping once with `retarget.ImportedMap.new(skin.rig, body.skeleton, skin.bounds.min.y)`. Call `mapping.pose(skin.rig, frame, body.skeleton)` at the same time and use the body's usual matrices. The mapping transfers rotations relative to rest, aligns the limb axes, scales displacement by leg length and follows the feet with the target's own joints. It assumes an upright biped in a standing reference pose. It cannot reconstruct missing motion or correct sliding in the recording.

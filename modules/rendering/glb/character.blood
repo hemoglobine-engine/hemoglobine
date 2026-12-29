@@ -1,0 +1,430 @@
+namespace glb
+
+// A character as `tools/gltf_character.py` bakes it into a `.character` file: the skeleton, the clips at 60 frames each second, the step keys and the skin.
+// `character_mesh.Imported.from_parts` makes the finished character of both, so a runtime file passes the same checks.
+
+// Rules WORK-5 and TIME-5 of the animation compendium, as in the importer.
+priv const FRAMES_PER_SECOND: f64 = 60.0
+// `character_renderer.metal` counts bones and materials in one byte.
+priv const MOST_SLOTS: u64 = 256
+// The tolerance of a baked rigid transform, as in the importer (rule RIG-4, in metres at the scale 1).
+priv const RIGID: f64 = 1.0e-4
+// Room for rounding beside it, the default of `numpy.allclose` that the importer uses.
+priv const ROUNDING: f64 = 1.0e-5
+// One half gigabyte of poses. A damaged time could ask for more memory than the computer has. No source for the number.
+priv const MOST_KEY_NUMBERS: f64 = 134217728.0
+// The packed cube of `character_renderer.metal` has a side of four.
+priv const CUBE_SIDE: f64 = 4.0
+
+@derive(Copy) struct Rest { position: math.DVec3, turn: math.DQuat, size: math.DVec3 }
+// `parent` counts in the rig, where 0 is the scene itself. `scale` holds the scales of the bone and all above it, and `outer` those above it alone.
+struct Bone { node: u64, name: str, parent: u64, rest: Rest, scale: f64, outer: f64 }
+
+@derive(Copy, Eq) enum ChannelPath { Position, Turn, Size }
+struct Channel { bone: u64, path: ChannelPath, is_step: bool, times: Vec<f64>, values: Vec<f64> }
+
+@derive(Copy) priv struct Bind { joint: u64, basis: math.DMat3, offset: math.DVec3 }
+@derive(Copy) priv struct SkinPoint { place: math.DVec3, normal: math.DVec3, slots: [u64; 4], shares: [f64; 4], material: u64 }
+priv struct ShapeDeltas { name: str, first: u64, deltas: Vec<math.DVec3> }
+
+priv fn is_near(a: f64, b: f64) -> bool { (a - b).abs() <= RIGID + ROUNDING * b.abs() }
+
+fn Source.has_skeleton(source: Source) -> bool fails { data_tables.DataError } { source.count("skins")? > 0 }
+
+priv fn Source.rest(source: Source, node: std.json.DocNode, user: str) -> Rest fails { data_tables.DataError } {
+    if node.get("matrix").is_none() { return Rest { position: source.vector(node, "translation", user, 0.0)?, turn: source.turn(node, user)?, size: source.vector(node, "scale", user, 1.0)? } }
+    let (m, position) = source.matrix(node, user)?
+    let size = math.DVec3.new(m.x_axis.length(), m.y_axis.length(), m.z_axis.length())
+    let is_square = m.x_axis.dot(m.y_axis).abs() <= RIGID && m.x_axis.dot(m.z_axis).abs() <= RIGID && m.y_axis.dot(m.z_axis).abs() <= RIGID
+    if !is_square || m.determinant() <= 0.0 { fail source.error("$user is sheared or mirrored. Apply the transforms of the skeleton before the export.") }
+    let turn = math.DQuat.from_mat3(math.DMat3.from_cols(m.x_axis.scale(1.0 / size.x), m.y_axis.scale(1.0 / size.y), m.z_axis.scale(1.0 / size.z)))
+    Rest { position, turn, size }
+}
+
+// The joints of all skins with everything above them, because a skin may leave out a node between two joints. Parents stand before their children.
+fn Source.bones(source: Source, stands: [Stand]) -> Vec<Bone> fails { data_tables.DataError } {
+    let places: Vec<Option<u64>> = Vec.filled(source.count("nodes")?, .None)
+    for i in 0..stands.len() { places[stands[i].node] = .Some(i) }
+    let needed: Vec<bool> = Vec.filled(stands.len(), false)
+    for stand in stands {
+        let node = source.row("nodes", stand.node, "the scene")?
+        if node.get("skin").is_none() || node.get("mesh").is_none() { continue }
+        for joint in source.indices(source.row("skins", source.whole(node, "skin", "the scene")?, "the scene")?, "joints", "the skin")? {
+            let up: Option<u64> = if joint < places.len() { places[joint] } else { .None }
+            if up.is_none() { fail source.error("the joint $joint of its skin is not in the selected scene.") }
+            while up is .Some(place) {
+                if needed[place] { break }
+                needed[place] = true
+                up = stands[place].parent
+            }
+        }
+    }
+    let numbers: Vec<u64> = Vec.filled(stands.len(), 0)
+    let bones: Vec<Bone> = []
+    for i in 0..stands.len() {
+        if !needed[i] { continue }
+        let number = stands[i].node
+        let node = source.row("nodes", number, "the scene")?
+        let name = text_of(node, "name")
+        if name == "" { name = "Node $number" }
+        let rest = source.rest(node, "the bone $name")?
+        let size = rest.size
+        if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 || !is_near(size.y / size.x, 1.0) || !is_near(size.z / size.x, 1.0) { fail source.error("the bone $name has an uneven scale. Apply the scale of the skeleton before the export.") }
+        let parent = if stands[i].parent is .Some(up) { numbers[up] } else { 0u64 }
+        let outer = if parent > 0 { bones[parent - 1].scale } else { 1.0f64 }
+        bones.push(Bone { node: number, name, parent, rest, scale: outer * (size.x + size.y + size.z) / 3.0, outer })
+        numbers[i] = bones.len()
+    }
+    bones
+}
+
+// The numbers that the bones have in the rig, for each node of the file. 0 is no bone.
+priv fn Source.bone_numbers(source: Source, bones: [Bone]) -> Vec<u64> fails { data_tables.DataError } {
+    let numbers: Vec<u64> = Vec.filled(source.count("nodes")?, 0)
+    for i in 0..bones.len() { numbers[bones[i].node] = i + 1 }
+    numbers
+}
+
+priv fn Source.channel(source: Source, sampler: std.json.DocNode, bone: Bone, number: u64, path: ChannelPath, user: str) -> Channel fails { data_tables.DataError } {
+    let times = source.values(source.accessor(source.whole(sampler, "input", user)?, ["SCALAR"], [FLOAT], user)?, user)?
+    if times[0] < 0.0 { fail source.damage("$user has a key before its beginning.") }
+    for i in 1..times.len() { if times[i] <= times[i - 1] { fail source.damage("$user has keys that do not follow each other in time.") } }
+    let output = source.whole(sampler, "output", user)?
+    let keys = if path == .Turn { source.accessor(output, ["VEC4"], [FLOAT, BYTE, UNSIGNED_BYTE, SHORT, UNSIGNED_SHORT], user, .Some(times.len()))? } else { source.accessor(output, ["VEC3"], [FLOAT], user, .Some(times.len()))? }
+    if keys.kind != FLOAT && !keys.is_normalized { fail source.damage("$user has the wrong kind of numbers.") }
+    let values = source.values(keys, user)?
+    match path {
+        .Position => { for value in mut values { value = value * bone.outer } }
+        .Turn => { for i in 0..times.len() {
+            let turn = math.DQuat.from_xyzw(values[i * 4], values[i * 4 + 1], values[i * 4 + 2], values[i * 4 + 3]).try_normalize() ?? fail source.damage("$user has a rotation without a direction.")
+            values[i * 4] = turn.x
+            values[i * 4 + 1] = turn.y
+            values[i * 4 + 2] = turn.z
+            values[i * 4 + 3] = turn.w
+        } }
+        .Size => { for i in 0..times.len() {
+            if !is_near(values[i * 3], bone.rest.size.x) || !is_near(values[i * 3 + 1], bone.rest.size.y) || !is_near(values[i * 3 + 2], bone.rest.size.z) { fail source.error("$user changes the size of the bone ${bone.name}, and a bone keeps its size.") }
+        } }
+    }
+    Channel { bone: number, path, is_step: text_of(sampler, "interpolation") == "STEP", times, values }
+}
+
+// What a clip does with the bones. Other nodes and the weights of the shapes have no place in a rig.
+priv fn Source.channels(source: Source, clip: std.json.DocNode, bones: [Bone], numbers: [u64], user: str) -> Vec<Channel> fails { data_tables.DataError } {
+    let rows = clip.get("channels") ?? fail source.damage("$user has no `channels`.")
+    let samplers = clip.get("samplers") ?? fail source.damage("$user has no `samplers`.")
+    let out: Vec<Channel> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? fail source.damage("$user needs a list as `channels`.")
+        let target = row.get("target") ?? fail source.damage("$user has a channel without a target.")
+        let word = text_of(target, "path")
+        if target.get("node").is_none() || word == "weights" { continue }
+        let node = source.whole(target, "node", user)?
+        let number = if node < numbers.len() { numbers[node] } else { 0u64 }
+        if number == 0 { continue }
+        let path: ChannelPath = if word == "translation" { .Position } else if word == "rotation" { .Turn } else if word == "scale" { .Size } else { fail source.damage("$user moves the unknown `$word` of a bone.") }
+        if out.any({ known => known.bone == number && known.path == path }) { fail source.damage("$user moves the bone ${bones[number - 1].name} twice.") }
+        let sampler = samplers.at(source.whole(row, "sampler", user)?) ?? fail source.damage("$user has a channel without its keys.")
+        out.push(source.channel(sampler, bones[number - 1], number, path, user)?)
+    }
+    out
+}
+
+// The last key that is not later than this moment, or the first one.
+priv fn Channel.key_at(channel: Channel, seconds: f64) -> u64 {
+    let low: u64 = 0
+    let high = channel.times.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if channel.times[middle] <= seconds { low = middle } else { high = middle }
+    }
+    low
+}
+
+// The key before this moment, the one after it, and the share of the way. Outside of its own keys a channel keeps the nearest one (glTF 2.0, appendix C).
+priv fn Channel.around(channel: Channel, seconds: f64) -> (u64, u64, f64) {
+    let last = channel.times.len() - 1
+    let key = channel.key_at(seconds)
+    if channel.is_step || key == last || seconds <= channel.times[0] { return (key, key, 0.0) }
+    (key, key + 1, (seconds - channel.times[key]) / (channel.times[key + 1] - channel.times[key]))
+}
+
+priv fn Channel.position(channel: Channel, key: u64) -> math.DVec3 { math.DVec3.new(channel.values[key * 3], channel.values[key * 3 + 1], channel.values[key * 3 + 2]) }
+priv fn Channel.rotation(channel: Channel, key: u64) -> math.DQuat { math.DQuat.from_xyzw(channel.values[key * 4], channel.values[key * 4 + 1], channel.values[key * 4 + 2], channel.values[key * 4 + 3]) }
+
+// The same direction with the sign that lies nearer to the last one (rule TIME-5).
+priv fn continued(turn: math.DQuat, last: math.DQuat) -> math.DQuat { if turn.dot(last) < 0.0 { math.DQuat.from_xyzw(-turn.x, -turn.y, -turn.z, -turn.w) } else { turn } }
+
+// The keys of a STEP channel as they stand in the file. A channel that never changes is no switch, and exporters write such ones too.
+priv fn Channel.step_track(channel: Channel) -> Option<skeleton.StepTrack> {
+    let values: Vec<f32> = []
+    if channel.path == .Turn {
+        let last = channel.rotation(0)
+        for key in 0..channel.times.len() {
+            last = continued(channel.rotation(key), last)
+            for x in [last.x, last.y, last.z, last.w] { values.push(x.to_f32()) }
+        }
+    } else { values = [x.to_f32() for x in channel.values] }
+    let size: u64 = if channel.path == .Turn { 4 } else { 3 }
+    let changes = false
+    for i in size..values.len() { if values[i] != values[i - size] { changes = true } }
+    if !changes { return .None }
+    .Some(skeleton.StepTrack { joint: channel.bone, path: if channel.path == .Turn { .Rotation } else { .Position }, times: [x.to_f32() for x in channel.times], values })
+}
+
+priv fn bone_rest(rest: Rest, outer: f64) -> skeleton.BoneTransform { skeleton.BoneTransform { position: rest.position.scale(outer).to_f32(), rotation: rest.turn.to_f32() } }
+
+// Poses at even times, and the step keys beside them.
+priv fn bake_clip(name: str, bones: [Bone], channels: [Channel], duration: f64, frames: u64) -> skeleton.ClipDefinition {
+    let tracks: Vec<skeleton.JointTrack> = []
+    let steps: Vec<skeleton.StepTrack> = []
+    for i in 0..bones.len() {
+        let positions = channels.find_index({ channel => channel.bone == i + 1 && channel.path == .Position })
+        let turns = channels.find_index({ channel => channel.bone == i + 1 && channel.path == .Turn })
+        if positions.is_none() && turns.is_none() { continue }
+        let rest = bone_rest(bones[i].rest, bones[i].outer)
+        let keys: Vec<skeleton.BoneTransform> = Vec.filled(frames, rest)
+        let last = bones[i].rest.turn
+        for frame in 0..frames {
+            let seconds = if frame + 1 == frames { duration } else { duration * frame.to_f64() / (frames - 1).to_f64() }
+            if positions is .Some(index) {
+                let (a, b, share) = channels[index].around(seconds)
+                keys[frame].position = channels[index].position(a).lerp(channels[index].position(b), share).to_f32()
+            }
+            if turns is .Some(index) {
+                let (a, b, share) = channels[index].around(seconds)
+                let turn = channels[index].rotation(a).slerp(channels[index].rotation(b), share)
+                last = if frame == 0 { turn } else { continued(turn, last) }
+                keys[frame].rotation = last.to_f32()
+            }
+        }
+        for own in [positions, turns] {
+            let .Some(index) = own else { continue }
+            if channels[index].is_step { if channels[index].step_track() is .Some(track) { steps.push(track) } }
+        }
+        let rests = keys.all({ key => key.position == rest.position && key.rotation == rest.rotation })
+        if !rests { tracks.push(skeleton.JointTrack { joint: i + 1, keys }) }
+    }
+    skeleton.ClipDefinition { name: name.clone(), duration: duration.to_f32(), loops: false, tracks, steps }
+}
+
+// The clips that move a bone, with their names, channels and lengths. Two clips with one name get different ones, so each can play.
+struct BoneClip { name: str, seconds: f64, channels: Vec<Channel> }
+
+fn BoneClip.step_keys(clip: BoneClip) -> u64 {
+    let count: u64 = 0
+    for channel in clip.channels { if channel.is_step { if channel.step_track().is_some() { count += channel.times.len() } } }
+    count
+}
+
+fn Source.bone_clips(source: Source, bones: [Bone]) -> Vec<BoneClip> fails { data_tables.DataError } {
+    let numbers = source.bone_numbers(bones)?
+    let out: Vec<BoneClip> = []
+    for i in 0..source.count("animations")? {
+        let row = source.row("animations", i, "the file")?
+        let name = clip_name(row, i)
+        let channels = source.channels(row, bones, numbers, "the clip $name")?
+        if channels.is_empty() { continue }
+        while out.any({ known => known.name == name }) { name = "$name ${i + 1}" }
+        let seconds: f64 = 0.0
+        for channel in channels { seconds = std.f64.max(seconds, channel.times[channel.times.len() - 1]) }
+        out.push(BoneClip { name, seconds, channels })
+    }
+    out
+}
+
+priv fn Source.rig(source: Source, bones: [Bone]) -> skeleton.Rig fails { data_tables.DataError } {
+    // glTF has x to the left and z to the front, and the engine has -x and -z there (rules AXES-1 to AXES-5): half a turn about y. The scene does it once for all bones.
+    let joints: Vec<skeleton.Joint> = [skeleton.Joint { name: "<scene>", rest_transform: skeleton.BoneTransform { position: math.Vec3.ZERO, rotation: math.Quat { x: 0.0, y: 1.0, z: 0.0, w: 0.0 } } }]
+    for bone in bones { joints.push(skeleton.Joint { name: bone.name.clone(), parent: .Some(bone.parent), rest_transform: bone_rest(bone.rest, bone.outer) }) }
+    let clips: Vec<skeleton.ClipDefinition> = []
+    let numbers: f64 = 0.0
+    for clip in source.bone_clips(bones)? {
+        let frames = std.f64.ceil(clip.seconds * FRAMES_PER_SECOND) + 1.0
+        numbers += frames * joints.len().to_f64() * 7.0
+        if numbers > MOST_KEY_NUMBERS { fail source.error("the clip ${clip.name} lasts ${clip.seconds} seconds, and that is too long.") }
+        clips.push(bake_clip(clip.name, bones, clip.channels, clip.seconds, frames.to_u64()))
+    }
+    skeleton.Rig.from_joints(joints, clips) catch { skeleton.RigError { message } => fail source.damage("Its skeleton does not fit together: $message.") }
+}
+
+// The four strongest of all influences of each point, with the sum 1.
+priv fn Source.influences(source: Source, attributes: std.json.DocNode, count: u64, first_slot: u64, joint_count: u64, user: str) -> Vec<([u64; 4], [f64; 4])> fails { data_tables.DataError } {
+    let slots: Vec<Accessor> = []
+    let shares: Vec<Accessor> = []
+    while attributes.get("JOINTS_${slots.len()}").is_some() || attributes.get("WEIGHTS_${slots.len()}").is_some() {
+        let set = slots.len()
+        slots.push(source.accessor(source.whole(attributes, "JOINTS_$set", user)?, ["VEC4"], [UNSIGNED_BYTE, UNSIGNED_SHORT], user, .Some(count))?)
+        shares.push(source.accessor(source.whole(attributes, "WEIGHTS_$set", user)?, ["VEC4"], [FLOAT, UNSIGNED_BYTE, UNSIGNED_SHORT], user, .Some(count))?)
+        if slots[set].is_normalized || shares[set].kind != FLOAT && !shares[set].is_normalized { fail source.damage("$user has the wrong kind of numbers for its bones.") }
+    }
+    if slots.is_empty() { fail source.damage("$user has no bones for its points.") }
+    let out: Vec<([u64; 4], [f64; 4])> = Vec.with_capacity(count)
+    for point in 0..count {
+        let own_slots: [u64; 4] = [0; 4]
+        let own_shares: [f64; 4] = [-1.0; 4]
+        for set in 0..slots.len() { for k in 0..4 {
+            let slot = source.whole_at(slots[set], point, k).to_u64()
+            let share = source.value_at(shares[set], point, k)
+            if slot >= joint_count || !(share >= 0.0 && share <= 1.0) { fail source.damage("$user follows a bone that is not there, or with a share outside of 0 to 1.") }
+            // Of two equal shares the first one in the file stays in front.
+            let at: u64 = 4
+            while at > 0 && own_shares[at - 1] < share { at -= 1 }
+            if at == 4 { continue }
+            for later in 0..3 - at {
+                own_slots[3 - later] = own_slots[2 - later]
+                own_shares[3 - later] = own_shares[2 - later]
+            }
+            own_slots[at] = first_slot + slot
+            own_shares[at] = share
+        } }
+        let sum = own_shares[0] + own_shares[1] + own_shares[2] + own_shares[3]
+        if sum <= 0.0 { fail source.damage("$user has a point that follows no bone.") }
+        for k in 0..4 { own_shares[k] /= sum }
+        out.push((own_slots, own_shares))
+    }
+    out
+}
+
+// Without normals in the file a point takes the mean of its triangles, and a larger triangle counts more.
+priv fn smooth_normals(places: [math.DVec3], corners: [u32]) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = Vec.filled(places.len(), math.DVec3.ZERO)
+    for triangle in 0..corners.len() / 3 {
+        let (a, b, c) = (corners[triangle * 3].to_u64(), corners[triangle * 3 + 1].to_u64(), corners[triangle * 3 + 2].to_u64())
+        let face = places[b].sub(places[a]).cross(places[c].sub(places[a]))
+        for point in [a, b, c] { out[point] = out[point].add(face) }
+    }
+    [normal.scale(1.0 / std.f64.max(normal.length(), 1.0e-9)) for normal in out]
+}
+
+// `numbers` has the number in the file for each of `materials`.
+priv struct Skin { binds: Vec<Bind> = [], materials: Vec<character_mesh.MaterialData> = [], numbers: Vec<Option<u64>> = [], points: Vec<SkinPoint> = [], corners: Vec<u32> = [], shapes: Vec<ShapeDeltas> = [] }
+
+// The first slot of the skin in the palette, and its number of joints. A slot belongs to a joint and its bind pose, so two skins can share a joint and bind it in different ways.
+priv fn Source.add_palette(source: Source, mut skin: Skin, row: std.json.DocNode, bones: [Bone], numbers: [u64]) -> (u64, u64) fails { data_tables.DataError } {
+    let joints = source.indices(row, "joints", "the skin")?
+    let first = skin.binds.len()
+    if joints.is_empty() || first + joints.len() > MOST_SLOTS { fail source.error("its skins use ${first + joints.len()} joints, and a character has 1 to $MOST_SLOTS of them.") }
+    let flat: Vec<f64> = if row.get("inverseBindMatrices").is_some() { source.values(source.accessor(source.whole(row, "inverseBindMatrices", "the skin")?, ["MAT4"], [FLOAT], "the skin")?, "the skin")? } else { [] }
+    if !flat.is_empty() && flat.len() < joints.len() * 16 { fail source.damage("Its skin has fewer bind matrices than joints.") }
+    for i in 0..joints.len() {
+        if joints.view_of()[0..i].any({ other => other == joints[i] }) { fail source.damage("Its skin names the joint ${joints[i]} twice.") }
+        let number = numbers[joints[i]]
+        let basis = math.DMat3.IDENTITY
+        let offset = math.DVec3.ZERO
+        if !flat.is_empty() {
+            let m = flat[i * 16..i * 16 + 16]
+            if !is_near(m[3], 0.0) || !is_near(m[7], 0.0) || !is_near(m[11], 0.0) || !is_near(m[15], 1.0) { fail source.damage("Its skin has a bind matrix that is no turn and move.") }
+            basis = math.DMat3.from_cols(math.DVec3.new(m[0], m[1], m[2]), math.DVec3.new(m[4], m[5], m[6]), math.DVec3.new(m[8], m[9], m[10]))
+            offset = math.DVec3.new(m[12], m[13], m[14])
+        }
+        let scale = bones[number - 1].scale
+        skin.binds.push(Bind { joint: number, basis: math.DMat3.from_cols(basis.x_axis.scale(scale), basis.y_axis.scale(scale), basis.z_axis.scale(scale)), offset: offset.scale(scale) })
+    }
+    (first, joints.len())
+}
+
+// The place of a material in the list of the character. Each material of the file keeps its own row and its name, so an override by name finds all parts of it.
+priv fn Source.skin_row(source: Source, mut skin: Skin, primitive: std.json.DocNode, user: str) -> u64 fails { data_tables.DataError } {
+    let number: Option<u64> = if primitive.get("material").is_some() { .Some(source.whole(primitive, "material", user)?) } else { .None }
+    if skin.numbers.find_index({ known => known == number }) is .Some(row) {
+        skin.materials[row].parts += 1
+        return row
+    }
+    if skin.numbers.len() == MOST_SLOTS { fail source.error("its skin has more than $MOST_SLOTS materials.") }
+    let node: Option<std.json.DocNode> = if number is .Some(index) { .Some(source.row("materials", index, user)?) } else { .None }
+    skin.numbers.push(number)
+    skin.materials.push(source.skin_material(node, user)?)
+    skin.materials.len() - 1
+}
+
+priv fn Source.add_skin(source: Source, mut skin: Skin, mesh: std.json.DocNode, first_slot: u64, joint_count: u64, user: str) fails { data_tables.DataError } {
+    let names: Vec<str> = []
+    if mesh.get("extras") is .Some(extras) { if extras.get("targetNames") is .Some(words) { for i in 0..words.len() { if words.at(i) is .Some(word) { names.push(word.as_str() ?? "") } } } }
+    let rows = source.primitives(mesh, user)?
+    for i in 0..rows.len() {
+        let primitive = rows.at(i) ?? fail source.damage("$user needs a list as `primitives`.")
+        let attributes = primitive.get("attributes") ?? fail source.damage("$user has no `attributes`.")
+        let places = source.vectors(source.whole(attributes, "POSITION", user)?, user)?
+        let count = places.len()
+        let corners = source.corners(primitive, count, user)?
+        let normals = if attributes.get("NORMAL").is_some() { source.vectors(source.whole(attributes, "NORMAL", user)?, user, .Some(count))? } else { smooth_normals(places, corners) }
+        let influences = source.influences(attributes, count, first_slot, joint_count, user)?
+        let material = source.skin_row(mut skin, primitive, user)?
+        let start = skin.points.len()
+        for k in 0..count { skin.points.push(SkinPoint { place: places[k], normal: normals[k], slots: influences[k].0, shares: influences[k].1, material }) }
+        for corner in corners { skin.corners.push(start.to_u32() + corner) }
+        let .Some(targets) = primitive.get("targets") else { continue }
+        for k in 0..targets.len() {
+            let .Some(target) = targets.at(k) else { continue }
+            if target.get("POSITION").is_none() { continue }
+            let name = if k < names.len() { names[k].clone() } else { "Shape ${k + 1}" }
+            skin.shapes.push(ShapeDeltas { name, first: start, deltas: source.shape_deltas(source.whole(target, "POSITION", user)?, count, user)? })
+        }
+    }
+}
+
+priv fn push_vector(mut out: std.bytes.Bytes, v: math.Vec3) { for x in [v.x, v.y, v.z] { out.push_u32_le(x.to_bits()) } }
+
+// The blocks after the rig of a `.character` file, docs/model_format.md. The places move into the packed cube, and each bind pose takes the way back, so a small body uses all bits too.
+priv fn Source.finish_character(source: Source, move skin: Skin, move rig: skeleton.Rig) -> character_mesh.Imported fails { data_tables.DataError } {
+    let Skin { binds, materials, points, corners, shapes, .. } = move skin
+    if points.is_empty() || corners.is_empty() { fail source.error("its skin has no triangles.") }
+    let low = points[0].place
+    let high = low
+    for point in points {
+        low = low.min(point.place)
+        high = high.max(point.place)
+    }
+    let center = high.add(low).scale(0.5)
+    let size = high.sub(low)
+    let unit = std.f64.max(size.x, std.f64.max(size.y, size.z)) / CUBE_SIDE
+    if unit <= 0.0 { fail source.error("its skin is one point.") }
+    let middle = center.sub(math.DVec3.Y.scale(unit))
+    let header = character_mesh.ImportedHeader { rig_bytes: 0, bindings: [], vertices: points.len(), indices: corners.len(), colors: [material.base_color.clone() for material in materials], shapes: [], unit: unit.to_f32(), materials }
+    for bind in binds {
+        let offset = bind.offset.add(bind.basis.mul_vec3(middle))
+        let matrix: Vec<f32> = []
+        for column in [bind.basis.x_axis.scale(unit), bind.basis.y_axis.scale(unit), bind.basis.z_axis.scale(unit), offset] { for x in [column.x, column.y, column.z] { matrix.push(x.to_f32()) } }
+        header.bindings.push(character_mesh.BindData { joint: bind.joint, matrix })
+    }
+    let blocks = std.bytes.Bytes.with_capacity(points.len() * 36 + corners.len() * 4)
+    for point in points { push_vector(mut blocks, point.place.sub(center).scale(1.0 / unit).add(math.DVec3.Y).to_f32()) }
+    for point in points { push_vector(mut blocks, point.normal.to_f32()) }
+    for point in points { for slot in point.slots { blocks.push_byte(slot.to_u8()) } }
+    for point in points {
+        // The smaller shares are rounded first, and the largest one takes what is left of 255.
+        let small = [(point.shares[k] * 255.0).round().to_u32() for k in 1..4]
+        blocks.push_byte((255 - small[0] - small[1] - small[2]).to_u8())
+        for share in small { blocks.push_byte(share.to_u8()) }
+    }
+    for point in points { blocks.push_u32_le(point.material.to_u32()) }
+    for corner in corners { blocks.push_u32_le(corner) }
+    for shape in shapes {
+        header.shapes.push(character_mesh.ShapeRange { name: shape.name.clone(), first: shape.first, count: shape.deltas.len() })
+        for delta in shape.deltas { push_vector(mut blocks, delta.to_f32()) }
+    }
+    character_mesh.Imported.from_parts(source.name, header, move rig, blocks.view_of())?
+}
+
+// Like a still model it is there only when all of it is read.
+fn Source.read_character(source: Source) -> character_mesh.Imported fails { data_tables.DataError } {
+    if !source.has_skeleton()? { fail source.error("it has no skeleton. Load it as a still model.") }
+    let stands = source.stands()?
+    let bones = source.bones(stands)?
+    if bones.is_empty() { fail source.error("its selected scene shows no mesh with a skeleton.") }
+    let numbers = source.bone_numbers(bones)?
+    let rig = source.rig(bones)?
+    let skin = Skin {}
+    let palettes: Vec<Option<(u64, u64)>> = Vec.filled(source.count("skins")?, .None)
+    for stand in stands {
+        let node = source.row("nodes", stand.node, "the scene")?
+        if node.get("skin").is_none() || node.get("mesh").is_none() { continue }
+        let number = source.whole(node, "skin", "the scene")?
+        if palettes[number].is_none() { palettes[number] = .Some(source.add_palette(mut skin, source.row("skins", number, "the scene")?, bones, numbers)?) }
+        let palette = palettes[number] ?? (0, 0)
+        let name = text_of(node, "name")
+        source.add_skin(mut skin, source.row("meshes", source.whole(node, "mesh", "the scene")?, "the scene")?, palette.0, palette.1, if name == "" { "the skin ${stand.node}" } else { "the skin $name" })?
+    }
+    source.finish_character(move skin, move rig)?
+}

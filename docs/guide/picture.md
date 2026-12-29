@@ -605,6 +605,41 @@ The model file takes over these parts of the glTF file:
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
+### A GLB in a running game
+
+A game can open a `.glb` by its path while it runs. It needs no converted file and no other program.
+
+```blood
+let file = glb.File.open("mods/crate.glb")?
+let glb.StillModel { mesh, textures } = file.load_model()?
+let handles = app.renderer.load_models("crate from disk", [move mesh], textures, true)?
+```
+
+| Call | What it gives |
+|---|---|
+| `glb.File.open(path)`, `glb.File.decode(name, bytes)` | The file, read and checked. The error is one sentence with its name and what is wrong |
+| `file.contents()` | The parts, materials, pictures and clips with their lengths, and the count of triangles and bones. It decodes no picture |
+| `file.has_skeleton()` | Whether `load_character` is the right call |
+| `file.load_model()` | A `glb.StillModel`: `mesh` and `textures` for `load_models` |
+| `file.load_character()` | A `character_mesh.Imported`. Show it and play its clips by name as in [the runtime format and calls](../model_format.md#imported-characters) |
+
+- The numbers are those of `tools/models.sh`: places, normals, tangents, materials, bones, the clips at 60 poses each second and the step keys. Without normals a still model is flat, and a character gets the mean of the triangles at each point.
+- PNG and JPEG pictures become textures with mip levels in the plain formats of the graphics card. They need about four times the memory of the compressed textures of the import. A still model has one level of detail. For a model that a game always has, use the import.
+- The reader refuses what it cannot show whole: a second file with data (outside data), sparse accessors (outside of the deltas of a shape, which Blender always writes like this), any required extension, curved animation keys (CUBICSPLINE), and lines or strips. A file that is cut off or damaged is an error too. Until the call returns nothing is on the graphics card, so no half model shows.
+- `load_model` and `load_character` do their work before they return. Call them where the game may wait a moment, or on another task, and give the result to the renderer.
+- The pass of the characters draws no pictures, with an imported `.character` file too. Such a picture shows on the still model of the same file.
+
+The room shows it. `samples/room/run.sh --model FILE` opens a file at the start. With the harness the game has these commands:
+
+| Command | Arguments | What it does |
+|---|---|---|
+| `glb_contents` | `path` | Lists the parts, materials, pictures and clips |
+| `open_model` | `path`, and optionally `position`, `turn`, `clip`, `seconds` | Shows a `.glb`, or a converted `.body` or `.character` to compare. `seconds` holds the clip at a moment |
+| `play_clip` | `clip`, and optionally `seconds` | Plays a clip of the open character by its name |
+| `close_model` | | Takes the model out of the scene |
+
+After an error the scene stays as it was, the answer has the sentence, and the log and the lower edge of the picture show it.
+
 ### Smooth surfaces from coarse models
 
 A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
