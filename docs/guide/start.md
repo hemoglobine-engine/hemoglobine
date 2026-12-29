@@ -44,6 +44,7 @@ The editor uses [the project template](../../templates/new_game/) to create an e
 | `main.blood` | The title, shader and font paths and a call to `rules_game.run` |
 | `rules.blood` | The saved state and the functions that start a round, advance one fixed step and describe the picture |
 | `numbers.json` | Settings for the rules, such as jump height |
+| `effects.json` | Optional [player effects](player_effects.md) for hunger, poison, ability use and quest rewards |
 | `kinds.json` | The field and the palette of shapes and models |
 | `level.json` | The objects and places in the level |
 | `rules.json` | Walker dimensions and any level checks you add |

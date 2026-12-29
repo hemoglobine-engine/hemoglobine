@@ -1,0 +1,115 @@
+namespace rules_game
+
+pub const EFFECTS_FILE: str = "effects.json"
+
+// This table lives for the program's lifetime. Reloads may replace the base
+// numbers but cannot silently change the meaning of paid quests in mid-round.
+fn read_effects(folder: str, numbers: game_rules.Numbers) -> Option<status_effects.Tables> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let path = "$folder/$EFFECTS_FILE"
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind: .NotFound, .. } => return .None, _ => ? }
+    let table = std.json.decode_bytes<status_effects.Tables>(bytes) catch {
+        std.json.Bad { at, field, .. } => fail data_tables.make_error("$path: invalid ${field ?? "table"} at byte $at")
+    }
+    if table.problem() is .Some(reason) { fail data_tables.make_error("$path: $reason") }
+    check_effect_number(table, numbers)?
+    .Some(move table)
+}
+
+fn check_effect_number(table: status_effects.Tables, numbers: game_rules.Numbers) fails { data_tables.DataError } {
+    if table.hunger is .Some(food) && numbers.find(food.number).is_none() {
+        fail data_tables.make_error("$EFFECTS_FILE: hunger.number '${food.number}' is missing from $NUMBERS_FILE")
+    }
+}
+
+@derive(std.Json) struct SavedEffects {
+    health: f32, food: needs.Meter, clock: timing.Cooldown, stock: Vec<status_effects.Stack>, paid: Vec<str>
+}
+
+struct PlayerEffects {
+    table: status_effects.Tables
+    health: health.Bar
+    food: needs.Meter
+    clock: timing.Cooldown
+    supplies: Supplies
+    book: Collections
+    stats: stats.Config
+    person: stats.Character
+    weak: bool = false
+    effective: game_rules.Numbers
+}
+
+fn start_effects(tables: Option<status_effects.Tables>, numbers: game_rules.Numbers, saved: Option<SavedEffects>) -> Option<PlayerEffects> {
+    let .Some(table) = tables else { return .None }
+    let bar = health.full_bar(table.health)
+    let food = needs.Meter {}
+    if table.hunger is .Some(hunger) { food.level = hunger.initial }
+    let clock = timing.Cooldown {}
+    let supplies = Supplies {}
+    let paid: Vec<str> = []
+    if saved is .Some(state) {
+        bar.current = std.f32.clamp(state.health, 0.0, bar.max)
+        food = state.food
+        food.clamp(1.0, 1.0)
+        clock = state.clock
+        paid = state.paid.clone()
+        for row in state.stock {
+            if table.item_index(row.item).is_some() { let _ = supplies.add_items(OWNER, row.item, row.count) }
+        }
+    } else {
+        for row in table.stock { let _ = supplies.add_items(OWNER, row.item, row.count) }
+    }
+    let book = Collections.begin(table, move paid)
+    book.recount(table, mut supplies)
+    let config = stats.Config.new([], [], [], [], [])
+    let player = PlayerEffects {
+        table: table.clone(), health: bar, food, clock, supplies: move supplies, book: move book
+        person: config.new_character(OWNER), stats: move config, effective: game_rules.Numbers {}
+    }
+    player.update_penalty(numbers, true)
+    .Some(move player)
+}
+
+fn saved_effects(player: Option<PlayerEffects>) -> Option<SavedEffects> {
+    let .Some(state) = player else { return .None }
+    .Some(SavedEffects {
+        health: state.health.current, food: state.food, clock: state.clock, paid: state.book.paid.clone()
+        stock: [status_effects.Stack { item: item.name.clone(), count: item.placement.count.to_u64() } for item in state.supplies.bag.contents]
+    })
+}
+
+// One source owns this penalty. Never multiply last step's already reduced value.
+priv const HUNGER_SOURCE: u64 = 0
+
+fn PlayerEffects.update_penalty(mut player: PlayerEffects, base: game_rules.Numbers, refresh: bool) {
+    if refresh { player.effective = base.clone() }
+    let .Some(rule) = player.table.hunger else { return }
+    let weak = needs.Threshold.Below(rule.below).is_met(player.food)
+    if player.weak == weak && !refresh { return }
+    player.weak = weak
+    player.person.remove_bonuses(HUNGER_SOURCE)
+    if weak {
+        player.person.bonuses.push(stats.Bonus { target: .Name(rule.number.clone()), multiplier: rule.multiplier, source: HUNGER_SOURCE })
+    }
+    let .Some(i) = base.find(rule.number) else { return }
+    let factor = player.stats.value(player.person, rule.number) ?? 1.0
+    player.effective.numbers[i].value = base.numbers[i].value * factor
+}
+
+fn PlayerEffects.advance(mut player: PlayerEffects, base: game_rules.Numbers, before: f64, seconds: f32, acts: bool) {
+    if player.table.poison is .Some(poison) {
+        let damage = poison.loss(before, before + seconds.to_f64())
+        if damage > 0.0 { let _ = player.health.decrease(damage) }
+    }
+    if player.table.hunger is .Some(rule) { player.food.drain(rule.drain * seconds, seconds) }
+    if player.table.ability is .Some(action) {
+        player.clock.step(seconds)
+        if acts && action.try_use(mut player.clock, mut player.supplies, OWNER) {
+            if action.fill > 0.0 {
+                let empty = player.food.empty_time
+                player.food.fill(action.fill, 1.0, empty)
+            }
+            player.book.recount(player.table, mut player.supplies)
+        }
+    }
+    player.update_penalty(base, false)
+}
