@@ -636,6 +636,16 @@ Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderS
 
 Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with volumetric clouds. The harness reports `physical_sky`, `volumetric_clouds` and the loaded star count `catalog_stars` in `describe.lighting`. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
 
+### From clear weather to a storm
+
+Open **Weather** in the editor while a game is running. Choose **Storm** once. Wind and cloud cover rise over the first four seconds, reducing the direct light. Rain and fog build from second two to second six. Water keeps accumulating after the sky settles. **Clear** eases the rain first and lets the ground dry. **Return to game weather** ends the preview immediately. Pausing the simulation holds the transition.
+
+For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Application supplies the header. Create a `weather.Front.new()` once. Call `front.change_to("storm")` or `front.change_to("clear")` on the event and `front.update(app.steps.seconds)` once per fixed step. Pass the reading at the camera's world XZ position to `app.set_weather(.Some(front.at(position)))?` before drawing the scene. Application handles the sky, mist, ground and rain draw. Avoid a second manual draw of the precipitation. Pass `.None` to release the reading. The editor preview leaves that game reading alone.
+
+`Front.new(seconds)` sets the transition duration. The leading and trailing windows each span two thirds of it. Changing target starts from the current blend. Save `front.save_state()` and load with `front.restore(saved)` to retain the transition, duration, wind travel and ground. The existing `Weather` and `WeatherSaveState` still use their original linear path and format.
+
+Wind is in metres per second, rain in millimetres per hour and fog density in inverse metres. The renderer uses shares for cloud cover, precipitation and wetness. The preview uses an artistic full rain rate of 25 mm/h and a storm fog distance of 100 metres. These and the window split have no source. At full rain the ground takes 12 seconds to go from dry to wet and 40 seconds to dry without rain, following Forest's accelerated climate. The fog uses the sky's horizon colour unless the game supplies a mist colour. Physical cloud volumes follow the wind. Painted skies and Low retain their own cloud motion. Wetness is uniform, including under cover.
+
 ## Inspect model files offline
 
 Build the inspector with `~/.blood/bin/blood build inspect_models.main --release -o out/inspect_models`. Pass the folder of model files and the model names without endings, for example `out/inspect_models samples/room/assets/models parquet windows`. For a scene that names models by instance or `metadata/model`, use `out/inspect_models samples/room/assets/models --scene samples/room/assets/room.tscn`.
