@@ -58,6 +58,5 @@ No game was launched or remote branch updated. Playing the game would show how t
 
 ## Backlog of new ideas
 
-- Draw the measured vault wall in review sheets so the edge clearance is visible.
 
 [Measurements and reproduction steps](compendium.md)
