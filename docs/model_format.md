@@ -79,9 +79,17 @@ For a [glTF skin](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#skin
 
 After the header come the following blocks in order.
 
-- A complete BDC2 rig of `rig_bytes` bytes with parents before children, including non-joint ancestors. Its scene root changes glTF axes to the engine frame. Translation and rotation channels are baked from STEP, LINEAR and CUBICSPLINE samplers at 60 Hz or higher (WORK-5), including the end key. Playback interpolates between baked samples. A step can therefore span one sample interval.
+- A complete BDC2 rig of `rig_bytes` bytes with parents before children, including non-joint ancestors. Its scene root changes glTF axes to the engine frame. Translation and rotation channels are baked from STEP, LINEAR and CUBICSPLINE samplers at 60 Hz or higher (WORK-5), including the end key. Playback interpolates between baked samples. A STEP channel whose value changes also keeps its original keys, see below.
 - One level in the layout read by `body_measure.SkinnedBody.decode`. The first byte of each four-byte tint is the colour index. Each vertex uses at most four of 256 palette slots. Weights sum to 255. The shader shares its position and normal packing with the human body.
 - For each named shape range, one little-endian float triple per vertex in the range. Deltas use mesh coordinates. Loading divides by the header's `unit` to give packed-space deltas. Multiple primitives can contribute ranges to the same shape.
+
+### Step keys
+
+A clip of the BDC2 rig can have the field `steps`, a list of `{"joint": 5, "path": "rotation", "keys": 5}`. `path` is `position` or `rotation`, so both can switch on their own. The numbers follow the poses of all clips as little-endian `f32`, in the order of the clips and their lists: for each entry first its times in seconds, then three numbers for each position in metres or four for each unit quaternion. A value holds exactly until the time of the next key, and that time already has the next value. Playback takes it in place of the baked poses of this bone and never blends it.
+
+`tools/gltf_steps.py` adds them after `tools/levels.py`, and `tools/models.sh` counts that tool in the hash of a `.body` only for a file with such keys. A file without them has no `steps`, and its bytes are those of an earlier version. This includes a STEP channel that keeps one value, as Blender writes for a bone that stands still. An engine from before the field ignores it and glides through the baked poses. This engine reads all earlier files.
+
+In memory they are `skeleton.StepTrack`. `Rig.step_tracks(clip)` names the bones that switch, and a rig made in code takes them in `ClipDefinition.steps`.
 
 Load once with `character_mesh.Imported.load`. Use `skin.rig.clip_names()`, `skin.rig.get_clip(name)` and `skin.rig.duration(clip)`. On a renderer where `character_draws.available()` is true, upload with `renderer.character_draws.import_skin(renderer.gpu, skin)`. Each frame, `skin.rig.model_pose(clip, seconds)` gives joint transforms. Use `skin.matrices(frame, mut matrices)` and submit the handle and matrices as a `character_renderer.CharacterInstance`.
 
