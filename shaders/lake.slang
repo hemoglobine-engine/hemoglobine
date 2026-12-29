@@ -34,8 +34,14 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
 #include "rain_rings.slang"
 #include "shore_foam.slang"
 
-[shader("fragment")]
-float4 lake_fs(LakeFragment in) : SV_Target {
+// One sample of the generated wave pictures. `how` holds repeats per metre, a shift and the share in the slope. A byte holds 128 + 127 * value, and blue is the height of the normal.
+[ForceInline] float2 picture_slope(Texture2D<float4> picture, float2 place, float4 how) {
+    float3 tilt = (sample_repeating(picture, place * how.x + how.yz, view.texture_bias).rgb * 255 - 128) / 127;
+    return -tilt.rg / max(tilt.b, 1.0 / 127) * how.w;
+}
+
+// `has_pictures` is a constant for each call.
+[ForceInline] float4 rippled_lake(LakeFragment in, bool has_pictures) {
     float grain = noise2(in.world.xz * 9 + view.time * 0.4);
     float line_share = shore_foam(in.depth, in.foam.w, grain);
     if (in.depth <= 0) discard;
@@ -43,7 +49,10 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     float distance = length(ray);
     float3 to_eye = view.ortho_span > 0 ? view.back.xyz : -ray / distance;
     float pixel_size = 1 / (pixels_per_meter_at(distance) * max(abs(to_eye.y), 0.05));
-    float2 slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
+    float2 slope;
+    if (has_pictures) slope = picture_slope(ripple_picture, in.world.xz, ripples.first) + picture_slope(next_ripple_picture, in.world.xz, ripples.second);
+    else slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size);
+    slope += rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
     // A pattern fixed in stream coordinates travels around bends.
     // No source for the 1 m/s drift, streak scale, contrast or tint.
     // Beyond an end the closest point is constant. Fade out streaks
@@ -73,6 +82,12 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     color = lerp(color, float4(in.foam.rgb * light, 1), line_share);
     return fogged(float4(misted(in.world, color), color.a), in.world);
 }
+
+[shader("fragment")]
+float4 lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, false); }
+
+[shader("fragment")]
+float4 picture_lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, true); }
 
 // The same periodic field displaces vertices and gives the fragment its normal.
 [shader("vertex")]
