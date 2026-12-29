@@ -111,6 +111,12 @@ Read `frame` for the last picture and `last_change` for the frame when the beam 
 
 Use editor action `light` with the field name and numeric text. Use `scrub` for a temporary hour and `follow` to return to playback. Only the person can keep the authored values as a single undo step. Save the level to write them. See [Day cycle in a level](guide/picture.md#day-cycle-in-a-level).
 
+### Placed fog volumes
+
+Use `level_add` with `{"item":"Fog volume","at":[0,0]}`. The group stores `"fog":{"shape":"box","density":0.018,"color":"#ffffff","feather":0.5}` by default. Use `level_item` for fields and `level_change` with the returned ID, for example `{"ids":[4],"values":{"shape":"ellipsoid","Rotation Y":45,"feather":0}}`. Use `level_transform` for normal stage edits. [Placement and limits](guide/world.md#place-a-fog-volume) apply to saved and live changes.
+
+The `level` row has `fixture` set to `fog`, a centred local bounding box and a world-space outline. In the `describe` reply, `rendering.fog_regions` counts placements submitted to the prepared grid, including those outside the view. Read `rendering.fog_grid` alongside it for dimensions from the same frame. It is zero when the grid is inactive. Rules games skip hidden and zero-density groups.
+
 ### Level fog
 
 Use the same `fog` object in the level's `light` table, the temporary `set_rendering` command and the person-only `level_light` command. The latter replaces the full light table, so include any other choices to keep. An empty `set_rendering` clears preview. An empty `level_light` returns all lighting to the game.

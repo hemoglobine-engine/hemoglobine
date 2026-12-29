@@ -13,12 +13,18 @@ namespace volumetric_fog
     pub history: f32 = 0.88
 }
 
-@derive(Copy) pub struct Region {
+// Four float4s per region in ComputePass.set_value's 1024-float inline block.
+pub const MAX_REGIONS: u64 = 64
+
+// Low and high describe the unturned bounds. Rotate about their midpoint.
+@derive(Copy, Eq) pub struct Region {
     pub low: math.Vec3
     pub high: math.Vec3
     pub density: f32
     pub albedo: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
     pub feather: f32 = 0.5
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub ellipsoid: bool = false
 }
 
 priv fn color_valid(c: math.Vec3) -> bool {
@@ -53,9 +59,10 @@ struct FogGrid {
 
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
 struct FogRegions {
-    low: [simd<f32, 4>; 8] = [ZERO; 8]
-    high: [simd<f32, 4>; 8] = [ZERO; 8]
-    color: [simd<f32, 4>; 8] = [ZERO; 8]
+    center_density: [simd<f32, 4>; 64] = [ZERO; 64]
+    radii_feather: [simd<f32, 4>; 64] = [ZERO; 64]
+    color_shape: [simd<f32, 4>; 64] = [ZERO; 64]
+    inverse_turn: [simd<f32, 4>; 64] = [ZERO; 64]
 }
 
 pub fn shader_header() -> platform.ShaderHeader {
@@ -96,7 +103,7 @@ pub struct Volume {
     priv current: u64 = 0
     priv phase: u64 = 0
     priv regions: FogRegions = FogRegions {}
-    priv count: u32 = 0
+    priv placed: Vec<Region> = []
     priv grid: FogGrid = FogGrid {}
     priv previous: Option<Settings> = .None
     priv last_view: Option<camera.Camera> = .None
@@ -114,23 +121,37 @@ pub fn Volume.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Volume 
     }
 }
 
+// Repeated submissions of an unchanged level keep temporal history.
 pub fn Volume.set_regions(mut fog: Volume, regions: [Region]) -> bool {
+    if regions.len() > MAX_REGIONS { return false }
+    let same = regions.len() == fog.placed.len()
+    if same {
+        for i in 0..regions.len() { if regions[i] != fog.placed[i] { same = false; break } }
+        if same { return true }
+    }
     let data = FogRegions {}
-    if regions.len() > data.low.len() { return false }
     for i in 0..regions.len() {
         let r = regions[i]
-        let extent = r.high.sub(r.low)
-        if !extent.x.is_finite() || !extent.y.is_finite() || !extent.z.is_finite() || extent.x <= 0.0 || extent.y <= 0.0 || extent.z <= 0.0 { return false }
+        let radii = r.high.sub(r.low).scale(0.5)
+        if !radii.x.is_finite() || !radii.y.is_finite() || !radii.z.is_finite() || radii.x <= 0.0 || radii.y <= 0.0 || radii.z <= 0.0 { return false }
         if !r.density.is_finite() || r.density < 0.0 || !color_valid(r.albedo) || !r.feather.is_finite() || r.feather < 0.0 { return false }
-        data.low[i] = platform.float4_from(r.low, r.density)
-        data.high[i] = platform.float4_from(r.high, r.feather)
-        data.color[i] = platform.float4_from(r.albedo, 0.0)
+        let .Some(turn) = r.turn.try_normalize() else { return false }
+        let q = turn.conjugate()
+        data.center_density[i] = platform.float4_from(r.low.add(radii), r.density)
+        data.radii_feather[i] = platform.float4_from(radii, r.feather)
+        data.color_shape[i] = platform.float4_from(r.albedo, if r.ellipsoid { 1.0 } else { 0.0 })
+        data.inverse_turn[i] = platform.float4(q.x, q.y, q.z, q.w)
     }
     fog.regions = data
-    fog.count = regions.len().to_u32()
+    fog.placed.clear()
+    for r in regions { fog.placed.push(r) }
     fog.previous = .None
     true
 }
+
+pub fn Volume.has_regions(fog: Volume) -> bool { fog.placed.len() > 0 }
+
+pub fn Volume.prepared_regions(fog: Volume) -> u64 { fog.grid.regions.to_u64() }
 
 @derive(Copy, Eq) pub enum GridSize { Standard, Coarse }
 
@@ -167,7 +188,7 @@ pub fn Volume.prepare(mut fog: Volume, gpu: platform.Gpu, settings: Option<Setti
     fog.current = 1 - fog.current
     fog.phase = if keep { (fog.phase + 1) % 64 } else { 0 }
     fog.grid = FogGrid {
-        columns: w.to_u32(), rows: h.to_u32(), layers: LAYERS.to_u32(), regions: fog.count
+        columns: w.to_u32(), rows: h.to_u32(), layers: LAYERS.to_u32(), regions: fog.placed.len().to_u32()
         range: platform.float4(view.cam.near, config.distance, std.f32.log2(config.distance / view.cam.near), if keep { config.history } else { 0.0 })
         medium: platform.float4(config.density, config.base_height, config.scale_height, config.anisotropy)
         albedo_phase: platform.float4_from(config.albedo, fog.phase.to_f32())

@@ -429,7 +429,11 @@ Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable t
 - `density` is extinction per metre at and below `base_height`. At one `scale_height` above that it falls to about 37%. `distance` must exceed the camera’s near plane.
 - `albedo` gives the fraction scattered per color channel, from zero to one. `anisotropy` ranges from −0.95 to 0.95. Positive values brighten the glow when looking towards a light.
 - `history` sets the maximum share of the last frame, from zero up to but excluding one. Set it to zero to disable accumulation.
-- `app.renderer.volume_fog.set_regions(regions)` replaces up to eight world-space boxes. Each `volumetric_fog.Region` has corners `low` and `high`, added `density`, `albedo` and an inward `feather` distance. An invalid list returns false and preserves the installed set. Use an empty list to clear the boxes.
+- `app.renderer.volume_fog.set_regions(regions)` replaces up to 64 [placed fog volumes](world.md#place-a-fog-volume). Invalid input returns false and preserves the previous set. Pass an empty list to clear it. Resubmitting the same values keeps history.
+
+Rules games gather visible fog groups automatically. In a custom loop, submit the visible set before preparing each scene. For each `volumetric_fog.Region`, set `low` and `high` to the resolved group position minus and plus half its scale. Set `turn` to `levels.turn_of(group.rotation)` for rotation about that midpoint. The defaults keep an axis-aligned box. Set `ellipsoid` for the inscribed ellipsoid. Supply extinction as `density`, RGB scattering fractions as `albedo` and inward fade in metres as `feather`.
+
+With no global volume, a nonempty set requests a grid with zero background extinction and the default 120 m range. With global fog, placements share its depth range, lights and phase function. Local density is independent of the height profile. Low keeps only the existing distance mist fallback for global fog.
 
 ### Reflections
 
