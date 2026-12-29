@@ -1,5 +1,28 @@
 # Input and interface
 
+## Accessibility
+
+Press **F8** or hold the left shoulder and press **Menu** in a game using the application loop. Rules games also have **Accessibility** in the main and pause menus. Use the arrows or the directional pad, press Enter or A to cycle, or click a choice. Escape, B and Back close the page.
+
+The game saves changes to `accessibility.json` in the game’s player data folder. The engine uses the configured save folder name if present. Otherwise it uses the window title, replacing slashes, backslashes and colons with underscores and appending “ Script” for script runs. A missing file uses defaults. Volume, key bindings and progress have their own files.
+
+| Option | How it works |
+|---|---|
+| Text size | Choose 100%, 125% or 150%. The canvas scales drawing and hit testing together. The menu limits enlargement to fit the pause rows. |
+| Subtitle background | None, Dim (default) or Solid. The same plate goes behind sound captions. |
+| Speaker names | On by default. Named speech and dialogue history follow this switch. Anonymous speech has no prefix. |
+| Sound captions | Off by default. Each labeled sound event appears in brackets, including when playback is muted or unavailable. |
+| Color-blind marks | Turn on extra warning signs for critical gauges, slot errors and game notices. |
+| Camera shake | Full by default. Half reduces the amplitude and Off removes the impulse. |
+| Held actions | Hold follows the physical control. Toggle keeps the action active until the next press. |
+
+Call `app.open_accessibility()` from a custom menu. Use `app.accessibility()` for the current preferences. While this page is open, the application suspends fixed steps and routes navigation input to the page. Games updating outside fixed steps can check `app.is_paused()`.
+
+- Pass a speaker and words to `hud.Screen.show_speech`, or use `show_subtitle` for anonymous text. A rules game sets `speaker` and `words` on `game_rules.Shown`. Pass a blank speaker when the identity should stay unknown. For a custom layout, measure a wrapped line with `canvas.subtitle(speaker, words, width)` and use its height to reserve space before drawing.
+- Set `caption` on `game_audio.SoundEffect` before adding it to the audio setup. The prototype effects already carry labels. The application's play, positional, moving and world cue calls report requested events independently of voice allocation. Call `app.show_caption(text)` for other sources such as streams. The most recent three distinct descriptions stay up for 4.5 seconds each. Repeated events refresh that time.
+- Use `app.shake_camera(degrees)` for an impulse on the player view. If you apply your own `camera.Shake`, use the preference `shake_scale` as its `player_scale`. Custom camera transforms, raw input and graphics drawn outside the canvas need their own integration.
+- Use `actions.is_held` for sustained gameplay actions after updating from the application input. Pausing and updating or leaving an action’s contexts clears the latch. Axes, individual presses, physical releases and menu actions copied with `Actions.select` stay independent. Rules get `input.holding_act` for sustained use and `input.acts` for the press.
+
 ## Input
 
 - `app.input` holds the raw keys, mouse and gamepad of the frame. A small program can read them there: `app.input.pressed.contains(.Space)`.
@@ -71,7 +94,7 @@ game.widgets.end(mut app.canvas)
 ## Size and layout of the interface
 
 - A canvas is measured in units. At 1280 by 800 points one unit is one point, and on a larger window all grows with it. Set `app.canvas.grows_with_window` to false, and a larger window gives more room instead.
-- `app.canvas.user_scale` is the size that the player picks. 1.25 makes all a quarter larger. The canvas never gets smaller than 900 by 600 units, so a large value has no effect in a small window.
+- `app.canvas.user_scale` is the size that the player picks. 1.25 makes all a quarter larger. This setting stops at 900 by 600 units. The accessibility multiplier applies afterwards, so use the actual canvas dimensions for layout.
 - `game_ui.Flow.row` and `game_ui.Flow.column` place things by their size. `next(width, height)` gives the next rectangle, and goes on in the next line when the line is full. `next_from_end` places from the other end of the line, and `next_across` fills the row or the column across. `used_width` and `used_height` tell the size of all.
 - `Widgets.button_width` gives the width for a label.
 - `Canvas.begin_layer` draws over all lower layers, whatever the order of the calls. `begin_clip` cuts what is outside of a rectangle. End both with `restore`.

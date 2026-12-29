@@ -1,0 +1,140 @@
+namespace application
+
+// Duration of the existing HUD subtitle toast.
+priv const CAPTION_SECONDS: f64 = 4.5
+struct Caption { text: str, until: f64 }
+
+struct Access {
+    options: settings.Settings
+    file: Option<str> = .None
+    page: menus.AccessPage
+    saved_input: Option<platform.Input> = .None
+    notice: str = ""
+    labels: Vec<str> = []
+    captions: Vec<Caption> = []
+    shake: camera.Shake
+    preview: bool = false
+}
+
+fn Access.load(config: AppConfig, mut log: game_log.Log) -> Access needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let access = Access { options: settings.accessibility(), page: menus.AccessPage.new(), shake: camera.Shake.new() }
+    if config.audio_setup is .Some(setup) { access.labels = setup.captions() }
+    // Display titles can contain punctuation that isn't valid in player folder names.
+    let name = if config.saves is .Some(saves) { saves.folder_name.clone() } else {
+        let title = config.title.replace("/", "_").replace("\\", "_").replace(":", "_")
+        if config.script.is_some() { "$title Script" } else { title.clone() }
+    }
+    let .Some(folder) = platform.data_folder(name) else { return access }
+    let path = "$folder/accessibility.json"
+    access.file = .Some(path.clone())
+    try { access.options.load(path)? } catch {
+        std.json.Bad { .. } => log.write(.Warning, "$path is invalid. Using default accessibility options.")
+        std.sys.IoError { kind, .. } => log.write(.Warning, "$path: ${kind.message()}")
+    }
+    access
+}
+
+fn Access.save(mut access: Access) -> bool needs { std.sys.Fs } {
+    access.notice = "Could not save options"
+    let .Some(path) = access.file else { return false }
+    try { access.options.save(path)? } catch { std.sys.IoError { .. } => return false }
+    access.notice = ""
+    true
+}
+
+pub fn App.accessibility(app: App) -> settings.Accessibility { app.access.options.accessibility() }
+pub fn App.open_accessibility(mut app: App) { app.access.page.open() }
+pub fn App.shake_camera(mut app: App, degrees: f32) { app.access.shake.add(degrees) }
+
+// Capture menu inputs without dropping held keys from the platform's next poll.
+fn App.handle_accessibility(mut app: App) needs { std.sys.Fs } {
+    let pad: view platform.Gamepad = app.input.gamepad
+    let shortcut = app.input.pressed.contains(.F8) || pad.held.contains(.LeftShoulder) && pad.pressed.contains(.Menu)
+    if shortcut || app.access.page.is_open {
+        if shortcut {
+            if app.access.page.is_open { app.access.page.is_open = false } else { app.open_accessibility() }
+        } else if app.access.page.handle(mut app.access.options, app.canvas, app.input, app.frame_time.seconds) {
+            let _ = app.access.save()
+        }
+        let neutral = platform.Input { focused: app.input.focused, quit_requested: app.input.quit_requested, last_device: app.input.last_device }
+        app.access.saved_input = .Some(std.mem.replace(mut app.input, move neutral))
+        app.steps.count = 0
+    } else {
+        app.input.toggle_holds = !app.paused && !app.lost_input && app.pending_loads == 0 && app.canvas.accessibility.toggle_holds
+    }
+    if !app.canvas.accessibility.sound_captions { app.access.captions.clear() }
+    let now = app.frame_time.total_seconds
+    app.access.captions.retain({ line => line.until > now })
+    app.access.shake.update(app.frame_time.seconds)
+}
+
+fn App.caption_sound(mut app: App, cue: game_audio.Cue) {
+    if !app.canvas.accessibility.sound_captions { return }
+    let text = cue.sound_effect.caption(app.access.labels)
+    if text != "" { app.show_caption(text) }
+}
+
+pub fn App.show_caption(mut app: App, text: str) {
+    if !app.canvas.accessibility.sound_captions || text == "" { return }
+    app.access.captions.retain({ line => line.text != text })
+    // No source for the limit of three simultaneous descriptions.
+    if app.access.captions.len() >= 3 { let _ = (try app.access.captions.remove(0)).ok() }
+    app.access.captions.push(Caption { text: text.clone(), until: app.frame_time.total_seconds + CAPTION_SECONDS })
+}
+
+fn Access.draw(access: Access, mut canvas: game_ui.Canvas) {
+    if !access.page.is_open && !access.preview && access.captions.is_empty() { return }
+    let layer = canvas.begin_layer(std.u32.MAX)
+    if access.page.is_open {
+        access.page.draw(mut canvas, access.options, access.notice)
+    } else {
+        let center = canvas.w * 0.5
+        // No source for preview spacing and margins.
+        let top = canvas.h - 72.0
+        let width = canvas.w - 48.0
+        if access.preview {
+            let warning = if canvas.accessibility.color_marks { "! Low health" } else { "Low health" }
+            let theme = canvas.draw_list.theme
+            let _ = canvas.draw_text(center, 48.0, warning, game_ui.bold(18.0), theme.error, .Center)
+            let speech = canvas.subtitle("Mira", "Stay close to the river until you reach the stone bridge. We can cross there.", width)
+            top -= speech.height()
+            speech.draw(mut canvas, center, top)
+            if canvas.accessibility.sound_captions {
+                let example = canvas.subtitle("", "[Water rushing]", width)
+                top -= example.height()
+                example.draw(mut canvas, center, top)
+            }
+        }
+        for caption in access.captions {
+            let line = canvas.subtitle("", "[${caption.text}]", width)
+            top -= line.height()
+            line.draw(mut canvas, center, top)
+        }
+    }
+    canvas.restore(layer)
+}
+
+@derive(std.Json) pub struct AccessReport { pub rows: Vec<settings.AccessRow>, pub preview: bool, pub open: bool }
+@derive(std.Json) struct AccessEdit { key: str = "", value: Option<u64> = .None, preview: Option<bool> = .None, shake: bool = false }
+
+fn Access.report(access: Access) -> str {
+    std.json.encode(AccessReport { rows: access.options.access_rows(), preview: access.preview, open: access.page.is_open })
+}
+
+fn Access.edit(mut access: Access, change: AccessEdit) -> Result<str, str> needs { std.sys.Fs } {
+    if change.key != "" || change.value.is_some() {
+        let rows = access.options.access_rows()
+        let .Some(i) = rows.find_index({ row => row.key == change.key }) else { return .Err("Unknown accessibility option") }
+        let .Some(value) = change.value else { return .Err("Missing choice index") }
+        if value >= rows[i].choices.len() { return .Err("Choice index out of range") }
+        let _ = access.options.set(i, value.to_f32())
+        if !access.save() {
+            let _ = access.options.set(i, rows[i].selected.to_f32())
+            return .Err(access.notice.clone())
+        }
+    }
+    if change.preview is .Some(on) { access.preview = on }
+    // Explicit test only. Same amplitude as a pickup in rules_game.
+    if change.shake { access.shake.add(0.4) }
+    .Ok(access.report())
+}
