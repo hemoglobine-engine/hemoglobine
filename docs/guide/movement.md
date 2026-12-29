@@ -227,6 +227,13 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
   ```
 
   Without it no hand is moved, and a hand that touches nothing keeps its pose exactly. `body.output.hand_walls` has one row for each hand: `pushed`, the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. The push changes the picture only: `body.position` and the next step know nothing of it. A hand that a `Contact` holds stays where the contact puts it. `body.keeps_out_of_walls = false` turns the push off and still measures `depth`.
+- A weapon stays out of the same walls when its `HeldProp` has a `stick`, the rounded stick around it:
+
+  ```blood
+  rifle.stick = .Some(grip.Prop.load("$assets/props/rifle.json")?.stick())
+  ```
+
+  The smallest turn upward that clears the wall raises it, up to 83 degrees. When no turn is enough, or the arms cannot make it, the weapon is pulled back. Both hands keep their grips. `body.output.weapon_wall` tells the `choice` (`Free`, `Raised` or `PulledBack`), the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. Without `find_walls` or without a `stick` the weapon keeps its pose. `body.keeps_out_of_walls = false` turns this off as well.
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
