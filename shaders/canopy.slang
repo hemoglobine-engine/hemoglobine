@@ -283,9 +283,9 @@ CardVertex canopy_vs(uint id : SV_VulkanVertexID, uint instance : SV_VulkanInsta
     p.xz = p.xz * width + lean * p.y;
     before.xz = before.xz * width + lean * before.y;
     float3 position = root + p * size;
+    position += tree_sway(canopy.wind, view.time, root.xz, size, canopy.field) * tree_bend(p.y);
     if (!shadow) {
-        position += tree_sway(canopy.wind, view.time, root.xz, size) * tree_bend(p.y);
-        float3 old = root + before * old_size + tree_sway(canopy.last_wind, view.last_time, root.xz, old_size) * tree_bend(before.y);
+        float3 old = root + before * old_size + tree_sway(canopy.last_wind, view.last_time, root.xz, old_size, canopy.last_field) * tree_bend(before.y);
         out.before = place_before(old);
     }
     out.position = to_clip(position);
