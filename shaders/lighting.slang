@@ -89,10 +89,12 @@ struct LampReceiver {
     if (width <= p.texel) return lamp_share(tile, p.uv, p.page, p.reference, p.texel, p.tile_size, moving);
 
     // Equal areas on a disk, a golden angle between taps. Fixed orientation avoids temporal noise.
-    // Fernando uses 64 comparisons. Quick uses the existing GRID budget of 16.
+    // Fernando uses 64 comparisons. Start Quick at the existing GRID budget of 16.
+    // For wider disks allow one comparison per texel of diameter, up to the same limit.
+    // No source for this sampling density.
     const float angle = 3.141592653589793 * (3 - sqrt(5.0));
     float2 turn = float2(cos(angle), sin(angle)), direction = float2(1, 0);
-    int samples = quick ? 16 : 64;
+    int samples = quick ? clamp(int(ceil(2 * width / p.texel)), 16, 64) : 64;
     float visibility = 0;
     for (int i = 0; i < samples; ++i) {
         float2 tap = lamp_tap(p, direction * (width * sqrt((i + 0.5) / samples)));
