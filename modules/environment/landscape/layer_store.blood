@@ -1,0 +1,135 @@
+namespace landscape
+
+// terrain.json is the commit point. Each digest names one immutable block.
+// The base holds packed little-endian f32 heights followed by RGBA weights.
+// Each upper block is sorted by linear u32 index, then two f32s for a
+// height transform or four f32s for premultiplied paint.
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct LayerIndex {
+    pub base: str
+    pub edits: Vec<LayerRecord>
+}
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct LayerRecord {
+    pub settings: LayerSettings
+    pub block: str
+}
+pub struct LayerBlock { pub path: str, pub bytes: Vec<u8> }
+pub struct TerrainSave { pub manifest: Vec<u8>, pub blocks: Vec<LayerBlock> }
+
+priv fn block_name(key: str) -> str { "landscape/$key.bin" }
+priv fn valid_key(key: str) -> bool {
+    // BLAKE3 is 32 bytes, two hexadecimal digits per byte.
+    if key.len() != 64 { return false }
+    for ch in key.chars() { if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') { return false } }
+    true
+}
+
+pub fn LayerIndex.paths(index: LayerIndex) -> Vec<str> {
+    let paths: Vec<str> = []
+    if valid_key(index.base) { paths.push(block_name(index.base)) }
+    for edit in index.edits {
+        if valid_key(edit.block) { paths.push(block_name(edit.block)) }
+    }
+    paths
+}
+
+priv fn digest(bytes: [u8]) -> str { std.text.to_hex(std.hash.blake3(bytes).to_vec()) }
+
+priv fn read_block(folder: str, key: str, maximum: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if !valid_key(key) { fail data_tables.make_error("Invalid landscape block name.") }
+    let path = "$folder/${block_name(key)}"
+    if std.sys.Fs.stat("$folder/landscape")?.kind != .Dir || std.sys.Fs.stat(path)?.kind != .File || std.sys.Fs.stat(path)?.len > maximum {
+        fail data_tables.make_error("Invalid landscape block at $path.")
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if digest(bytes) != key { fail data_tables.make_error("Damaged landscape block at $path.") }
+    bytes
+}
+
+priv fn LayerRecord.read(record: LayerRecord, folder: str, count: u64) -> EditLayer needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let s = record.settings
+    if !s.strength.is_finite() || s.strength < 0.0 || s.strength > 1.0 { fail data_tables.make_error("Layer strength must be between zero and one.") }
+    let stride = if s.paint { 20u64 } else { 12u64 }
+    let bytes = read_block(folder, record.block, stride * count)?
+    if bytes.len() % stride != 0 { fail data_tables.make_error("Incomplete landscape layer.") }
+    let layer = EditLayer { settings: s }
+    let next = 0u64
+    for k in 0..bytes.len() / stride {
+        let start = k * stride
+        let i = std.bytes.load_u32_le(bytes, start).to_u64()
+        if i < next || i >= count { fail data_tables.make_error("Invalid layer sample index.") }
+        next = i + 1
+        let mark = LayerSample {}
+        if s.paint {
+            for c in 0..TERRAIN_LAYERS {
+                let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, start + 4 + c * 4))
+                if !v.is_finite() || v < 0.0 || v > 1.0 { fail data_tables.make_error("Invalid paint coverage.") }
+                mark.value[c] = v
+            }
+        } else {
+            mark.keep = std.f32.from_bits(std.bytes.load_u32_le(bytes, start + 4))
+            mark.value[0] = std.f32.from_bits(std.bytes.load_u32_le(bytes, start + 8))
+            if !mark.keep.is_finite() || mark.keep < 0.0 || mark.keep > 1.0 || !mark.value[0].is_finite() { fail data_tables.make_error("Invalid height transform.") }
+        }
+        layer.samples.insert(i, mark)
+    }
+    layer
+}
+
+pub fn TerrainFile.build_layers(mut file: TerrainFile, folder: str) -> TerrainStack needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if file.grid_problem() is .Some(reason) { fail data_tables.make_error(reason.clone()) }
+    let .Some(index) = file.stack else {
+        if file.problem() is .Some(reason) { fail data_tables.make_error(reason.clone()) }
+        return TerrainStack.new(file)
+    }
+    if !file.heights.is_empty() || !file.weights.is_empty() || index.edits.len() > MAX_EDITS { fail data_tables.make_error("Expected an external base and at most $MAX_EDITS edit layers.") }
+    let n = file.cols * file.rows
+    let size = n * (4 + TERRAIN_LAYERS)
+    let bytes = read_block(folder, index.base, size)?
+    if bytes.len() != size { fail data_tables.make_error("Landscape base size does not match the grid.") }
+    file.heights = [std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..n]
+    file.weights = bytes[n * 4..].to_vec()
+    if file.problem() is .Some(reason) { fail data_tables.make_error(reason.clone()) }
+    let stack = TerrainStack.new(file)
+    let numbers: Set<u64> = Set.new()
+    for record in index.edits {
+        let number = record.settings.number
+        if number == 0 || number > index.edits.len() || !numbers.insert(number) { fail data_tables.make_error("Invalid landscape layer number.") }
+        stack.edits.push(record.read(folder, n)?)
+    }
+    for i in 0..n { stack.compose(mut file, i) }
+    if file.problem() is .Some(reason) { fail data_tables.make_error(reason.clone()) }
+    stack
+}
+
+priv fn add_block(mut blocks: Vec<LayerBlock>, move bytes: Vec<u8>) -> str {
+    let key = digest(bytes)
+    let path = block_name(key)
+    if !blocks.any({ block => block.path == path }) { blocks.push(LayerBlock { path, bytes }) }
+    key
+}
+
+pub fn TerrainStack.snapshot(stack: TerrainStack, file: TerrainFile) -> TerrainSave {
+    let blocks: Vec<LayerBlock> = []
+    let raw = asset_cache.BinaryWriter.new()
+    for h in stack.base_heights { raw.write_f32(h) }
+    let base = raw.into_bytes()
+    for w in stack.base_weights { base.push(w) }
+    let index = LayerIndex { base: add_block(mut blocks, move base), edits: [] }
+    for layer in stack.edits {
+        let writer = asset_cache.BinaryWriter.new()
+        let keys = layer.indices()
+        keys.sort()
+        for i in keys {
+            let mark = layer.sample(i)
+            writer.write_count(i)
+            if layer.settings.paint { for v in mark.value { writer.write_f32(v) } }
+            else { writer.write_f32(mark.keep); writer.write_f32(mark.value[0]) }
+        }
+        index.edits.push(LayerRecord { settings: layer.settings, block: add_block(mut blocks, writer.into_bytes()) })
+    }
+    let header = TerrainFile {
+        cols: file.cols, rows: file.rows, west: file.west, north: file.north, spacing: file.spacing
+        heights: [], weights: [], layers: file.layers.clone(), plants: file.plants.clone(), stack: .Some(move index)
+    }
+    TerrainSave { manifest: std.bytes.of_str("${std.json.encode(header)}\n"), blocks }
+}
