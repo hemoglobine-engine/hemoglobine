@@ -127,7 +127,7 @@ samples/hills/run.sh
 samples/animation/run.sh
 ```
 
-The tab **Animation** of the [editor](#agents-and-the-editor) plays each clip, shows its keyframes, foot contacts and issues, and changes a clip from keyframes with the mouse. A clip, a prop or a style that changes on disk is loaded again at once. `samples/studio/run.sh --help` lists what the command line does with clips. [`docs/animation.md`](docs/animation.md) explains how to add and correct an animation, and how to add a creature or a piece of clothing.
+The tab **Animation** of the [editor](#agents-and-the-editor) plays each clip, shows its keyframes, foot contacts and issues, and changes a clip from keyframes with the mouse. A row of buttons chooses the human or an animal, and a slider changes the speed of a four-legged gait. A clip, a prop or a style that changes on disk is loaded again at once. `samples/studio/run.sh --help` lists what the command line does with clips. [`docs/animation.md`](docs/animation.md) explains how to add and correct an animation, and how to add a creature or a piece of clothing.
 
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 
