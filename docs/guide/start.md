@@ -456,7 +456,7 @@ These values belong to the state:
 | Part | Room | Crates |
 |---|---|---|
 | Clock | Step count and pause sign | Step count and pause sign |
-| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, date and hour | Thrown balls and their count, health and stage of the wall |
+| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, keys that wait for a step, date and hour | Thrown balls and their count, health and stage of the wall |
 | Character | Place, speed, facing, ground, slide, jump timers and path | The same |
 | Bodies | None. The door and the furniture are fixed solids | Every body, joint, contact and sensor visit, the pieces and bonds of the wall, and the nodes of the net. With `--course` also the bodies of the course |
 | Random numbers | The room, the conversations, the water fight and the shuffled songs | None |
@@ -496,6 +496,24 @@ for _ in 0..app.steps.count {
 ```
 
 `samples/crates/fingerprint.blood` shows the number of a whole game. Values that change with the length of a frame, such as a camera that turns, belong to the input of a step and not to its state.
+
+### Record a run and play it again
+
+Room writes its input into a small file and plays it later:
+
+```sh
+samples/room/run.sh --record out/walk.replay
+samples/room/run.sh --play out/walk.replay
+samples/room/run.sh --play out/walk.replay --script "wait 3600" --fingerprints out/walk.txt
+```
+
+A replay starts from the fresh game, so begin a recording with it too and give both runs the same `--hour`. It plays in a window, or without one beside a long `--script`, and ends after its last step. The keys and the mouse do nothing meanwhile.
+
+The file holds the start number of the random numbers and one input number of 32 bits for each fixed step. A script, a bot and a person go through the same `replay.InputTape`. The game moves by the number that `next` returns, also in a live run, so the replay takes the same path. The game decides what a number means: `samples/room/step_input.blood` keeps the walking direction, the look direction and the pressed action in it.
+
+A replay holds steps and no screens. A screen that changes nothing, such as the map or the menu, leaves no trace in it. The recording ends at the last step before the state changes in another way, and the program says so at the end: things moved in the backpack, a note, a talk, a night on the sofa, the water fight, a radio that plays behind a screen, a new game or a loaded save.
+
+The engine refuses a file that is foreign, cut, of the wrong size, damaged or of an unknown version, and a file larger than 64 MiB. It names the reason and starts no run. A failed write leaves the older file as it was.
 
 ## Tools for development
 
