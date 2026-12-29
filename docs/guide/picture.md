@@ -291,7 +291,8 @@ let render_settings = flat_renderer.RenderSettings {
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
 - `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
-- `color_levels` gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
+- `dither` adds fixed triangular noise to hide bands in smooth skies on SDR and HDR screens. It starts on at one display step. `film.set_dither_strength(value)` accepts 0 to 4 and returns false without changing the strength otherwise. Switch `film.dither` off to keep the strength for later. Try `set_picture` with `{"dither":true,"dither_strength":1}` in a running game. Each call replaces the session overrides, and `{}` restores the game settings.
+- `color_levels` replaces that noise with the ordered pattern. It gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
 
 A person can also grade the colours in another program, on a picture of the game, and save a table. `load_color_table` reads a .cube file with a 3D table:
 
@@ -442,6 +443,20 @@ app.present_scene(mut runner, move context, move scene_pass)
 ```
 
 Set `.Direction(axis)` for a world direction, or `.Ground` for a horizontal quad. Radius and `soft_distance` are positive metres. An invalid sprite or more than 4096 sprites in either mode rejects the entire batch. `particles.sprites.counts.refused` counts rejected batches across frames. In Room, try `--shot sprites.png --at -0.6,1.9 --yaw 0 --pitch -50 --sprites` to see the three orientations and seed comparisons.
+
+### Ribbon trails
+
+`effects_view.ParticleRenderer` also draws one smooth band of light through a list of points, for a blade, a projectile or an electric arc.
+
+```blood
+let points = [effects.RibbonPoint { position: hilt, width: 0.0, opacity: 0.0 }, effects.RibbonPoint { position: middle, width: 0.08, opacity: 0.6 }, effects.RibbonPoint { position: tip, width: 0.16 }]
+let accepted = particles.ribbons.add(app.renderer.view, points, effects.RibbonLook { color: math.Vec3.new(0.4, 1.6, 3.0) }, .Add)
+app.renderer.request_soft_depth()
+```
+
+Upload and draw as for sprites, with `app.renderer.soft_depth()`. Between two points the width in metres and the opacity change evenly. The band faces the camera and has a brighter core and soft edges. It takes `.Add` or `.Cover`, fades over `soft_distance` metres in front of a surface, and lies behind solid things in front of it. A band thinner than two pixels keeps two pixels and loses opacity.
+
+One frame takes 4096 points for each blend mode. A trail with fewer than two points, an invalid number or more points than the mode has left is refused whole. `particles.ribbons.counts.refused` counts the refusals. Publish it to see it in the editor, as Room does with `ribbon_trails_refused`. In Room, try `--shot trails.png --at -0.6,1.9 --yaw 0 --pitch -50 --trails`.
 
 ### Volumetric fog
 
