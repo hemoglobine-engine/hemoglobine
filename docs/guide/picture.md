@@ -638,7 +638,11 @@ Look for **cloud noise** and **cloud weather** in the profiler the first time th
 
 ### From clear weather to a storm
 
-Open **Weather** in the editor while a game is running. Choose **Storm** once. Wind and cloud cover rise over the first four seconds, reducing the direct light. Rain and fog build from second two to second six. Water keeps accumulating after the sky settles. **Clear** eases the rain first and lets the ground dry. **Return to game weather** ends the preview immediately. Pausing the simulation holds the transition.
+With the game running, open **Weather**, choose **Storm** and drag **Transition time**. Watch the sky, rain and wet ground in the viewport. At the default six seconds, wind and clouds build over four seconds. Rain and fog build from second two to second six. Water keeps accumulating after the sky settles. **Clear** eases the rain first and lets the ground dry.
+
+The slider sets the time for the whole transition, from instant to 60 seconds. Moving it partway through keeps the current percentage and changes the remaining speed. **Hold** freezes the preview. A game menu can stay open while you preview. **Return to game weather** discards the preview.
+
+In a rules game choose **Keep in level** to keep the preset and time as one undo step. Save the level to keep them on disk. Each new round starts at that preset. **Remove level weather** restores the game's own sky and surface settings. The Light tab's values stay in the file. While weather is active it controls clouds, wetness and snow and adds fog to the Light settings.
 
 For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Application supplies the header. Create a `weather.Front.new()` once. Call `front.change_to("storm")` or `front.change_to("clear")` on the event and `front.update(app.steps.seconds)` once per fixed step. Pass the reading at the camera's world XZ position to `app.set_weather(.Some(front.at(position)))?` before drawing the scene. Application handles the sky, mist, ground and rain draw. Avoid a second manual draw of the precipitation. Pass `.None` to release the reading. The editor preview leaves that game reading alone.
 

@@ -149,6 +149,12 @@ bodies.wake_area(gone.min, gone.max)
 - `rigid_bodies` that sleep do not see that a solid has gone, moved or been switched off. `wake_area` wakes them. Take the `bounds` from before the change.
 - `set_enabled` hides a solid from all questions, and it keeps its id. It costs less than `remove_solid` and `add_solid`.
 
+## Weather in rules games
+
+The optional top-level field `"weather": {"preset":"storm","seconds":6}` in `level.json` chooses the initial air and the transition time offered by the Weather tab. The preset is `clear` or `storm`. Use a finite time from 0 to 60 seconds. Omit the field to leave existing levels unchanged. The initial preset takes effect immediately, and ground water accumulates as the game steps.
+
+In the rules' `show` function use `let _ = shown.change_weather("storm", seconds)` on the `game_rules.Shown` you return. The method returns false for invalid input. The first timed change in a level without weather starts from Clear. Repeating a request lets it continue. Omitting the request leaves the running weather alone. Use a new request to change back. A request changes the round only. The level stores the starting choice, never a snapshot of a running transition.
+
 ## Trees, grass, a lake and weather
 
 These parts work with `App`. Name their shaders in the config:
