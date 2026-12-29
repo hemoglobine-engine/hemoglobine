@@ -126,9 +126,15 @@ def main():
             parser.error(f"expected distinct game JSON files, check {item}")
         data[item.name.lower()] = item
     if args.project:
-        for name in ("level.json", "kinds.json", "numbers.json", "rules.json"):
+        for name in ("level.json", "levels.json", "kinds.json", "numbers.json", "rules.json"):
             if (project / name).is_file():
                 data.setdefault(name, project / name)
+        for scene in sorted(project.glob("*.level.json")):
+            if scene.name.startswith(".") or scene.is_symlink() or not scene.is_file():
+                continue
+            previous = data.setdefault(scene.name.lower(), scene)
+            if previous.name != scene.name:
+                parser.error(f"level names differ only by case: {previous.name}, {scene.name}")
     terrain = project / "terrain.json"
     if terrain.is_file():
         data.setdefault("terrain.json", terrain)

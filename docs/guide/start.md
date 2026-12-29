@@ -46,10 +46,24 @@ The editor uses [the project template](../../templates/new_game/) to create an e
 | `numbers.json` | Settings for the rules, such as jump height |
 | `effects.json` | Optional [player effects](player_effects.md) for hunger, poison, ability use and quest rewards |
 | `kinds.json` | The field and the palette of shapes and models |
-| `level.json` | The objects and places in the level |
+| `level.json` | Original scene and default starting level |
+| `*.level.json` | Other playable scenes beside the original |
+| `levels.json` | Optional starting level and reset choices |
 | `rules.json` | Walker dimensions and any level checks you add |
 
 When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
+
+### Several levels in one game
+
+1. Open **Assets → Levels** in a rules game. Enter a new name such as **Courtyard**. Choose **New level** for an empty scene with a `PlayerStart` point, or select a saved level and choose **Duplicate** for an independent copy. The editor adds `.level.json` to the name.
+2. Select a level and choose **Open level** to edit it. Save the current scene first. Each switch starts a fresh editing history. Kinds, prefabs, terrain, timeline, numbers and rules belong to the project. Object IDs, lighting and placement belong to the level.
+3. Choose **Set as first** on the level that should open at launch and on **New Game**. Opening a level to edit it leaves this choice alone. Without `levels.json`, games still start in `level.json`.
+4. Add a **Trigger box** at the doorway. In Object, enter the exact filename, for example `Courtyard.level.json`, in **destination**, press Enter and save. The player travels when its position enters the box. Leave the field empty for an ordinary trigger. Set **once** to allow one use per remembered visit.
+5. To travel from rules, read `world.level` and return the target filename in `Shown.next_level` on a fixed step. Clear the request before asking for the same destination again. A rule takes priority over a door on that step. The first visit starts the rules in the destination world. Put the player at `PlayerStart` in your start function.
+
+**Continue** restores the active level, other visited levels and player effects. Returning restores each level’s saved rules state, elapsed time and trigger history, including the player’s last position if the rules store it. The player clock keeps advancing across trips, so entering another scene cannot restart poison. Turn on **Reset on entry** to start that scene fresh on travel. Loading a slot still resumes the active scene. A legacy slot resumes `level.json`. Keep filenames stable, since doors and slots use them directly.
+
+The optional `levels.json` can contain `{"first":"Courtyard.level.json","reset_on_entry":["level.json"]}`. The checker reports missing destinations. The harness command `level_open` takes a `file` argument for editing. Read `play_world` for the active `level` and remembered `visited` files. Goal measurements use the starting world and do not simulate trips between scenes.
 
 ### Paint in the game picture
 
@@ -133,7 +147,7 @@ During an editing session, switching assets, kinds or projects keeps unfinished 
 
 When the live rules game refuses an edit, the previous scene remains active. It watches the latest attempted files as well as the active dependencies, including preset terrain map pairs. Repairing a newly referenced file can trigger another reload. The watcher polls twice per second and checks modification time, metadata change time, file identity and size. An edit that preserves all four can go unnoticed.
 
-Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved root `level.json` with prefabs expanded. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
+Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved active level with prefabs expanded, or the first level if no game is connected. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
 
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
 
@@ -192,7 +206,7 @@ Both targets include engine shaders and starter fonts. They supply missing night
 Both targets include these project files when present.
 
 - `assets/`, `materials/`, `levels/` and `prefabs/`
-- `level.json`, `kinds.json`, `numbers.json`, `rules.json` and `terrain.json`
+- `level.json`, `levels.json`, root `*.level.json` files, `kinds.json`, `numbers.json`, `rules.json` and `terrain.json`
 
 The engine samples also include any shared models, textures or data listed in `tools/sample_assets.tsv`. Each file keeps its path relative to the engine. An independent project with the same name gets its own files only.
 
