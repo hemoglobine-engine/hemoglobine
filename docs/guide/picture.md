@@ -669,6 +669,34 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - A burst with `turbulence` 0 in a pool without wind moves as before.
 - Set `ribbon` on a burst for tapered, glowing strips that follow the velocity. `particles.restart(seed)` clears the pool and restarts its random sequence.
 
+### Light patterns for a character or a place
+
+`effects` has ready patterns of [sprites](#procedural-sprites) for wings, a crown, sparks around a head or a light that runs along a line. A pattern keeps no state. The same seconds, seed and settings give the same sprites on every run.
+
+```blood
+let budget = effects.SpriteBudget { left: 256 }
+let head = skeleton.site_at(visible_pose, crown).p
+let orbit = effects.Orbit { count: 12, radius: 0.3, speed: 1.6, sprite_radius: 0.05, look: effects.AuraLook { shape: .Halo, color: math.Vec3.new(1.0, 2.5, 6.0) } }
+let sprites: Vec<effects.Sprite> = []
+let got = orbit.emit(head, seconds, mut budget, mut sprites)
+let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
+```
+
+| Pattern | What it shows |
+|---|---|
+| `PathPulse` | A light that runs along a list of points, brighter at its head than at its tail |
+| `Orbit` | Sprites on a level circle around a point |
+| `FallingShards` | Shards that break off a point, drift to the side, fall faster and fade out, again and again |
+| `RayFan` | Thin rays from one point between two angles, which beat gently |
+
+- Make one `SpriteBudget` for each frame and give it to all patterns. The first caller is served first. `emit` returns how many sprites the pattern got.
+- An orbit that gets fewer sprites spreads them over the whole circle, and a fan spreads its rays over the whole angle.
+- For a point on a character, `crown` is `skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
+- Two seeds start at different places of the same movement.
+- Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
+- `effects.ground_ring` and `effects.ground_line` give a thin ring and a line as an `effects.GroundArea`. They do not take from the sprite budget.
+- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. `--aura-budget 24` makes the budget small. The sample publishes the counts as `aura_sprites`.
+
 ### Fire
 
 `fire_view` draws a flame from its diameter and height in metres. `samples/flooded_ruin` uses it for its torches.
