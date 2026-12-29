@@ -3,7 +3,14 @@ namespace game_editor
 const TIMELINE: str = "timeline"
 const TRACKS: [cutscenes.Track; 5] = [.Camera, .Movement, .Sound, .Light, .Event]
 
+priv struct TimelineEdit {
+    timeline: cutscenes.Timeline, draft: cutscenes.TimelineKey, target: str
+    selected: Option<u64>, editing: bool, cursor: f32
+}
+
 struct TimelinePanel {
+    history: edit_history.History<TimelineEdit> = edit_history.History.new()
+    saved: cutscenes.Timeline = cutscenes.Timeline {}
     project: str = ""
     original: Option<Vec<u8>> = .None
     timeline: cutscenes.Timeline = cutscenes.Timeline {}
@@ -65,6 +72,31 @@ priv fn Editor.advance_timeline(mut editor: Editor) {
     if editor.panels.timeline.cursor == end { editor.panels.timeline.playing = false }
 }
 
+priv fn TimelinePanel.snapshot(panel: TimelinePanel) -> TimelineEdit {
+    TimelineEdit { timeline: panel.timeline.clone(), draft: panel.draft.clone(), target: panel.target.clone(), selected: panel.selected, editing: panel.editing, cursor: panel.cursor }
+}
+
+fn TimelinePanel.jump(mut panel: TimelinePanel, target: u64) {
+    let now = panel.snapshot()
+    let edit = panel.history.jump(target, move now)
+    panel.timeline = move edit.timeline
+    panel.draft = move edit.draft
+    panel.target = move edit.target
+    panel.selected = edit.selected
+    panel.editing = edit.editing
+    panel.cursor = edit.cursor
+    panel.changed = panel.timeline != panel.saved
+    panel.playing = false
+    panel.target_warnings.clear()
+    panel.preview_warning = false
+}
+
+priv fn TimelinePanel.remember(mut panel: TimelinePanel, move before: TimelineEdit, label: str, group: str = "") needs { std.sys.Clock } {
+    panel.changed = panel.timeline != panel.saved
+    if before.timeline == panel.timeline && before.draft == panel.draft && before.target == panel.target && before.selected == panel.selected && before.editing == panel.editing { return }
+    panel.history.record(move before, label, group)
+}
+
 priv fn TimelinePanel.select(mut panel: TimelinePanel, i: u64) {
     if i >= panel.timeline.keys.len() { return }
     panel.selected = .Some(i)
@@ -89,7 +121,6 @@ priv fn TimelinePanel.record(mut panel: TimelinePanel) -> Option<str> {
     if next.problem() is .Some(reason) { return .Some(reason.clone()) }
     panel.timeline = move next
     panel.select(index)
-    panel.changed = true
     .None
 }
 
@@ -131,7 +162,6 @@ priv fn TimelinePanel.change(mut panel: TimelinePanel, move msg: TimelineMsg) ->
         .Remove => {
             if panel.selected.take() is .Some(i) {
                 let _ = (try { panel.timeline.keys.remove(i)? }).ok()
-                panel.changed = true
             }
             panel.editing = false
         }
@@ -143,7 +173,6 @@ priv fn TimelinePanel.change(mut panel: TimelinePanel, move msg: TimelineMsg) ->
             if panel.timeline.keys.any({ key => key.time > value }) { return .Some("Move the later keys before shortening the timeline.") }
             panel.timeline.duration = value
             panel.cursor = std.f32.min(value, panel.cursor)
-            panel.changed = true
         }
         .Target(text) => {
             panel.target = text.clone()
@@ -248,7 +277,7 @@ priv fn Editor.live_target_warnings(editor: Editor) -> Option<Vec<str>> {
     .Some(editor.panels.timeline.target_problems(items, "current level"))
 }
 
-fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move msg: TimelineMsg) needs { std.sys.Fs } {
+fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move msg: TimelineMsg) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(i) = editor.project else { return }
     if editor.serves_agent || editor.is_headless { return editor.refuse("Only a person in the editor can edit the timeline.") }
     editor.watch_timeline(bench)
@@ -258,7 +287,9 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
     match move msg {
         .UseSelection => {
             let .Some(row) = editor.chosen_row() else { return editor.refuse("Select a level item first.") }
-            if editor.panels.timeline.from_selection(row) is .Some(reason) { editor.refuse(reason) }
+            let before = editor.panels.timeline.snapshot()
+            if editor.panels.timeline.from_selection(row) is .Some(reason) { return editor.refuse(reason) }
+            editor.panels.timeline.remember(move before, "Use selection")
         }
         .Load => {
             let panel = TimelinePanel { project: editor.projects[i].folder.clone() }
@@ -268,6 +299,7 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
                     let bytes = std.sys.Fs.read(file)?
                     panel.timeline = cutscenes.Timeline.read(bytes)?
                     panel.original = .Some(move bytes)
+                    panel.saved = panel.timeline.clone()
                     if !panel.timeline.keys.is_empty() { panel.select(0) }
                 }
                 editor.panels.timeline = move panel
@@ -309,10 +341,31 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
             if bench.write_asset(editor.projects[i], path, panel.original, bytes) is .Some(reason) { return editor.refuse(reason) }
             editor.panels.timeline.original = .Some(move bytes)
             editor.panels.timeline.target_warnings.clear()
+            editor.panels.timeline.history.finish()
+            editor.panels.timeline.saved = editor.panels.timeline.timeline.clone()
             editor.panels.timeline.changed = false
             editor.say("Saved $path")
         }
-        other => if editor.panels.timeline.change(move other) is .Some(reason) { editor.refuse(reason) }
+        other => {
+            let (label, group) = match other {
+                .Record => ("Record key", "")
+                .Remove => ("Delete key", "")
+                .Copy => ("Copy key", "")
+                .Property { name, .. } => ("Key · $name", name.clone())
+                .Duration(_) => ("Duration", "duration")
+                .Event(_) => ("Event name", "event")
+                .Target(_) => ("Target", "target")
+                _ => ("", "")
+            }
+            if label == "" {
+                editor.panels.timeline.history.finish()
+                let _ = editor.panels.timeline.change(move other)
+            } else {
+                let before = editor.panels.timeline.snapshot()
+                if editor.panels.timeline.change(move other) is .Some(reason) { return editor.refuse(reason) }
+                editor.panels.timeline.remember(move before, label, group)
+            }
+        }
     }
     // Record uses the cursor as its timestamp. Preserve it while editing a draft.
     if editor.panels.timeline.editing { editor.panels.timeline.playing = false }
