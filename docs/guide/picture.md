@@ -424,6 +424,25 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
 
+### Procedural sprites
+
+Select one unlocked emitter and open **Particles**. The seven buttons show halo, spark, ring, smoke, flame, lightning and glint. Choose one and click **Use**. **Preset** restores the drawing supplied by the motion preset. In **Object**, set `orientation` to `camera`, `ground` or `direction` (the emitter's local +Y axis). Set `blend` to `add` or `cover`. The `seed` controls the pattern inside smoke, flame and lightning.
+
+For direct drawing, use the same particle renderer and request the opaque depth copy before opening the scene pass.
+
+```blood
+particles.clear()
+let sprite = effects.Sprite { center, radius: 0.3, shape: .Flame, facing: .Camera, seed: 17, color: math.Vec3.new(5.0, 1.0, 0.1) }
+let accepted = particles.sprites.add(app.renderer.view, [sprite], .Add)
+app.renderer.request_soft_depth()
+let scene_pass = app.begin_scene_pass(context.frame, application.Scene { focus_point, sky })
+particles.upload()
+particles.draw(scene_pass.pass, app.renderer.view, app.renderer.soft_depth())
+app.present_scene(mut runner, move context, move scene_pass)
+```
+
+Set `.Direction(axis)` for a world direction, or `.Ground` for a horizontal quad. Radius and `soft_distance` are positive metres. An invalid sprite or more than 4096 sprites in either mode rejects the entire batch. `particles.sprites.counts.refused` counts rejected batches across frames. In Room, try `--shot sprites.png --at -0.6,1.9 --yaw 0 --pitch -50 --sprites` to see the three orientations and seed comparisons.
+
 ### Volumetric fog
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
