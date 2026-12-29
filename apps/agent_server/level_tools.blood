@@ -6,24 +6,46 @@ priv const PLACE_NANOSECONDS: u64 = 15_000_000_000
 
 // How far a change of a level is. Each running game of the project is asked first which level it edits, because it may hold changes that no file has.
 enum PlaceStep {
+    Selection { request: u64 }
     // The games that nobody has asked yet.
     Open { games: Vec<u64> }
     Asked { game: u64, request: u64, games: Vec<u64> }
     Sent { game: u64, request: u64 }
 }
 
-struct PlaceOrder { level: str, arguments: str }
+struct PlaceOrder { level: str, arguments: str, from_selection: bool = false }
+
+@derive(std.Json) priv struct SelectedGame { state: str, process: u64, level_file: str }
+@derive(std.Json) priv struct Selection { folder: str, project: str, game: Option<SelectedGame>, level_item: Option<u64>, level_items: Vec<u64> }
 
 @derive(std.Json) priv struct RunningLevel { file: str, is_saved: bool, text: Option<str> = .None }
 @derive(std.Json) priv struct PlaceReply { words: str, is_saved: bool }
 
-fn level_tools() -> Vec<agent_protocol.Tool> {
+fn level_tools(terminal: bool = false) -> Vec<agent_protocol.Tool> {
     let parameters: Vec<harness.Parameter> = [parameter.clone() for parameter in level_commands.place_parameters()]
+    if terminal {
+        parameters.push(parameter("selected", .Boolean, "Move the one selected level object in this terminal's editor. Use true instead of id, item and level. Read editor state for the current selection."))
+    }
     parameters.push(parameter("level", .Text, "The level file, such as `level.json`. Only needed when the project has several."))
     [tool(PLACE_TOOL, "Place", "Changes a level by relations: puts a new thing `on`, `against`, `beside`, `between` or `in` something, arranges many, gives a thing that is there (`id`) new relations or properties, or removes it. The engine computes the place, keeps the relation in the file, and moves the thing along when its target moves. Before anything is saved, `check_levels` proves the result. When a relation cannot be kept, nothing changes, and the answer names it and what is in the way. A game that runs and edits the level makes the change itself, so that `undo` takes it back.", move parameters, false)]
 }
 
-fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs } {
+fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if data_flag(arguments, "selected") {
+        if server.editor_pid == 0 || ["id", "item", "level", "remove", "set", "count"].any({ key => arguments.get_view(key).is_some() }) {
+            server.refuse(call, "Use selected only to move one object by relation in the editor terminal, without id, item, level, remove, set or count.")
+            return
+        }
+        server.drop_lost_editors()
+        let .Some(at) = server.open_editor(false) else {
+            server.refuse(call, "The editor that opened this terminal is unavailable.")
+            return
+        }
+        let request = server.editors[at].client.send("state", "{}")
+        let order = PlaceOrder { level: "", arguments: fields_without(arguments, ["selected"]), from_selection: true }
+        server.wait_for(call, .Place { order, step: .Selection { request } })
+        return
+    }
     let level = match server.find_level(data_tables.text_or(arguments, "level", "")) {
         .Ok(found) => found.clone()
         .Err(reason) => {
@@ -31,7 +53,7 @@ fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.js
             return
         }
     }
-    let request = fields_without(arguments, ["level"])
+    let request = fields_without(arguments, ["level", "selected"])
     if levels.PlaceRequest.read(request) is .Err(reason) {
         server.refuse(call, reason)
         return
@@ -60,9 +82,42 @@ priv fn Server.find_level(mut server: Server, name: str) -> Result<str, str> nee
     if matching.len() == 1 { .Ok(matching[0].clone()) } else if matching.len() == 0 { .Err("there is no level $name. The levels: $shown") } else { .Err("several levels are named $name: $shown") }
 }
 
+// Resolve on every call. Keep both the file and the process that own the
+// selection. Never fall through to editing a file if that game disappears.
+priv fn Server.selected_place(mut server: Server, state: str, fields: str) -> Result<Wait, str> needs { platform.Rt, std.sys.Clock, std.sys.Fs } {
+    let .Some(choice) = (try { std.json.decode<Selection>(state)? }).ok() else { return .Err("Cannot read the editor selection.") }
+    let .Some(id) = choice.level_item else { return .Err("Select one level object in the editor first.") }
+    let .Some(game) = choice.game else { return .Err("The editor has no running game.") }
+    if choice.level_items != [id] || game.level_file == "" { return .Err("Select exactly one object in the current level.") }
+    let .Some(project) = server.bench.workspace.find(choice.project) else { return .Err("The editor changed project.") }
+    if choice.folder != server.bench.workspace.root || game.state != "running" || game.process == 0 { return .Err("The selected game is no longer running here.") }
+    let folder = server.bench.workspace.projects[project].folder.clone()
+    let file = std.path.normalize(if game.level_file.starts_with("/") { game.level_file.clone() } else { "$folder/${game.level_file}" })
+    let level = match server.find_level(file) { .Ok(path) => path, .Err(why) => return .Err(why) }
+    if fields == "{}" { return .Err("Give a relation such as against.") }
+    let arguments = "{\"id\":$id,${fields[1..]}"
+    if levels.PlaceRequest.read(arguments) is .Err(reason) { return .Err(reason) }
+    server.bench.find_other_games()
+    let .Some(at) = server.bench.games.find_index({ running => running.process == game.process && running.name == choice.project && running.state != .Ended }) else { return .Err("The editor's game is unavailable.") }
+    let number = server.bench.games[at].number
+    server.bench.connect_game(number)
+    .Ok(.Place { order: PlaceOrder { level, arguments, from_selection: true }, step: .Open { games: [number] } })
+}
+
 fn Server.advance_place(mut server: Server, item: Waiting, order: PlaceOrder, step: PlaceStep, replies: [workbench.Reply], now: u64) -> Option<Wait> needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let is_late = now - item.since > PLACE_NANOSECONDS
     match step {
+        .Selection { request } => match server.editor_reply(server.editor_pid, request) {
+            .Waits => {
+                if !is_late { return .Some(.Place { order: order.clone(), step: .Selection { request } }) }
+                server.refuse(item.call, "The editor did not answer.")
+            }
+            .Refuses(reason) => server.refuse(item.call, reason)
+            .Says(state) => match server.selected_place(state, order.arguments) {
+                .Ok(wait) => return .Some(move wait)
+                .Err(reason) => server.refuse(item.call, reason)
+            }
+        }
         .Open { games } => {
             for k in 0..games.len() {
                 let game = games[k]
@@ -78,7 +133,8 @@ fn Server.advance_place(mut server: Server, item: Waiting, order: PlaceOrder, st
                 let .Some(request) = server.bench.send(game, LEVEL_TEXT_COMMAND, "{}") else { continue }
                 return .Some(.Place { order: order.clone(), step: .Asked { game, request, games: games[k + 1..].to_vec() } })
             }
-            server.place_in_file(item.call, order)
+            if order.from_selection { server.refuse(item.call, "The editor's game no longer has that level open.") }
+            else { server.place_in_file(item.call, order) }
         }
         .Asked { game, request, games } => match hear(replies, game, request) {
             .Says(value) => return server.place_in_game(item.call, order, game, games, value)

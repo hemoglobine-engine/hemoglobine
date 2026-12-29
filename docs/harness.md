@@ -197,6 +197,14 @@ Use `send_gust` with `{}` to move a local gust through the view. To aim at world
 
 The `weather` reply includes `gust_active` throughout the crossing and `gust_m_s` for the local contribution in m/s. The signed `wind_x` and `wind_z` include that contribution. The rain velocity describes a reference streak at the same reading position. Each visible drop samples its own world position. No level edit is sent.
 
+## Claude Code or Codex in Terminal
+
+Open **Terminal** on the bottom shelf and click **Claude Code** or **Codex**. The editor builds the engine tools in the background and starts the interactive program in the project folder. If the editor cannot find it, set `CLAUDE` or `CODEX` to its executable path before opening the editor. Sign in and review permissions in the program as usual. The launcher passes the `hemoglobine` MCP settings for this session only.
+
+Select a crate in the level, then type “Move the selected crate to the wall” in Terminal. With one wall in the level, the agent can identify it from the running game. The `editor` tool with action `state` reads the launching window's current selection, level file and game process. Calling `place` with `selected` set to true and `against` set to the wall's name reads the selection again. It needs one selected level object. The running game applies the usual placement checks and you can undo the move.
+
+Click **Shell** to return to your shell, and the program name to resume. Exit the program before starting another one. Changing project or closing the editor ends both sessions. Terminal programs can use their own shell and file tools. In a recorded game the **Problems** page still requires a person to review outside changes.
+
 ## An agent of the editor
 
 On the page Agents a person writes an order. The editor starts `claude` with the tools of this server and nothing else: no shell, no files, no settings and no other server. The first message of the program lists its tools. If it lists a foreign one, the editor ends it at once and names the tool. It does the same when the program calls a foreign tool later, or speaks before it has listed any. The page shows what the agent says, calls and gets back. The person can write again, or stop it, and it ends when they open another project.

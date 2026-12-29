@@ -2,7 +2,18 @@ namespace game_editor
 
 const TERMINAL: str = "terminal"
 
+// The shell may be in the middle of an edit. Keep its PTY and grid intact
+// while the person uses an interactive client in the same tab.
 struct TerminalPanel {
+    shell: TerminalSession = TerminalSession {}
+    agent: TerminalSession = TerminalSession {}
+    showing_agent: bool = false
+    name: str = ""
+    pending: Option<workbench.ProjectShell> = .None
+    job: u64 = 0
+}
+
+struct TerminalSession {
     folder: str = ""
     busy: bool = false
     ending: bool = false
@@ -15,7 +26,7 @@ struct TerminalPanel {
     actions: Vec<ui.terminal.PaneAction> = []
 }
 
-enum TerminalMsg { Input(ui.InputEvent), Restart }
+enum TerminalMsg { Input(ui.InputEvent), Restart, Launch(workbench.TerminalAgent), Switch }
 
 fn terminal_panel() -> Panel {
     Panel { name: TERMINAL, place: .Bottom, label: { _ => "Terminal" }, draw: Editor.draw_terminal }
@@ -25,20 +36,54 @@ fn terminal_id() -> ui.Id {
     ui.key("root").child("main").child("middle").child("center").child("bottom").child("terminal").child("grid")
 }
 
-fn Editor.receive_terminal(mut editor: Editor, move msg: TerminalMsg, mut commands: ui.Cmds<Msg>) {
-    if editor.open_bottom != TERMINAL { return }
-    if editor.project is .Some(index) && editor.panels.terminal.folder != "" && editor.projects[index].folder != editor.panels.terminal.folder { return }
+fn Editor.receive_terminal(mut editor: Editor, mut bench: workbench.Workbench, move msg: TerminalMsg, mut commands: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if editor.open_bottom != TERMINAL || editor.start_screen.is_some() { return }
+    let .Some(index) = editor.project else { return }
+    editor.panels.terminal.receive(mut bench, editor.projects[index], move msg, mut commands)
+}
+
+priv fn TerminalPanel.receive(mut tab: TerminalPanel, mut bench: workbench.Workbench, project: workbench.Project, move msg: TerminalMsg, mut commands: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if tab.shell.folder != "" && project.folder != tab.shell.folder || tab.agent.folder != "" && project.folder != tab.agent.folder { return }
     match move msg {
-        .Restart => if editor.panels.terminal.ended != "" {
-            editor.panels.terminal = TerminalPanel {}
+        .Restart => if !tab.showing_agent && tab.shell.ended != "" {
+            tab.shell = TerminalSession {}
             commands.focus(terminal_id())
         }
-        .Input(event) => if editor.panels.terminal.ended == "" { editor.panels.terminal.events.push(move event) }
+        .Launch(agent) => {
+            if tab.name != "" && tab.agent.ended == "" { return }
+            tab.agent = TerminalSession { folder: project.folder.clone() }
+            tab.showing_agent = true
+            tab.name = agent.label()
+            match bench.terminal_agent(project, agent) {
+                .Ok((shell, job)) => {
+                    tab.pending = .Some(move shell)
+                    tab.job = job
+                }
+                .Err(reason) => { tab.agent.ended = move reason }
+            }
+            commands.focus(terminal_id())
+        }
+        .Switch => if tab.name != "" {
+            tab.showing_agent = !tab.showing_agent
+            if !tab.showing_agent && tab.agent.ended != "" {
+                tab.agent = TerminalSession {}
+                tab.name = ""
+            }
+            commands.focus(terminal_id())
+        }
+        .Input(event) => if tab.showing_agent {
+            if tab.agent.ended == "" { tab.agent.events.push(move event) }
+        } else if tab.shell.ended == "" { tab.shell.events.push(move event) }
     }
 }
 
 priv fn Editor.draw_terminal(editor: Editor, mut v: ui.View<Msg>) {
-    let panel: view TerminalPanel = editor.panels.terminal
+    let tab: view TerminalPanel = editor.panels.terminal
+    if tab.showing_agent { editor.draw_session(mut v, tab.agent) } else { editor.draw_session(mut v, tab.shell) }
+}
+
+priv fn Editor.draw_session(editor: Editor, mut v: ui.View<Msg>, panel: TerminalSession) {
+    let tab: view TerminalPanel = editor.panels.terminal
     if editor.project is .Some(index) && panel.folder != "" && panel.folder != editor.projects[index].folder {
         return note(mut v, "changing", "Changing project…")
     }
@@ -51,16 +96,27 @@ priv fn Editor.draw_terminal(editor: Editor, mut v: ui.View<Msg>) {
             _ => .Send(.Terminal(.Input(move event)))
         } })
         v.row("status", ui.Box { h: .Fixed { pt: ROW_HEIGHT }, align: .Center, gap: 8.0, style: filled(mut v, RAISED, ui.Insets.xy(10.0, 0.0)) }) { mut v =>
+            if tab.showing_agent {
+                text_button(mut v, "shell", "Shell", .Plain, .Terminal(.Switch))
+                word(mut v, "client", tab.name, SMALL_SIZE, BLUE)
+            } else if tab.name != "" && tab.agent.ended == "" {
+                text_button(mut v, "resume", tab.name, .Plain, .Terminal(.Switch))
+            }
             if panel.ended != "" {
                 line_of(mut v, "exit", panel.ended, SMALL_SIZE, QUIET)
-                text_button(mut v, "restart", "Restart shell", .Plain, .Terminal(.Restart))
+                if !tab.showing_agent { text_button(mut v, "restart", "Restart shell", .Plain, .Terminal(.Restart)) }
+            } else if tab.showing_agent && tab.pending.is_some() {
+                line_of(mut v, "building", "Building engine tools…", SMALL_SIZE, QUIET)
             } else {
                 let title = if panel.pane is .Some(pane) {
                     if pane.focused { "${pane.snap.size.cols} × ${pane.snap.size.rows}" } else { "Click to type" }
-                } else { "Starting shell…" }
+                } else { "Starting…" }
                 word(mut v, "state", title, SMALL_SIZE, QUIET)
                 line_of(mut v, "folder", panel.folder, SMALL_SIZE, FAINT)
-                word(mut v, "help", "⌘C Copy    ⌘V Paste    ⌘F Find", SMALL_SIZE, QUIET)
+            }
+            if tab.name == "" || tab.agent.ended != "" {
+                text_button(mut v, "claude", "Claude Code", .Plain, .Terminal(.Launch(.Claude)))
+                text_button(mut v, "codex", "Codex", .Plain, .Terminal(.Launch(.Codex)))
             }
         }
     }
@@ -82,7 +138,7 @@ priv fn terminal_key(key: ui.KeyIn) -> i32 {
     }
 }
 
-priv fn TerminalPanel.translate(mut panel: TerminalPanel, pane: ui.terminal.PaneState, event: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+priv fn TerminalSession.translate(mut panel: TerminalSession, pane: ui.terminal.PaneState, event: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
     let host = ui.engine.HostEvent { kind: 0, mods: ui.engine.mac_mod_bits(event.mods), a: (event.x * 16.0).to_i32(), b: (event.y * 16.0).to_i32(), t_ns: event.time_ns }
     host.kind = match event.kind {
         .Focus => ui.engine.EV_FOCUS
@@ -124,7 +180,7 @@ priv fn terminal_metrics(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.Wi
     metrics
 }
 
-priv fn TerminalPanel.input(mut panel: TerminalPanel, mut pane: ui.terminal.PaneState, input: ui.terminal.PaneInput, now: u64, mut sh: ui.Window) needs { ui.WindowHost } {
+priv fn TerminalSession.input(mut panel: TerminalSession, mut pane: ui.terminal.PaneState, input: ui.terminal.PaneInput, now: u64, mut sh: ui.Window) needs { ui.WindowHost } {
     let actions: Vec<ui.terminal.PaneAction> = []
     pane.handle_input(input, now, mut actions)
     // Only explicit input can access the system clipboard. Ignore OSC copy
@@ -140,24 +196,53 @@ priv fn TerminalPanel.input(mut panel: TerminalPanel, mut pane: ui.terminal.Pane
     }
 }
 
-fn Editor.update_terminal(mut editor: Editor, worker: ShellWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Clock } {
+fn Editor.update_terminal(mut editor: Editor, mut bench: workbench.Workbench, worker: ShellWorker, interactive: ShellWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let visible = editor.start_screen.is_none() && editor.open_bottom == TERMINAL && editor.project.is_some()
-    if !visible && editor.panels.terminal.folder == "" { return }
+    if !visible && editor.panels.terminal.shell.folder == "" && editor.panels.terminal.name == "" { return }
     let folder = if editor.project is .Some(index) { editor.projects[index].folder.clone() } else { "" }
     let start: Option<workbench.ProjectShell> = .None
-    if visible && editor.panels.terminal.folder == "" && editor.project is .Some(index) {
+    if visible && editor.panels.terminal.shell.folder == "" && editor.project is .Some(index) {
         start = .Some(editor.projects[index].shell())
     }
-    editor.panels.terminal.update(worker, mut runner, visible, folder, move start)
+    editor.panels.terminal.update(mut bench, worker, interactive, mut runner, visible, folder, move start)
 }
 
-priv fn TerminalPanel.update(mut panel: TerminalPanel, worker: ShellWorker, mut runner: ui.app.Runner<Pane, Msg>, visible: bool, folder: str, move start: Option<workbench.ProjectShell>) needs { ui.WindowHost, std.sys.Clock } {
-    runner.set_idle_wait_ms(if visible && panel.ended == "" { BODY_FRAME.to_u64() } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+priv fn TerminalPanel.update(mut tab: TerminalPanel, mut bench: workbench.Workbench, worker: ShellWorker, interactive: ShellWorker, mut runner: ui.app.Runner<Pane, Msg>, visible: bool, folder: str, move start: Option<workbench.ProjectShell>) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let active = if tab.showing_agent { tab.agent.ended == "" } else { tab.shell.ended == "" }
+    runner.set_idle_wait_ms(if visible && active { BODY_FRAME.to_u64() } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+    tab.shell.update(worker, mut runner, visible && !tab.showing_agent, folder, move start)
+    if tab.name == "" { return }
+    if tab.pending.is_some() {
+        if folder != tab.agent.folder {
+            bench.stop_job(tab.job)
+            tab.pending = .None
+            tab.agent = TerminalSession {}
+        } else if bench.find_job(tab.job) is .Some(at) {
+            if bench.jobs[at].is_running() { return }
+            if bench.jobs[at].state != .Passed {
+                tab.agent.ended = "Engine tools failed to build. See Build."
+                tab.pending = .None
+            }
+            runner.invalidate(.Main)
+        }
+    }
+    if tab.agent.folder != "" {
+        let launch = tab.pending.take()
+        tab.agent.update(interactive, mut runner, visible && tab.showing_agent, folder, move launch)
+    }
+    if tab.agent.folder == "" {
+        tab.name = ""
+        tab.showing_agent = false
+        runner.invalidate(.Main)
+    }
+}
+
+priv fn TerminalSession.update(mut panel: TerminalSession, worker: ShellWorker, mut runner: ui.app.Runner<Pane, Msg>, visible: bool, folder: str, move start: Option<workbench.ProjectShell>) needs { ui.WindowHost, std.sys.Clock } {
     let data = std.bytes.Bytes.new()
     if worker.replies.try_recv().ok() is .Some(reply) {
         panel.busy = false
         if panel.ending {
-            panel = TerminalPanel {}
+            panel = TerminalSession {}
             runner.invalidate(.Main)
             return
         }
@@ -171,7 +256,7 @@ priv fn TerminalPanel.update(mut panel: TerminalPanel, worker: ShellWorker, mut 
     // Finish the previous project before accepting any input for a new one.
     if panel.folder != "" && folder != panel.folder {
         if panel.busy { return }
-        if panel.ended != "" { panel = TerminalPanel {} } else if panel.pane is .Some(pane) {
+        if panel.ended != "" { panel = TerminalSession {} } else if panel.pane is .Some(pane) {
             panel.ending = true
             panel.busy = worker.requests.try_send(ShellTurn { stop: true, size: pane.snap.size }).is_ok()
         }
