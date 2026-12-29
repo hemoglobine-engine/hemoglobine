@@ -36,6 +36,8 @@ save.Worker.release(move save_worker)
 
 Open **Load** to see why a slot cannot load, even if no slot can be used. **Continue** selects the newest readable save. The game scans the files before opening its menu and reads the chosen file again on load. Neither operation writes the file. The worker upgrades a temporary copy in memory. A later save writes the current format atomically. Automatic saves skip unreadable slots and check again before replacing a file. The manual save page still asks for confirmation before replacing an occupied slot.
 
+Each new slot stores a 64-bit FNV-1a checksum in `header.fingerprint` as decimal text. It covers the exact JSON value of `state`, including internal whitespace. A mismatch shows **Damaged (content changed)** before any upgrade. Older saves without this field still load.
+
 A slot stores its format in `header.version`. An absent version means zero. Application games start at version one. The engine removes the former `json` wrapper from the version-zero payload. A rules game then has a round with `seconds` and `state`, where `state` is the game's own value. The worker checks the whole round against the current rules type before marking it readable.
 
 When a field changes name, append a step to `rules_game.GameConfig` in `save_upgrades`. To read an old field called `coins` as `gold`, use `.Rename { path: ["state"], old: "coins", new: "gold" }`. Each path element names an object field, starting at the round. An empty path targets the round itself. The path and old field must exist and the new field must be absent. `.Unwrap("key")` takes the named value as the entire next state. One step advances one version. Keep released steps in their original order. A file at the current version skips all steps.
