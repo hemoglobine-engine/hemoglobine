@@ -4,7 +4,7 @@
 # --headless draws into memory, for agents. --build only builds the program.
 # --order starts an agent with this order, as the page Agents does, and each further --order follows its answer. --model names its model.
 # --app makes "out/Hemoglobine Editor.app" in the engine, which opens with a double click.
-# It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
+# It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
 engine=$(cd "$(dirname "$0")/.." && pwd)
 root=$PWD

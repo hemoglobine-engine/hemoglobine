@@ -22,7 +22,7 @@ On a touchscreen, tap to start. Drag on the left to move. Hold and drag on the r
 
 ## Build
 
-Use Blood 0.0.22 and wasm-ld. The extra single-file build uses Node 18 or newer. From the engine root run
+Use Blood 0.0.26 and wasm-ld. The extra single-file build uses Node 18 or newer. From the engine root run
 
 ```sh
 samples/vespers/build.sh

@@ -4,7 +4,7 @@
 # --against COMMIT plays the samples of that commit too and compares the pictures of both.
 # --stress selects the dense stone field in Forest and the powered conveyors in Crates.
 # SAMPLE.png is the picture, SAMPLE.txt the times with all workers, and SAMPLE_one_worker.txt those with one worker.
-# It ends with a list of what failed. It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood), and uv to compare.
+# It ends with a list of what failed. It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood), and uv to compare.
 set -uo pipefail
 engine=$(cd "$(dirname "$0")/.." && pwd)
 export BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}

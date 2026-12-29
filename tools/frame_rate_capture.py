@@ -693,7 +693,7 @@ def check() -> int:
     _, status = probe("/usr/sbin/DevToolsSecurity", "-status")
     show("developer tools", "enabled" in status, status)
     _, version = probe(blood(), "--version")
-    show("blood", "0.0.22" in version, f"{blood()} {version}")  # workspace.blood
+    show("blood", "0.0.26" in version, f"{blood()} {version}")  # workspace.blood
     changes = engine_paths()
     show("engine paths", not changes, changes or "clean")
     if ROOM_SETTINGS.exists():

@@ -6,7 +6,7 @@
 # --hook [FOLDER] reads the JSON of a hook of Claude Code on stdin, and refuses with 2 and the faults on stderr. Anything else ends with 0.
 # After an edit (PostToolUse) it refuses while a level of that file has faults. At each end (Stop, SubagentStop, and PreToolUse of SubagentHandback) it refuses
 # until the faults are mended, or named in the last message. It also names the accepted faults that are not committed.
-# It builds the program once, and again when the code of the checks has changed. It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
+# It builds the program once, and again when the code of the checks has changed. It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
 
 is_hook=
@@ -64,7 +64,7 @@ if needs_build; then
 		for _ in $(seq 600); do [ -x "$program" ] || [ ! -d "$lock" ] && break; sleep 0.1; done
 	fi
 fi
-[ -x "$program" ] || give_up "there is no program to check with. It needs Blood 0.0.22, and $folder/build.log says why a build failed"
+[ -x "$program" ] || give_up "there is no program to check with. It needs Blood 0.0.26, and $folder/build.log says why a build failed"
 
 if [ -z "$is_hook" ]; then exec "$program" "$@"; fi
 code=0

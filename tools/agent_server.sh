@@ -2,7 +2,7 @@
 # Runs the MCP server of the engine, through which agents build, start, check and change games: tools/agent_server.sh [WORKSPACE]
 # WORKSPACE is the folder with workspace.blood, and the current folder without it. An agent starts this script through .mcp.json.
 # It builds the server first. While the code of the engine does not compile, the last server that did is good enough.
-# It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
+# It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
 root=$(cd "${1:-.}" && pwd)
 engine=$(cd "$(dirname "$0")/.." && pwd)
