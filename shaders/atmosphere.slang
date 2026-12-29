@@ -19,7 +19,7 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 [ForceInline] float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
 
 // Original shape and erosion repeats from clouds.slang (no source).
-static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024;
+static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_PERIOD = 32768;
 
 // Longitude wraps between the end columns. Latitude stays between
 // the polar texel centres even with the repeating sampler.
@@ -32,8 +32,9 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024;
 // Reconstruct the fine boundary at the actual shading sample, outside
 // history. The detail follows the same wind as density_at. Use the
 // lower quarter of the layer as the proxy for visible edges (no source).
-[ForceInline] float4 resolved_cloud(float3 direction) {
+[ForceInline] float4 resolved_cloud(float3 direction, out float opening) {
     float4 cloud = sample_tile_base(cloud_view, cloud_place(direction));
+    opening = cloud.a;
     float strength = air.cloud_detail.z;
     if (strength <= 0) return cloud;
 
@@ -58,7 +59,8 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024;
 }
 
 // RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
-[ForceInline] float4 clouds_to(float3 direction) {
+[ForceInline] float4 lower_clouds(float3 direction, out float opening) {
+    opening = 1;
     if (air.ground_color.w <= 0) {
         // Low uses the painted layer's scale, thresholds and horizon fade (flat_renderer_sky.slang).
         // Keep the noise fixed in world space. The discs and stars use the same transmission.
@@ -74,13 +76,65 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024;
     // layer. The broadest noise has four cells per repeat. Project one
     // cell at the layer entrance and fade below two angular samples.
     // Apply this after detail so the fade itself never grows wisps.
-    float4 cloud = resolved_cloud(direction);
+    float4 cloud = resolved_cloud(direction, opening);
     float height = view.eye.y + air.moon_light.w * 1000;
     float gap = max(CLOUD_BASE - height, height - (CLOUD_BASE + CLOUD_THICKNESS));
     if (gap <= 0) return cloud;
     float angle = (CLOUD_SHAPE_PERIOD / 4) * direction.y * direction.y / gap;
     float resolved = smoothstep(0.0, 6.2831853 / (CLOUD_VIEW_SIZE.y - 1), angle);
+    opening = lerp(1.0, opening, resolved);
     return lerp(float4(0, 0, 0, 1), cloud, resolved);
+}
+
+// Schneider and Vos (2015), slides 73 and 86–88. Sample a single thin
+// sheet behind the resolved volume, outside its erosion and motion history.
+struct Cirrus { float km, opacity; };
+
+[ForceInline] Cirrus cirrus_to(float3 direction, float opening) {
+    // Lose contrast through a foreground bank. Use transmission before
+    // edge erosion so tiny holes don't turn into points of direct light.
+    float strength = air.cloud_detail.w * smoothstep(0.0, 1.0, opening);
+    float height = camera_height();
+    if (strength <= 0 || direction.y <= 0 || height >= CIRRUS_KM) return { 0, 0 };
+
+    // Positive root for the intersection with the shell, rationalized
+    // to keep precision overhead. The radial cosine sets the footprint.
+    float along = (GROUND_RADIUS + height) * direction.y;
+    float rise = (CIRRUS_KM - height) * (2 * GROUND_RADIUS + CIRRUS_KM + height);
+    float radial = sqrt(along * along + rise);
+    float km = rise / (radial + along);
+    float metres = km * 1000;
+    float footprint = metres * (GROUND_RADIUS + CIRRUS_KM) / (radial * view.pixels_per_meter_at_1m);
+
+    // Stretch along the prevailing X wind. Bend whole banks with the
+    // smooth weather channel, then curl the ends on a shorter scale.
+    // No source for the aspect ratio, shear, bend, density or peak opacity.
+    const float stretch = 8;
+    float cell = WEATHER_PERIOD / (16 * stretch); // weather octaves 16, 32, 64
+    float samples = cell / max(footprint, 1.0);
+    if (samples <= 1) return { km, 0 };
+    float2 uv = (view.eye.xz - air.cloud_detail.xy + direction.xz * metres) / WEATHER_PERIOD;
+    float4 weather = sample_tile_base(cloud_shape, uv);
+    float4 curl = sample_tile_base(cloud_shape, uv * 4);
+    float bend = weather.y + (weather.z + weather.w) / 16 + (curl.z + curl.w) / 32;
+    float2 streak = float2(uv.x + uv.y, uv.y * stretch + bend);
+    float4 bands = sample_tile_base(cloud_shape, streak);
+    // Break long fibres into tufts with a second, less elongated field.
+    // Fade each octave as its cells approach the size of a pixel.
+    float4 tufts = sample_tile_base(cloud_shape, streak * float2(4, 2) + curl.zw / 16);
+    float bank = smoothstep(0.35, 0.85, bands.x) * smoothstep(0.25, 0.65, weather.x);
+    float fibres = bands.z * saturate(samples / 2 - 1) + bands.w * saturate(samples / 4 - 1);
+    float fine = tufts.z * saturate(samples / 4 - 1) + tufts.w * saturate(samples / 8 - 1);
+    float density = bank * saturate(0.3 + fibres) * saturate(0.65 + fine + curl.x - 0.5);
+    float opacity = 0.6 * strength * sqrt(air.night_light.w) * density;
+    return { km, opacity * saturate(samples - 1) };
+}
+
+// The discs and stars pass through both layers.
+[ForceInline] float cloud_transmission(float3 direction) {
+    float opening;
+    float through = lower_clouds(direction, opening).a;
+    return through * (1 - cirrus_to(direction, opening).opacity);
 }
 
 // The share of the light that comes from outside of the air. The places in the table are those of Bruneton and Neyret, "Precomputed Atmospheric Scattering" (2008).

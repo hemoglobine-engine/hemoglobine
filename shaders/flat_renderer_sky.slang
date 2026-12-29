@@ -9,7 +9,7 @@ static const float2 SUN_DISC = float2(0.99985, 0.99992), SUN_DISC_IN_GLASS = flo
 [ForceInline] float3 sun_in_air(float3 direction) {
     float share = 1 - smoothstep(0.95, 1.05, length(direction - air.sun.xyz) / SUN_RADIUS), height = camera_height();
     if (share <= 0) return 0;
-    return air.sun_light.rgb * transmittance_to_top(height, direction.y) * (20 * share * disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * clouds_to(direction).a);
+    return air.sun_light.rgb * transmittance_to_top(height, direction.y) * (20 * share * disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * cloud_transmission(direction));
 }
 
 [ForceInline] float3 sky_with_sun(float3 direction, float2 disc) {

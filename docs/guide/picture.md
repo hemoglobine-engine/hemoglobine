@@ -710,13 +710,21 @@ Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderS
 
 ### Cloud lighting
 
-In **Light → Physical**, set some cloud cover and scrub past sunset. Watch **Cloud base** and **Cloud tops** as the ground loses direct light. The sun can still reach the underside of the layer through a long path of air that filters out most of the blue. As it sinks lower, only the tops catch its light. Try a moonlit night, then raise **Haze** and look at the distant banks near the horizon.
+In **Light → Physical**, set some cloud cover and scrub past sunset. Watch **Cloud base** and **Cloud tops** as the ground loses direct light. The sun can still reach the underside of the layer through a long path of air that filters out most of the blue. As it sinks lower, the base goes dark before the tops. Try a moonlit night, then raise **Haze** and look at the distant banks near the horizon.
 
 The two rows show which discs reach the air above you at 1500 and 4000 meters above sea level. The dots show the hue of their combined direct light, normalized to the brightest channel. **Sky only** means both direct contributions are zero. These readings describe incoming light before cloud shadows. They appear only when the volume is active.
 
 The volume follows the [Frostbite cloud lighting model](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf). At each occupied point both discs have their own local horizon, atmospheric transmission and shadow through the cloud. The ground keeps its single shadow direction. Diffuse fill uses the clear hemisphere measured at the camera, with ground reflection at the bottom of the layer. This approximates the sky seen by the particles.
 
 For each cloud ray the renderer integrates foreground air to one depth weighted by the visible cloud opacity, using the same [atmosphere](https://sebh.github.io/publications/egsr2020.pdf) as the sky. Gaps still show the sky behind the layer. This works outside the camera view too. The layer stays flat, with a maximum range of 128 km, and separate banks on one ray share one haze estimate. At the horizon, coverage fades where even the broad cloud shapes fall below the map’s angular resolution. Changes of haze, large changes of either light direction and motion near the horizon refresh the cloud map.
+
+### High clouds
+
+Look up through gaps in the main clouds just before sunrise or after sunset. The thin streaks catch sunlight first in the morning and last in the evening. In **Light → Physical**, watch **Cirrus (9 km)** while scrubbing the hour. Its dot shows the direct light overhead. Streaks closer to the horizon can catch the sun at a different time.
+
+Move **High clouds** from 1 (default) to 0 to fade the streaks away. **Clouds** controls overall cover, so setting it to zero clears both layers. Low keeps its still layer and Painted keeps its own sky. In a rules game, use **Keep in level** and save. Games can set `RenderSettings.high_clouds` or the optional `LevelLight.high_clouds` from 0 to 1.
+
+The renderer samples a thin sheet behind the lower clouds, following [Schneider and Vos, slides 73 and 86–88](https://www.advances.realtimerendering.com/s2015/The%20Real-time%20Volumetric%20Cloudscapes%20of%20Horizon%20-%20Zero%20Dawn%20-%20ARTR.pdf). Its height is midway through the [WMO range for temperate cirrus](https://cloudatlas.wmo.int/en/observation-of-clouds-from-aircraft-descriptions-cirrus.html). It moves with the same wind. Each sample uses the local horizon and air transmission for the sun and moon. Scattering uses an isotropic approximation with zenith fill and a Rayleigh estimate of the foreground sky. The sheet filters the discs and stars, casts no ground shadows and is intended for views from below.
 
 ### Cloud detail
 

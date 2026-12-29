@@ -93,7 +93,7 @@ static const float CLOUD_EXTINCTION = 0.008;
     float height = (position.y - CLOUD_BASE) / CLOUD_THICKNESS;
     if (height <= 0 || height >= 1) return 0;
     position.xz -= air.cloud_detail.xy;
-    float2 weather = sample_tile_base(weather_map, position.xz / 32768).xy;
+    float2 weather = sample_tile_base(weather_map, position.xz / WEATHER_PERIOD).xy;
     float cover = smoothstep(0.80, 1.12, air.night_light.w + weather.x);
     float top = lerp(0.25, 1.0, weather.y);
     float profile = smoothstep(0.0, 0.12, height) * (1 - smoothstep(top * 0.5, top, height));
