@@ -9,7 +9,7 @@ A `.body` file holds one model with its levels of detail. `tools/levels.py` writ
 | 4 | Size of the body as `i32` |
 | rest | The body, packed with zlib |
 
-Version 2 holds colours, and textures of the base colour. `tools/levels.py` writes it for a model of Forma. Version 3 holds materials. It writes that for a `.glb` or a `.gltf`. An engine from before version 3 refuses the new file, and this one reads both. A model of version 2 looks as it did.
+Version 2 holds colours, and textures of the base colour. `tools/levels.py` writes it for a model of Forma without subdivision. A subdivided Forma model uses version 3 with the same colours and parts, followed by `SUBD`. Version 3 holds materials. It writes that for a `.glb` or a `.gltf`. An engine from before version 3 refuses the new file, and this one reads both. A model of version 2 looks as it did.
 
 Worn edges and grime in joints need nothing in this file. The renderer finds the edges in the picture, and an instance says if it takes them, see `docs/guide/picture.md`.
 
@@ -45,8 +45,33 @@ Then come sections. Each begins with four letters, and each can be missing. They
 | `SPEC` | 3 | Optional specular map records, in the same order as `MATS` |
 | `VOLM` | 3 | Optional glass thickness and attenuation records, in the same order as `MATS` |
 | `LEAF` | 3 | Optional: a count as `i32`, then for each material, in the same order as `MATS`, an `i32` and an `f32`. The first is 1 when the vertices have colours of their own. The second is the share of the sunlight that a thin leaf lets through, from 0 to 1. With a thickness above zero in VOLM the same number is the share of the light that comes through the body, see docs/guide/picture.md. |
+| `SUBD` | 3 | Optional and last: the coarse mesh of a subdivided model, see below |
 
 In version 3 `TINT` holds what a renderer without materials needs. It comes from the factors of the material, as in version 2. For a material with colours at its vertices (`COLOR_0` in glTF) it holds the base colour times the colour of the vertex, and the material renderer reads the colour of the vertex from there.
+
+## Subdivision surfaces
+
+Place `NAME.subdivision.json` beside `NAME.forma`, `NAME.glb` or `NAME.gltf`. Forma uses the angle rule. All keys are optional.
+
+| Key | Meaning | Default and source |
+|---|---|---|
+| `levels` | Whole number 0 to 4. 0 turns the feature off | 0. The limit 4 has no source |
+| `crease_angle` | Faces that turn more than this many degrees get a crease. It also stops two triangles from joining into a quad | 35, `SHARP` in `tools/levels.py` |
+| `crease` | Sharpness of creases found by angle, 0 to 10 | 10, `SHARPNESS_INFINITE` of OpenSubdiv |
+
+Marks in the model: the vertex attribute `_CREASE`, a `SCALAR` of `FLOAT`. The value at a corner is the sharpness of the edge from this corner to the next corner of its quad or triangle. The larger value of the two faces counts. A model with this attribute uses it in place of the angle rule.
+
+Section `SUBD`, after `LEAF`, little endian: scheme `i32` (1 = Catmull-Clark), levels `i32`, points P `i32`, faces F `i32`, corners C `i32`, creases K `i32`, then P times 3 `f32`, F `i32` with the corner counts, C `i32` point numbers, K rows of two `i32` point numbers and one `f32` sharpness.
+
+An engine from before this section refuses a file that has it.
+
+L1. Very near, the surface shows the facets of the chosen level. L2. Texture coordinates are linear, so a picture shifts slightly on strongly rounded faces. L3. The points lie on the refined mesh, not on the limit surface. L4. Polygons with more than 4 corners arrive as quads and triangles.
+
+### Skinned bodies
+
+Skinned bodies use `BDM1` files. Refinement keeps all detail levels, part names and joints. The build averages the weights by joint, keeps the four largest at every round and normalizes them. Position, normal and tone channels share the same interpolation. The body format has no texture coordinates. The build holds open borders fixed and uses one index for a vertex shared by several parts.
+
+After the regular level data, a refined body has an `SDLT` tag. For each level it stores two `u32` counts for coarse points and interpolation terms. Coarse positions and geometric normals are arrays of three floats per point, followed by four joint bytes per point and four weight bytes per point. A sparse matrix follows, with one `u32` offset per refined point and a final offset equal to the term count, then one `u32` source index per term and one `f32` factor per term. Character creation applies these rows to the combined slider deltas, so storage is independent of the number of sliders.
 
 ## Materials
 

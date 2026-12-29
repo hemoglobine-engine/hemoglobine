@@ -512,6 +512,16 @@ The model file takes over these parts of the glTF file:
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
+### Smooth surfaces from coarse models
+
+A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
+
+Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. For Forma, edges above the chosen angle get the specified sharpness. By default the limit is 35 degrees and the sharpness is 10.
+
+For a human, dog or snake, put the same settings beside `assets/bodies/NAME.mesh` and run `assets/bodies/source/make.sh WORK NAME`. The last step needs uv. To keep the original mesh, put the settings beside a separate output and run `uv run --script assets/bodies/source/refine.py SOURCE.mesh OUTPUT.mesh`. Always start with the original mesh. Each triangle becomes six triangles in the first round. Each later round multiplies the count by four.
+
+Clothes use the Forma path. For example, put `knit_cap.subdivision.json` beside `assets/clothes/knit_cap.forma` and run `tools/models.sh assets/clothes assets/clothes knit_cap`. The engine binds the finished garment to the selected body. The body and each garment can use different settings.
+
 ### From glTF to a packaged material
 
 The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
