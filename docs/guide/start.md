@@ -433,6 +433,36 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - A script opens no audio, and `update_saves` waits for the disk.
 - A script has its own folder for saves, so it does not touch the saves of the player.
 
+### Compare the states of two runs
+
+Add `--state FILE` to a scripted run of Room or Crates. The run then writes its last state to that file. The command prints `equal` or `different`:
+
+```bash
+tools/compare_states.py first.state second.state
+```
+
+Two states are equal only if every number has the same bits. There is no tolerance, and zero differs from negative zero. The command stops at the first number that differs. It exits with 0 for equal, 1 for different and 2 for a file that is not a complete state. Writing and comparing change neither state.
+
+These values belong to the state:
+
+| Part | Room | Crates |
+|---|---|---|
+| Clock | Step count and pause sign | Step count and pause sign |
+| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, date and hour | Thrown balls and their count, health and stage of the wall |
+| Character | Place, speed, facing, ground, slide, jump timers and path | The same |
+| Bodies | None. The door and the furniture are fixed solids | Every body, joint, contact and sensor visit, the pieces and bonds of the wall, and the nodes of the net. With `--course` also the bodies of the course |
+| Random numbers | The room, the conversations, the water fight and the shuffled songs | None |
+| Player's things | Camera, inventory, notes, map, stats, conversations, music, radio and the water fight | None |
+
+These values stay out:
+
+- The debug displays: the frame counter, the profiler, `--develop`, and the switches for physics traces and solver timings.
+- Picture settings: resolution, quality, accessibility options and the size of the window.
+- Values that serve only the picture: the previous poses between two steps, sparks, camera smoothing, notices and open sounds.
+- Values that each step computes again before it reads them, such as the bounds and pairs of the bodies.
+
+A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
