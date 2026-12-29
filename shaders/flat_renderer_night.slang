@@ -14,7 +14,7 @@ static const float4 NOWHERE = float4(2, 2, 0, 1);
 // What the clouds and the air leave of the light of a star.
 [ForceInline] float3 light_through_sky(float3 direction) {
     float height = camera_height();
-    return transmittance_to_top(height, direction.y) * (disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * clouds_to(direction).a);
+    return transmittance_to_top(height, direction.y) * (disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * cloud_transmission(direction));
 }
 
 struct StarVertex { float4 at : SV_Position; float2 place : PLACE; nointerpolation float3 light : LIGHT; };

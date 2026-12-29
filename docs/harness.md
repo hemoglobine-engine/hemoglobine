@@ -119,6 +119,8 @@ For a day sky, `rendering.daylight` describes the prepared light. `direction` po
 
 When a cloud volume is active, `rendering.clouds.base` and `rendering.clouds.top` estimate the incoming direct light above the viewer before cloud self-shadowing. Each reports `sun` and `moon` as separate linear luminances and `red`, `green`, `blue` as their combined linear color in scene units. The estimates use the prepared light and air with the horizon at each layer boundary. See [Cloud lighting](guide/picture.md#cloud-lighting).
 
+Use `high_clouds` (0–1, default 1) in the level light, `level_light` or `set_rendering` to control the streaks above that layer. With the volume active, `rendering.clouds.high_clouds` gives the strength sent to the shader and `rendering.clouds.high` gives the same direct light estimate at 9000 m, or null at zero strength. See [High clouds](guide/picture.md#high-clouds).
+
 Read `frame` for the last picture and `last_change` for the frame when the beam last changed. `refreshed` and `waiting` count shadow cascades, `environment` marks publication of a complete filtered sky and `bounce_layers` counts updated grid layers. These are rendering decisions, independent of GPU timings.
 
 Use editor action `light` with the field name and numeric text. Use `scrub` for a temporary hour and `follow` to return to playback. Only the person can keep the authored values as a single undo step. Save the level to write them. See [Day cycle in a level](guide/picture.md#day-cycle-in-a-level).

@@ -3,12 +3,39 @@
 
 struct Open { float3 light; float all; };
 
+// The shell sees its own horizon even when the lower clouds are in shadow.
+[ForceInline] float3 cirrus_beam(float3 up, float3 source, float radius, float3 light) {
+    float cosine = dot(up, source);
+    float visible = disc_above_horizon(CIRRUS_KM, cosine, radius);
+    if (visible <= 0) return 0;
+    return light * visible * transmittance_to_top(CIRRUS_KM, cosine);
+}
+
+[ForceInline] float3 cirrus_light(float3 direction, float km, float3 sky) {
+    float height = camera_height();
+    float3 up = (float3(0, GROUND_RADIUS + height, 0) + direction * km) / (GROUND_RADIUS + CIRRUS_KM);
+    float3 sun = cirrus_beam(up, air.sun.xyz, SUN_RADIUS, air.sun_light.rgb);
+    float3 moon = cirrus_beam(up, air.moon.xyz, air.moon.w, air.moon_light.rgb);
+    // Isotropic single scattering: pi / (4 pi) for a direct beam,
+    // with the zenith as a proxy for the upper hemisphere (2 pi).
+    float3 incoming = (sun + moon) / 4 + sky_colors.zenith.rgb / 2;
+    // Divide out the air beyond the sheet. Approximate the share of
+    // sky radiance in front by the fraction of Rayleigh column below it.
+    float3 beyond = transmittance_to_top(CIRRUS_KM, dot(up, direction));
+    float3 through = saturate(transmittance_to_top(height, direction.y) / max(beyond, 1e-6));
+    float foreground = 1 - exp((height - CIRRUS_KM) / RAYLEIGH_SCALE_HEIGHT);
+    return through * incoming + sky * foreground;
+}
+
 // The last number of each cloud texel is the share of the sky behind it that shows through.
 [ForceInline] float3 sky_with_air(float3 direction) {
-    float4 cloud = clouds_to(direction);
+    float opening;
+    float4 cloud = lower_clouds(direction, opening);
     // sky_colors_cs stores the ambient cloud brightness in horizon.w.
     if (air.ground_color.w <= 0) cloud.rgb = CLOUD_COLOR * sky_colors.horizon.w * (1 - cloud.a);
     float3 behind = lerp(clear_sky(direction), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
+    Cirrus high = cirrus_to(direction, opening);
+    if (high.opacity > 0 && cloud.a > 0) behind = lerp(behind, cirrus_light(direction, high.km, behind), high.opacity);
     return cloud.rgb + cloud.a * behind;
 }
 
