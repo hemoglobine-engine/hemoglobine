@@ -5,6 +5,7 @@
 # All named parts of a text make its model. A name that starts with _ is a help and makes nothing by itself.
 # An error or a warning of Forma stops the work.
 # A .glb or a .gltf comes from Blender or from a model pack. Its textures go into TO/textures, compressed as .dds. docs/guide/picture.md says what the engine reads of it.
+# FROM/<name>.import.json keeps the scale, up axis, texture limit and detail of an editor import.
 # FROM/<name>.subdivision.json makes a smooth surface from a .forma, .glb or .gltf. docs/model_format.md names its keys.
 # It needs uv, for a .forma also Forma ($FORMA, or forma on the PATH), and for textures basisu (brew install basis_universal). A model is made again only when its file, a file that a .gltf names, Forma, tools/levels.py or what that imports changed.
 set -euo pipefail
@@ -19,7 +20,7 @@ fi
 from=$1 to=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 forma=${FORMA:-forma}
-levels=$(cat "$here/levels.py" "$here/gltf_model.py" "$here/tangents.py" "$here/textures.py" "$here/subdivision.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
+levels=$(cat "$here/levels.py" "$here/gltf_model.py" "$here/model_import.py" "$here/tangents.py" "$here/textures.py" "$here/subdivision.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
 forma_tool=
 names=("$@")
 [ ${#names[@]} -gt 0 ] || names=($(cd "$from" && find . -maxdepth 1 \( -name '*.forma' -o -name '*.glb' -o -name '*.gltf' \) | sed 's/^\.\///; s/\.[a-z]*$//' | LC_ALL=C sort))

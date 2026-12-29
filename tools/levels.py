@@ -12,6 +12,7 @@ its number, so that a rig can move the parts apart. docs/model_format.md says ho
 """
 import ctypes
 import hashlib
+import json
 import re
 import struct
 import sys
@@ -27,6 +28,7 @@ from meshoptimizer._loader import lib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import gltf_model
+import model_import
 import subdivision
 import textures
 
@@ -272,7 +274,7 @@ def optical_sections(materials):
     return b
 
 
-def with_materials(m):
+def with_materials(m, detail):
     """A model with materials, in version 3 of the file. The triangles of one material stand together, and so do the materials with one base colour texture."""
     ranks = sorted(range(len(m.materials)), key=lambda k: m.materials[k].maps[0].picture if m.materials[k].maps[0] else -1)
     materials = [m.materials[k] for k in ranks]
@@ -304,7 +306,7 @@ def with_materials(m):
     finest = [x.reshape(-1) for x in finest]
     of_group = np.unique(kinds) // gltf_model.MOST_PARTS
     patches = [Patch(x, points, m.tangents[first, 3]) for x in finest]
-    levels = levels_of((hi - lo).max(), finest, lambda level: sum(map(len, level)), lambda miss: [patch.coarser(miss) for patch in patches])
+    levels = [(0.0, finest)] if detail == "full" else levels_of((hi - lo).max(), finest, lambda level: sum(map(len, level)), lambda miss: [patch.coarser(miss) for patch in patches])
     # The front faces turn clockwise in a .body.
     indices = np.concatenate([x.reshape(-1, 3)[:, ::-1].reshape(-1) for _, level in levels for x in level])
     counts = [sum(map(len, level)) for _, level in levels]
@@ -321,7 +323,12 @@ def with_materials(m):
 def main(source, out, made_of, kind="forma", max_texture_size=0):
     model = Path(out).stem
     is_forma = kind == "forma"
-    m = gltf_model.read(source, model, is_plain=True, missing_normals=normals) if is_forma else gltf_model.read(source, model)
+    if is_forma:
+        m = gltf_model.read(source, model, is_plain=True, missing_normals=normals)
+    else:
+        settings = model_import.options(model_import.read_import(source))
+        m = gltf_model.read(source, model, scale=settings["scale"], up_axis=settings["up_axis"])
+        max_texture_size = int(max_texture_size) or settings["max_texture_size"]
     m, cage = subdivision.smooth(m, source, model)
     if flat := shared(m.places, np.array([tint(x) for x in m.json_materials], "<i8")[m.material] if is_forma else m.material, m.part, m.names):
         print("\n".join(f"levels.py: {'error' if is_forma else 'warning'}: {model}: {a} and {b} share {area * 1e4:.1f} cm2 of one plane and would flicker" for a, b, area in flat), file=sys.stderr)
@@ -329,7 +336,7 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
             sys.exit(1)
     if not is_forma:
         m.pictures = textures.compress(m, Path(out).parent / "textures", model, int(max_texture_size))
-    version, b, counts = with_colours(m) if is_forma else with_materials(m)
+    version, b, counts = with_colours(m) if is_forma else with_materials(m, settings["detail"])
     # SUBD is a version 3 section. Forma keeps TINT and PART without material maps.
     if cage:
         version = b"BOD3"
@@ -342,6 +349,13 @@ def main(source, out, made_of, kind="forma", max_texture_size=0):
 
 if sys.argv[1] == "--hash":
     # A .gltf changes with each file that it names.
-    print(hashlib.sha256(b"".join(hashlib.sha256(x.read_bytes()).digest() for x in [Path(sys.argv[2]), *gltf_model.File(sys.argv[2], Path(sys.argv[2]).stem).other_files(), *subdivision.settings_file(sys.argv[2])])).hexdigest())
+    path = Path(sys.argv[2])
+    inputs = [path, *gltf_model.File(path, path.stem).other_files(), *subdivision.settings_file(path)]
+    digest = hashlib.sha256()
+    for item in inputs:
+        digest.update(hashlib.sha256(item.read_bytes()).digest())
+    # Source locations and save metadata never affect a compiled model.
+    digest.update(json.dumps(model_import.options(model_import.read_import(path)), sort_keys=True).encode())
+    print(digest.hexdigest())
 else:
     main(*sys.argv[1:])

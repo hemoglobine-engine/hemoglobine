@@ -1,12 +1,46 @@
 """Prepare an editor import in a fresh staging folder. Only the editor publishes files."""
+import argparse
 import base64
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
+
+sys.dont_write_bytecode = True
+from model_import import options, read_import
+
+
+MODELS = {".blend", ".glb", ".gltf"}
+
+
+def export_blender(source, glb):
+    script = Path(__file__).resolve().with_name("blender_export.py")
+    if python := os.environ.get("HEMOGLOBINE_BLENDER_PYTHON"):
+        command = [python, "-I", script]
+    else:
+        blender = os.environ.get("BLENDER") or shutil.which("blender")
+        if not blender:
+            blender = "/Applications/Blender.app/Contents/MacOS/Blender"
+            if not Path(blender).is_file():
+                raise ValueError("Install Blender or set BLENDER to its executable")
+        command = [blender, "--background", "--factory-startup", "--disable-autoexec",
+                   "--python-exit-code", "1", "--python", script, "--"]
+    subprocess.run([*command, source, glb], check=True)
+
+
+def local_path(uri, root):
+    address = urlsplit(uri)
+    if address.scheme or address.netloc or address.query or address.fragment:
+        raise ValueError("Use local files for glTF buffers and images")
+    source = (root / unquote(address.path)).resolve(strict=True)
+    if not source.is_relative_to(root) or not source.is_file():
+        raise ValueError("glTF sidecars must be files beside or below the model")
+    return source
 
 
 def payload(uri, root):
@@ -16,13 +50,7 @@ def payload(uri, root):
         if not header.endswith(";base64"):
             raise ValueError("Expected base64 data in glTF URI")
         return base64.b64decode(value, validate=True)
-    address = urlsplit(uri)
-    if address.scheme or address.netloc or address.query or address.fragment:
-        raise ValueError("Use local files for glTF buffers and images")
-    source = (root / unquote(address.path)).resolve(strict=True)
-    if not source.is_relative_to(root) or not source.is_file():
-        raise ValueError("glTF sidecars must be files beside or below the model")
-    return source.read_bytes()
+    return local_path(uri, root).read_bytes()
 
 
 def pack_gltf(source, dest):
@@ -75,29 +103,83 @@ def pack_gltf(source, dest):
         out.write(binary)
 
 
-def prepare(source, stage, smoothing=None):
-    source = source.resolve(strict=True)
+def fingerprint(source, project, settings, subdivision):
+    def name(path):
+        return str(path.relative_to(project)) if path.is_relative_to(project) else str(path)
+
+    digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
+    files = [source]
+    if source.suffix.lower() == ".gltf":
+        doc = json.loads(source.read_text(encoding="utf-8-sig"))
+        for row in doc["buffers"] + doc.get("images", []):
+            uri = row.get("uri")
+            if uri and not uri.startswith("data:"):
+                files.append(local_path(uri, source.parent))
+    for path in files:
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    if subdivision:
+        digest.update(hashlib.sha256(subdivision).digest())
+    return dict(source=name(source), dependencies=[name(p) for p in files[1:]],
+                **settings, fingerprint=digest.hexdigest())
+
+
+def prepare_model(source, stage, project, smoothing, overrides, automatic):
+    inputs = stage / "models"
+    glb = inputs / (source.stem + ".glb")
+    model = project / "models" / glb.name
+    recipe = read_import(model)
+    if not recipe and not automatic:
+        recipe = read_import(source)
+    if overrides:
+        scale, axis, pixels, detail = overrides
+        recipe.update(scale=float(scale), up_axis=axis, max_texture_size=int(pixels), detail=detail)
+    settings = options(recipe)
+    # Smoothing and the settings panel use the original link, even when the
+    # person selected the packed project GLB.
+    if smoothing or overrides or automatic:
+        if recipe.get("source"):
+            linked = (project / recipe["source"]).resolve(strict=True)
+            if linked.stem != source.stem or linked.suffix.lower() not in MODELS:
+                raise ValueError(f"Invalid source for {model.name}")
+            source = linked
+        elif automatic:
+            raise ValueError(f"Missing source for {model.name}")
+    beside = model.with_suffix(".subdivision.json")
+    if smoothing:
+        levels, angle, crease = map(float, smoothing)
+        subdivision = (json.dumps(dict(levels=levels, crease_angle=angle, crease=crease), indent=2) + "\n").encode()
+    else:
+        if not beside.exists() and not automatic:
+            beside = source.with_suffix(".subdivision.json")
+        subdivision = beside.read_bytes() if beside.is_file() else None
+    current = fingerprint(source, project, settings, subdivision)
+    if automatic and recipe == current and model.is_file() and (project / "assets/models" / (source.stem + ".body")).is_file():
+        return
+    inputs.mkdir()
+    if source.suffix.lower() == ".blend":
+        export_blender(source, glb)
+    elif source.suffix.lower() == ".gltf":
+        pack_gltf(source, glb)
+    else:
+        shutil.copyfile(source, glb)
+    if subdivision is not None:
+        glb.with_suffix(".subdivision.json").write_bytes(subdivision)
+    glb.with_suffix(".import.json").write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    command = Path(__file__).resolve().with_name("models.sh")
+    subprocess.run(["bash", command, inputs, stage / "assets/models", source.stem], check=True)
+    if current != fingerprint(source, project, settings, subdivision):
+        raise ValueError(f"{source.name} changed during import. Retry with the latest save.")
+
+
+def prepare(source, stage, smoothing=None, project=None, overrides=None, automatic=False):
+    project = (project or stage).resolve()
+    source = source.resolve(strict=not automatic)
     ext = source.suffix.lower()
-    if not source.is_file() or source.name.startswith(".") or ext not in {".glb", ".gltf", ".png", ".ogg", ".wav"}:
-        raise ValueError("Choose a GLB, glTF, PNG, WAV or Ogg file")
+    if source.name.startswith(".") or ext not in MODELS | {".png", ".ogg", ".wav"}:
+        raise ValueError("Choose a Blender, GLB, glTF, PNG, WAV or Ogg file")
     stage.mkdir(parents=True, exist_ok=False)
-    if ext in {".glb", ".gltf"}:
-        inputs = stage / "models"
-        inputs.mkdir()
-        glb = inputs / (source.stem + ".glb")
-        if ext == ".gltf":
-            pack_gltf(source, glb)
-        else:
-            shutil.copyfile(source, glb)
-        settings = inputs / (source.stem + ".subdivision.json")
-        beside = source.with_suffix(".subdivision.json")
-        if smoothing:
-            levels, angle, crease = map(float, smoothing)
-            settings.write_text(json.dumps({"levels": levels, "crease_angle": angle, "crease": crease}, indent=2) + "\n", encoding="utf-8")
-        elif beside.is_file():
-            shutil.copyfile(beside, settings)
-        command = Path(__file__).resolve().with_name("models.sh")
-        subprocess.run(["bash", command, inputs, stage / "assets/models", source.stem], check=True)
+    if ext in MODELS:
+        prepare_model(source, stage, project, smoothing, overrides, automatic)
     else:
         with source.open("rb") as file:
             header = file.read(12)
@@ -115,7 +197,15 @@ def prepare(source, stage, smoothing=None):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("smoothing", nargs="*")
+    parser.add_argument("--project", type=Path)
+    parser.add_argument("--options", nargs=4, metavar=("SCALE", "UP", "PIXELS", "DETAIL"))
+    parser.add_argument("--auto", action="store_true")
+    args = parser.parse_args()
     try:
-        prepare(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:6])
-    except (OSError, ValueError, IndexError, KeyError, subprocess.CalledProcessError) as error:
-        raise SystemExit(f"Import failed: {error}")
+        prepare(args.source, args.stage, args.smoothing, args.project, args.options, args.auto)
+    except (OSError, ValueError, OverflowError, TypeError, IndexError, KeyError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"Import failed for {args.source.name}: {error}")

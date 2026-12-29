@@ -399,7 +399,7 @@ def baked_thickness(model, label, matrix, thickness):
     return float(np.float32(scaled))
 
 
-def read(path, model, is_plain=False, missing_normals=flat_normals):
+def read(path, model, is_plain=False, missing_normals=flat_normals, scale=1, up_axis="Y"):
     """With `is_plain` the materials stay as the file has them, and nothing reads their pictures or makes tangents."""
     file = File(path, model)
     j, originals, variants = file.j, {}, {}
@@ -545,8 +545,11 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
     names = [j["nodes"][k].get("name", f"part {k}") for k in tops]
     if len(names) > MOST_PARTS:
         stop(model, f"{len(names)} parts, and {MOST_PARTS} is the most. Join some of them")
+    # A right-handed quarter turn about X takes Z up to glTF's Y up.
+    # Include it in the root transform so normals, tangents and thickness agree.
+    root = np.eye(3) if up_axis == "Y" else np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
     for part, k in enumerate(tops):
-        walk(k, np.eye(3), np.zeros(3), part)
+        walk(k, root * scale, np.zeros(3), part)
     if not made:
         stop(model, "the file has no triangles")
     # Only advertise an optional SETS chunk when every primitive has UVs.
