@@ -58,7 +58,7 @@ Release for one **Undo** step. Escape cancels the current stroke. **Stop paintin
 
 ### Height and paint layers
 
-Open **Terrain** and choose **Ground** on the map or **Paint in 3D** in the game. Your original ground stays at the bottom as a read-only base. The first stroke above a bare base creates a layer. Use **+ Height layer** for sculpting and **+ Paint layer** for the four material channels. You can add up to eight layers. Selecting a row picks the matching brush type. The highlighted row is the target.
+Open **Terrain** and choose **Ground** on the map or **Paint in 3D** in the game. Your original ground stays at the bottom as a read-only base. The first stroke above a bare base creates a layer. Use **+ Height layer** for sculpting and **+ Paint layer** to paint with any ground material. You can add up to eight layers. Selecting a row picks the matching brush type. The highlighted row is the target.
 
 - Layers apply from the base upward. **Up** moves the selected layer closer to the top. **Down** moves it closer to the base. The layer keeps its number.
 - **Hide** reveals what lies below. **Show** restores the contribution. **Lock** blocks strokes until you choose **Unlock**. A hidden layer also refuses strokes. You can still change a locked layer’s visibility, strength and order.
@@ -71,12 +71,20 @@ Projects without that file keep their flat field. Use `world.ground_at(x, z)` in
 
 The project template samples the ground under the player at the start and end of each step. It keeps the level’s solid objects, allows small steps up and down, and blocks a rise above the ball’s step height. Older projects can adopt `move_ball` from [the project template](../../templates/new_game/rules.blood.txt). Each actor needs its own sample. The check uses the feet at each end of the step and can miss a narrow ridge crossed entirely within one step.
 
+### Ground materials
+
+In **Terrain → Ground**, choose **Paint**. Each numbered slot has a colour on the overhead map. Hover to see its name or click to select it. The selected path appears below the palette. Use **+ Paint layer** if a height layer is selected.
+
+On the map, enter a preset such as `gravel_road` or a project path such as `assets/sand.material` with a [packed terrain pair](world.md#paint-the-ground). Choose **+ Add material** to extend the palette up to 16 slots. This selects the new slot and leaves existing paint in place. **Replace slot** changes that material on every paint layer and road. Undo and redo work for both operations. **Save** the palette and wait for the game to reload before painting in 3D.
+
+The picture blends up to four materials at each spot. Stronger paint takes priority. If two weights tie for the last place, the lower slot number wins. Texture height shapes the visible transition. The map shows the paint mix before texture detail. Weaker contributions remain in the layers and can resurface when you hide an edit.
+
 ### Roads and paths
 
 Start a rules game with saved terrain. In **Terrain**, choose **Roads and paths**. Click the ground twice to make a road. Keep clicking to bend and extend it. The rings mark control points. The bed follows the slope along its length and levels the ground across its width. The verge blends into the existing landscape.
 
 - Select a road by its row or a ring. Drag a ring to move the road and uncover the previous ground. Escape cancels a drag. Undo and Redo treat a drag as one change.
-- Use **Width** for the full bed and **Verge** for the fade on each side. Each click changes the measurement by one grid step. Narrow the bed for a path. Pick one of the four terrain materials for its surface.
+- Use **Width** for the full bed and **Verge** for the fade on each side. Each click changes the measurement by one grid step. Narrow the bed for a path. Pick a material from the terrain palette for its surface.
 - Choose **New road** to start another curve. Cross the first road, end near its centre or Shift-click an existing ring to join it. The engine rebuilds junctions from the current positions. The two roads keep separate control points.
 - **Remove road** reveals the layers below. **Finish roads** returns to the map with the changes in your draft. **Save** keeps the [editable curves](world.md#road-curves) and reloads the game. An isolated first point stays outside the saved data.
 
