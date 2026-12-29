@@ -274,6 +274,7 @@ A lake with one height can mirror the models themselves, also those outside of t
 
 - The renderer draws the solid models a second time with a camera below the water, at half of the width and height. Tiles of the picture without water near them stay empty, and without water ahead the pass is left out. It uses the shadows, the lamps and the sky of the frame, with the short light of the lower qualities.
 - The pass costs about as many vertices as the surface pass, because all models in its view count, even where little water shows. In `samples/flooded_ruin` it takes about as long as the light pass. Measure it with the profiler before you use it in a scene with many models.
+- `app.renderer.model_draws.set_in_mirror(model, false)` keeps all copies of a model out of the mirror, and the next picture shows it. The pass then draws fewer models. The model itself, its part below the water and its shadow stay. Each model starts with the switch on, also one that is loaded again. `mirror_models` in `describe.visibility` counts the copies that the mirror draws.
 - A frame has one mirror, and the first height counts. Other lakes, rivers and slopes keep the trace through the picture.
 - It shows models, lamps and the sky. People, terrain, glass and particles are not in it.
 - Strong waves tear small bright things apart, such as a flame. Water in a sheltered place looks right with a `WaveStyle.strength` near 1.
