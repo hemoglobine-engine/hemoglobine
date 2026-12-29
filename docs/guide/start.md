@@ -50,7 +50,13 @@ The editor uses [the project template](../../templates/new_game/) to create an e
 
 When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
 
-The Terrain panel creates an optional `terrain.json` beside the level. Drag on the map to sculpt or paint, then choose **Create terrain** or **Save**. The game reloads the grid during editing. Projects without that file keep their flat field. Use `world.ground_at(x, z)` in rules to read the sculpted height at any position. The goal solver uses the same surface for landings and the edge of the field. Existing rules that read `world.ground` still get the flat field height.
+### Paint in the game picture
+
+Start a rules game and open **Terrain**. For a flat project choose **Create terrain** once and let the game load the grid. Choose **Paint in 3D** to enter Inspect. Move over the ground to see the brush radius in metres. Hold the left button to raise a hill, or drag to shape a ridge. Select Lower, Smooth, Flatten, Noise or Paint to use the other ground tools. The brush targets terrain, even behind a model. Only visible ground shows the rim.
+
+Release for one **Undo** step. Escape cancels the current stroke. **Stop painting in 3D** returns to the map and **Play** restores the saved ground in the game. Both keep the draft in the panel. **Reset** discards the draft. **Save** writes `terrain.json` beside the level, exits the tool and lets the game reload it. Use the overhead map to place plants and assign materials. Save those changes before previewing them in the picture.
+
+Projects without that file keep their flat field. Use `world.ground_at(x, z)` in rules to read the sculpted height at any position. The goal solver uses the same surface for landings and the edge of the field. Existing rules that read `world.ground` still get the flat field height.
 
 The project template samples the ground under the player at the start and end of each step. It keeps the level’s solid objects, allows small steps up and down, and blocks a rise above the ball’s step height. Older projects can adopt `move_ball` from [the project template](../../templates/new_game/rules.blood.txt). Each actor needs its own sample. The check uses the feet at each end of the step and can miss a narrow ridge crossed entirely within one step.
 

@@ -275,6 +275,10 @@ Before `app.begin_shadow_pass`, set `scene.render_settings.custom_materials = gr
 
 Each pixel has four bytes in red, green, blue, alpha order, one per layer. Rows run along x and increase toward positive z over the terrain extent. Zero leaves the original ground visible. Partial coverage fades to the original color. To repaint a rectangle, call `ground.update_weights(x, y, width, height, weights)?` with tightly packed rows before `ground.update`. Several edits share one upload in the next frame.
 
+The [Terrain panel](start.md#paint-in-the-game-picture) uses `landscape.TerrainFile.brush_hit` on the shown camera ray. It samples the same cubic grid as the rules. `landscape_view.LandscapeGround.set_brush` takes an XZ centre and a radius in metres. A zero radius clears it. The cursor uses the material pass and follows visible fragments, including coarse patches. Very narrow ridges can fall between ray samples or rendered vertices.
+
+In a rules game, the editor connection sends `terrain_preview` with the digest of the saved grid, an optional ring and complete replacement tiles of heights and weights. The game validates the batch before applying it. A changed height updates the rules, terrain bounds, streamed heights, roots and sun shadows. A reset or lost editor connection restores the last accepted file. This command has no file write. The panel keeps its usual check for outside changes at Save. Projects with their own drawing loop must supply their own drawing and input integration.
+
 The shader uses displacement to blend the boundaries, projects the maps from three sides on cliffs and fades detail with distance. The same sky exposure, wetness and snow applied to other materials reach these layers too.
 
 ### Stream a forest
