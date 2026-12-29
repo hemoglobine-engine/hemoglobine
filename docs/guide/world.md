@@ -59,7 +59,15 @@ Start the game and open **Light**. The list includes point and spot lamps from t
 
 Click a row to frame the lamp in Inspect. Drag the amber ring for reach or the blue ring for the full angle of a spot. Reach is in metres before group scale. A locked lamp needs unlocking before a drag. Press Escape to cancel or release to keep one undo step. Save the level to keep the dimensions.
 
-**Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file only keeps the shape. The sky controls work independently.
+**Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file keeps the shape and output. The sky controls work independently.
+
+### Set physical light units
+
+Select an unlocked lamp. **60 W bulb** sets 800 lm at 2700 K. **Candle** sets 1 cd at 1800 K. Each preset is one level edit. Choose **Lumen** for total light or **Candela** for intensity along the beam. Switching units converts the value and keeps the same light. A narrower spot concentrates the same lumens. With candela selected, its centre stays as bright.
+
+Type a nonnegative output and a temperature from 1667 to 25000 K, then press Enter or **Apply**. Lower temperatures look warmer. The lamp still uses reach, shadow and flicker. **Restore legacy** brings back its old colour, strength and soft falloff. Save the level to keep lamp edits.
+
+In **Sky and weather**, **Noon sun** previews a clear sky at hour 12, 105000 lux and EV100 15. A candle can be hard to see in sunlight. To compare the lamps indoors, try zero sun, zero fill and a lower EV100. **Auto exposure** returns to the game's metering. Use **Keep in level** and save to store the sky and exposure together. **Give the light back to the game** clears global choices and leaves the lamps alone. See [physical inputs](picture.md#physical-inputs) for the calibration.
 
 ### Set fog in Light
 

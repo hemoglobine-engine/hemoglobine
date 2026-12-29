@@ -204,6 +204,14 @@ Use `app.renderer.lighting_coverage()` or the `lighting` field of the harness `d
 - `lamps.bound_tiles` counts the shadow tiles in the view. `resident_units` and `capacity_units` count 128 × 128 blocks across the atlas, including cached shadows outside the view. `reduced` counts lamps using smaller tiles. Check `no_room` for failed allocations, `deferred` for pending updates, and `too_small` and `fire` for lamps that skip shadows by design.
 - During a pan, compare the four `cascades` by blend start, far distance and frames waiting for refresh. `nearby.contact_length` gives the requested length of contact shadows and `nearby.history_frames` counts frames since the last reset. These values describe the work sent to the GPU. Check the picture itself for flicker or seams.
 
+### Physical inputs
+
+A level lamp may add `"output":{"unit":"Lumen","value":800,"kelvin":2700}`. The [US DOE](https://www.energy.gov/cmei/femp/purchasing-energy-efficient-light-bulbs) gives the bulb reference. The candle uses `{"unit":"Candela","value":1,"kelvin":1800}` from [NIST](https://www.nist.gov/si-redefinition/candela) and [Unity](https://docs.unity3d.com/es/2017.4/ScriptReference/Light-colorTemperature.html). Without output, existing lamps retain their strength, colour and soft falloff. With it, both old fields remain available for restoring the lamp.
+
+For custom lights use `lighting.Photometry`, `lighting.BULB_60W` or `lighting.CANDLE`. Pass the same half-angle in radians to `problem`, `in_unit` and `color` as to the light, zero for a point. Check for problems first, then use the returned colour with `.InverseSquare`. The beam integrates the renderer's soft edge. A point emits 4π lumens per candela. The reach fade and near-source softening still apply. Unresolved cones and peak colours beyond half-float range at the softening distance are refused. The [Kang approximation](https://colour.readthedocs.io/en/develop/_modules/colour/temperature/kang2002.html) covers 1667–25000 K. The engine clips negative linear sRGB channels and normalizes luminance.
+
+Set optional `sun_lux` and `ev100` on `levels.LevelLight` or `flat_renderer.RenderSettings`. The first calibrates the clear noon beam on a perpendicular surface while preserving changes with time and cloud cover. The second replaces the exposure multiplier and auto gain for that frame. Raising EV by one halves the light before the film curve. [Filament](https://google.github.io/filament/main/filament.html) supplies the noon measurement and saturation exposure formula. The engine uses its existing atmospheric scale of 3.53 scene units per 127500 lux. Legacy emissive materials retain their existing scale.
+
 ## Posing a figure of rigid parts
 
 `skeleton.RigidSkin` moves the parts of a model that has one part for each joint, such as a door or a wooden figure:
