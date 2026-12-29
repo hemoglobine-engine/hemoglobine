@@ -111,7 +111,7 @@ Use editor action `light` with the field name and numeric text. Use `scrub` for 
 
 Use `level_add` with `{"item":"Fog volume","at":[0,0]}`. The group stores `"fog":{"shape":"box","density":0.018,"color":"#ffffff","feather":0.5}` by default. Use `level_item` for fields and `level_change` with the returned ID, for example `{"ids":[4],"values":{"shape":"ellipsoid","Rotation Y":45,"feather":0}}`. Use `level_transform` for normal stage edits. [Placement and limits](guide/world.md#place-a-fog-volume) apply to saved and live changes.
 
-The `level` row has `fixture` set to `fog`, a centred local bounding box and a world-space outline. In `rendering`, `fog_regions` counts placements submitted to the prepared grid, including those outside the view. It is zero when the grid is inactive. Rules games skip hidden and zero-density groups.
+The `level` row has `fixture` set to `fog`, a centred local bounding box and a world-space outline. In the `describe` reply, `rendering.fog_regions` counts placements submitted to the prepared grid, including those outside the view. Read `rendering.fog_grid` alongside it for dimensions from the same frame. It is zero when the grid is inactive. Rules games skip hidden and zero-density groups.
 
 ### Level fog
 
