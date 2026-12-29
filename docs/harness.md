@@ -26,7 +26,7 @@ FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.j
 
 It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. With a `terrain.json` beside the level, float and sink count from the sculpted height under the object. `kinds.json` beside the level says how large each kind is and what it looks like. `rules_game` reads the same file through `levels.KindTable`. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, and `count`. A walker goes over flat ground only.
 
-An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. A person can also accept faults: `tools/check_scenes.sh --accept` writes them into `known_faults.json`.
+An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. Nobody can mark a fault as accepted. It counts until it is mended.
 
 `tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
 
@@ -243,7 +243,7 @@ Unanswered changes stay visible. If either version changes before a decision, re
 
 Only a person can answer. Until the last change is resolved, the engine blocks agent edits, starts, builds, tests, packaging and goal measurements. A person can still start the game. Terminal programs retain their own file permissions.
 
-Two things stay possible, and a person should know them. The check for numbers reads the source of the rules. It follows names, constants, functions and lists, so a speed that is put together from 0 and 1 is refused, but it proves nothing about somebody who hides a number on purpose. And `apps/check_scenes --accept` is a program for the person: it writes `known_faults.json` without the engine, so in a project with a record the file shows up on the page Problems like any other change from outside, until the person accepts it.
+One thing stays possible, and a person should know it. The check for numbers reads the source of the rules. It follows names, constants, functions and lists, so a speed that is put together from 0 and 1 is refused, but it proves nothing about somebody who hides a number on purpose.
 
 What an agent cannot do, whichever program it runs in:
 

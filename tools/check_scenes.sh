@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Checks level files by plain computation, without a game, a window or a graphics card: tools/check_scenes.sh [FOLDER or FILE]... [--json] [--all] [--accept]
+# Checks level files by plain computation, without a game, a window or a graphics card: tools/check_scenes.sh [FOLDER or FILE]... [--json] [--all]
 # A folder means all levels below it, and a changed level, kinds.json, rules.json, .prefab or .body file means the levels that it has a part in. Without either it is the current folder.
-# --json prints the whole report, and --all also what passed. --accept writes the faults into known_faults.json beside the level, so that only later ones count. It is for persons, never for agents.
+# --json prints the whole report, and --all also what passed.
 # The exit code is 0 without a fault, 1 with one, and 2 when it could not check, so a build can refuse.
 # --hook [FOLDER] reads the JSON of a hook of Claude Code on stdin, and refuses with 2 and the faults on stderr. Anything else ends with 0.
 # After an edit (PostToolUse) it refuses while a level of that file has faults. At each end (Stop, SubagentStop, and PreToolUse of SubagentHandback) it refuses
-# until the faults are mended, or named in the last message. It also names the accepted faults that are not committed.
+# until the faults are mended, or named in the last message.
 # It builds the program once, and again when the code of the checks has changed. It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
 
