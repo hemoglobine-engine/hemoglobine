@@ -52,8 +52,7 @@ OutlineVertex outline_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceI
     return result;
 }
 
-[shader("fragment")]
-float4 outline_fs(OutlineVertex in) : SV_Target {
+[ForceInline] float4 outline_color(OutlineVertex in) {
     OutlineData outline = outlines[in.outline];
     int2 pixel = int2(in.at.xy), size = int2(output_size.xy), nearest = pixel;
     uint own = in.outline + 1, covering = outline_mask[uint2(pixel)];
@@ -71,4 +70,13 @@ float4 outline_fs(OutlineVertex in) : SV_Target {
     if (covering != 0 && outline_mask_depth[uint2(pixel)] > own_depth) return 0;
     if (outline.is_visible_through_walls < 0.5 && scene_depth_at(scene_depth_for_lines, in.at.xy) > own_depth / (1 - OUTLINE_DEPTH_MARGIN)) return 0;
     return float4(outline.color.rgb, saturate(outline.width + 1 - sqrt(float(nearest_squared))));
+}
+
+[shader("fragment")]
+float4 outline_fs(OutlineVertex in) : SV_Target { return outline_color(in); }
+
+[shader("fragment")]
+float4 outline_linear_fs(OutlineVertex in) : SV_Target {
+    float4 color = outline_color(in);
+    return float4(to_linear(saturate(color.rgb)) * film.display.x, color.a);
 }

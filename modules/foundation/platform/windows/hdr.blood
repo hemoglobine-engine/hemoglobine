@@ -1,0 +1,96 @@
+namespace platform
+
+// dxgi.h and dxgi1_6.h, IID_IDXGIFactory and IID_IDXGIOutput6 in WinGuid memory order.
+priv const FACTORY_ID: WinGuid = WinGuid { low: 0x44ae21c77b7166ec, high: 0x69e31a32aec91ab2 }
+priv const OUTPUT6_ID: WinGuid = WinGuid { low: 0x4b84aaec068346e8, high: 0xa1773f517f13d7ad }
+
+// Match DXGI_OUTPUT_DESC1.DeviceName to the active path before asking for
+// DISPLAYCONFIG_SDR_WHITE_LEVEL. Sizes, offsets and request IDs from wingdi.h.
+priv fn windows_paper(name: u64) -> f32 needs { Rt } {
+    let scratch = Arguments.open()
+    defer scratch.close()
+    let paths = scratch.reserve(4)
+    let modes = scratch.reserve(4)
+    // QDC_ONLY_ACTIVE_PATHS
+    if call_windows(user32(c"GetDisplayConfigBufferSizes"), 2, paths, modes) != 0 { return 0.0 }
+    let bytes = half_word_at(paths).to_u64() * 72
+    if bytes == 0 { return 0.0 }
+    let rows = allocate_memory(bytes + half_word_at(modes).to_u64() * 64)
+    defer Rt.free_memory(rows)
+    if call_windows(user32(c"QueryDisplayConfig"), 2, paths, rows, modes, rows + bytes, 0) != 0 { return 0.0 }
+    let read = user32(c"DisplayConfigGetDeviceInfo")
+    let request = scratch.reserve(84)
+    for i in 0..half_word_at(paths).to_u64() {
+        let source = rows + i * 72
+        // GET_SOURCE_NAME, header followed by 32 WCHARs.
+        set_half_word_at(request, 1)
+        set_half_word_at(request + 4, 84)
+        let _ = Rt.copy_bufs(request + 8, source, 12)
+        if call_windows(read, request) != 0 { continue }
+        if !same_display_name(name, request + 20) { continue }
+        // GET_SDR_WHITE_LEVEL takes the target adapter LUID and target id.
+        set_half_word_at(request, 11)
+        set_half_word_at(request + 4, 24)
+        let _ = Rt.copy_bufs(request + 8, source + 20, 12)
+        if call_windows(read, request) != 0 { return 0.0 }
+        // Microsoft DISPLAYCONFIG_SDR_WHITE_LEVEL, 1000 means 80 nits (scRGB 1).
+        return half_word_at(request + 20).to_f32() / 1000.0
+    }
+    0.0
+}
+
+priv fn same_display_name(a: u64, b: u64) -> bool needs { Rt } {
+    // CCHDEVICENAME in wingdi.h.
+    let first: [u16; 32] = [0; 32]
+    let second: [u16; 32] = [0; 32]
+    let _ = Rt.wide_at(mut first, a, 64)
+    let _ = Rt.wide_at(mut second, b, 64)
+    for i in 0..first.len {
+        if first[i] != second[i] { return false }
+        if first[i] == 0 { break }
+    }
+    true
+}
+
+// DXGI factory snapshots get stale when the user switches HDR. Take a fresh
+// one on a monitor change and at the refresh-rate polling interval.
+fn windows_range(monitor: u64) -> DisplayRange needs { Rt } {
+    let library = windows_system_library("dxgi.dll")
+    if library == 0 { return DisplayRange {} }
+    defer release_windows_library(library)
+    let create = Rt.win_find_in_library(library, c"CreateDXGIFactory")
+    if create == 0 { return DisplayRange {} }
+    let scratch = Arguments.open()
+    defer scratch.close()
+    let result = scratch.reserve(8)
+    if failed_windows(call_windows(create, scratch.put(FACTORY_ID), result)) { return DisplayRange {} }
+    let factory = word_at(result)
+    defer release_interface(factory)
+    let output_id = scratch.put(OUTPUT6_ID)
+    // DXGI_OUTPUT_DESC1, Windows x64. EnumAdapters and EnumOutputs both
+    // follow the seven methods of IDXGIObject.
+    let desc = scratch.reserve(152)
+    let adapter_index: u64 = 0
+    while !failed_windows(call_interface(factory, 7, adapter_index, result)) {
+        let adapter = word_at(result)
+        defer release_interface(adapter)
+        adapter_index += 1
+        let output_index: u64 = 0
+        while !failed_windows(call_interface(adapter, 7, output_index, result)) {
+            let output = word_at(result)
+            defer release_interface(output)
+            output_index += 1
+            if failed_windows(call_interface(output, 0, output_id, result)) { continue }
+            let output6 = word_at(result)
+            defer release_interface(output6)
+            // IDXGIOutput6::GetDesc1, Monitor, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 and MaxLuminance.
+            if failed_windows(call_interface(output6, 27, desc)) || word_at(desc + 88) != monitor { continue }
+            if half_word_at(desc + 100) != 12 { return DisplayRange {} }
+            let paper = windows_paper(desc)
+            let peak = std.f32.from_bits(half_word_at(desc + 140)) / 80.0
+            if paper >= 1.0 && peak.is_finite() && peak > paper { return DisplayRange { paper, headroom: peak / paper } }
+            return DisplayRange {}
+        }
+    }
+    DisplayRange {}
+}

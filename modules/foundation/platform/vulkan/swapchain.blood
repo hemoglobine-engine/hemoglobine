@@ -7,6 +7,11 @@ namespace platform
     surface: u64
     swapchain: u64 = 0
     // What the window asked for, and what the pictures have. A window that somebody pulls larger can be a frame ahead.
+    monitor: u64 = 0
+    range_frames: u32 = 0
+    paper: f32 = 1.0
+    headroom: f32 = 1.0
+    linear: u32 = 0
     asked_w: u64 = 0
     asked_h: u64 = 0
     w: u64 = 0
@@ -74,12 +79,16 @@ fn create_vulkan_swapchain(device: VulkanDevice, surface: u64) -> Id needs { Rt 
 }
 
 // It gives nothing while the window has no area, or if no picture is free for a second. The size is that of the window in pixels.
-fn next_vulkan_drawable(id: Id, w: u64, h: u64) -> Option<Drawable> needs { Rt } {
+fn next_vulkan_drawable(id: Id, window: Window) -> Option<Drawable> needs { Rt } {
     let address = id.memory_address()
     let swapchain = load_struct<VulkanSwapchain>(address)
     let device = load_struct<VulkanDevice>(swapchain.device)
     // A frame that was thrown away has shown nothing, so its picture is still free.
     if swapchain.is_taken != 0 { return .Some(swapchain.drawable(id)) }
+    let (w, h) = (window.w, window.h)
+    if std.os.target() is .Windows && device.has_color_spaces != 0 {
+        swapchain.update_range(window)
+    }
     for _ in 0..2 {
         if swapchain.swapchain == 0 || swapchain.is_outdated != 0 || swapchain.asked_w != w || swapchain.asked_h != h {
             let has_images = device.renew_swapchain(mut swapchain, w, h)
@@ -96,8 +105,29 @@ fn next_vulkan_drawable(id: Id, w: u64, h: u64) -> Option<Drawable> needs { Rt }
     .None
 }
 
+// VkColorSpaceKHR, VK_EXT_swapchain_colorspace.
+priv const EXTENDED_SRGB_LINEAR: u32 = 1000104002
+
+priv fn VulkanSwapchain.update_range(mut chain: VulkanSwapchain, window: Window) needs { Rt } {
+    // winuser.h, MONITOR_DEFAULTTONEAREST. Zero disables HDR on the next frame.
+    let monitor = if window.allows_hdr { call_windows(user32(c"MonitorFromWindow"), window.handle.address(), 2) } else { 0 }
+    if monitor != chain.monitor || chain.range_frames == 0 || chain.is_outdated != 0 {
+        let display = if monitor != 0 { windows_range(monitor) } else { DisplayRange {} }
+        if monitor != chain.monitor || (display.headroom > 1.0) != (chain.headroom > 1.0) { chain.is_outdated = 1 }
+        chain.monitor = monitor
+        chain.paper = display.paper
+        chain.headroom = display.headroom
+        // Same interval as frame_loop.REFRESH_RATE_CHECK_INTERVAL.
+        chain.range_frames = 64
+    }
+    chain.range_frames -= 1
+}
+
 priv fn VulkanSwapchain.drawable(swapchain: VulkanSwapchain, id: Id) -> Drawable needs { Rt } {
-    Drawable { id, texture: TextureRef { id: vulkan_id(SwapchainImage.current(id).texture), w: swapchain.w, h: swapchain.h, format: .Bgra8 } }
+    let linear = swapchain.linear != 0
+    Drawable { id, texture: TextureRef {
+        id: vulkan_id(SwapchainImage.current(id).texture), w: swapchain.w, h: swapchain.h, format: if linear { .Rgba16F } else { .Bgra8 }
+    }, display: if linear { DisplayRange { paper: swapchain.paper, headroom: swapchain.headroom } } else { DisplayRange {} } }
 }
 
 // `VK_SUBOPTIMAL_KHR` still gives a picture. It is no reason for a new swapchain, because it stays for as long as the window has a size between two pixels.
@@ -154,7 +184,8 @@ priv fn VulkanDevice.renew_swapchain(device: VulkanDevice, mut swapchain: Vulkan
     size.width = std.num.clamp(size.width, window.min_image_extent.width, window.max_image_extent.width)
     size.height = std.num.clamp(size.height, window.min_image_extent.height, window.max_image_extent.height)
     if size.width == 0 || size.height == 0 { return false }
-    if !device.has_screen_format(mut arguments, swapchain.surface) { stop_vulkan("This window takes no pictures of the format B8G8R8A8_UNORM.") }
+    let pair = device.screen_format(mut arguments, swapchain.surface, swapchain.headroom > 1.0)
+    swapchain.linear = if pair.color_space == EXTENDED_SRGB_LINEAR { 1 } else { 0 }
 
     let min_image_count = std.num.max(window.min_image_count, WANTED_IMAGES)
     // 0 stands for no limit.
@@ -169,38 +200,53 @@ priv fn VulkanDevice.renew_swapchain(device: VulkanDevice, mut swapchain: Vulkan
     device.unlock_queue(state)
     device.destroy_images(mut swapchain)
     // This mode is the only one that every driver has, and it waits for the screen as `CAMetalLayer` does.
-    let info = arguments.put(VkSwapchainCreateInfoKHR {
-        surface: swapchain.surface, min_image_count, image_format: PixelFormat.Bgra8.vulkan_code(), image_color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, image_extent: size, image_array_layers: 1, image_usage: usage
+    let info = VkSwapchainCreateInfoKHR {
+        surface: swapchain.surface, min_image_count, image_format: pair.format, image_color_space: pair.color_space, image_extent: size, image_array_layers: 1, image_usage: usage
         image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE, pre_transform: window.current_transform, composite_alpha: if has_opaque { VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR } else { VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR }
         present_mode: VK_PRESENT_MODE_FIFO_KHR, clipped: VK_TRUE, old_swapchain: old
-    })
+    }
     let made_at = arguments.reserve(8)
-    check_vulkan(call_vulkan_once(device.calls.create_swapchain, device.device, info, 0, made_at), "vkCreateSwapchainKHR")
+    let result = call_vulkan_once(device.calls.create_swapchain, device.device, arguments.put(info), 0, made_at)
+    // vkCreateSwapchainKHR retires oldSwapchain even on failure. A display
+    // mode change between query and creation can invalidate the HDR pair.
     if old != 0 { let _ = call_vulkan_once(device.calls.destroy_swapchain, device.device, old, 0) }
+    if result != VK_SUCCESS && swapchain.linear != 0 {
+        pair = device.screen_format(mut arguments, swapchain.surface, false)
+        swapchain.linear = 0
+        info.old_swapchain = 0
+        info.image_format = pair.format
+        info.image_color_space = pair.color_space
+        result = call_vulkan_once(device.calls.create_swapchain, device.device, arguments.put(info), 0, made_at)
+    }
+    check_vulkan(result, "vkCreateSwapchainKHR")
     swapchain.swapchain = word_at(made_at)
     swapchain.asked_w = w
     swapchain.asked_h = h
     swapchain.w = size.width.to_u64()
     swapchain.h = size.height.to_u64()
     swapchain.is_outdated = 0
-    device.wrap_images(mut arguments, mut swapchain, usage)
+    device.wrap_images(mut arguments, mut swapchain, usage, pair.format)
     true
 }
 
-priv fn VulkanDevice.has_screen_format(device: VulkanDevice, mut arguments: Arguments, surface: u64) -> bool needs { Rt } {
+priv fn VulkanDevice.screen_format(device: VulkanDevice, mut arguments: Arguments, surface: u64, hdr: bool) -> VkSurfaceFormatKHR needs { Rt } {
     let count_at = arguments.reserve(8)
     let _ = call_vulkan_once(device.calls.get_surface_formats, device.physical_device, surface, count_at, 0)
     let formats = allocate_memory(std.num.max(half_word_at(count_at).to_u64(), 1) * std.mem.size_of<VkSurfaceFormatKHR>())
     defer Rt.free_memory(formats)
     let _ = call_vulkan_once(device.calls.get_surface_formats, device.physical_device, surface, count_at, formats)
+    let standard: Option<VkSurfaceFormatKHR> = .None
     for i in 0..half_word_at(count_at).to_u64() {
         let offered = load_struct<VkSurfaceFormatKHR>(formats + i * std.mem.size_of<VkSurfaceFormatKHR>())
-        if offered.format == PixelFormat.Bgra8.vulkan_code() && offered.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR { return true }
+        if hdr && offered.format == PixelFormat.Rgba16F.vulkan_code() && offered.color_space == EXTENDED_SRGB_LINEAR { return offered }
+        if offered.format == PixelFormat.Bgra8.vulkan_code() && offered.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR { standard = .Some(offered) }
     }
-    false
+    if standard is .Some(pair) { return pair }
+    stop_vulkan("This window takes no pictures of the format B8G8R8A8_UNORM.")
+    VkSurfaceFormatKHR {}
 }
 
-priv fn VulkanDevice.wrap_images(device: VulkanDevice, mut arguments: Arguments, mut swapchain: VulkanSwapchain, usage: u32) needs { Rt } {
+priv fn VulkanDevice.wrap_images(device: VulkanDevice, mut arguments: Arguments, mut swapchain: VulkanSwapchain, usage: u32, format: u32) needs { Rt } {
     let count_at = arguments.reserve(8)
     check_vulkan(call_vulkan_once(device.calls.get_swapchain_images, device.device, swapchain.swapchain, count_at, 0), "vkGetSwapchainImagesKHR")
     let images = arguments.reserve(half_word_at(count_at).to_u64() * 8)
@@ -218,7 +264,7 @@ priv fn VulkanDevice.wrap_images(device: VulkanDevice, mut arguments: Arguments,
         device.begin_commands(mut arguments, to_screen, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
         device.record_layout_change(mut arguments, to_screen, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
         device.end_commands(to_screen)
-        let row = SwapchainImage { texture: device.wrap_image(image, usage), to_general, to_screen, is_drawn: device.create_semaphore(mut arguments) }
+        let row = SwapchainImage { texture: device.wrap_image(image, usage, format), to_general, to_screen, is_drawn: device.create_semaphore(mut arguments) }
         store_struct(swapchain.images + i * std.mem.size_of<SwapchainImage>(), row)
     }
     swapchain.semaphores = allocate_memory((swapchain.image_count + 1) * std.mem.size_of<AcquiredSemaphore>())
@@ -226,10 +272,10 @@ priv fn VulkanDevice.wrap_images(device: VulkanDevice, mut arguments: Arguments,
 }
 
 // A texture that a pass draws into. Nobody uploads into it.
-priv fn VulkanDevice.wrap_image(device: VulkanDevice, image: u64, usage: u32) -> u64 needs { Rt } {
+priv fn VulkanDevice.wrap_image(device: VulkanDevice, image: u64, usage: u32, format: u32) -> u64 needs { Rt } {
     let address = allocate_memory(std.mem.size_of<VulkanTexture>())
     let made = VulkanTexture {
-        object: VulkanObject { device: device.address, kind: TEXTURE_OBJECT }, image, target_count: 1, format: PixelFormat.Bgra8.vulkan_code(), aspect: VK_IMAGE_ASPECT_COLOR_BIT, ownership: OWNS_VIEWS, mark: 0
+        object: VulkanObject { device: device.address, kind: TEXTURE_OBJECT }, image, target_count: 1, format, aspect: VK_IMAGE_ASPECT_COLOR_BIT, ownership: OWNS_VIEWS, mark: 0
     }
     made.targets = allocate_memory(8)
     set_word_at(made.targets, device.create_target_view(made, 0, 0))
