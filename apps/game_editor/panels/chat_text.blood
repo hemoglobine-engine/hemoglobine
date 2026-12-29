@@ -1,0 +1,147 @@
+namespace game_editor
+
+// The UI has one font per text box. Keep adjacent runs together on measured
+// lines so a change of face never forces a line break.
+priv struct ChatRun { text: str, face: u8 = ui.FACE_REGULAR, tint: u32 = INK }
+priv struct ChatBlock { runs: Vec<ChatRun> = [], size: f32 = TEXT_SIZE, code: bool = false }
+priv struct ChatLine { runs: Vec<ChatRun> = [], width: f32 = 0.0 }
+
+priv fn ChatBlock.inlines(mut block: ChatBlock, mut reader: md.Inlines, bytes: [u8]) {
+    let emphasis: u64 = 0
+    let link = false
+    reader.parse(bytes) { event =>
+        match event {
+            .Open { .. } => { emphasis += 1 }
+            .Close { .. } => { emphasis -= 1 }
+            .Link { .. } | .Image { .. } => { link = true }
+            .EndLink | .EndImage => { link = false }
+            .Code { text } => block.runs.push(ChatRun { text: std.text.from_utf8_lossy(text), face: ui.FACE_MONO, tint: GREEN })
+            .Autolink { text, .. } => block.runs.push(ChatRun { text: std.text.from_utf8_lossy(text), tint: BLUE })
+            .Text { text } | .Html { text } => block.runs.push(ChatRun { text: std.text.from_utf8_lossy(text), face: if emphasis > 0 || block.size > TEXT_SIZE { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, tint: if link { BLUE } else { INK } })
+            .Break { kind } => block.runs.push(ChatRun { text: if kind == .Soft { " " } else { "\n" } })
+        }
+    }
+}
+
+priv fn reply_blocks(source: str) -> Vec<ChatBlock> {
+    let blocks: Vec<ChatBlock> = []
+    let marker = ""
+    let quoted: u64 = 0
+    let numbers: Vec<u64> = []
+    md.parse_events(source, .Gfm) { batch, mut reader =>
+        for event in batch.events {
+            match event {
+                .Quote { count } => { quoted += count }
+                .EndQuote { count } => { quoted -= count }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        numbers.push(if kind is .Ordered { start } { start } else { 0 })
+                    }
+                    marker = match task { .Checked => "☑  ", .Unchecked => "☐  ", .None => "•  " }
+                    if kind is .Ordered { .. } && numbers.len() > 0 {
+                        let i = numbers.len() - 1
+                        marker = "${numbers[i]}. "
+                        numbers[i] += 1
+                    }
+                }
+                .EndList { count, .. } => { for _ in 0..count { let _ = (try { numbers.pop()? }).ok() } }
+                .EndItem => { marker = "" }
+                .Para { text, .. } | .Heading { text, .. } => {
+                    // Heading size from the symbols in look.blood.
+                    let block = ChatBlock { size: if event is .Heading { .. } { 16.0 } else { TEXT_SIZE } }
+                    if quoted > 0 { block.runs.push(ChatRun { text: "│ ", tint: FAINT }) }
+                    if marker != "" { block.runs.push(ChatRun { text: marker.clone(), tint: BLUE }) }
+                    marker = ""
+                    block.inlines(mut reader, text.slice(batch.text))
+                    blocks.push(move block)
+                }
+                .Rule => blocks.push(ChatBlock {})
+                .Code { text, .. } | .Raw { text } | .Table { text, .. } => {
+                    let words = std.text.from_utf8_lossy(text.slice(batch.text))
+                    blocks.push(ChatBlock { code: true, runs: [ChatRun { text: words, face: ui.FACE_MONO }] })
+                }
+            }
+        }
+    }
+    blocks
+}
+
+priv fn ChatLine.put(mut line: ChatLine, run: ChatRun, text: str, width: f32) {
+    let n = line.runs.len()
+    if n > 0 && line.runs[n - 1].face == run.face && line.runs[n - 1].tint == run.tint {
+        line.runs[n - 1].text = "${line.runs[n - 1].text}$text"
+    } else { line.runs.push(ChatRun { text: "$text", face: run.face, tint: run.tint }) }
+    line.width += width
+}
+
+priv fn ChatBlock.lines(block: ChatBlock, mut v: ui.View<Msg>, width: f32) -> Vec<ChatLine> {
+    let lines: Vec<ChatLine> = []
+    let line = ChatLine {}
+    for run in block.runs {
+        let font = ui.Font.sized(block.size, run.face)
+        let start: u64 = 0
+        for i in 0..(run.text.len() + 1) {
+            if i < run.text.len() && run.text.byte(i) != 32 && run.text.byte(i) != 10 { continue }
+            let end = if i < run.text.len() && run.text.byte(i) == 32 { i + 1 } else { i }
+            if end > start {
+                let token = "${run.text[start..end]}"
+                let advance = v.measure_text(token, font)
+                if line.width > 0.0 && line.width + advance > width {
+                    lines.push(move line)
+                    line = ChatLine {}
+                }
+                if advance <= width { line.put(run, token, advance) } else {
+                    // Long paths and compact JSON still fit the narrowest panel.
+                    for ch in token.chars() {
+                        let letter = std.text.from_scalar(ch)
+                        let size = v.measure_text(letter, font)
+                        if line.width + size > width {
+                            lines.push(move line)
+                            line = ChatLine {}
+                        }
+                        line.put(run, letter, size)
+                    }
+                }
+            }
+            if i < run.text.len() && run.text.byte(i) == 10 {
+                lines.push(move line)
+                line = ChatLine {}
+            }
+            start = i + 1
+        }
+    }
+    if line.runs.len() > 0 { lines.push(move line) }
+    lines
+}
+
+priv fn ChatBlock.draw(block: ChatBlock, mut v: ui.View<Msg>, index: u64, panel: f32) {
+    if block.runs.len() == 0 { return hairline(mut v, "rule-$index") }
+    // Right divider, chat padding and code inset from editor.blood and look.blood.
+    let inset = if block.code { 6.0 } else { 0.0 }
+    let width = panel - 1.0 - 2.0 * (8.0 + inset)
+    let lines = block.lines(mut v, width)
+    let style = filled(mut v, if block.code { WINDOW } else { PANEL }, ui.Insets.all(inset), inset)
+    v.col_ix(index, ui.Box { h: .Hug, style }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: block.size + 6.0 } }) { mut v =>
+                for k in 0..lines[i].runs.len() {
+                    let run: view ChatRun = lines[i].runs[k]
+                    word(mut v, "part-$k", run.text, block.size, run.tint, run.face)
+                }
+            }
+        }
+    }
+}
+
+fn draw_chat_text(mut v: ui.View<Msg>, key: str, text: str, width: f32, tint: u32, face: u8 = ui.FACE_REGULAR) {
+    let block = ChatBlock { code: face == ui.FACE_MONO, runs: [ChatRun { text: "$text", tint, face }] }
+    v.col(key, ui.Box { h: .Hug }) { mut v => block.draw(mut v, 0, width) }
+}
+
+fn draw_reply(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
+    let blocks = reply_blocks(text)
+    v.col(key, ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        line_of(mut v, "who", "Agent", SMALL_SIZE, BLUE, ui.FACE_SEMIBOLD)
+        for i in 0..blocks.len() { blocks[i].draw(mut v, i, width) }
+    }
+}

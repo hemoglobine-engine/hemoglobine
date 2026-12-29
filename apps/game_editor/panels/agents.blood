@@ -2,121 +2,255 @@ namespace game_editor
 
 const AGENTS: str = "agents"
 
-// The agent of this window, whose running program the workbench holds, and what agents ask the running game.
+@derive(Copy, Eq) enum ChatPage { Conversation, History, Models, Activity }
+
 struct AgentsPanel {
+    project: str = ""
+    page: ChatPage = .Conversation
+    selecting: Option<i64> = .None
+    chat_id: i64 = 0
+    history: Vec<workbench.ChatTitle> = []
     state: workbench.AgentState = .Ended
-    // The count of the workbench, which moves with each word of the agent.
     revision: u64 = 0
     notes: Vec<workbench.AgentNote> = []
+    running: str = ""
+    pending: Vec<workbench.PendingOrder> = []
+    expanded: Vec<u64> = []
+    save_error: str = ""
     note_count: u64 = 0
-    // How many notes of the agent the shell has read.
     told_notes: u64 = 0
     order: str = ""
     model: str = ""
     activity: Vec<harness.Activity> = []
-    // Moves with every row of the panel, so that they are drawn again only then.
     rows_revision: u64 = 1
+    reveal: bool = true
+    last_end: f32 = 0.0
 }
 
-enum AgentsMsg { Write(str), Send, Stop, PickModel(str) }
+enum AgentsMsg { Write(str), Send, Stop, PickModel(str), Page(ChatPage), Select(i64), Fold(u64), Drop(u64), Latest }
 
-fn agents_panel() -> Panel { Panel { name: AGENTS, place: .Bottom, label: { _ => "Agents" }, draw: Editor.draw_agents, event: "activity", hear: .Some(Editor.hear_activity), watch: .Some(Editor.look_at_agent), forget_game: .Some(Editor.forget_activity) } }
+fn agents_panel() -> Panel { Panel { name: AGENTS, place: .Right, label: { _ => "Agents" }, draw: Editor.draw_agents, event: "activity", hear: .Some(Editor.hear_activity), watch: .Some(Editor.look_at_agent), forget_game: .Some(Editor.forget_activity) } }
 
 fn Editor.receive_agents(mut editor: Editor, mut bench: workbench.Workbench, move msg: AgentsMsg) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    editor.sync_chat(mut bench)
     match move msg {
         .Write(text) => { editor.panels.agents.order = move text }
         .Send => editor.send_order(mut bench)
         .Stop => bench.stop_agent()
-        .PickModel(model) => { editor.panels.agents.model = move model }
+        .Drop(number) => bench.drop_order(number)
+        .Latest => { editor.panels.agents.reveal = true }
+        .PickModel(model) => {
+            editor.panels.agents.model = move model
+            editor.panels.agents.page = .Conversation
+        }
+        .Page(page) => {
+            if page == .History { editor.panels.agents.history = workbench.past_chats(editor.panels.agents.project) }
+            editor.panels.agents.page = page
+        }
+        .Select(id) => {
+            if bench.agents.any({ agent => agent.state == .Preparing || agent.state == .Working }) {
+                editor.refuse("Stop the current order before changing conversations.")
+                return
+            }
+            editor.panels.agents.selecting = .Some(id)
+            editor.panels.agents.state = .Ending
+            bench.stop_agent()
+            editor.sync_chat(mut bench)
+        }
+        .Fold(number) => {
+            if editor.panels.agents.expanded.any({ n => n == number }) { editor.panels.agents.expanded.retain({ n => n != number }) } else { editor.panels.agents.expanded.push(number) }
+            editor.panels.agents.rows_revision += 1
+        }
     }
+}
+
+// The game can change inside one workspace. Never show the departing child's
+// transcript or hand it an order while waiting for its shutdown.
+fn Editor.sync_chat(mut editor: Editor, mut bench: workbench.Workbench) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let project = if editor.project is .Some(i) { editor.projects[i].folder.clone() } else { editor.root.clone() }
+    if project != editor.panels.agents.project {
+        bench.stop_agent()
+        let model = if editor.panels.agents.project == "" { editor.panels.agents.model.clone() } else { "" }
+        editor.panels.agents = AgentsPanel { project, model, selecting: .Some(0), state: .Ending, rows_revision: editor.panels.agents.rows_revision + 1 }
+    }
+    let .Some(id) = editor.panels.agents.selecting else { return }
+    if bench.agents.any({ agent => agent.is_there() }) { return }
+    editor.panels.agents.selecting = .None
+    if bench.open_chat(editor.panels.agents.project, id) is .Some(reason) {
+        editor.look_at_agent(bench)
+        editor.refuse(reason)
+        return
+    }
+    editor.panels.agents.page = .Conversation
+    editor.panels.agents.order = ""
+    editor.panels.agents.expanded.clear()
+    editor.panels.agents.revision = 0
+    editor.panels.agents.reveal = true
+    editor.look_at_agent(bench)
+    editor.panels.agents.told_notes = editor.panels.agents.note_count
 }
 
 priv fn Editor.hear_activity(mut editor: Editor, value: str) {
     let .Some(row) = (try { std.json.decode<harness.Activity>(value)? }).ok() else { return }
     put_first(mut editor.panels.agents.activity, move row)
-    editor.panels.agents.rows_revision += 1
 }
 
 priv fn Editor.forget_activity(mut editor: Editor) {
     editor.panels.agents.activity.clear()
-    editor.panels.agents.rows_revision += 1
 }
 
 // Takes over what the agent has said since the last look.
 fn Editor.look_at_agent(mut editor: Editor, bench: workbench.Workbench) {
+    if editor.panels.agents.selecting.is_some() { return }
     for agent in bench.agents {
         if editor.panels.agents.revision == agent.revision && editor.panels.agents.state == agent.state { continue }
         editor.panels.agents.state = agent.state
         editor.panels.agents.revision = agent.revision
-        editor.panels.agents.notes = [note.clone() for note in agent.notes]
-        editor.panels.agents.note_count = agent.note_count
-        editor.panels.agents.rows_revision += 1
+        editor.panels.agents.chat_id = agent.chat_id
+        if agent.chat_id != 0 { editor.panels.agents.model = agent.model.clone() }
+        editor.panels.agents.save_error = agent.save_error.clone()
+        editor.panels.agents.running = agent.running.clone()
+        editor.panels.agents.pending = agent.pending.clone()
+        if agent.note_count != editor.panels.agents.note_count || agent.state == .Ended {
+            editor.panels.agents.notes = agent.notes.clone()
+            editor.panels.agents.note_count = agent.note_count
+            editor.panels.agents.rows_revision += 1
+        }
     }
 }
 
 // Only a person writes to the agent: the session of the editor has no command that ends here.
 fn Editor.send_order(mut editor: Editor, mut bench: workbench.Workbench) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     editor.open_panel(AGENTS)
+    editor.panels.agents.page = .Conversation
+    if editor.panels.agents.selecting.is_some() { editor.refuse("The previous agent is stopping."); return }
     if bench.order_agent(editor.panels.agents.order, editor.panels.agents.model) is .Some(reason) {
         editor.refuse(reason)
         return
     }
     editor.panels.agents.order = ""
-}
-
-priv fn state_words(state: workbench.AgentState) -> str {
-    match state { .Preparing => "gets its tools", .Working => "works", .Waiting => "has answered", .Ending => "ends", .Ended => "" }
+    editor.panels.agents.reveal = true
 }
 
 priv fn model_title(model: str) -> str { if model == "" { "Standard" } else { titled(model) } }
 
 priv fn Editor.draw_agents(editor: Editor, mut v: ui.View<Msg>) {
-    let agent: view AgentsPanel = editor.panels.agents
-    let is_there = agent.state != .Ended
-    v.row("order", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-        let spec = field_style(mut v, agent.order)
-        v.field("text", if is_there { "Write to the agent" } else { "What should an agent do in this project?" }, agent.order, spec) { move text => .Agents(.Write(text)) }
-        v.on_key(.Enter, ui.Mods {}, .Agents(.Send))
-        if is_there { word(mut v, "state", "The agent ${state_words(agent.state)}", SMALL_SIZE, if agent.state == .Waiting { GREEN } else { AMBER }) } else {
-            for i in 0..workbench.AGENT_MODELS.len {
-                let model = workbench.AGENT_MODELS[i].clone()
-                v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => editor.draw_choice(mut v, "model", model_title(model), agent.model == model, .Agents(.PickModel(model.clone()))) }
+    let chat: view AgentsPanel = editor.panels.agents
+    let busy = chat.state == .Working || chat.state == .Preparing || chat.state == .Ending
+    v.col("chat", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("bar", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if chat.page != .Conversation { symbol_button(mut v, "back", "chevron.left", "Back to chat", false, true, .Agents(.Page(.Conversation))) }
+            let title = match chat.page {
+                .Conversation => match chat.state { .Preparing => "Preparing tools", .Working => "Working…", .Ending => "Stopping…", _ => if chat.chat_id == 0 { "New chat" } else { "Chat" } }
+                .History => "Past chats"
+                .Models => "Choose model"
+                .Activity => "Game activity"
+            }
+            line_of(mut v, "title", title, TEXT_SIZE, if busy { AMBER } else { INK }, ui.FACE_SEMIBOLD)
+            if chat.page == .Conversation {
+                symbol_button(mut v, "activity", "waveform", "Game activity", false, true, .Agents(.Page(.Activity)))
+                symbol_button(mut v, "history", "clock", "Past chats", false, !busy, .Agents(.Page(.History)))
+                symbol_button(mut v, "new", "plus", "New chat", false, !busy, .Agents(.Select(0)))
             }
         }
-        text_button(mut v, "send", "Send", if agent.order.trim() == "" { .Quiet } else { .Strong }, .Agents(.Send))
-        if is_there { text_button(mut v, "stop", "Stop", .Plain, .Agents(.Stop)) }
-    }
-    v.col_rev("said", editor.panels.agents.rows_revision, ui.Box { gap: 1.0 }) { mut v =>
-        // The newest stands on top, beside the field.
-        for i in 0..agent.notes.len() { editor.draw_note(mut v, i, agent.notes[agent.notes.len() - 1 - i]) }
-        if editor.panels.agents.activity.len() > 0 { heading(mut v, "game", "In the running game") }
-        editor.draw_activity(mut v)
+        if chat.save_error != "" { v.text("failure", chat.save_error, text_style(mut v, SMALL_SIZE, AMBER)) }
+        match chat.page {
+            .History => v.scroll("history", list_box(mut v)) { mut v =>
+                if chat.history.len() == 0 { note(mut v, "empty", "No chats saved for this project yet.") }
+                for i in 0..chat.history.len() {
+                    let row: view workbench.ChatTitle = chat.history[i]
+                    list_row(mut v, i, row.title, RowLook { is_selected: row.id == chat.chat_id, detail: "${model_title(row.model)} · ${row.turns}" }, .Agents(.Select(row.id)))
+                }
+            }
+            .Models => v.scroll("models", list_box(mut v)) { mut v =>
+                for i in 0..workbench.AGENT_MODELS.len {
+                    let model = workbench.AGENT_MODELS[i].clone()
+                    list_row(mut v, i, model_title(model), RowLook { is_selected: model == chat.model }, .Agents(.PickModel(model)))
+                }
+            }
+            .Activity => v.scroll("activity", list_box(mut v)) { mut v => editor.draw_activity(mut v) }
+            .Conversation => {
+                v.scroll("messages", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    // A delta only changes the preview below this cached column.
+                    v.col_rev("said-${editor.right_width}", chat.rows_revision, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                        if chat.notes.len() == 0 { note(mut v, "empty", "Ask about this project. The agent can use only engine tools. Chats are saved on this computer.") }
+                        for i in 0..chat.notes.len() { editor.draw_note(mut v, i) }
+                    }
+                    if chat.running != "" {
+                        v.col_rev("preview-${editor.right_width}", chat.revision, ui.Box { h: .Hug }) { mut v => draw_reply(mut v, "running", chat.running, editor.right_width) }
+                    }
+                }
+                chat.draw_composer(mut v)
+            }
+        }
     }
 }
 
-priv fn Editor.draw_note(_editor: Editor, mut v: ui.View<Msg>, index: u64, said: workbench.AgentNote) {
-    let (who, tint) = match said.voice { .Person => ("You", RED), .Agent => ("Agent", BLUE), .Tool => ("calls", FAINT), .Answer => ("engine", if said.is_failure { AMBER } else { GREEN }), .Editor => ("Editor", if said.is_failure { AMBER } else { QUIET }) }
-    v.row_ix(index, ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
-        v.col("who", ui.Box { w: .Fixed { pt: 56.0 }, h: .Hug }) { mut v => line_of(mut v, "text", who, SMALL_SIZE, tint, ui.FACE_SEMIBOLD) }
-        // A call and its answer keep to one line, and words for a person show whole.
-        if said.voice == .Tool || said.voice == .Answer { line_of(mut v, "short", said.text.replace("\n", " "), SMALL_SIZE, QUIET, ui.FACE_MONO) } else {
-            let style = text_style(mut v, TEXT_SIZE, if said.is_failure { AMBER } else { INK })
-            v.text("text", said.text, style)
+priv fn AgentsPanel.draw_composer(chat: AgentsPanel, mut v: ui.View<Msg>) {
+    if chat.pending.len() > 0 {
+        hairline(mut v, "rule")
+        line_of(mut v, "count", "Queued · ${chat.pending.len()}", SMALL_SIZE, QUIET, ui.FACE_SEMIBOLD)
+        // no source: show two rows before scrolling. Buttons are 28 pt in look.blood.
+        v.scroll("queue", ui.Box { h: .Fixed { pt: std.num.min(2u64, chat.pending.len()).to_f32() * 28.0 } }) { mut v =>
+            for i in 0..chat.pending.len() {
+                let order: view workbench.PendingOrder = chat.pending[i]
+                v.row_ix(i, ui.Box { h: .Hug, align: .Center }) { mut v =>
+                    line_of(mut v, "order", "${i + 1}. ${order.text}", TEXT_SIZE, INK)
+                    symbol_button(mut v, "drop", "xmark", "Remove from queue", false, true, .Agents(.Drop(order.number)))
+                }
+            }
+        }
+    }
+    v.row("actions", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        if chat.state == .Ended { text_button(mut v, "model", "${model_title(chat.model)} ▾", .Quiet, .Agents(.Page(.Models))) } else {
+            line_of(mut v, "model", model_title(chat.model), SMALL_SIZE, QUIET)
+            if chat.state != .Ending { text_button(mut v, "stop", "Stop", .Plain, .Agents(.Stop)) }
+        }
+        if chat.state == .Ended { v.rect("space", ui.Box { w: .Fill, h: .Hug }) }
+        symbol_button(mut v, "latest", "arrow.down", "Latest message", false, true, .Agents(.Latest))
+    }
+    v.row("order", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let spec = field_style(mut v, chat.order)
+        v.field("text", "Write a message", chat.order, spec) { move text => .Agents(.Write(text)) }
+        v.on_key(.Enter, ui.Mods {}, .Agents(.Send))
+        text_button(mut v, "send", if chat.state == .Preparing || chat.state == .Working { "Queue" } else { "Send" }, if chat.order.trim() == "" { .Quiet } else { .Strong }, .Agents(.Send))
+    }
+}
+
+priv fn Editor.draw_note(editor: Editor, mut v: ui.View<Msg>, i: u64) {
+    let chat: view AgentsPanel = editor.panels.agents
+    let said: view workbench.AgentNote = chat.notes[i]
+    let number = chat.note_count - chat.notes.len() + i
+    if said.voice == .Answer && said.call != "" && chat.notes[..i].any({ n => n.voice == .Tool && n.call == said.call }) { return }
+    v.col_ix(number, ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        if said.voice == .Tool {
+            let result = if said.call == "" { Option<u64>.None } else { chat.notes.find_index({ n => n.voice == .Answer && n.call == said.call }) }
+            let open = chat.expanded.any({ n => n == number })
+            let failed = if result is .Some(at) { chat.notes[at].is_failure } else { false }
+            let name = std.text.split(said.text, " ")[0].clone()
+            let status = if failed { "Failed" } else if result.is_some() { "Done" } else { "Call" }
+            list_row(mut v, 0, name, RowLook { symbol: if open { "chevron.down" } else { "chevron.right" }, tint: if failed { AMBER } else if result.is_some() { GREEN } else { QUIET }, detail: status, is_selected: open }, .Agents(.Fold(number)))
+            if open {
+                draw_chat_text(mut v, "input", said.text, editor.right_width, QUIET, ui.FACE_MONO)
+                if result is .Some(at) { draw_chat_text(mut v, "result", chat.notes[at].text, editor.right_width, if failed { AMBER } else { GREEN }, ui.FACE_MONO) }
+            }
+        } else if said.voice == .Agent { draw_reply(mut v, "answer", said.text, editor.right_width) } else {
+            let person = said.voice == .Person
+            line_of(mut v, "who", if person { "You" } else { said.voice.name() }, SMALL_SIZE, if person { INK } else { QUIET }, ui.FACE_SEMIBOLD)
+            draw_chat_text(mut v, "words", said.text, editor.right_width, if said.is_failure { AMBER } else if person { INK } else { QUIET })
         }
     }
 }
 
 priv fn Editor.draw_activity(editor: Editor, mut v: ui.View<Msg>) {
-    if editor.panels.agents.activity.len() == 0 && editor.panels.agents.notes.len() == 0 { note(mut v, "none", "An agent gets the tools of the engine and nothing else: no shell and no files. What it says and does shows up here, and also what other agents ask the running game.") }
+    if editor.panels.agents.activity.len() == 0 { note(mut v, "none", "No agent activity in the running game.") }
     for i in 0..editor.panels.agents.activity.len() {
         let row: view harness.Activity = editor.panels.agents.activity[i]
         let has_failed = row.is_failure || row.answer.starts_with("{\"passed\":false")
-        v.row_ix(i, ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            symbol(mut v, "mark", if has_failed { "xmark.circle.fill" } else { "checkmark.circle.fill" }, 13.0, 11.0, if has_failed { RED } else { GREEN })
-            v.col("who", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug }) { mut v => line_of(mut v, "text", row.who, SMALL_SIZE, BLUE) }
-            v.col("command", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug }) { mut v => line_of(mut v, "text", row.command, SMALL_SIZE, INK, ui.FACE_SEMIBOLD) }
-            line_of(mut v, "arguments", request_words(row.arguments), SMALL_SIZE, QUIET)
-            line_of(mut v, "answer", answer_words(row.answer), SMALL_SIZE, if has_failed { AMBER } else { INK })
+        v.col_ix(i, ui.Box { h: .Hug }) { mut v =>
+            line_of(mut v, "who", "${row.who} · ${row.command}", TEXT_SIZE, BLUE, ui.FACE_SEMIBOLD)
+            draw_chat_text(mut v, "arguments", request_words(row.arguments), editor.right_width, QUIET)
+            draw_chat_text(mut v, "answer", answer_words(row.answer), editor.right_width, if has_failed { AMBER } else { INK })
         }
     }
 }
@@ -161,4 +295,32 @@ fn answer_words(text: str) -> str {
         return std.text.join(words, "; ")
     }
     request_words(text)
+}
+
+// Follow new output only if the person was at the end, or requested Latest.
+priv fn AgentsPanel.follow(mut chat: AgentsPanel, mut scene: ui.Scene<Msg>, now: u64) -> bool {
+    let id = ui.Id.root().child("root").child("main").child("middle").child("right").child("chat").child("messages")
+    let .Some(area) = scene.rect_of(id) else { return false }
+    let .Some(bounds) = scene.scroll_range(area.x + area.w / 2.0, area.y + area.h / 2.0) else { return false }
+    if bounds.key != id.bits { return false }
+    let current = scene.scroll_of(id)
+    let at_end = current >= chat.last_end
+    chat.last_end = bounds.most
+    if !chat.reveal && !at_end { return false }
+    chat.reveal = false
+    if current == bounds.most { return false }
+    scene.eph.scroll_by(id, bounds.most - scene.eph.scroll_at(id, now).x, bounds.most, now)
+}
+
+fn Editor.follow_chat(mut editor: Editor, mut runner: ui.app.Runner<Pane, Msg>) {
+    if editor.open_right != AGENTS || editor.panels.agents.page != .Conversation { return }
+    let .Some(slot) = runner.find_slot(.Main) else { return }
+    let leased = runner.take_slot(slot)
+    let moved = false
+    if move leased is .Some(window) {
+        defer runner.restore_slot(slot, move window)
+        let now = window.session.now_ns()
+        moved = editor.panels.agents.follow(mut window.session.scene, now)
+    }
+    if moved { runner.invalidate(.Main) }
 }

@@ -1,0 +1,99 @@
+namespace workbench
+
+// One file per conversation in editor data, never in the project or in Claude's store.
+@derive(std.Json) struct Chat {
+    id: i64
+    title: str
+    model: str
+    notes: Vec<AgentNote>
+}
+
+pub struct ChatTitle { pub id: i64, pub title: str, pub turns: u64, pub model: str }
+
+fn chat_folder(project: str) -> str needs { std.sys.Env } {
+    let .Some(base) = platform.data_folder("Hemoglobine Editor") else { return "" }
+    let key = std.text.to_hex(std.hash.blake3(std.bytes.of_str(project)).to_vec())
+    "$base/Chats/$key"
+}
+
+priv fn read_chat(folder: str, id: i64) -> Option<Chat> needs { std.sys.Fs } {
+    if folder == "" { return .None }
+    let .Some(text) = (try { std.sys.Fs.read_text("$folder/$id.json")? }).ok() else { return .None }
+    let .Some(chat) = (try { std.json.decode<Chat>(text)? }).ok() else { return .None }
+    if chat.id != id || !AGENT_MODELS.any({ known => known == chat.model }) { return .None }
+    .Some(move chat)
+}
+
+// Read on opening History, newest first. A damaged file cannot hide the others.
+pub fn past_chats(project: str) -> Vec<ChatTitle> needs { std.sys.Fs, std.sys.Env } {
+    let folder = chat_folder(project)
+    if folder == "" { return [] }
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return [] }
+    let ids: Vec<i64> = []
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        if (try { std.num.parse_i64(name[..name.len() - ".json".len()])? }).ok() is .Some(id) { ids.push(id) }
+    }
+    ids.sort()
+    let titles: Vec<ChatTitle> = []
+    for i in 0..ids.len() {
+        let .Some(chat) = read_chat(folder, ids[ids.len() - i - 1]) else { continue }
+        let turns: u64 = 0
+        for note in chat.notes { if note.voice == .Person { turns += 1 } }
+        titles.push(ChatTitle { id: chat.id, title: chat.title.clone(), turns, model: chat.model.clone() })
+    }
+    titles
+}
+
+// Select without launching anything. The next order starts a fresh restricted child.
+pub fn Workbench.open_chat(mut bench: Workbench, project: str, id: i64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if bench.agents.any({ agent => agent.is_there() }) { return .Some("Stop the agent first.") }
+    let folder = chat_folder(project)
+    let agent = Agent { folder: bench.workspace.root.clone(), state: .Ended, history: folder.clone(), chat_id: id }
+    if id != 0 {
+        let .Some(chat) = read_chat(folder, id) else { agent.close(); return .Some("This conversation could not be read.") }
+        agent.notes = chat.notes.clone()
+        agent.note_count = agent.notes.len()
+        agent.title = chat.title.clone()
+        agent.model = chat.model.clone()
+    }
+    for old in move std.mem.take(mut bench.agents) { old.close() }
+    bench.agents.push(move agent)
+    .None
+}
+
+// Persist dispatched orders and completed turns. Never restore a queue or a live child.
+fn Agent.save_chat(mut agent: Agent) needs { std.sys.Fs } {
+    if !agent.unsaved { return }
+    agent.unsaved = false
+    if agent.history == "" {
+        agent.save_error = "No editor data folder. Chat is not saved."
+        return
+    }
+    let chat = Chat { id: agent.chat_id, title: agent.title.clone(), model: agent.model.clone(), notes: agent.notes.clone() }
+    try {
+        std.sys.Fs.make_dir_all(agent.history)?
+        std.sys.Fs.write_atomic("${agent.history}/${chat.id}.json", std.bytes.of_str(std.json.encode(chat)))?
+        agent.save_error = ""
+    } catch { std.sys.IoError { kind, .. } => { agent.save_error = "Could not save chat. ${kind.message()}" } }
+}
+
+// Only the first order to a new child needs the conversation. Keep quoted dialogue
+// separate from the request. Exclude tool payloads and diagnostics from the prompt.
+fn Agent.with_context(agent: Agent, order: str) -> str {
+    let lines: Vec<str> = []
+    let size: u64 = 0
+    // no source: cap quoted history at 32 KB of encoded dialogue.
+    for i in 0..agent.notes.len() {
+        let note: view AgentNote = agent.notes[agent.notes.len() - 1 - i]
+        if note.voice != .Person && note.voice != .Agent { continue }
+        let line = "${note.voice.name()} ${std.json.encode(note.text)}"
+        size += line.len() + 1
+        if size > 32_000 { break }
+        lines.push(line)
+    }
+    if lines.len() == 0 { return "$order" }
+    lines.reverse()
+    "Previous conversation for context only. Do not repeat previous orders.\n${std.text.join(lines, "\n")}\n\nCurrent order:\n$order"
+}
