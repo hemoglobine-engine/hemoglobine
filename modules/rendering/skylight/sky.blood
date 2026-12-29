@@ -3,6 +3,8 @@ namespace skylight
 @derive(Copy) pub struct Sky {
     pub sun_color: math.Vec3
     pub sun_direction: math.Vec3
+    // Progress along the shadow arc. A hidden moon contributes no beam even at 1.
+    pub moon_share: f32 = 0.0
     pub zenith_color: math.Vec3
     pub horizon_color: math.Vec3
     pub ground_color: math.Vec3 = math.Vec3 { x: 0.24, y: 0.25, z: 0.16 }
@@ -60,19 +62,48 @@ priv fn clear_day(day: time_of_day.Day, air: Option<atmosphere.Air>) -> Sky {
     sky.day = .Some(day)
     let .Some(own_air) = air else { return sky }
     let lit_air = own_air.at(day)
-    let (direction, color) = lit_air.brightest()
-    sky.sun_direction = above_horizon(direction)
-    sky.sun_color = color
+    let heavens = lit_air.heavens
+    let (sun, moon) = lit_air.ground_lights()
+    let elevation = std.f32.asin(std.f32.clamp(heavens.sun_direction.y, -1.0, 1.0)) * 180.0 / std.f32.PI
+    sky.moon_share = moon_share(elevation)
+    sky.sun_direction = shadow_arc(heavens.sun_direction, heavens.moon_direction, sky.moon_share)
+    sky.sun_color = sun.lerp(moon, sky.moon_share)
     sky.lit_air = .Some(lit_air)
     sky
 }
 
-// A light at the horizon would cast endless shadows, so it stays 1 degree above it, as in `usual_sky`.
+// Transfer the beam from sunset to the existing moonlight key. Evaluate
+// by elevation so reverse scrubs trace exactly the same path as playback.
+priv fn moon_share(elevation: f32) -> f32 {
+    1.0 - std.f32.smoothstep(MOONLIGHT_ELEVATION.to_f32(), 0.0, elevation)
+}
+
+// Ease the one-degree shadow floor into the true direction with matching
+// slopes at zero and twice the floor. Even at nadir the result is defined.
 priv fn above_horizon(direction: math.Vec3) -> math.Vec3 {
-    let (sine, cosine) = std.f32.sin_cos(std.f32.PI / 180.0)
-    if direction.y >= sine { return direction }
-    let level = math.Vec3.new(direction.x, 0.0, direction.z).normalize_or_zero().scale(cosine)
-    math.Vec3.new(level.x, sine, level.z)
+    let floor = std.f32.tan(std.f32.PI / 180.0)
+    let level = math.Vec3.new(direction.x, 0.0, direction.z)
+    let limit = floor * level.length()
+    if direction.y >= 2.0 * limit { return direction }
+    let y = if direction.y <= 0.0 { floor } else { limit + direction.y * direction.y / (4.0 * limit) }
+    math.Vec3.new(direction.x, y, direction.z).normalize_or_zero()
+}
+
+// Quadratic Bezier through up. Even opposite lights cannot cancel, and
+// no azimuth seam or arbitrary choice of east/west enters the handoff.
+priv fn shadow_arc(sun: math.Vec3, moon: math.Vec3, share: f32) -> math.Vec3 {
+    if share <= 0.0 { return above_horizon(sun) }
+    if share >= 1.0 { return above_horizon(moon) }
+    let rise = above_horizon(sun).lerp(math.Vec3.Y, share)
+    let fall = math.Vec3.Y.lerp(above_horizon(moon), share)
+    rise.lerp(fall, share).normalize_or_zero()
+}
+
+priv fn painted_direction(height: f64, way: f64) -> math.Vec3 {
+    let rad = std.f64.PI / 180.0
+    let (se, ce) = std.f64.sin_cos(height * rad)
+    let (sin, cos) = std.f64.sin_cos(way * rad)
+    math.Vec3.new((sin * ce).to_f32(), se.to_f32(), (-cos * ce).to_f32())
 }
 
 priv fn usual_sky(day: time_of_day.Day) -> Sky {
@@ -81,12 +112,12 @@ priv fn usual_sky(day: time_of_day.Day) -> Sky {
     let k: u64 = 0
     while k + 2 < SKY_KEYFRAMES.len() && x > SKY_KEYFRAMES[k + 1].sun_elevation { k += 1 }
     let t = (x - SKY_KEYFRAMES[k].sun_elevation) / (SKY_KEYFRAMES[k + 1].sun_elevation - SKY_KEYFRAMES[k].sun_elevation)
-    let rad = std.f64.PI / 180.0
-    let (high, way) = if el > MOONLIGHT_ELEVATION { (std.f64.max(el, 1.0), az) } else { (38.0f64, 140.0f64) }
-    let (se, ce) = std.f64.sin_cos(high * rad)
-    let (sin, cos) = std.f64.sin_cos(way * rad)
+    let share = moon_share(el.to_f32())
+    // Keep the original painted night direction and meet its dark key with zero slope.
+    let fade = if k == 0 || k == 1 { std.f32.smoothstep(0.0, 1.0, t) } else { t }
     Sky {
-        sun_direction: math.Vec3.new((sin * ce).to_f32(), se.to_f32(), (-cos * ce).to_f32()), sun_color: SKY_KEYFRAMES[k].sun_color.lerp(SKY_KEYFRAMES[k + 1].sun_color, t),
+        sun_direction: shadow_arc(painted_direction(el, az), painted_direction(38.0, 140.0), share), moon_share: share
+        sun_color: SKY_KEYFRAMES[k].sun_color.lerp(SKY_KEYFRAMES[k + 1].sun_color, fade),
         zenith_color: SKY_KEYFRAMES[k].zenith_color.lerp(SKY_KEYFRAMES[k + 1].zenith_color, t), horizon_color: SKY_KEYFRAMES[k].horizon_color.lerp(SKY_KEYFRAMES[k + 1].horizon_color, t)
     }
 }
@@ -118,25 +149,28 @@ pub fn Sky.with_clouds(requested: Sky, cloud_cover: f32) -> Sky {
 pub fn Sky.with_sun_lux(sky: Sky, lux: f32) -> Sky {
     let reference = sky.sun_color.dot(LUMINANCE) / light_through_clouds(sky.cloud_cover)
     if sky.day is .Some(day) {
-        let (height, _) = day.sun_angles()
-        if height <= MOONLIGHT_ELEVATION { return sky }
-        if day.hour != 12.0 {
-            let air: Option<atmosphere.Air> = if sky.lit_air is .Some(lit) { .Some(lit.air) } else { .None }
-            reference = clear_day(time_of_day.Day { hour: 12.0, ..day }, air).sun_color.dot(LUMINANCE)
+        let noon = time_of_day.Day { hour: 12.0, ..day }
+        if sky.lit_air is .Some(lit) {
+            let (sun, _) = lit.air.at(noon).ground_lights()
+            reference = sun.dot(LUMINANCE)
+        } else {
+            let high = usual_sky(noon)
+            if high.moon_share == 1.0 { return sky }
+            reference = high.sun_color.dot(LUMINANCE)
         }
     }
     if reference <= 0.0 { return sky }
     let factor = lux * atmosphere.scene_per_lux() / reference
+    let ambient = factor * (1.0 - sky.moon_share) + sky.moon_share
     let result = sky
-    result.zenith_color = sky.zenith_color.scale(factor)
-    result.horizon_color = sky.horizon_color.scale(factor)
+    result.zenith_color = sky.zenith_color.scale(ambient)
+    result.horizon_color = sky.horizon_color.scale(ambient)
     if sky.lit_air is .Some(lit) {
         let changed = atmosphere.LitAir { sun_light: lit.sun_light.scale(factor), ..lit }
         result.lit_air = .Some(changed)
-        let (direction, color) = changed.brightest()
-        result.sun_direction = above_horizon(direction)
-        result.sun_color = color.scale(light_through_clouds(sky.cloud_cover))
-    } else { result.sun_color = sky.sun_color.scale(factor) }
+        let (sun, moon) = changed.ground_lights()
+        result.sun_color = sun.lerp(moon, sky.moon_share).scale(light_through_clouds(sky.cloud_cover))
+    } else if sky.moon_share < 1.0 { result.sun_color = sky.sun_color.scale(factor) }
     result
 }
 
