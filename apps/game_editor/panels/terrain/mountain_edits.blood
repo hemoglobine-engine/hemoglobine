@@ -1,0 +1,103 @@
+namespace game_editor
+
+@derive(Copy) enum MountainAction { Generate(u32), Erode(u64), Visibility }
+
+// Move the previous transfer into history. Regenerate the relief on a
+// seed change. A mask stroke only remembers bytes it actually touched.
+struct MountainChange {
+    seed: Option<u32>
+    visible: bool
+    sediment: u64
+    transfer: Vec<f32> = []
+}
+
+fn TerrainDocument.rebuild_mountains(mut doc: TerrainDocument) {
+    for i in 0..doc.file.heights.len() { doc.rebuild(i) }
+    doc.lay_roads()
+}
+
+fn TerrainEdit.exchange_mountains(mut edit: TerrainEdit, mut doc: TerrainDocument) {
+    if edit.visibility {
+        doc.stack.mountains.visible = !doc.stack.mountains.visible
+        return doc.rebuild_mountains()
+    }
+    let changed = false
+    if edit.mountains.take() is .Some(change) {
+        let current = MountainChange {
+            seed: doc.stack.mountains.seed, visible: doc.stack.mountains.visible
+            sediment: doc.stack.mountains.sediment, transfer: std.mem.take(mut doc.stack.mountains.transfer)
+        }
+        if change.seed != current.seed {
+            if change.seed is .Some(seed) { doc.stack.mountains.generate(doc.file.grid(), seed) }
+            else { doc.stack.mountains = landscape.MountainLayer {} }
+        }
+        doc.stack.mountains.visible = change.visible
+        doc.stack.mountains.sediment = change.sediment
+        doc.stack.mountains.transfer = move change.transfer
+        edit.mountains = .Some(move current)
+        changed = true
+    }
+    for i in edit.mask.keys() {
+        let current = doc.stack.mountains.mask[i]
+        doc.stack.mountains.mask[i] = edit.mask.lookup(i) ?? 0
+        edit.mask.insert(i, current)
+    }
+    if changed { doc.rebuild_mountains() }
+}
+
+fn TerrainBrush.mask_dab(brush: TerrainBrush, mut doc: TerrainDocument, influence: Map<u64, f32>, mut edit: TerrainEdit) {
+    if !doc.stack.mountains.visible || doc.stack.mountains.seed.is_none() { return }
+    for i in influence.keys_view() {
+        let old = doc.stack.mountains.mask[i]
+        let target = (255.0 * (influence.lookup(i) ?? 0.0)).round().to_u8()
+        let value = if brush.clear_mask { 0u8 } else { std.num.max(old, target) }
+        if value == old { continue }
+        if !edit.mask.contains(i) { edit.mask.insert(i, old) }
+        doc.stack.mountains.mask[i] = value
+    }
+    // An old simulation can extend beyond the new mask. Clear it once,
+    // atomically with the first change in this stroke.
+    if !edit.mask.is_empty() && !doc.stack.mountains.transfer.is_empty() {
+        edit.mountains = .Some(MountainChange {
+            seed: doc.stack.mountains.seed, visible: true, sediment: doc.stack.mountains.sediment
+            transfer: std.mem.take(mut doc.stack.mountains.transfer)
+        })
+        doc.rebuild_mountains()
+    }
+}
+
+fn TerrainDocument.change_mountains(mut doc: TerrainDocument, action: MountainAction, mut solvers: Vec<landscape.Erosion>, folder: str, mut problem: str) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let edit = TerrainEdit {}
+    match action {
+        .Generate(seed) => {
+            if doc.stack.mountains.seed == .Some(seed) && doc.stack.mountains.visible && doc.stack.mountains.transfer.is_empty() { return }
+            edit.mountains = .Some(MountainChange { seed: .Some(seed), visible: true, sediment: 0 })
+        }
+        .Visibility => {
+            if doc.stack.mountains.seed.is_none() { return }
+            edit.visibility = true
+        }
+        .Erode(sediment) => {
+            if sediment >= doc.file.layers.len() { return }
+            if !doc.stack.mountains.visible || !doc.stack.mountains.mask.any({ byte => byte != 0 }) {
+                problem = "Show the mountains and paint a mask to erode."
+                return
+            }
+            try {
+                if solvers.is_empty() { solvers.push(landscape.Erosion.open(folder)?) }
+                let transfer = solvers[0].run(doc.stack, doc.file.grid())?
+                if !transfer.any({ delta => delta != 0.0 }) {
+                    problem = "No downhill path inside this mask. Paint a larger area on a slope."
+                    return
+                }
+                if transfer == doc.stack.mountains.transfer && sediment == doc.stack.mountains.sediment { return }
+                edit.mountains = .Some(MountainChange { seed: doc.stack.mountains.seed, visible: true, sediment, transfer })
+            } catch {
+                std.sys.IoError { kind, path } => { problem = "$path: ${kind.message()}"; return }
+                platform.GpuError { message } => { problem = message.clone(); return }
+            }
+        }
+    }
+    edit.exchange(mut doc)
+    doc.record(move edit)
+}
