@@ -252,7 +252,10 @@ ground.draw(surface_pass.pass, app.renderer.view)
 
 - `terrain` is a `landscape.Terrain` in world coordinates. Its origin is the x and z of the first sample and may be negative. Pass the camera and the sun view unchanged. `cache_key` must change with the heights, extent or origin. The separate `Terrain.build_backdrop` generator still requires a zero origin.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
-- The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
+
+### Terrain in the rain pass
+
+The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
 ```blood
 let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
@@ -262,6 +265,10 @@ let shadow_pass = app.begin_shadow_pass(context.frame, scene)
 for cascade in 0..shadows.CASCADE_COUNT {
     let .Some(pass) = app.begin_cascade(mut shadow_pass, cascade) else { continue }
     ground.draw_shadows(pass, app.renderer.sun_view(cascade), app.renderer.view, terrain, cascade)
+    pass.end()
+}
+if app.begin_rain_pass(mut shadow_pass) is .Some(pass) {
+    ground.draw_rain(pass, app.renderer, terrain)
     pass.end()
 }
 let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
@@ -278,6 +285,8 @@ Use `--materials` in Forest to draw the existing hills with layered soil, grass,
 `samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
 
 Load up to four `landscape_view.GroundMaterial` layers with `GroundMaterial.load(gpu, folder, name, meters_per_tile)`, then call `ground.set_materials(gpu, move layers, width, height, weights)?` before a frame. The ground takes ownership of the textures. `ground.clear_materials()` releases them and returns to the original colors. At level replacement, `ground.free()` releases the patch buffers, sparse texture heaps, color texture and any paint layers.
+
+When rain or wetness needs shelter, draw landscape ground into the optional rain pass after the cascades. This adds the terrain height to the same map as roofs. End that pass before drawing surfaces. If you draw only models, the application handles the pass for you.
 
 Before `app.begin_shadow_pass`, set `scene.render_settings.custom_materials = ground.has_materials()` each frame. This prepares the filtered sky and reflectance table for painted terrain even in a landscape with no model groups. Keep the flag true if another custom surface also writes `SURFACE_HAS_MATERIAL`. GPU particles and volume fog request their sky lighting automatically.
 

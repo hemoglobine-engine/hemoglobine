@@ -690,7 +690,15 @@ For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Appl
 
 `Front.new(seconds)` sets the transition duration. The leading and trailing windows each span two thirds of it. Changing target starts from the current blend. Save `front.save_state()` and load with `front.restore(saved)` to retain the transition, duration, wind travel and ground. Existing saves with no gust load with no pulse in flight. The simpler `Weather` keeps its linear transitions.
 
-Wind is in metres per second, rain in millimetres per hour and fog density in inverse metres. The renderer uses shares for cloud cover, precipitation and wetness. The preview uses an artistic full rain rate of 25 mm/h and a storm fog distance of 100 metres. These and the window split have no source. At full rain the ground takes 12 seconds to go from dry to wet and 40 seconds to dry without rain, following Forest's accelerated climate. The fog uses the sky's horizon colour unless the game supplies a mist colour. Physical cloud volumes follow the wind. Painted skies and Low retain their own cloud motion. Wetness is uniform, including under cover.
+Wind is in metres per second, rain in millimetres per hour and fog density in inverse metres. The renderer uses shares for cloud cover, precipitation and wetness. The preview uses an artistic full rain rate of 25 mm/h and a storm fog distance of 100 metres. These and the window split have no source. At full rain the ground takes 12 seconds to go from dry to wet and 40 seconds to dry without rain, following Forest's accelerated climate. The fog uses the sky's horizon colour unless the game supplies a mist colour. Physical cloud volumes follow the wind. Painted skies and Low retain their own cloud motion. One wetness value tracks the storm. The surface shader masks its effect under roofs.
+
+### Rain and shelter
+
+In **Weather**, start **Storm**, then **Hold** the game. Under **Rain preview**, choose **Streaks** to see the nearby drops, **Sheets** for the distant grey curtains or **Splashes** for incoming drops and the spray at contact. Compare **All** with **Hidden** to check an interior. The sky, wind, fog and surface wetness stay the same when you switch views. Counts show submitted streaks, sheet planes and burst sites before clipping. **Return to game weather** clears the selection. The level never stores this view.
+
+Rain uses a vertical depth map centred on the camera's detail area. The highest shadow-casting model or participating landscape surface catches the drops. Under a roof the floor stays dry and you can still see rain through an opening. A dry, clear frame skips the pass. Wet ground keeps using it as the weather clears.
+
+The map spans 128 metres on each axis with 5 cm horizontal cells. The sheet stacks fade within that span. Bursts occupy a 20 metre square near the viewer. Thin edges, surfaces outside the map and geometry absent from the depth pass cannot reliably shelter the scene. This is a vertical footprint even in wind. Custom loops using `weather_view.render_settings_in` get model shelter automatically. For landscape ground, include the [terrain draw](world.md#terrain-in-the-rain-pass) in the rain pass. Rules games do this automatically.
 
 ### One wind field
 

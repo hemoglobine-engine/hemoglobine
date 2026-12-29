@@ -127,6 +127,10 @@ Send `preview_weather` to the game with `{"target":"storm"}` to start a transiti
 
 The reply reports elapsed simulation seconds, transition progress, cloud cover, horizontal wind in XZ, rainfall in mm/h, streak count and XYZ velocity, fog contribution and total mist density per metre, wetness, and the magnitude of the direct light colour. Speeds are in m/s. Use `hold` and `step` for repeatable observations. A look consumes no step.
 
+During a weather preview, send `inspect_rain` with `{"component":"Sheets"}`. The choices are `All`, `Hidden`, `Streaks`, `Sheets` and `Splashes`. The corresponding editor action is `weather` with name `rain` and the choice in `text`. The game rejects unknown choices and requests outside preview. Reset restores `All`.
+
+Read `rain_view`, `drops`, `sheets` and `splashes` in `weather`. The counts cover submitted streaks, sheet planes and burst sites before depth and shelter rejection. A hidden layer reports zero. The override leaves the weather clock and wetness alone.
+
 Use `send_gust` with `{}` to move a local gust through the view. To aim at world coordinates, supply both `x` and `z` in metres. The gust travels along the prevailing wind, reaches the chosen point after two simulation seconds and ends after four. The game refuses an incomplete point or a second gust while the first is active. Starting a gust forks the game weather if needed, starting from Clear when there is no reading. Use `preview_weather` with target `reset` to leave the preview.
 
 The `weather` reply includes `gust_active` throughout the crossing and `gust_m_s` for the local contribution in m/s. The signed `wind_x` and `wind_z` include that contribution. The rain velocity describes a reference streak at the same reading position. Each visible drop samples its own world position. No level edit is sent.

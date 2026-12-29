@@ -17,7 +17,18 @@ pub const SNOW_STYLE: FallStyle = FallStyle { max_count: 9000, fall_speed: 1.3, 
 
 priv struct Fall { style: FallStyle, amount: f32 = 0.0, velocity: math.Vec3 = math.Vec3.ZERO, offset: math.Vec3 = math.Vec3.ZERO }
 
+// Lagarde, Water drop 2a (Weather row 4). Each axis has layers on
+// both sides of the closest plane, so turning never swaps a stack.
+const RAIN_LAYERS: u64 = 4
+priv const MAX_SPLASHES: u64 = 60
+const BURST_SIZE: u64 = 6 // # no source: one incoming drop and five beads
+
+@derive(Copy, std.Json) pub enum RainView { All, Streaks, Sheets, Splashes, Hidden }
+
 pub struct FallingWeather {
+    pub rain_view: RainView = .All
+    priv sheets: platform.Pipeline
+    priv splashes: platform.Pipeline
     pub extent: math.Vec3 = math.Vec3 { x: 26.0, y: 16.0, z: 26.0 }
     priv falls: Vec<Fall>
     priv field: Option<weather.WindField> = .None
@@ -27,10 +38,25 @@ pub struct FallingWeather {
 }
 
 pub fn FallingWeather.new(gpu: platform.Gpu, shaders: shader_library.Shaders, rain: FallStyle = RAIN_STYLE, snow: FallStyle = SNOW_STYLE) -> FallingWeather needs { platform.Rt } fails { platform.GpuError } {
-    let descriptor = platform.PipelineDescriptor {
-        vertex_function: "fall_vs", fragment_function: "fall_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    let streaks = platform.PipelineDescriptor {
+        vertex_function: "fall_vs", fragment_function: "fall_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT]
+        depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
     }
-    FallingWeather { falls: [Fall { style: rain }, Fall { style: snow }], pipeline: gpu.create_pipeline(shaders.library("falling_weather")?, descriptor)?, depth_state: gpu.create_depth_state(.GreaterEqual, false) }
+    let sheets = platform.PipelineDescriptor {
+        vertex_function: "sheet_vs", fragment_function: "sheet_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT]
+        depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    }
+    let splashes = platform.PipelineDescriptor {
+        vertex_function: "splash_vs", fragment_function: "fall_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT]
+        depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    }
+    FallingWeather {
+        pipeline: gpu.create_pipeline(shaders.library("falling_weather")?, streaks)?
+        sheets: gpu.create_pipeline(shaders.library("falling_weather")?, sheets)?
+        splashes: gpu.create_pipeline(shaders.library("falling_weather")?, splashes)?
+        falls: [Fall { style: rain }, Fall { style: snow }]
+        depth_state: gpu.create_depth_state(.GreaterEqual, false)
+    }
 }
 
 pub fn FallingWeather.update(mut falling_weather: FallingWeather, wind: weather.Wind, conditions: weather.Conditions, seconds: f32) {
@@ -75,22 +101,57 @@ priv fn wrap_offset(offset: math.Vec3, size: math.Vec3) -> math.Vec3 {
     math.Vec3.new(offset.x - (offset.x / size.x).floor() * size.x, offset.y - (offset.y / size.y).floor() * size.y, offset.z - (offset.z / size.z).floor() * size.z)
 }
 
+pub fn FallingWeather.streak_count(falling: FallingWeather) -> u64 {
+    if falling.rain_view is .All || falling.rain_view is .Streaks { falling.rain_count() } else { 0 }
+}
+
+pub fn FallingWeather.sheet_count(falling: FallingWeather) -> u64 {
+    if falling.rain_count() == 0 { return 0 }
+    if falling.rain_view is .All || falling.rain_view is .Sheets { 2 * (2 * RAIN_LAYERS + 1) } else { 0 }
+}
+
+pub fn FallingWeather.splash_count(falling: FallingWeather) -> u64 {
+    if falling.rain_count() == 0 { return 0 }
+    if falling.rain_view is .All || falling.rain_view is .Splashes {
+        return (std.f32.clamp(falling.falls[0].amount, 0.0, 1.0) * MAX_SPLASHES.to_f32()).to_u64()
+    }
+    0
+}
+
 pub fn FallingWeather.draw(falling_weather: FallingWeather, pass: platform.RenderPass, view: camera.View, sky: skylight.Skylight) needs { platform.Rt } {
-    pass.set_pipeline(falling_weather.pipeline)
     pass.set_depth_state(falling_weather.depth_state)
     pass.set_cull_mode(.None)
     pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
     sky.bind_vertex(pass)
-    for fall in falling_weather.falls {
-        let count = fall.count()
-        if count == 0 { continue }
+    sky.bind_rain(pass)
+    pass.set_vertex_texture(skylight.RAIN_DEPTH_SLOT, sky.rain_depth())
+    for i in 0..falling_weather.falls.len() {
+        let fall = falling_weather.falls[i]
+        let count = if i == 0 { falling_weather.streak_count() } else { fall.count() }
+        let sheets = if i == 0 { falling_weather.sheet_count() } else { 0 }
+        let splashes = if i == 0 { falling_weather.splash_count() } else { 0 }
+        if count + sheets + splashes == 0 { continue }
         let tint = platform.float4_from(fall.style.color, fall.style.opacity)
-        pass.set_vertex_value(FALL_SLOT, FallData {
+        let data = FallData {
+            center: platform.float4_from(view.cam.detail_center(), if i == 0 { std.f32.clamp(fall.amount, 0.0, 1.0) } else { 0.0 })
             field: weather.wind_rows(falling_weather.field)
             offset: platform.float4_from(fall.offset, 0.0), velocity: platform.float4_from(fall.velocity, fall.style.wind_share), extent: platform.float4_from(falling_weather.extent, 0.0), tint
             width: fall.style.width, flutter: fall.style.flutter, seconds: falling_weather.seconds, streak_seconds: fall.style.streak_seconds
-        })
+        }
+        pass.set_vertex_value(FALL_SLOT, data)
+        pass.set_fragment_value(FALL_SLOT, data)
         pass.set_fragment_data(TINT_SLOT, [fall.style.color.x, fall.style.color.y, fall.style.color.z, fall.style.opacity])
-        pass.draw(.TriangleStrip, 0, 4, count, 0)
+        if sheets > 0 {
+            pass.set_pipeline(falling_weather.sheets)
+            pass.draw(.TriangleStrip, 0, 4, sheets, 0)
+        }
+        if count > 0 {
+            pass.set_pipeline(falling_weather.pipeline)
+            pass.draw(.TriangleStrip, 0, 4, count, 0)
+        }
+        if splashes > 0 {
+            pass.set_pipeline(falling_weather.splashes)
+            pass.draw(.TriangleStrip, 0, 4, splashes * BURST_SIZE, 0)
+        }
     }
 }
