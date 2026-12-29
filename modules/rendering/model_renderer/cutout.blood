@@ -1,0 +1,290 @@
+namespace model_renderer
+
+// How an instance opens. A `Prop` stands in the path of `CutoutPath` without hiding it, and stays whole near the ground. The round opening treats both alike.
+@derive(Copy, Eq) pub enum Opens { Never, Building, Prop }
+
+pub const CUTOUT_PATH_SIZE: u64 = 64
+// SANG, `sang_gpu_sweep_path`: steps from the ground to the height of the path, and three thirds of that height.
+priv const PATH_STEPS: u64 = 12
+priv const PATH_SLICES: u64 = 3
+// SANG: the least that a texel opens before a box near it needs the opening. It is a little below the start of the darker edge.
+priv const LEAST_PATH_SHARE: u32 = 60
+// SANG: more than the half edge in pixels, for the rounding of the box.
+priv const NEAR_MARGIN_PIXELS: f32 = 2.0
+priv const CUTOUT_FLOATS: u64 = 16
+priv const PATH_TEXELS: u64 = 4096
+
+// The round opening. `radius` and `edge_width` are pixels of the window. Surfaces between the camera and `focus` open, and what lies on the ground at `ground_height` under it stays.
+@derive(Copy) pub struct Cutout { pub focus: math.Vec3, pub ground_height: f32, pub radius: f32, pub edge_width: f32 }
+
+// The way that a parallel view keeps free, on a square of the ground. `field` has `CUTOUT_PATH_SIZE` bytes in a row, and the rows go along positive z: 0 stays, 128 is the edge, 255 is open.
+// It opens up to `height` above `ground_height`. A `Prop` stays whole below `prop_height`.
+pub struct CutoutPath { pub field: Vec<u8>, pub corner: math.Vec2, pub span: f32, pub ground_height: f32, pub height: f32, pub prop_height: f32 }
+
+// Paints a way along `points`. `half_width` lies at the middle of the edge, whose whole width is `edge_width`, in metres.
+// The square keeps `height` metres free on each side, because the view along a cube diagonal of `camera.Camera.isometric` moves the top of the way as far as it is high.
+pub fn CutoutPath.along(points: [math.Vec2], half_width: f32, edge_width: f32, ground_height: f32, height: f32, prop_height: f32) -> CutoutPath {
+    assert !points.is_empty() && half_width > 0.0 && edge_width > 0.0 && height > 0.0
+    let low = points[0]
+    let high = points[0]
+    for point in points {
+        low = low.min(point)
+        high = high.max(point)
+    }
+    // The outer texels of the field stay 0, so two of them lie around the edge on each side.
+    let reach = half_width + 0.5 * edge_width
+    let widest = std.f32.max(high.x - low.x, high.y - low.y) + 2.0 * (reach + height)
+    let texel = widest / (CUTOUT_PATH_SIZE - 4).to_f32()
+    let span = texel * CUTOUT_PATH_SIZE.to_f32()
+    let corner = low.add(high).scale(0.5).sub(math.Vec2.new(span * 0.5, span * 0.5))
+    let field: Vec<u8> = []
+    for row in 0..CUTOUT_PATH_SIZE { for column in 0..CUTOUT_PATH_SIZE {
+        let place = corner.add(math.Vec2.new((column.to_f32() + 0.5) * texel, (row.to_f32() + 0.5) * texel))
+        let nearest = place.sub(points[0]).length()
+        for i in 1..points.len() { nearest = std.f32.min(nearest, distance_to_line(place, points[i - 1], points[i])) }
+        let share = std.f32.clamp((nearest - half_width) / edge_width + 0.5, 0.0, 1.0)
+        field.push(((1.0 - share * share * (3.0 - 2.0 * share)) * 255.0 + 0.5).to_u8())
+    } }
+    CutoutPath { field: move field, corner, span, ground_height, height, prop_height }
+}
+
+priv fn distance_to_line(point: math.Vec2, from: math.Vec2, to: math.Vec2) -> f32 {
+    let line = to.sub(from)
+    let length_sq = line.dot(line)
+    let along = if length_sq > 0.0 { std.f32.clamp(point.sub(from).dot(line) / length_sq, 0.0, 1.0) } else { 0.0 }
+    point.sub(from.add(line.scale(along))).length()
+}
+
+// `disc`: the middle in pixels of the picture, the radius and half the edge. `limits.x` is the distance of the focus, and `limits.y` the height below which the disc opens nothing.
+// `path`: the corner, texels per metre, and `PATH_SLICES` divided by the height, 0 without a path. `ray`: the way on the ground for each metre down along the view, the height of the ground, and the least height above it at which a prop opens.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+pub struct CutoutData {
+    pub disc: simd<f32, 4>
+    pub limits: simd<f32, 4>
+    pub path: simd<f32, 4>
+    pub ray: simd<f32, 4>
+}
+
+// Pipelines that leave out the open part, for what `Renderer.draw_lights` and `Renderer.draw_transparent` draw.
+@derive(Copy) pub struct CutPipelines { pub emission: platform.Pipeline, pub light: platform.Pipeline, pub transparent: platform.Pipeline, pub textured_transparent: platform.Pipeline, pub glass: platform.Pipeline, pub blended: BlendedPipelines }
+
+// The path as the camera sees it. Each texel holds four shares, one for each height of a surface: the ground, and a third, two thirds and all of the height of the path.
+priv struct PathSweep { texels: Vec<u32> = [], slope: Option<math.Vec2> = .None, low: math.Vec2 = math.Vec2.ZERO, high: math.Vec2 = math.Vec2.ZERO }
+
+struct CutoutDraws {
+    priv solid: platform.Pipeline
+    priv textured: platform.Pipeline
+    priv material: platform.Pipeline
+    priv buffers: platform.RingBuffer
+    priv floats: Vec<f32> = []
+    priv path: Option<CutoutPath> = .None
+    priv sweep: PathSweep = PathSweep {}
+    opened: u64 = 0
+}
+
+// Makes the pipelines of the opening. A game that never opens anything does not call it.
+pub fn Renderer.load_cutout(mut renderer: Renderer, gpu: platform.Gpu, shaders: shader_library.Shaders) needs { platform.Rt } fails { platform.GpuError } {
+    if renderer.cutout_draws.is_some() { return }
+    let library = shaders.library("model_renderer")?
+    let formats = shader_library.SURFACE_COLOR_FORMATS
+    let solid = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_vs", fragment_function: "cut_solid_fs", color_formats: formats.to_vec(), depth_format: .Some(.Depth32F) })?
+    let textured = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_solid_vs", fragment_function: "cut_textured_fs", color_formats: formats.to_vec(), depth_format: .Some(.Depth32F) })?
+    let material = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "material_vs", fragment_function: "cut_material_fs", color_formats: formats.to_vec(), depth_format: .Some(.Depth32F) })?
+    renderer.cutout_draws = .Some(CutoutDraws { solid, textured, material, buffers: gpu.create_ring_buffer((CUTOUT_FLOATS + PATH_TEXELS) * 4) })
+}
+
+// `load_cutout` comes first. Without it there is nothing that could keep the path.
+pub fn Renderer.set_cutout_path(mut renderer: Renderer, move path: Option<CutoutPath>) {
+    if path is .Some(own) { assert own.field.len() == CUTOUT_PATH_SIZE * CUTOUT_PATH_SIZE && own.span > 0.0 && own.height > 0.0 }
+    if renderer.cutout_draws.take() is .Some(taken) {
+        let draws = move taken
+        draws.path = move path
+        draws.sweep.slope = .None
+        renderer.cutout_draws = .Some(move draws)
+    }
+}
+
+// A material that stays whole although its instance opens, such as a floor, gets `opens` false. All materials open until then. False if the model has no material of this name. A model without materials is one surface, and only its instance decides.
+pub fn Renderer.set_material_opens(mut renderer: Renderer, handle: ModelHandle, material: str, opens: bool) -> bool {
+    assert renderer.is_loaded(handle)
+    let is_found = false
+    for number in 0..renderer.entries[handle.index].materials.len() {
+        if renderer.entries[handle.index].model.materials[number].name != material { continue }
+        renderer.entries[handle.index].materials[number].opens = opens
+        is_found = true
+    }
+    is_found
+}
+
+// Only a model that stands still and keeps its shape opens. A character never does.
+fn ModelInstance.may_open(instance: ModelInstance) -> bool { instance.opens != .Never && !instance.is_character && !instance.is_moving && instance.pose.is_empty() }
+
+// Instances that the camera list left to the list of the filter `Opening` in this frame.
+pub fn Renderer.opened_count(renderer: Renderer) -> u64 { if renderer.cutout_draws is .Some(draws) { draws.opened } else { 0 } }
+
+// Tells if the camera list left this instance to the filter `Opening` in this frame.
+pub fn Renderer.is_opened(renderer: Renderer, handle: InstanceHandle) -> bool {
+    let number = handle.index / ROWS_PER_BLOCK
+    number < renderer.blocks.len() && renderer.blocks[number].opening >> (handle.index % ROWS_PER_BLOCK) & 1 == 1
+}
+
+// Chooses the marked instances that the opening can reach, and writes its numbers. Call it after `begin_frame` and before `cull_views`. If it gives back false, nothing opens in this frame, and the views need neither `Whole` nor `Opening`.
+pub fn Renderer.begin_cutout(mut renderer: Renderer, cutout: Option<Cutout>, view: camera.View) -> bool needs { platform.Rt } {
+    // The rows are clear since the last frame that opened something.
+    if cutout.is_none() && renderer.opened_count() == 0 { return false }
+    let .Some(taken) = renderer.cutout_draws.take() else { return false }
+    let draws = move taken
+    draws.opened = 0
+    for block in mut renderer.blocks { block.opening = 0 }
+    if cutout is .Some(own) {
+        let data = draws.cutout_data(own, view)
+        let opened: u64 = 0
+        for block in mut renderer.blocks { opened += block.mark_openings(data, draws.sweep, view) }
+        draws.opened = opened
+        if opened > 0 { draws.write(data) }
+    }
+    let is_open = draws.opened > 0
+    renderer.cutout_draws = .Some(move draws)
+    is_open
+}
+
+priv fn CutoutDraws.cutout_data(mut draws: CutoutDraws, cutout: Cutout, view: camera.View) -> CutoutData {
+    let middle = view.world_to_screen(cutout.focus)
+    let is_ahead = view.cam.contains_depth(middle.z)
+    // At least one pixel wide, as in SANG.
+    let half_edge = std.f32.max(cutout.edge_width * 0.5 * view.render_scale, 0.5)
+    // A surface below the feet and below the camera hides nothing of the body.
+    let lowest = std.f32.min(cutout.ground_height, view.cam.eye.y)
+    let data = CutoutData {
+        disc: platform.float4(middle.x, middle.y, if is_ahead { cutout.radius * view.render_scale } else { 0.0 }, half_edge), limits: platform.float4(middle.z, lowest, 0.0, 0.0)
+        path: platform.float4(0.0, 0.0, 0.0, 0.0), ray: platform.float4(0.0, 0.0, 0.0, 0.0)
+    }
+    let back = view.cam.back
+    if !view.cam.orthographic() || back.y < PARALLEL_LEAST_FALL { return data }
+    let slope = math.Vec2.new(-back.x / back.y, -back.z / back.y)
+    if draws.path.take() is .Some(taken) {
+        let path = move taken
+        let is_swept = if draws.sweep.slope is .Some(last) { last.x == slope.x && last.y == slope.y } else { false }
+        if !is_swept { draws.sweep.run(path, slope) }
+        data.path = platform.float4(path.corner.x, path.corner.y, CUTOUT_PATH_SIZE.to_f32() / path.span, PATH_SLICES.to_f32() / path.height)
+        data.ray = platform.float4(slope.x, slope.y, path.ground_height, path.prop_height)
+        draws.path = .Some(move path)
+    }
+    data
+}
+
+// SANG, `path_slope`: a view along the ground has no place where its rays end.
+priv const PARALLEL_LEAST_FALL: f32 = 0.000000001
+
+// Moves the field along the rays of the view, from the ground up to its height, and keeps the most open share of each place (SANG, `sang_gpu_sweep_path`).
+priv fn PathSweep.run(mut sweep: PathSweep, path: CutoutPath, slope: math.Vec2) {
+    let side = CUTOUT_PATH_SIZE.to_i64()
+    let texel = path.span / CUTOUT_PATH_SIZE.to_f32()
+    let shares: Vec<u8> = Vec.filled(PATH_TEXELS * 4, 0)
+    let low_x = side
+    let low_z = side
+    let high_x: i64 = -1
+    let high_z: i64 = -1
+    for step in 0..PATH_STEPS + 1 {
+        let height = path.height * step.to_f32() / PATH_STEPS.to_f32()
+        let shift_x = slope.x * height / texel
+        let shift_z = slope.y * height / texel
+        let whole_x = std.f32.floor(shift_x)
+        let whole_z = std.f32.floor(shift_z)
+        let (part_x, part_z) = (shift_x - whole_x, shift_z - whole_z)
+        let first_slice = (step + PATH_SLICES) / (PATH_STEPS / PATH_SLICES)
+        for z in 1..side - 1 { for x in 1..side - 1 {
+            let from_x = x - whole_x.to_i64()
+            let from_z = z - whole_z.to_i64()
+            if from_x < 0 || from_z < 0 || from_x > side || from_z > side { continue }
+            let near = std.f32.lerp(path.share_at(from_x, from_z), path.share_at(from_x - 1, from_z), part_x)
+            let far = std.f32.lerp(path.share_at(from_x, from_z - 1), path.share_at(from_x - 1, from_z - 1), part_x)
+            let share = std.f32.clamp(std.f32.lerp(near, far, part_z), 0.0, 255.0).to_u8()
+            let at = (z * side + x).to_u64() * 4
+            for slice in first_slice..PATH_SLICES + 1 { if share > shares[at + slice] { shares[at + slice] = share } }
+            if share.to_u32() < LEAST_PATH_SHARE { continue }
+            low_x = std.num.min(low_x, x)
+            low_z = std.num.min(low_z, z)
+            high_x = std.num.max(high_x, x)
+            high_z = std.num.max(high_z, z)
+        } }
+    }
+    sweep.texels.clear()
+    for i in 0..PATH_TEXELS { sweep.texels.push(shares[i * 4].to_u32() | shares[i * 4 + 1].to_u32() << 8 | shares[i * 4 + 2].to_u32() << 16 | shares[i * 4 + 3].to_u32() << 24) }
+    // Half a texel more on each side, because the shader mixes neighbours.
+    sweep.low = path.corner.add(math.Vec2.new((low_x.to_f32() - 0.5) * texel, (low_z.to_f32() - 0.5) * texel))
+    sweep.high = path.corner.add(math.Vec2.new((high_x.to_f32() + 1.5) * texel, (high_z.to_f32() + 1.5) * texel))
+    sweep.slope = .Some(slope)
+}
+
+priv fn CutoutPath.share_at(path: CutoutPath, x: i64, z: i64) -> f32 {
+    let side = CUTOUT_PATH_SIZE.to_i64()
+    if x < 0 || z < 0 || x >= side || z >= side { 0.0 } else { path.field[(z * side + x).to_u64()].to_f32() }
+}
+
+priv fn CutoutDraws.write(mut draws: CutoutDraws, data: CutoutData) needs { platform.Rt } {
+    draws.floats.clear()
+    platform.push_shader_data(mut draws.floats, data)
+    let has_path = std.simd.f32x4.to_array(data.path)[3] > 0.0
+    if has_path { for texel in draws.sweep.texels { draws.floats.push(std.f32.from_bits(texel)) } }
+    draws.buffers.next_buffer((CUTOUT_FLOATS + PATH_TEXELS) * 4).write_f32(0, draws.floats)
+}
+
+// The rows whose box the disc or the path can reach. Gives back how many there are.
+priv fn InstanceBlock.mark_openings(mut block: InstanceBlock, data: CutoutData, sweep: PathSweep, view: camera.View) -> u64 {
+    let rest = block.drawn & block.bits.opens & block.bits.shown
+    let disc = std.simd.f32x4.to_array(data.disc)
+    let limits = std.simd.f32x4.to_array(data.limits)
+    let path = std.simd.f32x4.to_array(data.path)
+    let ray = std.simd.f32x4.to_array(data.ray)
+    let marked: u64 = 0
+    while rest != 0 {
+        let row = rest.trailing_zeros()
+        rest &= rest - 1
+        let (low, high) = (block.low(row), block.high(row))
+        let is_near = disc[2] >= 1.0 && disc_reaches(low, high, disc, limits[0], view) || path[3] > 0.0 && path_reaches(low, high, sweep, math.Vec2.new(ray[0], ray[1]), ray[2])
+        if is_near { marked |= 1u64 << row }
+    }
+    block.opening = marked
+    marked.popcount()
+}
+
+priv fn disc_reaches(low: math.Vec3, high: math.Vec3, disc: [f32; 4], distance: f32, view: camera.View) -> bool {
+    let half = high.sub(low).scale(0.5)
+    let back = view.cam.back.abs()
+    let nearest = view.cam.eye.sub(low.add(half)).dot(view.cam.back) - half.dot(back)
+    if nearest >= distance { return false }
+    let (first, last) = view.screen_bounds(low, high)
+    let reach = disc[2] + disc[3] + NEAR_MARGIN_PIXELS
+    disc[0] + reach >= first.x * view.w && disc[0] - reach <= last.x * view.w && disc[1] + reach >= first.y * view.h && disc[1] - reach <= last.y * view.h
+}
+
+// Separating axes on the ground between the shadow of the box along the view and the swept path: x, z, and the normal of the slope.
+priv fn path_reaches(low: math.Vec3, high: math.Vec3, sweep: PathSweep, slope: math.Vec2, ground: f32) -> bool {
+    let rise = std.f32.max(high.y - ground, 0.0)
+    let shift = slope.scale(rise)
+    if high.x + std.f32.max(shift.x, 0.0) < sweep.low.x || low.x + std.f32.min(shift.x, 0.0) > sweep.high.x { return false }
+    if high.z + std.f32.max(shift.y, 0.0) < sweep.low.y || low.z + std.f32.min(shift.y, 0.0) > sweep.high.y { return false }
+    let normal = math.Vec2.new(-slope.y, slope.x)
+    let size = math.Vec2.new(std.f32.abs(normal.x), std.f32.abs(normal.y))
+    let box_middle = normal.x * (low.x + high.x) * 0.5 + normal.y * (low.z + high.z) * 0.5
+    let box_reach = size.x * (high.x - low.x) * 0.5 + size.y * (high.z - low.z) * 0.5
+    let path_middle = sweep.low.add(sweep.high).scale(0.5).dot(normal)
+    let path_reach = sweep.high.sub(sweep.low).scale(0.5).dot(size)
+    std.f32.abs(box_middle - path_middle) <= box_reach + path_reach
+}
+
+// The numbers and the path for the shaders below. The pass must hold the constants of the view for the fragments too.
+priv fn CutoutDraws.bind(draws: CutoutDraws, pass: platform.RenderPass) needs { platform.Rt } { pass.set_fragment_buffer(CUTOUT_SLOT, draws.buffers.current_buffer(), 0) }
+
+fn Renderer.bind_cutout(renderer: Renderer, pass: platform.RenderPass) needs { platform.Rt } { if renderer.cutout_draws is .Some(draws) { draws.bind(pass) } }
+
+// Draws the list of a view with the filter `Opening`, into the same targets as `draw_surfaces`.
+pub fn Renderer.draw_openings(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange = DrawRange {}) needs { platform.Rt } {
+    let .Some(draws) = renderer.cutout_draws else { return }
+    draws.bind(pass)
+    pass.set_fragment_data(camera.VIEW_SLOT, view.constants)
+    pass.set_depth_state(renderer.depth_state)
+    let whole = renderer.surface_materials()
+    renderer.draw_list(pass, view, list, range, draws.solid, .Some(draws.textured), .Front, .Some(MaterialPass { opening: .Some(draws.material), ..whole }))
+}

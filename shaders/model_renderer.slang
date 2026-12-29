@@ -1,5 +1,6 @@
 #include "camera.slang"
 #include "materials.slang"
+#include "model_cutout.slang"
 #include "model_placement.slang"
 #include "model_textures.slang"
 #include "model_vertices.slang"
@@ -75,6 +76,34 @@ SurfaceOutput masked_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFa
     float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     SurfaceOutput out = material_surface(in, color.rgb, is_behind);
     if (is_cut_out(color.a)) discard;
+    return out;
+}
+
+// The same three surfaces for a model that opens around the player. `Renderer.draw_openings` draws only marked models with them, so every other surface keeps the early depth test.
+[shader("fragment")]
+SurfaceOutput cut_solid_fs(SolidV in) {
+    float share = cutout_share(in.at, in.flags);
+    SurfaceOutput out = moving_surface_output(normalize(in.n), float4(cutout_shade(in.color, share), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
+    if (is_open(share)) discard;
+    return out;
+}
+
+[shader("fragment")]
+SurfaceOutput cut_textured_fs(TexturedVertex in) {
+    float share = cutout_share(in.at, in.flags);
+    float4 tint = textured_tint(in.uv, float4(in.color, in.material));
+    SurfaceOutput out = moving_surface_output(normalize(in.normal), float4(cutout_shade(tint.rgb, share), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
+    if (is_open(share)) discard;
+    return out;
+}
+
+// Also for a material with a mask, because one without a mask has a limit of 0.
+[shader("fragment")]
+SurfaceOutput cut_material_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) {
+    float share = cutout_share(in.at, in.flags);
+    float4 color = base_color(in.uv, painted(in.tint, in.own_color));
+    SurfaceOutput out = material_surface(in, color.rgb * cutout_edge(share), is_behind);
+    if (is_cut_out(color.a) || is_open(share)) discard;
     return out;
 }
 
