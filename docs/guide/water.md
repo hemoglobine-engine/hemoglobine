@@ -86,3 +86,31 @@ The ripples come in two copies that run half a cycle apart. In a cycle a copy mo
 For painted water, put a PNG into the project and name it in `terrain.json` as `flow_map` in `stack`. It covers the terrain once. A painted river adds its own steady current, one metre in each cycle downstream, and its streaks run as before. **Flow cycles** and **Second copy of the ripples** stand below **All water** in **Terrain → Rivers and lakes**. The picture changes at once, and **Save** keeps both in `stack.water_look`.
 
 `samples/forest` takes `--flow-map FILE.png`, `--flow-cycles NUMBER` and `--one-flow-copy`, also with `--waves`. The file covers the lake once.
+
+## Large wave
+
+One large wave can roll through all water of a game. `water.GerstnerWave` in `WaterLook.wave` sets it:
+
+| Field | Meaning | First value |
+|---|---|---|
+| `height` | How far a crest stands above the still water, and a trough below it, from 0 to 4 metres. 0 leaves the water flat | 0 |
+| `direction` | Where the wave runs to, in degrees. 0 is +x, 90 is +z | 22.4 |
+| `length` | Metres from crest to crest | 12 |
+| `speed` | Metres per second of a crest | 2.1 |
+| `sharpness` | From 0 to 1. 0 moves the water only up and down. Higher values also push it sideways, and that makes the crests narrow. A crest never folds over | 0.55 |
+| `parts` | The fineness of the surface: 4 to 64 flat parts along the longer side of the water. A wave needs at least four parts for each length | 64 |
+
+```blood
+let look = water.WaterLook { wave: water.GerstnerWave { height: 1.5, length: 30.0, speed: 5.0 } }
+let lake = water_view.Lake.new(gpu, shaders, ground, area, water_view.LakeStyle {}, look)?
+```
+
+The wave works with `lake.draw` and `lake.draw_waves`. Light and reflections follow its slope. Toward the shore it gets lower, so a trough never uncovers the bed. The waves of the wind and the rain stay on top of it.
+
+Change `lake.look.wave` at any time, and the next picture shows it. Only the mesh can become too coarse, when the water has fewer cells than the wave has parts. So ask `lake.needs_rebuild()` after a change, and call `lake.rebuild_area` when it is true. A game lake counts the parts along the longer side of its `LakeArea`. Painted water counts them along the longer side of the square around all water of the terrain.
+
+`wave.point(still, seconds, depth)` tells where a point of the still water is at a time, with its normal and velocity. `wave.sample(level, place, seconds, depth)` gives the surface above a place, for things that float. Take `app.renderer.view.time` for the seconds, and the depth of the still water there. Without a depth both answer for deep water.
+
+For painted water, use **Terrain → Rivers and lakes**. **Wave height** below **All water** starts the wave and shows the other settings. The game shows each change while the wave runs. Changes of the wave that follow each other are one step of Undo, and **Save** keeps the wave in `stack.water_look.wave` of `terrain.json`.
+
+`samples/mountains --waves` takes `--wave JSON` with these fields, for example `--wave '{"height":2,"length":40,"speed":7.9}'`. `--calm` takes the waves of the wind away, and `--outline` publishes the computed upper edge of the water as `water_outline`.
