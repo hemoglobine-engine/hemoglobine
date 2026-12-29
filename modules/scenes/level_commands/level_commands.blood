@@ -6,7 +6,8 @@ pub const PLACE_COMMAND: str = "level_place"
 pub const SELECT_COMMAND: str = "level_select"
 // Shows a drag of the window of the editor while it goes on, and makes one step of `undo` of it at the end.
 pub const TRANSFORM_COMMAND: str = "level_transform"
-priv const NAMES: [str; 18] = ["level_light", "level_structure", "level", "level_item", "level_text", "level_copy", "level_place", "level_add", "level_change", "level_transform", "level_align", "level_paste", "level_mark", "level_select", "level_delete", "level_undo", "level_redo", "level_save"]
+pub const LAMP_COMMAND: str = "level_lamp"
+priv const NAMES: [str; 19] = [LAMP_COMMAND, "level_light", "level_structure", "level", "level_item", "level_text", "level_copy", "level_place", "level_add", "level_change", "level_transform", "level_align", "level_paste", "level_mark", "level_select", "level_delete", "level_undo", "level_redo", "level_save"]
 priv const BUSY: str = "a person drags an item right now. Try again"
 priv const AXES: [(str, level_editor.Axis); 3] = [("x", .X), ("y", .Y), ("z", .Z)]
 priv const SIDES: [(str, level_editor.Side); 3] = [("low", .Low), ("middle", .Middle), ("high", .High)]
@@ -72,6 +73,7 @@ priv const PLAIN_ITEMS: [(str, level_editor.NewItem); 10] = [("Point", .Point), 
     is_selected: bool
     outline: Vec<Vec<f32>>
     @std.Json(omit_empty) parent: Option<u64> = .None
+    @std.Json(omit_empty) lamp: Option<LampRow> = .None
     @std.Json(omit_empty) fixture: Option<str> = .None
     @std.Json(omit_empty) kind: Option<str> = .None
     @std.Json(omit_empty) prefab: Option<str> = .None
@@ -81,7 +83,7 @@ priv const PLAIN_ITEMS: [(str, level_editor.NewItem); 10] = [("Point", .Point), 
     @std.Json(omit_empty) is_hidden: Option<bool> = .None
     @std.Json(omit_empty) is_locked: Option<bool> = .None
 }
-@derive(std.Json) priv struct LevelAnswer { file: str, revision: u64, has_unsaved_changes: bool, can_undo: bool, can_redo: bool, can_add: Vec<str>, total: u64, items: Option<Vec<ItemRow>>, light: levels.LevelLight = levels.LevelLight {}, layers: Vec<levels.Layer> = [], prefabs: Vec<str> = [] }
+@derive(std.Json) priv struct LevelAnswer { file: str, revision: u64, has_unsaved_changes: bool, can_undo: bool, can_redo: bool, can_add: Vec<str>, total: u64, items: Option<Vec<ItemRow>>, @std.Json(omit_empty) unloaded_lamps: Vec<UnloadedLamp> = [], light: levels.LevelLight = levels.LevelLight {}, layers: Vec<levels.Layer> = [], prefabs: Vec<str> = [] }
 @derive(std.Json) priv struct TextAnswer { file: str, revision: u64, is_saved: bool, text: Option<str> }
 // `is_mixed` says that the items of the question have different values. Then `value` is the one of the first.
 @derive(std.Json) priv struct PropertyRow { name: str, value: str, kind: str, is_mixed: bool }
@@ -150,6 +152,11 @@ pub fn command_infos() -> Vec<harness.CommandInfo> {
             parameter("ids", .Any, "The numbers of the items.", true), choice("axis", "The direction in which they move.", ["x", "y", "z"]), choice("to", "`low` is the west, the bottom or the north. `even` makes the gaps the same.", ["low", "middle", "high", EVEN])
         ])
         info("level_paste", "Adds the items of a text from `level_copy`.", [parameter("text", .Text, "The text.", true), parameter("offset", .Point, "How far they stand from the old places, in meters. Without it they begin in the east beside them.")])
+        info(LAMP_COMMAND, "Change one lamp dimension or temporary mix setting as one undo step.", [
+            parameter("id", .Integer, "Lamp group number.", true), parameter("reach", .Number, "Positive reach in meters before scaling."), parameter("cone", .Number, "Full spot angle in degrees.")
+            parameter("solo", .Boolean, "Isolate this lamp."), parameter("mute", .Boolean, "Silence only this lamp.")
+            parameter("is_preview", .Boolean, "Preview a dimension until release."), parameter("is_cancelled", .Boolean, "Cancel this lamp's preview.")
+        ])
         info("level_light", "Keep the light and weather of the level. An empty table gives control back to the game.", [])
         info("level_structure", "Changes the hierarchy, layers, paths or prefabs in a single undo step.", [
             choice("action", "Which change to make.", ["parent", "group", "add_layer", "edit_layer", "remove_layer", "assign", "place", "make", "apply", "revert", "unpack", "preview", "drop", "insert_point", "remove_point"])
@@ -179,7 +186,8 @@ pub fn unsaved_changes<K, D>(editor: level_editor.Editor<K, D>) -> str { if edit
 pub fn run<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, command: harness.Command, land: T) -> Result<str, str> needs { std.sys.Fs } {
     if editor.is_dragging() && !["level", "level_item", "level_text", "level_copy"].any({ name => name == command.name }) {
         // The window that drags goes on with it, and saves when it closes in the middle.
-        if !editor.is_previewing() || (command.name != TRANSFORM_COMMAND && command.name != "level_save") { return .Err(BUSY) }
+        let ongoing = if editor.lamp_drag().is_some() { LAMP_COMMAND } else { TRANSFORM_COMMAND }
+        if !editor.is_previewing() || (command.name != ongoing && command.name != "level_save") { return .Err(BUSY) }
     }
     match command.name {
         "level" => match command.decode<ListArguments>() {
@@ -223,6 +231,10 @@ pub fn run<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone 
         }
         "level_paste" => match command.decode<PasteArguments>() {
             .Ok(arguments) => paste_items(mut editor, arguments, land)
+            .Err(reason) => .Err(reason)
+        }
+        "level_lamp" => match command.decode<LampArguments>() {
+            .Ok(arguments) => edit_lamp(mut editor, arguments)
             .Err(reason) => .Err(reason)
         }
         "level_light" => match command.decode<levels.LevelLight>() {
@@ -361,7 +373,7 @@ priv fn words_of(numbers: [f32]) -> Vec<f32> { if numbers.any({ number => number
 priv fn yes_or_nothing(value: bool) -> Option<bool> { if value { .Some(true) } else { .None } }
 
 // The rows of one answer. `total` counts each item with a fitting name, also those without a row.
-priv struct RowList { layers: Map<u64, str>, wanted: str, limit: u64, offset: u64, selected: Set<u64>, total: u64 = 0, rows: Vec<ItemRow> = [] }
+priv struct RowList { solo: Option<levels.ItemId>, layers: Map<u64, str>, wanted: str, limit: u64, offset: u64, selected: Set<u64>, total: u64 = 0, rows: Vec<ItemRow> = [] }
 
 // Counts an item, and says if its row belongs into the answer.
 priv fn RowList.takes(mut list: RowList, name: str) -> bool {
@@ -382,17 +394,22 @@ priv fn RowList.add<K: Eq + std.Json, D>(mut list: RowList, editor: level_editor
         _ => Option<levels.ItemId>.None
     }
     let prefab: Option<str> = if place.section == .Groups && editor.level.groups[place.index].is_instance() { .Some(editor.level.groups[place.index].prefab.clone()) } else { .None }
+    let lamp: Option<LampRow> = .None
     let fixture: Option<str> = .None
     if place.section == .Groups {
         if editor.level.groups[place.index].fixture is .Some(known) {
             fixture = .Some(known.key())
+            if known is .Lamp(value) {
+                let scale = editor.level.groups[place.index].scale
+                lamp = .Some(LampRow { reach: value.reach, cone: value.cone, is_spot: value.kind == "spot", scale: std.f32.max(scale.x, std.f32.max(scale.y, scale.z)), solo: list.solo == .Some(id), mute: editor.is_muted(id) })
+            }
             outline = fixture_outline(editor.level.groups[place.index], known)
         }
     }
     let kind: Option<str> = if place.section == .Objects && editor.level.objects[place.index].name != "" { .Some(editor.kind_name(editor.level.objects[place.index].kind)) } else { .None }
     list.rows.push(ItemRow {
         kind
-        fixture, parent: if parent is .Some(owner) { .Some(owner.number) } else { .None }, prefab, layer: list.layers.lookup(id.number)
+        lamp, fixture, parent: if parent is .Some(owner) { .Some(owner.number) } else { .None }, prefab, layer: list.layers.lookup(id.number)
         id: id.number, name: "$name", section: section_name(place.section), position: row_of(item.position), relations: "$relations", is_selected: list.selected.contains(id.number), outline: move outline
         rotation: words_of([rotation.x, rotation.y, rotation.z]), box: [item.bounds.min.x, item.bounds.min.y, item.bounds.min.z, item.bounds.max.x, item.bounds.max.y, item.bounds.max.z]
         is_hidden: yes_or_nothing(editor.is_hidden(id)), is_locked: yes_or_nothing(editor.is_locked(id))
@@ -414,7 +431,7 @@ priv fn list_items<K: Eq + std.Json, D>(editor: level_editor.Editor<K, D>, argum
     answer.layers = level.layers.clone()
     answer.prefabs = level.prefab_names.clone()
     for prefab in level.prefabs { if !answer.prefabs.contains(prefab.name) { answer.prefabs.push(prefab.name.clone()) } }
-    let list = RowList { layers: level.layer_names(), wanted: std.text.lower(arguments.name), limit: arguments.limit, offset: arguments.offset, selected: Set.new() }
+    let list = RowList { solo: editor.solo_lamp(), layers: level.layer_names(), wanted: std.text.lower(arguments.name), limit: arguments.limit, offset: arguments.offset, selected: Set.new() }
     for id in editor.selection { let _ = list.selected.insert(id.number) }
     for i in 0..level.objects.len() {
         let object: view levels.LevelObject<K, D> = level.objects[i]
@@ -425,6 +442,12 @@ priv fn list_items<K: Eq + std.Json, D>(editor: level_editor.Editor<K, D>, argum
     for i in 0..level.points.len() { if list.takes(level.points[i].name) { list.add(editor, level.points[i].id, level.points[i].name, levels.ItemPlace { section: .Points, index: i }, "", point_outline(level.points[i])) } }
     for i in 0..level.areas.len() { if list.takes(level.areas[i].name) { list.add(editor, level.areas[i].id, level.areas[i].name, levels.ItemPlace { section: .Areas, index: i }, "", area_outline(level.areas[i])) } }
     for i in 0..level.paths.len() { if list.takes(level.paths[i].name) { list.add(editor, level.paths[i].id, level.paths[i].name, levels.ItemPlace { section: .Paths, index: i }, "", path_outline(level.paths[i])) } }
+    // Only the final page publishes the layer inventory, alongside the complete revision.
+    if arguments.name == "" && arguments.offset + list.rows.len() == list.total {
+        for group in level.aside.groups {
+            if group.fixture is .Some(.Lamp(value)) { answer.unloaded_lamps.push(UnloadedLamp { id: group.id.number, name: group.name.clone(), kind: value.kind.clone() }) }
+        }
+    }
     answer.total = list.total
     answer.items = .Some(std.mem.take(mut list.rows))
     answer
