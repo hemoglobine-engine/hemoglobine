@@ -11,7 +11,7 @@
 # The profile checks current engine source keys and payloads before signing.
 # Custom file lists without --quality check only for both file types.
 # Packaging then copies both shader targets without starting the supplied program.
-# --quality low|medium|high|highest adds the editor profile's engine shaders and fonts.
+# --quality low|medium|high|highest|extreme adds the editor profile's engine shaders and fonts.
 # With --quality, omit FILE to use the editor's list of project files.
 # CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
 # The script leaves an existing app in place. Choose another name to build again.

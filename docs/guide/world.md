@@ -89,7 +89,15 @@ Light the fog with a lamp. Overlapping volumes add together. **Light → Fog** c
 
 ### Set fog in Light
 
+For sharper fog, raise **Light → Graphics quality → Fog**. Low uses distance mist, so choose Medium or above to see wind, pooling and placed volumes. Raise **Scene & depth** if steps or silhouettes look jagged. Check the buffer sizes under the sliders. These are session settings.
+
 Start the game, open **Light** and turn **Fog** on. Use a perspective view. **Density** controls how quickly the air hides distant objects. **Height** sets how far the fog extends above the ground plane. Lower it to keep the air clearer overhead. **Distance** ends the grid at the chosen depth. More distant objects see all the fog up to that depth. The red, green and blue sliders set the colour of scattered light. The square beside the switch shows the chosen colour.
+
+Raise **Wind wisps** to break up the fog. **Wisp size (m)** sets the horizontal spacing. Larger wisps stay visible farther away. Play the level or run a Weather preview to see the pattern travel with the air. Holding the clock holds the pattern.
+
+Set **Pool level (world Y, m)** to the surface of the layer you want, then raise **Low ground pooling**. Place the surface between a valley floor and a ridge to keep the ridge clear of the extra fog. Negative heights work below world zero. The extra density reaches full strength one metre below the surface.
+
+Both strengths start at zero. They affect the whole medium, including fog inside placed shapes. To vary just those shapes, leave Fog on and set global Density to zero. Use Medium or higher to see the volume.
 
 Watch the game as you move the sliders. Choose **Keep in level** to record all the Light choices in one undo step, then save the level. Switching Fog off keeps its values for next time. **Give the light back to the game** clears all level lighting choices. Games without level editing can still preview the effect.
 

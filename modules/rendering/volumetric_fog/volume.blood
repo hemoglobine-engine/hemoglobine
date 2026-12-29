@@ -9,8 +9,23 @@ namespace volumetric_fog
     pub albedo: math.Vec3 = math.Vec3 { x: 0.85, y: 0.90, z: 0.95 }
     pub anisotropy: f32 = 0.35
     pub distance: f32 = 120.0
+    // Zero strengths retain the homogeneous medium. No source for
+    // the default horizontal spacing or pool surface elevation (metres).
+    pub wisps: f32 = 0.0
+    pub wisp_size: f32 = 6.0
+    pub pooling: f32 = 0.0
+    pub pool_level: f32 = 1.0
     // At zero each frame samples cell centres without jitter or reprojection.
     pub history: f32 = 0.88
+}
+
+// Dynamic inputs stay out of Settings equality so advection keeps history.
+// Horizontal vectors use world XZ. Set the radius to zero for no gust.
+@derive(Copy) pub struct Motion {
+    pub travel: math.Vec2 = math.Vec2.ZERO
+    pub gust_center: math.Vec2 = math.Vec2.ZERO
+    pub gust_shift: math.Vec2 = math.Vec2.ZERO
+    pub gust_radius: f32 = 0.0
 }
 
 // Four float4s per region in ComputePass.set_value's 1024-float inline block.
@@ -35,6 +50,8 @@ pub fn Settings.valid(config: Settings) -> bool {
     config.density.is_finite() && config.density >= 0.0 && config.base_height.is_finite()
     && config.scale_height.is_finite() && config.scale_height > 0.0 && color_valid(config.albedo)
     && config.anisotropy >= -0.95 && config.anisotropy <= 0.95 && config.distance.is_finite()
+    && config.wisps >= 0.0 && config.wisps <= 1.0 && config.wisp_size.is_finite() && config.wisp_size > 0.0
+    && config.pooling >= 0.0 && config.pooling <= 1.0 && config.pool_level.is_finite()
     && config.distance > 0.0 && config.history >= 0.0 && config.history < 1.0
 }
 
@@ -55,6 +72,9 @@ struct FogGrid {
     range: simd<f32, 4> = ZERO
     medium: simd<f32, 4> = ZERO
     albedo_phase: simd<f32, 4> = ZERO
+    variation: simd<f32, 4> = ZERO
+    drift: simd<f32, 4> = ZERO
+    gust: simd<f32, 4> = ZERO
 }
 
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
@@ -153,9 +173,9 @@ pub fn Volume.has_regions(fog: Volume) -> bool { fog.placed.len() > 0 }
 
 pub fn Volume.prepared_regions(fog: Volume) -> u64 { fog.grid.regions.to_u64() }
 
-@derive(Copy, Eq) pub enum GridSize { Standard, Coarse }
+@derive(Copy, Eq) pub enum GridSize { Standard, Coarse, Fine, Extreme }
 
-pub fn Volume.prepare(mut fog: Volume, gpu: platform.Gpu, settings: Option<Settings>, view: camera.View, continuous: bool, reset: bool = false, size: GridSize = .Standard) needs { platform.Rt } {
+pub fn Volume.prepare(mut fog: Volume, gpu: platform.Gpu, settings: Option<Settings>, view: camera.View, continuous: bool, reset: bool = false, size: GridSize = .Standard, motion: Motion = Motion {}) needs { platform.Rt } {
     let .Some(config) = settings else {
         if fog.maps.take() is .Some(old) { old.free() }
         fog.grid = FogGrid {}
@@ -163,17 +183,22 @@ pub fn Volume.prepare(mut fog: Volume, gpu: platform.Gpu, settings: Option<Setti
         return
     }
     assert config.valid() && config.distance > view.cam.near
-    // No source for halving each screen dimension at Medium. Keep depth
-    // resolution and halve the existing caps too, even on large displays.
-    let factor = if size == .Coarse { 2u64 } else { 1u64 }
-    let tile = TILE * factor
-    let w = std.num.min((view.w.to_u64() + tile - 1) / tile, 160 / factor)
-    let h = std.num.min((view.h.to_u64() + tile - 1) / tile, 90 / factor)
-    let matches = if fog.maps is .Some(maps) { maps.integral.w == w && maps.integral.h == h } else { false }
+    // Bound memory independently of display size. Legacy uniform grids and
+    // Medium keep their original budgets. No source for the new tiers.
+    let shaped = config.wisps > 0.0 || config.pooling > 0.0
+    let (tile, columns, rows, layers) = match size {
+        .Coarse => (TILE * 2, 80u64, 45u64, LAYERS)
+        .Standard => if shaped { (12u64, 192u64, 108u64, 72u64) } else { (TILE, 160u64, 90u64, LAYERS) }
+        .Fine => (TILE / 2, 256u64, 144u64, LAYERS * 2)
+        .Extreme => (TILE / 4, 320u64, 180u64, 128u64)
+    }
+    let w = std.num.min((view.w.to_u64() + tile - 1) / tile, columns)
+    let h = std.num.min((view.h.to_u64() + tile - 1) / tile, rows)
+    let matches = if fog.maps is .Some(maps) { maps.integral.w == w && maps.integral.h == h && fog.grid.layers.to_u64() == layers } else { false }
     if !matches {
         let maps = Maps {
-            fields: [volume(gpu, w, h, LAYERS), volume(gpu, w, h, LAYERS)]
-            integral: volume(gpu, w, h, LAYERS + 1)
+            fields: [volume(gpu, w, h, layers), volume(gpu, w, h, layers)]
+            integral: volume(gpu, w, h, layers + 1)
         }
         if std.mem.replace(mut fog.maps, .Some(move maps)) is .Some(old) { old.free() }
     }
@@ -188,14 +213,23 @@ pub fn Volume.prepare(mut fog: Volume, gpu: platform.Gpu, settings: Option<Setti
     fog.current = 1 - fog.current
     fog.phase = if keep { (fog.phase + 1) % 64 } else { 0 }
     fog.grid = FogGrid {
-        columns: w.to_u32(), rows: h.to_u32(), layers: LAYERS.to_u32(), regions: fog.placed.len().to_u32()
+        columns: w.to_u32(), rows: h.to_u32(), layers: layers.to_u32(), regions: fog.placed.len().to_u32()
         range: platform.float4(view.cam.near, config.distance, std.f32.log2(config.distance / view.cam.near), if keep { config.history } else { 0.0 })
         medium: platform.float4(config.density, config.base_height, config.scale_height, config.anisotropy)
         albedo_phase: platform.float4_from(config.albedo, fog.phase.to_f32())
+        variation: platform.float4(config.wisps, config.wisp_size, config.pooling, config.pool_level)
+        drift: platform.float4(motion.travel.x, motion.travel.y, motion.gust_shift.x, motion.gust_shift.y)
+        gust: platform.float4(motion.gust_center.x, motion.gust_center.y, motion.gust_radius, 0.0)
     }
     fog.previous = if continuous { .Some(config) } else { .None }
     fog.last_view = .Some(view.cam)
     fog.last_time = view.time
+}
+
+// World XZ offset submitted with the grid, before any local gust.
+pub fn Volume.prepared_travel(fog: Volume) -> math.Vec2 {
+    let drift = std.simd.f32x4.to_array(fog.grid.drift)
+    math.Vec2.new(drift[0], drift[1])
 }
 
 // Current cell counts, all zero when the volume is inactive.
@@ -217,7 +251,7 @@ pub fn Volume.illumination(fog: Volume, pass: platform.ComputePass, view: camera
     pass.set_value(REGIONS_SLOT, fog.regions)
     pass.set_texture(PREVIOUS_SLOT, images[0])
     pass.set_texture(fog.output_slot, images[1])
-    pass.dispatch_threads(platform.Extent { w: images[1].w, h: images[1].h, d: LAYERS }, platform.Extent { w: 4, h: 4, d: 4 })
+    pass.dispatch_threads(platform.Extent { w: images[1].w, h: images[1].h, d: fog.grid.layers.to_u64() }, platform.Extent { w: 4, h: 4, d: 4 })
 }
 
 pub fn Volume.integrate(fog: Volume, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {

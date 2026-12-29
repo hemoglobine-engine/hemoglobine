@@ -428,7 +428,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
 
-Level fog uses the renderer defaults for base height (0 m), anisotropy and history. Its height is the scale height. Low approximates enabled level fog with simple distance mist using its density and colour. Medium uses 32-pixel tiles up to 80 × 45, and Scene, High and Highest use 16-pixel tiles up to 160 × 90. Both grids have 48 depth layers. A near plane beyond the fog range leaves the grid empty.
+Level fog uses the renderer defaults for base height (0 m), anisotropy and history. Its height is the scale height. Low approximates enabled level fog with simple distance mist using its density and colour. Medium uses 32-pixel tiles up to 80 × 45 with 48 layers. Scene and High use 16-pixel tiles up to 160 × 90 with 48 layers for uniform fog. Wisps or pooling refine this to 12-pixel tiles up to 192 × 108 with 72 layers. Highest uses 8-pixel tiles up to 256 × 144 with 96 layers. A Highest preset keeps the legacy grid for uniform volumes unless you set the Fog slider explicitly. Extreme uses 4-pixel tiles up to 320 × 180 with 128 layers. These are design budgets with no source. Tiles count internal scene pixels. At the Extreme cap, two lighting volumes and the integration volume together use about 169 MiB of RGBA16F storage, including the extra integration slice. A near plane beyond the fog range leaves the grid empty. With zero density and no placed fog the renderer also releases the grid and skips both volume passes.
 
 `RenderSettings.mist_density` is the thin mist of the whole scene. It takes the colour of the sky behind it. Below trees, in a cave or in a deep valley the mist gets less light than that: `mist_color` sets its light then.
 
@@ -442,6 +442,12 @@ Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable t
 - `albedo` gives the fraction scattered per color channel, from zero to one. `anisotropy` ranges from −0.95 to 0.95. Positive values brighten the glow when looking towards a light.
 - `history` sets the maximum share of the last frame, from zero up to but excluding one. Set it to zero to disable accumulation.
 - `app.renderer.volume_fog.set_regions(regions)` replaces up to 64 [placed fog volumes](world.md#place-a-fog-volume). Invalid input returns false and preserves the previous set. Pass an empty list to clear it. Resubmitting the same values keeps history.
+
+For moving fog, use the same fields on `levels.LevelFog` or `volumetric_fog.Settings`. Set `wisps` from 0 to 1 and `wisp_size` in metres (default 6). The renderer bends a world-space noise field and samples it at three scales, fading detail as depth slices grow. Set `pooling` from 0 to 1 and `pool_level` to a world Y elevation (default 1 m). Full pooling increases density smoothly to four times the original over the metre below that elevation. Terrain above the surface stays clear of the increase. This is a horizontal layer with no flow or drainage simulation.
+
+Both strengths default to zero. The grid applies both effects to the combined scattering and extinction before lighting. A placed shape keeps its boundary as the pattern passes through it. Low's distance mist omits these effects.
+
+`weather_view.apply_weather` provides integrated XZ travel from the weather front, plus a local displacement during a gust. Without weather, the application uses the default calm wind at scene clock time, falling back to view time. A custom renderer can supply `RenderSettings.fog_motion` as a `volumetric_fog.Motion` with `travel` in metres. An explicit zero motion holds still in the absence of weather. Direct renderer calls default to still air. Advancing the wind preserves temporal history.
 
 Rules games gather visible fog groups automatically. In a custom loop, submit the visible set before preparing each scene. For each `volumetric_fog.Region`, set `low` and `high` to the resolved group position minus and plus half its scale. Set `turn` to `levels.turn_of(group.rotation)` for rotation about that midpoint. The defaults keep an axis-aligned box. Set `ellipsoid` for the inscribed ellipsoid. Supply extinction as `density`, RGB scattering fractions as `albedo` and inward fade in metres as `feather`.
 
@@ -732,7 +738,7 @@ The renderer samples a thin sheet behind the lower clouds, following [Schneider 
 
 In **Light → Physical**, move **Cloud detail** to adjust fine wisps without changing the weather or ground shadows. The readout shows the strength and current ray step count. **Inactive** means the game has no cloud volume. In a rules game, use **Keep in level** and save to retain the choice. The equivalent fields are `RenderSettings.cloud_detail` and the optional `LevelLight.cloud_detail`. At 0 you see the underlying cloud march. At 1 (the default) the renderer resolves the fine edges at each shading sample.
 
-Medium, High and Highest graphics presets march up to 16, 32 and 64 steps per ray respectively. Scene follows `Air.cloud_quality` with 16 for Low, 32 for Medium (the default), 64 for High and 96 for Highest. The Low graphics preset uses a stationary layer and skips the volume and its shadows. The sun, moon and stars still shine through gaps.
+Medium, High, Highest and Extreme cloud settings march up to 16, 32, 64 and 96 steps per ray respectively. Scene follows `Air.cloud_quality` with 16 for Low, 32 for Medium (the default), 64 for High and 96 for Highest. The Low graphics preset uses a stationary layer and skips the volume and its shadows. The sun, moon and stars still shine through gaps.
 
 The 1024 × 512 map covers every direction, including outside the display. Following [Schneider and Vos](https://www.advances.realtimerendering.com/s2015/The%20Real-time%20Volumetric%20Cloudscapes%20of%20Horizon%20-%20Zero%20Dawn%20-%20ARTR.pdf), a continuous frame updates one ray in each 4 × 4 tile. Camera turns reuse world directions, so a newly visible gap between trees already has sky behind it. Reprojection approximates wind and eye translation using the middle of the ray segment. The weather map stores fine turbulence in its two spare channels. Shading projects this texture around the zenith at an estimated cloud height, using the same wind offset as the volume. Small features fade below pixel resolution. This approximation is intended for views from the ground.
 
@@ -815,7 +821,19 @@ The inspector loads the models and decodes each distinct texture with the same r
 
 ## Graphics quality
 
-A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high` and `highest`. Without a preset it uses `Scene`.
+A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high`, `highest` and `extreme`. Without a preset it uses `Scene`.
+
+In the editor, open **Light → Graphics quality** with a game running. Pick the preset and override individual sliders. Move a slider all the way left for Auto. Changing the preset leaves explicit overrides in place. The readouts show the last prepared frame. These preferences last for the session and stay separate from **Keep in level**.
+
+For a game, call `app.renderer.set_graphics_quality(flat_renderer.GraphicsQuality { preset: .High, fog: .Extreme, depth: .Highest })` before setting the view. Read it with `graphics_quality()`. The existing `set_quality` API resets overrides and `quality()` reports Extreme as Highest to older menus. A game that reapplies its menu at startup may replace the launch profile.
+
+Set `HEMOGLOBINE_GRAPHICS_QUALITY` to a JSON object such as `{"preset":"High","fog":"Extreme","depth":"Highest"}` to supply the entire profile after the startup preset. Omitted fields take `Scene`. On an individual setting that means follow the preset. On the preset it means use the game defaults.
+
+- **Lighting** controls sun maps, shadow filtering, sky updates and diffuse probes. **Clouds** controls the sky volume independently.
+- **Scene & depth** sizes the material and depth buffers together so their pixels line up. Extreme adds up to 1.25× per axis below 3840 × 2160. The full-display lock keeps native size. Dynamic resolution can still lower the scale.
+- **Textures** adds +2, +1, 0, −0.25 or −0.5 levels of mip bias from Low to Extreme to the usual view bias for terrain, mapped materials, model tint and water. This changes sampling detail within the available images. It does not increase source resolution or release resident mip levels.
+- **Fog** controls the volume separately from the scene resolution. See the grid sizes above. Low preserves distance mist only.
+- **Effects** controls post effects. High uses authored reflection steps. Highest and Extreme raise enabled screen reflection rays to at least 72 and 96 steps. The new budgets are choices with no source.
 
 Interactive Room then loads its saved settings, including the quality choice when present. Scripts and `--shot` skip saved settings. Room starts at the smaller of the preset scale and the menu’s resolution limit.
 
@@ -828,7 +846,8 @@ Interactive Room then loads its saved settings, including the quality choice whe
 | Low | 512 px | 1 | 62.5% | Off | Off | Level mist |
 | Medium | 1024 px | 2 | 75% | Available | Off | Coarse |
 | High | 1536 px | 3 | 87.5% | Available | Available | Full |
-| Highest | 2048 px | 6 | 100% | Available | Available | Full |
+| Highest | 2048 px | 6 | 100% | Available | Available | Fine for shaped fog |
+| Extreme | 3072 px | 8 | Up to 125% | Available | Available | Extreme |
 
 Low and Medium use a fixed sun shadow edge and four comparisons for zero-radius lamps. For positive radii they search fewer directions and scale the comparison count with the filter diameter. All presets soften these shadows with distance from the caster.
 
@@ -846,7 +865,7 @@ Leaving `bounces` unset in a custom renderer preserves explicit grid control. `G
 
 Room enables ray-traced diffuse light at Highest, including when selected from the menu. `--bounce` also enables it at Scene or High. The first request builds the grid with `renderer.build_probes` after placing the building. Changing to a lower preset can pause updates while keeping the grid allocated. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. Call `renderer.diffuse.clear()` at teardown.
 
-Highest requests Metal ray queries for this grid. On a compatible GPU the renderer builds the static triangles once and updates the moving triangles when placements or poses change. Both paths use the same opaque surfaces, shadow flags and lamp owners. Scene and High use software traversal. If the device, optional shader pipeline or acceleration structure is unavailable, Highest also uses software. Switching paths refreshes every layer.
+Highest and Extreme request Metal ray queries for this grid. On a compatible GPU the renderer builds the static triangles once and updates the moving triangles when placements or poses change. Both paths use the same opaque surfaces, shadow flags and lamp owners. Scene and High use software traversal. If the device, optional shader pipeline or acceleration structure is unavailable, both also use software. Switching paths refreshes every layer.
 
 In `renderer.diffuse.update_stats()` or the harness `describe` reply under `lighting` → `probes`, check `path` for `metal`, `software` or `disabled`. Compare `hardware_requested` with `hardware_available`, which reports device and pipeline readiness. A failed scene build can still require software. Read `fallback_reason` and check `updated_layers` to see whether this frame scheduled a trace.
 
