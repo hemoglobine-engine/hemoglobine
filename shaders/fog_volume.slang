@@ -1,6 +1,7 @@
 // Camera-aligned volume, after Wronski (2014) and Hillaire (2015).
 // One work item lights each froxel. One per column integrates the results.
 #include "fog_medium.slang"
+#include "air_noise.slang"
 #include "cloud_shadow.slang"
 #include "shadows.slang"
 #include "lighting.slang"
@@ -55,8 +56,31 @@
     return result;
 }
 
+// Sample upstream. The gust deforms only its neighbourhood, with the
+// same radial falloff as weather.WindField.pulse. The layer stays in place.
+[ForceInline] float fog_wisps(float3 point, float span) {
+    float4 drift = fog_grid.drift;
+    float3 gust = fog_grid.gust.xyz;
+    if (gust.z > 0) {
+        float radius = length(point.xz - gust.xy);
+        point.xz -= drift.zw * (1 - smoothstep(0, gust.z, radius));
+    }
+    point.xz -= drift.xy;
+    // No source for the vertical compression, warp, detail weight or
+    // contrast. Fade each octave as a depth slice spans a lattice cell.
+    float size = fog_grid.variation.y;
+    float3 p = point * float3(1, 4, 1) / size;
+    float broad = air_noise(p);
+    p.y += 0.5 * broad;
+    float detail = air_noise(2 * p);
+    float width = span / size;
+    float shape = broad + 0.5 * detail * (1 - smoothstep(0.5, 1, 2 * width));
+    float contrast = fog_grid.variation.x * (1 - smoothstep(0.5, 1, width));
+    return lerp(1, 2 * smoothstep(-0.45, 0.45, shape), contrast);
+}
+
 // Extinction adds in overlapping volumes. RGB is the scattering coefficient.
-[ForceInline] float4 fog_medium_at(float3 point) {
+[ForceInline] float4 fog_medium_at(float3 point, float depth) {
     float density = fog_grid.medium.x * exp(-max(point.y - fog_grid.medium.y, 0) / fog_grid.medium.z);
     float4 medium = float4(fog_grid.albedo_phase.rgb, 1) * density;
     for (uint i = 0; i < fog_grid.regions; i++) {
@@ -80,6 +104,17 @@
         float share = size.w > 0 ? smoothstep(0, size.w, edge) : 1;
         medium += float4(color.rgb, 1) * (center.w * share);
     }
+    // Scale extinction and scattering together, preserving the albedo
+    // and the feathered boundaries even where several volumes overlap.
+    if (medium.w > 0) {
+        float4 v = fog_grid.variation;
+        if (v.x > 0) {
+            float span = depth * (exp2(fog_grid.range.z / fog_grid.layers) - 1);
+            if (span < v.y) medium *= fog_wisps(point, span);
+        }
+        // No source for the one-metre transition or fourfold maximum.
+        if (v.z > 0) medium *= 1 + 3 * v.z * smoothstep(0, 1, v.w - point.y);
+    }
     return medium;
 }
 
@@ -92,7 +127,7 @@ void fog_light_cs(uint3 cell : SV_DispatchThreadID) {
     float2 uv = (float2(cell.xy) + offset.xy) / float2(fog_grid.columns, fog_grid.rows);
     float depth = layer_depth(cell.z + offset.z);
     float3 point = point_at(uv * view.size.xy + view.jitter, view.near_distance / depth);
-    float4 medium = fog_medium_at(point);
+    float4 medium = fog_medium_at(point, depth);
     float4 field = 0;
     if (medium.w > 0) {
         float3 ray = normalize(point - view.eye.xyz);
