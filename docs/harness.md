@@ -52,7 +52,7 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Left | Above, the scene: the objects of the game, its level if it has one, and the animations. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
 | Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation |
-| Below | The timeline of the clip while the tab Animation is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity and the Speed frame history |
+| Below | The timeline of the clip while the tab Animation is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity, the Speed frame history and the Memory history of streamed bytes |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
