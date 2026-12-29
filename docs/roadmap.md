@@ -130,6 +130,7 @@ Vertex buffers:
 | 4 | Rain or snow | `weather_view` | `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `falling_weather` |
 | 1, 2, 3, 4 | Tree indices, streamed trees, card style and heights | `plants_view` | `canopy` |
+| 3 | Accepted grass, flower or rock roots | `plants_view` | `scatter` |
 | 1, 2 | Tufts, style | `plants_view` | `grass` |
 | 1, 2, 3 | Corners, bones, light and colours | `portrait` | `portrait` |
 | 2 | Patches of the ground | `landscape_view` | `landscape_ground` |
@@ -228,6 +229,7 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 1, 2, 3, 4 | Placement window, ground heights and density bytes, roots, indirect draws | `plants_view` | `scatter` |
 | 0, 2, 3, 4, 5, 6 | View, particles, sorted indices, dispatch settings, bursts, indirect draw arguments | `effects_view` | `gpu_particles` |
 | 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |

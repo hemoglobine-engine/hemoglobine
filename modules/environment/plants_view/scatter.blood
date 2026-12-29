@@ -1,0 +1,161 @@
+namespace plants_view
+
+// Three Horizon blocks span the existing grass diameter (96 m >= 2 * GRASS_REACH).
+priv const SIDE: u64 = plants.SCATTER_SIDE * 3
+priv const ROOT_BYTES: u64 = 16 // float4 per accepted root
+priv const GRID_BYTES: u64 = 8 // uint2 per map sample
+// Local scatter slots in docs/roadmap.md. Slot zero belongs to the camera.
+priv const AREA: u64 = 1
+priv const GRID: u64 = 2
+priv const ROOTS: u64 = 3
+priv const DRAWS: u64 = 4
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData)
+struct ScatterArea {
+    start: simd<f32, 2>, origin: simd<f32, 2>
+    cols: u32, rows: u32, spacing: f32, pitch: f32
+}
+
+pub fn scatter_shader_header() -> platform.ShaderHeader {
+    let area = platform.slang_constants("ScatterArea", "area", AREA)
+    let grid = platform.slang_buffer("uint2", "ground_grid", GRID)
+    let output = "[[vk::binding($ROOTS, 0)]] RWStructuredBuffer<float4> placed : register(u$ROOTS);"
+    let args = "[[vk::binding($DRAWS, 0)]] RWStructuredBuffer<uint> draws : register(u$DRAWS);"
+    let roots = platform.slang_buffer("float4", "roots", ROOTS)
+    platform.ShaderHeader { shader: "scatter", slang: "${platform.shader_struct<ScatterArea>()}\n$area\n$grid\n$output\n$args\n$roots\nstatic const uint SIDE = $SIDE;\n" }
+}
+
+pub struct Scatter {
+    priv clear: platform.ComputePipeline
+    priv place: platform.ComputePipeline
+    priv surface: platform.Pipeline
+    priv depth: platform.DepthState
+    priv fields: Vec<ScatterField> = []
+}
+
+priv struct ScatterField {
+    map: plants.ScatterMap
+    grid: platform.Buffer
+    upload: platform.RingBuffer
+    roots: platform.PrivateBuffer
+    args: platform.PrivateBuffer
+    start: Option<math.Vec2> = .None
+}
+
+pub fn Scatter.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Scatter needs { platform.Rt } fails { platform.GpuError } {
+    let lib = shaders.library("scatter")?
+    Scatter {
+        clear: gpu.create_compute_pipeline(lib, "clear_scatter")?
+        place: gpu.create_compute_pipeline(lib, "place_scatter")?
+        surface: gpu.create_pipeline(lib, platform.PipelineDescriptor {
+            vertex_function: "scatter_vs", fragment_function: "scatter_fs",
+            color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
+        })?
+        depth: gpu.create_depth_state(.Greater, true)
+    }
+}
+
+pub fn Scatter.free(move scatter: Scatter) needs { platform.Rt } {
+    for f in move scatter.fields {
+        f.grid.free()
+        f.upload.free()
+        f.roots.free()
+        f.args.free()
+    }
+}
+
+// The first brush can arrive on an empty level. Allocate the map only
+// then, including unpainted neighbours needed by cubic interpolation.
+pub fn Scatter.reset(mut scatter: Scatter, gpu: platform.Gpu, land: landscape.Terrain, density: [u8]) needs { platform.Rt } {
+    let count = land.cols * land.rows
+    assert density.is_empty() || density.len() == count * landscape.SCATTER_KINDS
+    if density.is_empty() && scatter.fields.is_empty() { return }
+    let map = plants.ScatterMap.new(count)
+    for i in 0..count {
+        let k = i * landscape.SCATTER_KINDS
+        if density.is_empty() { map.set(i, land.heights.get(i), 0, 0, 0) }
+        else { map.set(i, land.heights.get(i), density[k], density[k + 1], density[k + 2]) }
+    }
+    if !scatter.fields.is_empty() {
+        scatter.fields[0].map = move map
+        scatter.fields[0].map.first = 0
+        scatter.fields[0].map.end = count
+        return
+    }
+    scatter.allocate(gpu, move map)
+}
+
+priv fn Scatter.allocate(mut scatter: Scatter, gpu: platform.Gpu, move map: plants.ScatterMap) needs { platform.Rt } {
+    map.sent()
+    let grid = gpu.create_buffer_u32(map.words)
+    scatter.fields.push(ScatterField {
+        map: move map, grid: move grid, upload: gpu.create_ring_buffer(GRID_BYTES)
+        roots: gpu.create_private_buffer(landscape.SCATTER_KINDS * SIDE * SIDE * ROOT_BYTES)
+        args: gpu.create_private_buffer(landscape.SCATTER_KINDS * platform.shader_size<platform.DrawArguments>())
+    })
+}
+
+pub fn Scatter.apply(mut scatter: Scatter, gpu: platform.Gpu, land: landscape.Terrain, tile: landscape.BrushTile) needs { platform.Rt } {
+    if scatter.fields.is_empty() {
+        if !tile.scatter.any({ v => v != 0 }) { return }
+        let map = plants.ScatterMap.new(land.cols * land.rows)
+        for i in 0..land.cols * land.rows { map.set(i, land.heights.get(i), 0, 0, 0) }
+        scatter.allocate(gpu, move map)
+    }
+    let width = std.num.min(landscape.BRUSH_TILE, land.cols - tile.col)
+    for n in 0..tile.heights.len() {
+        let i = (tile.row + n / width) * land.cols + tile.col + n % width
+        let k = n * landscape.SCATTER_KINDS
+        let old = scatter.fields[0].map.words[2 * i + 1]
+        if tile.scatter.is_empty() {
+            scatter.fields[0].map.set(i, tile.heights[n], (old & 255).to_u8(), ((old >> 8) & 255).to_u8(), (old >> 16).to_u8())
+        } else {
+            scatter.fields[0].map.set(i, tile.heights[n], tile.scatter[k], tile.scatter[k + 1], tile.scatter[k + 2])
+        }
+    }
+}
+
+pub fn Scatter.update(mut scatter: Scatter, frame: platform.Frame, view: camera.View, land: landscape.Terrain) needs { platform.Rt } {
+    let eye = view.cam.detail_center()
+    let start = plants.scatter_start(math.Vec2.new(eye.x, eye.z), land.origin, SIDE)
+    for f in mut scatter.fields {
+        if f.map.occupied == 0 { continue }
+        if f.map.end > f.map.first {
+            let bytes = (f.map.end - f.map.first) * GRID_BYTES
+            let buffer = f.upload.next_buffer(bytes)
+            buffer.write_u32(0, f.map.words[f.map.first * 2..f.map.end * 2])
+            frame.copy_buffer(buffer, 0, f.grid, f.map.first * GRID_BYTES, bytes)
+            f.map.sent()
+        } else if f.start == .Some(start) { continue }
+        f.start = .Some(start)
+        let pass = frame.begin_compute_pass("scatter placement")
+        pass.set_pipeline(scatter.clear)
+        pass.set_buffer(DRAWS, f.args, 0)
+        pass.dispatch_threads(platform.Extent { w: 1 }, platform.Extent { w: 1 })
+        pass.set_pipeline(scatter.place)
+        pass.set_value(AREA, ScatterArea {
+            start: platform.float2_from(start), origin: platform.float2_from(land.origin)
+            cols: land.cols.to_u32(), rows: land.rows.to_u32(), spacing: land.spacing, pitch: plants.SCATTER_PITCH
+        })
+        pass.set_buffer(GRID, f.grid, 0)
+        pass.set_buffer(ROOTS, f.roots, 0)
+        pass.set_buffer(DRAWS, f.args, 0)
+        // Match model_visibility.slang's 8 by 8 groups.
+        pass.dispatch_threads(platform.Extent { w: SIDE, h: SIDE, d: landscape.SCATTER_KINDS }, platform.Extent { w: 8, h: 8 })
+        pass.end()
+    }
+}
+
+pub fn Scatter.draw(scatter: Scatter, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+    for f in scatter.fields {
+        if f.map.occupied == 0 { continue }
+        pass.set_pipeline(scatter.surface)
+        pass.set_depth_state(scatter.depth)
+        pass.set_cull_mode(.None)
+        pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
+        for kind in 0..landscape.SCATTER_KINDS {
+            pass.set_vertex_buffer(ROOTS, f.roots, kind * SIDE * SIDE * ROOT_BYTES)
+            pass.draw_indirect(.Triangles, f.args, kind * platform.shader_size<platform.DrawArguments>())
+        }
+    }
+}
