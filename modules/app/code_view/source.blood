@@ -1,35 +1,120 @@
 namespace code_view
 
-// A read-only snapshot. A span addresses UTF-8 bytes of its own display line.
-// The caller can paint a window of rows without replaying the lexer on scroll.
-pub struct Line { pub text: str, pub spans: Vec<syntax.Span> }
-pub struct Source { pub lines: Vec<Line> = [], pub columns: u64 = 0 }
+// Source positions address bytes in the committed document. Only the display
+// string has expanded tabs, and syntax spans address bytes in that string.
+pub struct Line {
+    pub start: u64
+    pub end: u64
+    pub text: str
+    pub spans: Vec<syntax.Span> = []
+    columns: u64
+    after: syntax.Lexer
+}
+
+// The existing source view limit covers a complete game log (MAX_LOG_BYTES).
+pub const MAX_BYTES: u64 = 8_000_000
+// A Blood indentation level, as in the original code view.
+priv const TAB: str = "    "
+
+pub struct Source {
+    pub lines: Vec<Line> = []
+    pub columns: u64 = 0
+    pub baseline: str = ""
+    pub dirty: bool = false
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit {})
+    first: syntax.Lexer = syntax.start("")
+    preferred: Option<u64> = .None
+}
+
+pub fn Source.empty() -> Source { Source {} }
 
 pub fn Source.read(path: str) -> Result<Source, str> needs { std.sys.Fs } {
     let .Some(info) = (try { std.sys.Fs.stat(path)? }).ok() else { return .Err("Cannot find $path.") }
     if info.kind != .File { return .Err("Expected a regular file at $path.") }
-    // Cover a complete engine log, up to game_log's MAX_LOG_BYTES.
-    if info.len > 8_000_000 { return .Err("The source view opens files up to 8 MB. $path is larger.") }
+    if info.len > MAX_BYTES { return .Err("The source view opens files up to 8 MB. $path is larger.") }
     let .Some(text) = (try { std.sys.Fs.read_text(path)? }).ok() else { return .Err("Cannot read $path as UTF-8 text.") }
     if text.contains("\0") { return .Err("$path contains binary data.") }
     .Ok(Source.from_text(path, text))
 }
 
+priv fn line_at(raw: str, start: u64, mut lexer: syntax.Lexer) -> Line {
+    let end = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+    let text = raw[..end].clone().replace("\t", TAB)
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, text, mut spans)
+    let columns: u64 = 0
+    for _ in text.chars() { columns += 1 }
+    Line { start, end: start + end, text: move text, spans: move spans, columns, after: lexer }
+}
+
 pub fn Source.from_text(path: str, text: str) -> Source {
-    let source = Source {}
     let extension = (try { std.path.extension(path)? }).ok() ?? ""
     let lexer = syntax.start(extension)
-    // split keeps the empty row after a final LF. Tabs use the four spaces
-    // of a Blood indentation level. Normalise before taking byte offsets.
+    // A single replace-all can hold both the old and the new file.
+    let doc = ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit { bytes: MAX_BYTES * 2 })
+    let source = Source { first: lexer, doc: move doc, baseline: text.clone() }
+    let start: u64 = 0
     for raw in move std.text.split(text, "\n") {
-        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { move raw }
-        if line.contains("\t") { line = line.replace("\t", "    ") }
-        let spans: Vec<syntax.Span> = []
-        syntax.lex_line(mut lexer, line, mut spans)
-        let width: u64 = 0
-        for _ in line.chars() { width += 1 }
-        source.columns = std.num.max(source.columns, width)
-        source.lines.push(Line { text: move line, spans: move spans })
+        let line = line_at(raw, start, mut lexer)
+        source.columns = std.num.max(source.columns, line.columns)
+        source.lines.push(move line)
+        start += raw.len() + 1
     }
     source
+}
+
+pub fn Source.text(s: Source) -> view str from { s } { s.doc.text() }
+pub fn Source.saved(mut s: Source) { s.baseline = s.doc.to_str(); s.dirty = false }
+
+pub fn Source.row(s: Source, at: u64) -> u64 {
+    let (lo, hi) = (0u64, s.lines.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.lines[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+// Rebuild the rows touched by the splice. Slide the tail by the byte delta
+// and stop re-lexing as soon as the saved incoming lexer agrees again.
+fn Source.refresh(mut s: Source, d: ui.doc.EditDelta) {
+    let first = s.row(d.at)
+    let tail = s.row(d.at + d.deleted_len) + 1
+    let start = s.lines[first].start
+    let end = if tail == s.lines.len() { s.doc.len() } else { s.lines[tail].start - 1 - d.deleted_len + d.inserted_len }
+    let lexer = if first == 0 { s.first } else { s.lines[first - 1].after }
+    let before = s.lines[tail - 1].after
+    let parts = std.text.split(s.doc.text()[start..end].clone(), "\n")
+    let next = first + parts.len()
+    // Avoid shifting the suffix once per newline on a multiline paste.
+    let extra: Vec<Line> = []
+    if next != tail {
+        while s.lines.len() > tail { if (try s.lines.pop()).ok() is .Some(line) { extra.push(move line) } }
+        while s.lines.len() > first { let _ = (try s.lines.pop()).ok() }
+    }
+    let at = start
+    for i in 0..parts.len() {
+        let line = line_at(parts[i], at, mut lexer)
+        if next == tail { s.lines[first + i] = move line } else { s.lines.push(move line) }
+        at += parts[i].len() + 1
+    }
+    while (try extra.pop()).ok() is .Some(line) { s.lines.push(move line) }
+    let changing = lexer != before
+    for i in next..s.lines.len() {
+        s.lines[i].start = s.lines[i].start - d.deleted_len + d.inserted_len
+        s.lines[i].end = s.lines[i].end - d.deleted_len + d.inserted_len
+        if changing {
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut lexer, s.lines[i].text, mut spans)
+            s.lines[i].spans = move spans
+            changing = lexer != s.lines[i].after
+            s.lines[i].after = lexer
+        }
+    }
+    s.columns = 0
+    for line in s.lines { s.columns = std.num.max(s.columns, line.columns) }
+    s.dirty = s.doc.text() != s.baseline
+    s.set_caret(ui.doc.boundary(s.doc.text(), d.at + d.inserted_len, .After), false)
 }

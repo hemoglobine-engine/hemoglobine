@@ -281,9 +281,13 @@ It shows the running game with its objects, its light and its level, and builds 
 
 ### Source files
 
-Click a folder in **Files** to expand it, then click a text file. The centre shows a read-only copy with line numbers and syntax colours. Scroll sideways with a trackpad or Shift and the wheel. Click a blue compiler location in **Problems** to open the file and highlight the line. The local source link in **Log** uses the same view.
+Click a folder in **Files** to expand it, then click a text file. The centre shows line numbers and syntax colours. You can edit files in the open project. Files outside it, including a separate engine checkout, open read-only. Scroll sideways with a trackpad or Shift and the wheel. Click a blue compiler location in **Problems** to open the file and highlight the line. The local source link in **Log** uses the same view.
 
-Press ⌘J to switch between code and the game. Click the file again to read it from disk. To edit, choose **Open in external editor** from ⌘K. The view reads UTF-8 files up to 8 MB. File types unknown to the Blood syntax package use plain text.
+Click in the text to type. Drag or hold Shift and use the arrows to select. Double-click a word to select it. Option and the left or right arrow move by words. Use ⌘C to copy, ⌘X to cut, ⌘V to paste, ⌘Z to undo and ⇧⌘Z to redo. Press **⌘S** to save, even halfway through editing a rule. On Windows use Ctrl for these shortcuts.
+
+Press **⌘J** to switch between code and the game without losing edits. **⌘W** closes the file. If **Unsaved** appears, closing the file or window, opening another file or changing projects offers **Save**, **Discard** and **Cancel**. Cancel keeps the draft.
+
+If another program changes or removes the file, saving stops and your draft stays open. Copy any edits you want to keep before discarding the draft and reopening the file. In a recorded project review outside changes in **Problems**. To use another editor, choose **Open in external editor** from ⌘K. The view reads UTF-8 files up to 8 MB. File types unknown to the Blood syntax package use plain text.
 
 ### Terminal
 
