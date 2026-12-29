@@ -34,7 +34,7 @@ If the server is not there, `tools/agent_server.sh` starts it, and `tools/refere
 
 ## The editor
 
-The `editor` tool can show the running game and open supported panels. Leave the person’s selection alone unless a view is needed. Use `own` for an editor session without a window. Ask the game for its state directly. Project creation, manual level changes, asset approvals and other actions listed in `docs/harness.md` require a person in the editor.
+The `editor` tool can show the running game and open supported panels. Leave the person’s selection alone unless a view is needed. Use `own` for an editor session without a window. Ask the game for its state directly. Manual level changes, asset approvals and other actions listed in `docs/harness.md` require a person in the editor.
 
 ## Rules
 

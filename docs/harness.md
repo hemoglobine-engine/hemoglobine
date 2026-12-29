@@ -277,7 +277,7 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 ### Review a terminal agent’s changes
 
-Open **Problems** to see outside changes in one list. **New project** starts a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
+Open **Problems** to see outside changes in one list. **New project**, `tools/new_project.sh` and the tool `new_game` start a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
 
 Choose **Diff** beside a file. Red lines with a minus sign show the recorded text. Green lines with a plus sign show the text on disk. The blue header gives the old and new line ranges. A tab appears as an arrow and a carriage return as ␍. Use the arrows to move between changes and **Source** to open the current location in the code panel. A removed file has no current source.
 
@@ -295,7 +295,7 @@ What an agent cannot do, whichever program it runs in:
 
 | It cannot | Because |
 |---|---|
-| make a game | only New project in the window of the editor does it |
+| make a game in a folder that is there, or inside of the engine or of the open project | `new_game` refuses it. It takes a level only from the open project, and it refuses while a change from outside waits for the person |
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
