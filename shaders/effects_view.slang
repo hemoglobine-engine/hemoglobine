@@ -1,7 +1,7 @@
 #include "camera.slang"
 static const float Z_FIGHTING_DEPTH_SCALE = 1.002;
 
-struct StreakFragment { float4 position : SV_Position; nointerpolation float2 start : START; nointerpolation float2 end : END; nointerpolation float4 color : COLOR; nointerpolation float half_width : HALF_WIDTH; nointerpolation float softness : SOFTNESS; };
+struct StreakFragment { float4 position : SV_Position; nointerpolation float2 start : START; nointerpolation float2 end : END; nointerpolation float4 color : COLOR; nointerpolation float2 half_widths : HALF_WIDTH; nointerpolation float2 opacities : OPACITY; nointerpolation float softness : SOFTNESS; };
 
 [ForceInline] float2 clip_to_pixel(float4 clip) { return (clip.xy / clip.w * float2(0.5, -0.5) + 0.5) * view.size.xy; }
 
@@ -20,15 +20,17 @@ StreakFragment streak_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : 
     out.start = clip_to_pixel(start_clip);
     out.end = clip_to_pixel(end_clip);
     float2 delta = out.end - out.start;
-    float streak_length = length(delta), margin = streak.half_width + 1;
+    float streak_length = length(delta);
     float2 direction = streak_length > 1e-4 ? delta / streak_length : float2(1, 0), normal = float2(-direction.y, direction.x);
     bool at_end = (vertex_id & 1) != 0;
+    float margin = (at_end ? streak.end.w : streak.start.w) + 1;
     float overhang = (streak.flags & (at_end ? FLAT_END : FLAT_START)) != 0 ? 0.0 : (at_end ? margin : -margin);
     float2 pixel = (at_end ? out.end : out.start) + direction * overhang + normal * ((vertex_id & 2) != 0 ? margin : -margin);
     float4 clip = at_end ? end_clip : start_clip;
     out.position = float4((pixel.x * view.size.z * 2 - 1) * clip.w, (1 - pixel.y * view.size.w * 2) * clip.w, clip.z * Z_FIGHTING_DEPTH_SCALE, clip.w);
     out.color = streak.color;
-    out.half_width = streak.half_width;
+    out.half_widths = float2(streak.start.w, streak.end.w);
+    out.opacities = float2(streak.start_edge.w, streak.end_edge.w);
     out.softness = streak.softness;
     return out;
 }
@@ -37,7 +39,8 @@ StreakFragment streak_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : 
 float4 streak_fs(StreakFragment in) : SV_Target {
     float2 delta = in.end - in.start;
     float fraction = saturate(dot(in.position.xy - in.start, delta) / max(dot(delta, delta), 1e-6));
-    return in.color * soft_coverage(distance(in.position.xy, in.start + delta * fraction), in.half_width, in.softness, 1);
+    float half_width = lerp(in.half_widths.x, in.half_widths.y, fraction), opacity = lerp(in.opacities.x, in.opacities.y, fraction);
+    return in.color * (opacity * soft_coverage(distance(in.position.xy, in.start + delta * fraction), half_width, in.softness, 1));
 }
 
 struct RingFragment { float4 position : SV_Position; float2 offset : OFFSET; nointerpolation float4 color : COLOR; nointerpolation float radius : RADIUS; nointerpolation float half_width : HALF_WIDTH; nointerpolation float softness : SOFTNESS; };
@@ -144,4 +147,33 @@ SpriteFragment sprite_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : 
 float4 sprite_fs(SpriteFragment in) : SV_Target {
     float weight = sprite_mask(in.uv, in.shape, in.seed);
     return in.color * (weight * soft_intersection(in.position, in.world, in.soft));
+}
+
+struct RibbonFragment { float4 position : SV_Position; float3 world : WORLD; float across : ACROSS; float half_width : HALF_WIDTH; float opacity : OPACITY; nointerpolation float4 color : COLOR; nointerpolation float soft : SOFTNESS; };
+
+[shader("vertex")]
+RibbonFragment ribbon_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_VulkanInstanceID) {
+    StreakData piece = streaks[instance_id];
+    bool at_end = (vertex_id & 1) != 0;
+    float4 at = at_end ? piece.end : piece.start, edge = at_end ? piece.end_edge : piece.start_edge;
+    // Below two pixels the band keeps its width and loses opacity, so a thin tip does not break into dots.
+    float half_width = max(at.w, 1 / pixels_per_meter_at(view_depth(at.xyz)));
+    RibbonFragment out;
+    out.across = (vertex_id & 2) != 0 ? half_width : -half_width;
+    out.world = at.xyz + edge.xyz * out.across;
+    out.position = to_clip(out.world);
+    out.half_width = half_width;
+    out.opacity = edge.w * at.w / half_width;
+    out.color = piece.color;
+    out.soft = piece.softness;
+    return out;
+}
+
+[shader("fragment")]
+float4 ribbon_fs(RibbonFragment in) : SV_Target {
+    // Both numbers run evenly over the piece, so their ratio has no seam between the two triangles of a tapering piece.
+    float across = abs(in.across) / in.half_width;
+    // The soft edge and the brighter core are those of SANG, fs_ribbon.
+    float band = (1 - smoothstep(0.35, 1, across)) * (0.65 + 0.35 * (1 - smoothstep(0, 0.5, across)));
+    return in.color * (band * in.opacity * soft_intersection(in.position, in.world, in.soft));
 }
