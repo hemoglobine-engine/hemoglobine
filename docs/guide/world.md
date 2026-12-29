@@ -67,7 +67,7 @@ Select an unlocked lamp. **60 W bulb** sets 800 lm at 2700 K. **Candle** sets 1 
 
 Type a nonnegative output and a temperature from 1667 to 25000 K, then press Enter or **Apply**. Lower temperatures look warmer. The lamp still uses reach, shadow and flicker. **Restore legacy** brings back its old colour, strength and soft falloff. Save the level to keep lamp edits.
 
-In **Sky and weather**, **Noon sun** previews a clear sky at hour 12, 105000 lux and EV100 15. A candle can be hard to see in sunlight. To compare the lamps indoors, try zero sun, zero fill and a lower EV100. **Auto exposure** returns to the game's metering. Use **Keep in level** and save to store the sky and exposure together. **Give the light back to the game** clears global choices and leaves the lamps alone. See [physical inputs](picture.md#physical-inputs) for the calibration.
+In **Light**, **Noon sun** previews a cloudless sky with the clock fixed at hour 12, 105000 lux and EV100 15. A candle can be hard to see in sunlight. To compare the lamps indoors, try zero sun, zero fill and a lower EV100. **Auto exposure** returns to the game's metering. Use **Keep in level** and save to store the sky and exposure together. **Give the light back to the game** clears global choices and leaves the lamps alone. See [physical inputs](picture.md#physical-inputs) for the calibration.
 
 ### Set fog in Light
 
