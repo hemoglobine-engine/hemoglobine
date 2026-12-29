@@ -650,9 +650,38 @@ In a rules game choose **Keep in level** to keep the preset and time as one undo
 
 For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Application supplies the header. Create a `weather.Front.new()` once. Call `front.change_to("storm")` or `front.change_to("clear")` on the event and `front.update(app.steps.seconds)` once per fixed step. Pass the reading at the camera's world XZ position to `app.set_weather(.Some(front.at(position)))?` before drawing the scene. Application handles the sky, mist, ground and rain draw. Avoid a second manual draw of the precipitation. Pass `.None` to release the reading. The editor preview leaves that game reading alone.
 
-`Front.new(seconds)` sets the transition duration. The leading and trailing windows each span two thirds of it. Changing target starts from the current blend. Save `front.save_state()` and load with `front.restore(saved)` to retain the transition, duration, wind travel and ground. The existing `Weather` and `WeatherSaveState` still use their original linear path and format.
+`Front.new(seconds)` sets the transition duration. The leading and trailing windows each span two thirds of it. Changing target starts from the current blend. Save `front.save_state()` and load with `front.restore(saved)` to retain the transition, duration, wind travel and ground. Existing saves with no gust load with no pulse in flight. The simpler `Weather` keeps its linear transitions.
 
 Wind is in metres per second, rain in millimetres per hour and fog density in inverse metres. The renderer uses shares for cloud cover, precipitation and wetness. The preview uses an artistic full rain rate of 25 mm/h and a storm fog distance of 100 metres. These and the window split have no source. At full rain the ground takes 12 seconds to go from dry to wet and 40 seconds to dry without rain, following Forest's accelerated climate. The fog uses the sky's horizon colour unless the game supplies a mist colour. Physical cloud volumes follow the wind. Painted skies and Low retain their own cloud motion. Wetness is uniform, including under cover.
+
+### One wind field
+
+Open **Weather** and choose **Send gust through view**. In Storm, watch the rain tilt as the gust arrives. The panel shows the extra speed here and the total signed X and Z speeds. A gust crosses the point ahead of the camera, or the centre of an isometric view. **Hold** stops it. **Return to game weather** ends the preview. **Keep in level** stores only the starting preset and transition time. Planted trees in rules games follow the active weather automatically.
+
+For a custom scene, use one front for all six responses. The default direction is +X. Supply a horizontal unit direction in `weather.Wind` as the second argument to `Front.new` to change it. Call `front.send_gust(aim)` once with a world XZ point. It returns false for a nonfinite aim or an overlapping launch. The centre moves at 16.25 m/s. The radius of 16.25 m and the four-second path are art choices with no source. At the centre the gust adds up to the configured full wind speed. Wind samples are velocities in metres per second.
+
+```blood
+// Each fixed step, including any catch-up steps in this frame.
+for i in 0..app.steps.count {
+    front.update(app.steps.seconds)
+    let air = app.wind_field(.Some(i), .Some(front.field()))
+    flag.step(bodies, wind, app.steps.seconds, air)
+}
+
+// Once per frame, before scene preparation.
+app.set_weather(.Some(front.at(math.Vec2.new(eye.x, eye.z))))?
+let _ = app.begin_scene(cam)
+let air = app.wind_field()
+grass.update(ground, eye, fallback, dt, density_at, air)
+canopy.update(mut trees, app.renderer.gpu, app.renderer.view, fallback, hidden, air)
+fires.begin(math.Vec3.ZERO, seconds, air)
+```
+
+Set the view with `app.begin_scene` before updating the canopy. Supply the usual horizontal fallback for plants. For flags, area, shelter and air density still come from `rigid_bodies.Wind`. A field replaces its velocity at each triangle. The same final argument works for `Sheet.step_in`. With no field the original constant-wind calls work as before.
+
+Add flames and call `fires.emit(mut particles, dt)` before simulation as in the fire instructions. This also sets the particle pool's field. For a separate smoke pool use `particles.set_wind(math.Vec3.ZERO, air)`. The application supplies the weather shader header. When loading these shaders directly include `weather_view.shader_header()`. Flame lean and smoke emission sample the burner, airborne particles sample their current position, and cloth and particles keep their inertia. Cached canopy shadows retain the rest pose. No new objects are created by a gust.
+
+Outside the application, `front.field()` or `current.field()` on a `weather.Weather` gives the same snapshot. Use `field.at(xz)` for horizontal velocity or `field.velocity(point)` for a 3D vector. The application selects the editor preview first, so pass its resolved field to all consumers together. Rain keeps the integrated prevailing travel and approximates local drift over each drop's flight. Its streak uses the field at the drop. Physical clouds use the reading velocity.
 
 ## Inspect model files offline
 
