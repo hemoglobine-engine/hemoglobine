@@ -275,6 +275,22 @@ app.renderer.unload_color_table(table)
 
 The table takes and gives sRGB colours as the screen shows them, after all other changes of `film`.
 
+## HDR display output
+
+The game window starts in **Auto**. On an HDR screen, bright light such as the sun, a flame or a bulb can exceed paper white. Paper white is the brightness of ordinary white text. The film keeps the colour of the graded picture and uses the exposed light to decide how much brighter to make each highlight. The interface and outlines stay within paper white. On an SDR screen the game uses its usual BGRA8 picture.
+
+Open **Light → HDR display output** in the editor while a game runs. The panel reports the peak available to the window as a multiple of paper white. This can change with the screen, brightness and power settings. **Standard** forces BGRA8. **Auto** follows the screen again. The choice lasts for this session and stays out of the level. The editor's shared preview is always SDR. Use a game window to see the effect.
+
+- Set `HEMOGLOBINE_HDR=0` before launch to start in Standard. In the application loop, `app.display_output.automatic` selects the mode. A low-level `platform.Window` uses BGRA8 unless its owner sets `allows_hdr` and handles both target formats.
+- In the harness, send `set_display_output` with `{"automatic":false}` or `{"automatic":true}`. Read `display_output` after the next frame. It reports the preference, whether there is a `window`, whether the drawable is `linear`, the value of `paper` and the current `headroom`. A linear drawable with headroom 1 has no extra range yet.
+- Metal uses [Apple's extended linear layer](https://developer.apple.com/documentation/metal/displaying-hdr-content-in-a-metal-layer) and the [current screen limit](https://developer.apple.com/documentation/metal/performing-your-own-tone-mapping). Windows needs active HDR and a Vulkan surface offering [extended linear sRGB](https://docs.vulkan.org/refpages/latest/refpages/source/VkColorSpaceKHR.html) with RGBA16F. There the game uses [system SDR white](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level) in [scRGB units](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range). MoltenVK on Mac keeps standard output.
+
+### Inspecting highlights
+
+PNG files, scripts and ordinary `look` pictures stay SDR. To inspect the film on Mac with Metal, set `HEMOGLOBINE_HDR_CAPTURE` to an absolute output file before starting the game with a harness. Send `look` with `{"hdr_headroom":4,"with_interface":true}` to simulate four times paper white. The returned shared picture is an SDR preview. Release its surface as usual.
+
+Each such request replaces the file with the full frame before cropping, in rows from the top. Use the returned width and height. Each pixel holds four little-endian half floats in red, green, blue, alpha order. RGB is linear with paper white at 1. This measures the rendered picture at the requested peak. Only a live window can show what the screen accepts.
+
 ## Smooth edges
 
 The frames of a window are joined with the ones before them (temporal antialiasing). So edges are smooth, and a picture that `dynamic_resolution` draws with fewer pixels gets sharp again after some frames.

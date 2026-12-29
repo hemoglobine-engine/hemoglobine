@@ -70,7 +70,7 @@ These files must compile without an edit. So every public call that they use kee
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
 | The lens and the shutter | `flat_renderer_depth_of_field.slang`, `flat_renderer_motion_blur.slang`, `flat_renderer_halo.slang`, `flat_renderer_bloom.slang` | the passes of `DepthOfFieldPasses`, `MotionBlurPasses`, `HaloPass` and `BloomPasses` |
-| The film | `flat_renderer_film.slang`, `flat_renderer_tone_curves.slang` | the passes of `FilmPasses`, `fits`, `agx`, `aces` |
+| The film | `flat_renderer_film.slang`, `flat_renderer_tone_curves.slang` | `FilmPasses`, `fits`, `agx`, `aces`, BGRA8 and linear RGBA16F output with [display headroom](guide/picture.md#hdr-display-output) |
 | The exposure | `flat_renderer_exposure.slang`, `flat_renderer_histogram.slang` | the passes of `AutoExposure`, `exposure_for` |
 
 ### Materials
@@ -117,7 +117,7 @@ Vertex buffers:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | The view | `camera` | all that take one |
-| 0, 1 | Corners, placement | `game_ui` | `ui` |
+| 0, 1 | Corners, placement including paper white for linear output | `game_ui` | `ui` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 2, 3 | Simulated particles and sorted indices | `effects_view` | `gpu_particles` |
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
@@ -172,7 +172,7 @@ Fragment buffers:
 | 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
 | 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
 | 6, 7 | What the film does with the colours, the table of a game | `flat_renderer` | `flat_renderer_film`, for its table |
-| 8 | Vignette and grain | `flat_renderer` | `flat_renderer_film`, for the output |
+| 8 | Vignette, grain, colour levels, dither, paper white and headroom | `flat_renderer` | `flat_renderer_film` and `flat_renderer_outlines` |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
 | 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `flat_renderer_film`, `lake`, `falling_weather` |
