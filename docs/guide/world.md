@@ -336,6 +336,14 @@ Rules games display [painted scatter](start.md#grass-and-scatter) automatically.
 
 The compute pass tests one candidate per kind per half-metre square anchored at the map origin. A fixed integer hash of the cell and kind sets the offset, density threshold and shape variation. The nearest grid byte controls acceptance from zero to all candidates at 255. Accepted roots sample the final cubic height, including road beds. The GPU writes three indirect draws. Placement repeats when the density or ground changes or the camera enters a new cell. The window spans 96 m per side near the camera, centred on the target in isometric view. Very small patches may contain no candidates. These decorations receive scene lighting and have no collision or shadow casters.
 
+### Biome rules
+
+The [Alpine forest brush](start.md#alpine-forest) stores `stack.alpine` in the manifest with zero-based `rock` and `grass` slots, `steep` in degrees and `tree_line` in world metres. The optional `stack.biome` digest names one row-major byte per terrain sample. Zero leaves the ground alone. A stroke keeps the greater coverage and 255 gives full strength. The recipe can remain after the mask is erased. Legacy projects need neither field.
+
+`TerrainFile.build_layers` evaluates the recipe after sculpting and roads. Road beds and verges keep priority. For incremental edits, compose changed samples first, rebuild roads, then call `stack.apply_biome(mut file, i)` on changed samples and their immediate neighbours. The slope uses height differences divided by distance on each axis, one-sided at borders. At or above the angle the rock slot blends in. Below it the grass slot blends in and `stack.density(i, 0)` returns the greater of hand and biome grass. A game consuming the stack can move the combined scatter out with `stack.take_scatter()`. An editor keeps the inputs for `snapshot`.
+
+`file.conifers(stack.alpine.firs)` returns generated trees separately from hand trees. One candidate per jittered 2 m cell, rounded to grid spacing with a minimum of one sample, is tested against coverage, gentle slope and height strictly below the line. The terrain limit of 200,000 trees gives hand trees priority, then admits sites in grid order. Preview tiles send absolute fir flags. The game rebuilds its tree list when membership changes and follows the height grid for moving roots. Like the hand planting these trees use canopy lighting and shadows and add no trunk collision. Only the inputs are saved.
+
 ### Stream a forest
 
 Use `--trees` in `samples/mountains` for 122,880 trees on the same height field. Add `--waves` for a lake under the starting view. The basin changes the terrain cache key and removes submerged tree and rock placements. The dry layout retains the full tree count. `--materials` can be combined with it. The example stores the tree rows and bounds in the level cache. When placements change, change the group name or cache key.
