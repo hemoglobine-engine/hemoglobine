@@ -70,7 +70,7 @@ logo.draw(mut app.canvas, area.expand(-area.w * 0.08))
 
 ## The website
 
-`hemoglobine.html` is the page of the website. It holds the compiled Blood renderer and draws the logo without other files. `web/public/` holds its icons and its preview picture.
+`hemoglobine.html` is the page of the website. It embeds the Blood wordmark renderer. The homepage loads each game into its own full-height section using the engine’s web player. `web/public/` holds its icons and its preview picture.
 
 ```html
 <iframe src="/hemoglobine.html" title="Hemoglobine"
@@ -80,4 +80,17 @@ logo.draw(mut app.canvas, area.expand(-area.w * 0.08))
 - In an iframe the background is transparent. Opened alone, the page is dark and fills the window. `?dark` and `?transparent` set the background.
 - `?loop` repeats the entrance and the exit. Without it the logo comes in once, and the glint repeats.
 - The canvas follows the pixel density of the screen, up to 3840 × 2160. With reduced motion the logo stands still.
-- `node modules/interface/brand/web/build.mjs` makes the page again from `web/page.html`, `web/render.blood` and `lettering.blood`. It needs Node 18, Blood 0.0.22 and wasm-ld. `BLOOD` and `BLOOD_WASM_LD` name the programs when they are not on the PATH.
+- `node modules/interface/brand/web/build.mjs` makes the page again from `web/page.html`, `web/render.blood` and `lettering.blood`. It needs Node 18, Blood 0.0.26 and wasm-ld. `BLOOD` and `BLOOD_WASM_LD` name the programs when they are not on the PATH.
+
+### Stage the website
+
+Run these commands from the engine root. Pass the compiled Snake program from the current site branch or a local export.
+
+```sh
+samples/vespers/build.sh
+git show origin/site:snake/game.wasm > samples/vespers/out/snake.wasm
+node modules/interface/brand/web/build.mjs samples/vespers/out/snake.wasm
+python3 -m http.server --directory out/site
+```
+
+Publish the contents of `out/site` to the `site` branch. Serve `.wasm` files as `application/wasm`. The links `/#snake` and `/#vespers` stay on the homepage. The redirects preserve old game bookmarks.

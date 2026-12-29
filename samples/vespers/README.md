@@ -28,7 +28,7 @@ Use Blood 0.0.26 and wasm-ld. The extra single-file build uses Node 18 or newer.
 samples/vespers/build.sh
 ```
 
-Open `samples/vespers/out/Vespers.html` directly in a browser with WebGL 2. For hosting, serve the contents of `samples/vespers/out/web/` at `/vespers/` with the MIME type `application/wasm` for `game.wasm`. The home page in `modules/interface/brand/hemoglobine.html` loads the game when its section scrolls into view.
+Open `samples/vespers/out/Vespers.html` directly in a browser with WebGL 2. The [website build](../../modules/interface/brand/README.md#stage-the-website) uses `out/web/game.wasm` for the fullscreen `/#vespers` section. The native entry lives in its own package so the web player can depend on the game without importing the native program.
 
 For the native macOS build and the tests run
 
