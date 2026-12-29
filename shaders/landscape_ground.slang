@@ -34,7 +34,7 @@ SurfaceOutput landscape_material_fs(LandscapeGroundFragment in) {
     float3 world = float3(in.ground_position.x, land.height, in.ground_position.y);
     float2 uv = (in.ground_position - land_data.origin) / land_data.extent;
     float3 color = sample_linear(colors, uv).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
-    SurfaceOutput surface = painted_ground(world, normal, color, sample_linear(ground_weights, uv));
+    SurfaceOutput surface = painted_ground(world, normal, color, uv);
     // Only visible terrain fragments carry the cursor. Measure the radius in
     // metres and feather the rim in pixels, even at a grazing angle.
     if (ground_layers.brush.z > 0) {
