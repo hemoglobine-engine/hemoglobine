@@ -35,6 +35,16 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 }
 ```
 
+### Undo in the active document
+
+Choose a tab or edit a value to make that document active. Press **⌘Z** to undo and **⇧⌘Z** to redo. An empty history leaves other documents alone. The stage, Object, Light and Weather share the running level’s steps. While painting in 3D, the brush uses Terrain’s steps.
+
+Open **History** next to **Files** at the lower left. Check the document name and path. The checkmark shows the current step. Choose an earlier row to go back or a later one to go forward. **Starting state** goes back as far as the document still remembers. Making a new edit after going back replaces the later steps. Choose **Files** to return to the project tree.
+
+Material, Particles and Timeline keep the last 200 edits. Successive changes to the same field or slider within a second usually form one step. Turning a preview, playing it and moving the time cursor add no steps. **Record key** is separate from editing the key. Undoing a recording restores its draft. Save writes the current result. Undo after saving changes the draft, so save again to update the file.
+
+Terrain, Level, Animation, Dialogue and Code use their own histories and limits. Wait for Terrain to finish updating and finish typing a dialogue field before jumping. Older games may expose only the adjacent level steps. Reopening or reloading a document starts a new history.
+
 ### New project files
 
 The editor uses [the project template](../../templates/new_game/) to create an empty level with a `PlayerStart` point. You can move and jump immediately. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
