@@ -1,0 +1,74 @@
+namespace water_view
+
+// SANG moves the larger layer of its small waves by 0.35 repeats in a cycle, and 0.35 repeats are one metre of water.
+pub const FLOW_CYCLE_METERS: f32 = 1.0
+// Same limit as model_renderer.MAX_TEXTURE_SIDE.
+priv const MAX_FLOW_SIDE: u64 = 16384
+
+// A picture of the current on the graphics card, as `water.current_picture` makes it, for `Lake.current`. Several lakes can share it.
+pub struct FlowMap { pub current: LakeCurrent, priv picture: platform.Texture }
+
+// What a lake keeps of a flow map. Do not use it after the map is freed.
+@derive(Copy) pub struct LakeCurrent {
+    // One copy of the picture covers `meters` along x and z, with its first pixel at `corner`. More copies join it on all sides.
+    pub corner: math.Vec2
+    pub meters: math.Vec2
+    // How far one cycle carries the ripples where the speed is 1. So that water makes `cycle_meters * WaterLook.flow_cycle_speed` metres in a second.
+    pub cycle_meters: f32
+    picture: platform.TextureRef
+    pipeline: platform.Pipeline
+    picture_pipeline: platform.Pipeline
+    wave_pipeline: platform.Pipeline
+    mirror_pipeline: platform.Pipeline
+}
+
+// `place` holds pictures per metre along x and z, then the corner. Each of the two copies of the ripples has its metres at speed 1 and its share.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct FlowData { place: simd<f32, 4>, meters: simd<f32, 2>, shares: simd<f32, 2> }
+
+// `pixels` has four bytes for each pixel, row by row. The direction is in red (x) and green (z) as 128 + 127 * value, and the speed in blue as byte / 255.
+pub fn FlowMap.new(gpu: platform.Gpu, shaders: shader_library.Shaders, pixels: [u8], width: u64, height: u64, corner: math.Vec2, meters: math.Vec2, cycle_meters: f32 = FLOW_CYCLE_METERS) -> FlowMap needs { platform.Rt } fails { platform.GpuError } {
+    if width == 0 || height == 0 || width > MAX_FLOW_SIDE || height > MAX_FLOW_SIDE || pixels.len() != width * height * 4 {
+        fail platform.GpuError { message: "a flow map needs sides of 1 to $MAX_FLOW_SIDE pixels with four bytes each" }
+    }
+    if !(meters.x + meters.y).is_finite() || meters.x <= 0.0 || meters.y <= 0.0 || !cycle_meters.is_finite() || cycle_meters < 0.0 {
+        fail platform.GpuError { message: "a flow map must cover a positive number of metres, and a cycle cannot go back" }
+    }
+    let pipeline = flow_pipeline(gpu, shaders, "lake_vs", "flow_lake_fs")?
+    let picture_pipeline = flow_pipeline(gpu, shaders, "lake_vs", "flow_picture_lake_fs")?
+    let wave_pipeline = flow_pipeline(gpu, shaders, "flow_wave_lake_vs", "flow_wave_lake_fs")?
+    let mirror_pipeline = flow_pipeline(gpu, shaders, "flow_wave_lake_vs", "flow_mirror_lake_fs")?
+    let picture = gpu.create_texture(.Rgba8, width, height, false, false)
+    picture.write_level(0, width, height, pixels)
+    FlowMap { current: LakeCurrent { corner, meters, cycle_meters, picture: picture.as_ref(), pipeline, picture_pipeline, wave_pipeline, mirror_pipeline }, picture }
+}
+
+// Reads the picture from a PNG file.
+pub fn FlowMap.load(gpu: platform.Gpu, shaders: shader_library.Shaders, path: str, corner: math.Vec2, meters: math.Vec2, cycle_meters: f32 = FLOW_CYCLE_METERS) -> FlowMap needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail platform.GpuError { message: "cannot read the flow map $path" } }
+    let picture = image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch {
+        image.Error.PixelLimit { .. } | image.Error.Malformed | image.Error.Unsupported => fail platform.GpuError { message: "the flow map $path is not a PNG that the engine can read" }
+    }
+    FlowMap.new(gpu, shaders, picture.pixels, picture.w.to_u64(), picture.h.to_u64(), corner, meters, cycle_meters)?
+}
+
+pub fn FlowMap.free(move map: FlowMap) needs { platform.Rt } { map.picture.free() }
+
+priv fn flow_pipeline(gpu: platform.Gpu, shaders: shader_library.Shaders, vertex_function: str, fragment_function: str) -> platform.Pipeline needs { platform.Rt } fails { platform.GpuError } {
+    gpu.create_pipeline(shaders.library("lake")?, platform.PipelineDescriptor {
+        vertex_function: vertex_function.clone(), fragment_function: fragment_function.clone(), color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    })?
+}
+
+// Where the two copies of the ripples stand. They run half a cycle apart, and the shares of both add up to 1. In the middle of its cycle a copy is strongest and lies in its own place. At the end it is gone and goes back to the start. Without a cycle speed the first copy stays in the middle, so still water keeps all of its ripples.
+fn LakeCurrent.moment(current: LakeCurrent, seconds: f32, look: water.WaterLook) -> FlowData {
+    let first = std.f32.rem_euclid(seconds * look.flow_cycle_speed + 0.5, 1.0)
+    let second = std.f32.rem_euclid(first + 0.5, 1.0)
+    FlowData {
+        place: platform.float4(1.0 / current.meters.x, 1.0 / current.meters.y, current.corner.x, current.corner.y)
+        meters: platform.float2(current.cycle_meters * (first - 0.5), current.cycle_meters * (second - 0.5))
+        shares: platform.float2(cycle_share(first), if look.flow_two_copies { cycle_share(second) } else { 0.0 })
+    }
+}
+
+priv fn cycle_share(phase: f32) -> f32 { 1.0 - (2.0 * phase - 1.0).abs() }
