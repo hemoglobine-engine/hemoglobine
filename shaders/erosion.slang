@@ -1,4 +1,4 @@
-// One virtual rain step. The terrain worker owns all four buffers.
+// One virtual rain step. The terrain worker owns the compute buffers.
 // State = current height, erodability, incoming water, suspended soil.
 // Flux = destination index, outgoing water, outgoing soil, local bed change.
 [[vk::binding(0, 0)]] ConstantBuffer<float4> grid : register(b0);
@@ -38,7 +38,12 @@ void erode_route(uint2 p : SV_DispatchThreadID) {
     // entrainment rate, grade response or cut limit. Retain water only
     // while downhill. A closed sink deposits its entire incoming load.
     float water = target == i ? 0 : cell.y + 0.92 * cell.z;
-    float capacity = grid.z * 0.085 * sqrt(water) * saturate(slope * 2) * cover;
+    // A single rain contribution on a crest or its first downstream
+    // neighbour should not scour a broad sheet. Subtract both. Capacity
+    // then grows linearly with discharge, so two meeting streams can
+    // carry their combined load and keep cutting a channel.
+    float runoff = max(0.0, water - 2.0 * cell.y);
+    float capacity = grid.z * 0.085 * runoff * saturate(slope * 2) * cover;
     float load = min(capacity, cell.w + drop * 0.25);
     flux[i] = float4(float(target), water, load, cell.w - load);
 }
@@ -63,4 +68,29 @@ void erode_collect(uint2 p : SV_DispatchThreadID) {
     float delta = flux[i].w + (grid.w == 0 ? incoming.y : 0);
     transfer[i] += delta;
     ground[i] = float4(cell.x + delta, cell.y, incoming);
+}
+
+// Resolve sub-grid spikes where streams converge. Use the three-sample
+// minimum feature width from SideFX HeightField Erode. The separable
+// binomial weights [1,2,1] sum to four per axis. Pairwise differences
+// cancel, including on irregular masks. A missing link reflects its share.
+[[vk::binding(4, 0)]] RWStructuredBuffer<float> resolved : register(u4);
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void erode_resolve(uint2 p : SV_DispatchThreadID) {
+    if (any(p >= uint2(grid.xy))) return;
+    uint i = p.y * uint(grid.x) + p.x;
+    float center = transfer[i];
+    float delta = 0;
+    if (ground[i].y > 0) {
+        for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x) {
+            int2 q = int2(p) + int2(x, z);
+            if (any(q < 0) || any(q >= int2(grid.xy))) continue;
+            uint j = uint(q.y) * uint(grid.x) + uint(q.x);
+            if (ground[j].y > 0)
+                delta += (transfer[j] - center) * ((2 - abs(x)) * (2 - abs(z)));
+        }
+    }
+    resolved[i] = center + delta / 16;
 }

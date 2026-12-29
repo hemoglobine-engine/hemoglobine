@@ -336,7 +336,7 @@ The fixed `stack.mountains` layer sits between the base and hand edits. Its opti
 
 Call `stack.mountains.generate(file.grid(), seed)` for seeded ridge noise. Set mask bytes from 0 to 255. Open `landscape.Erosion` with the engine shader directory on the authoring worker and call `solver.run(stack, file.grid())`. Assign the returned transfer and a valid sediment slot, then recompose the grid and refresh roads, water and biomes. Repeating starts from the same base and seed. Loading the saved result needs no compute pass.
 
-The GPU routes runoff to the steepest of eight neighbours inside the mask. Fast, concentrated flow can carry more soil. A sink traps its load, and the last step settles everything still in transit. This is a grid approximation for shaping terrain. It cannot resolve channels narrower than the grid or carry soil across a clear mask. The ridge profile, 32 rain steps, retention, carrying capacity, cut limit, map colours and deposit coverage scale have no source.
+The GPU routes runoff to the steepest of eight neighbours inside the mask. Runoff that collects from multiple cells cuts channels and carries soil. A sink traps its load, and the last step settles everything still in transit. A three-sample filter spreads the change within the mask to soften sharp deposits at confluences. This is a grid approximation for shaping terrain. It cannot resolve channels narrower than the grid or carry soil across a clear mask. The ridge profile, 32 rain steps, retention, carrying capacity, cut limit, map colours and deposit coverage scale have no source.
 
 ### Road curves
 
