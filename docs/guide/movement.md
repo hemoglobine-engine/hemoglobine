@@ -71,6 +71,7 @@ for event in events {
 - A body rides on its floor, turns with it, and takes its speed into a jump. `CharacterBody.floor_velocity` is that speed.
 - A solid that has moved costs a question no more than one that stands still. Each move of more than a few centimetres changes the index, so do not list solids that stand still.
 - Crates of `rigid_bodies` meet a solid where it is now, but they do not ride on it.
+- `world.nearest_point(id, at)` gives the point of one solid that is nearest to `at` on the floor plan, for example the spot on a wall for a hand. Beside a flat side it lies straight across, and beyond a corner it is the corner. For a point inside the solid it is that point itself. `Collider.nearest_point` answers the same for one shape. Try `samples/crates/run.sh --wall-point`.
 - A volume that is off or has moved away sends `Left`. `set_position` takes the middle of its lower side.
 - `TriggerTracker.reset(who)` forgets where a body was and sends no events. Use it after a jump to a checkpoint.
 - For wind, add the values of all volumes for which `tracker.is_inside(who, volume)` is true, and give the sum to `Input.acceleration`.
