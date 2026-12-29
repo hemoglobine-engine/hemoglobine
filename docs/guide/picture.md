@@ -187,14 +187,22 @@ app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting
 - `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
 - A scene can hold any number of lamps. A frame lights with the 1024 most important ones in view, and `app.renderer.lights.dropped_count` says how many it left out. A pixel only pays for the lamps whose range reaches its part of the view, so keep `range` short.
 - `falloff: .InverseSquare` gives `color / distance²`, as a real lamp does. It is much brighter close to the lamp than the ready lights, which have `.Soft`.
-- `radius` is the size of a round lamp and `tube` the way from one end of a long lamp to the other, in meters. A smooth surface then mirrors the lamp as large as it is. The shadow does not get softer from it:
+- `radius` is the emitting radius in metres. A positive value widens the highlight and softens cast shadows. The `tube` vector runs from one end of a long lamp to the other. Its length affects the highlight. Shadow filtering uses the radius alone.
 
 ```blood
 let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2), falloff: .InverseSquare, ..lighting.Light.lamp(position) }
 ```
 
+### Soft lamp shadows
+
+Give a point or spot light a positive `radius` to keep a chair leg’s shadow sharp at the floor and soften it farther away. Increasing the radius widens the transition without changing the lamp’s output, reach or cone. Zero keeps the original fixed filter. Level lamps default to zero. [Set the radius in Light](world.md#edit-lamps-in-light).
+
+The renderer follows [Fernando’s percentage-closer soft shadows](https://developer.download.nvidia.com/shaderlibrary/docs/shadow_PCSS.pdf). It searches the still and moving maps for nearer surfaces. If a receiver is distance `d` from the lamp and the blockers average `b`, the estimated filter radius on the receiver is `radius × (d − b) / b`. The search and comparisons stay in one tile. Radius edits reuse its depth data.
+
+This is an approximation. The search and filter stop at 32 texels (an implementation limit with no source). A very large radius can reach that limit. Very thin casters may be missed between taps, and a wide filter near a cube edge is clipped to that face.
+
 - Every lamp but one with `is_fire` can cast shadows. It gets room in the shadow map by its size on the screen, and none when its shadow would be too small to see. A lamp that gets or loses its room fades its shadow in or out.
-- When a lamp or a still object in its light changes, the renderer redraws the affected shadows. It reserves 12 tiles per frame for ordinary updates, enough for two lamps that shine to all sides or 12 beams. Others keep their old shadows until their turn. Lamps entering the view and lamps near a change to `is_moving` get extra draws immediately. When space is tight, the renderer tries smaller tiles and can keep lighting without shadows until room opens up.
+- When a lamp moves or a still object in its light changes, the renderer redraws the affected shadows. It reserves 12 tiles per frame for ordinary updates, enough for two lamps that shine to all sides or 12 beams. Others keep their old shadows until their turn. Lamps entering the view and lamps near a change to `is_moving` get extra draws immediately. When space is tight, the renderer tries smaller tiles and can keep lighting without shadows until room opens up.
 - Characters and instances with `is_moving` get a new shadow in each frame, from every lamp that they come near. An instance that moves without `is_moving` counts as a changed still thing, so it can meet its own late shadow.
 - An instance that belongs to a lamp takes the `owner_id` of the lamp. With `is_moving` its moves do not count as a change either.
 
@@ -744,7 +752,7 @@ Interactive Room then loads its saved settings, including the quality choice whe
 | High | 1536 px | 3 | 87.5% | Available | Available | Full |
 | Highest | 2048 px | 6 | 100% | Available | Available | Full |
 
-Low and Medium also use a shorter light: shadows of the sun and of lamps have a border of one width, and each lamp takes four samples of its shadow map. The other presets widen the border with the distance from what casts it.
+Low and Medium use a fixed sun shadow edge and four comparisons for zero-radius lamps. For positive radii they search fewer directions and scale the comparison count with the filter diameter. All presets soften these shadows with distance from the caster.
 
 Without real materials in the frame, each preset takes a light shader that leaves them out. The picture stays the same, and the renderer chooses it by itself.
 

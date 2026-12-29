@@ -62,9 +62,11 @@ The start screen (⇧⌘O) has the recent projects, the samples, and the games t
 
 Save (⌘S) submits unfinished fields together and writes the level after the game accepts them. If a value is invalid, correct it or press Escape to discard the edit. Start, Stop and opening another folder ask before discarding unsaved level changes. Only a person can repeat that action to discard them. Closing the editor window requests a final save for games it started offscreen.
 
-The Light panel reads `lamp` on each lamp group in the `level` reply. It carries `is_spot`, `reach`, `cone`, the maximum group `scale`, `solo` and `mute`. The last unfiltered page also lists `unloaded_lamps` by ID, name and kind when any exist.
+The Light panel reads `lamp` on each lamp group in the `level` reply. It carries `is_spot`, `reach`, `radius`, `cone`, the maximum group `scale`, `solo` and `mute`. The last unfiltered page also lists `unloaded_lamps` by ID, name and kind when any exist.
 
-The editor sends `level_lamp` with a group `id` and one of `reach` (positive metres), `cone` (full spot angle strictly between 0 and 180 degrees), `solo` or `mute` (booleans). Send absolute dimensions with `is_preview` true while dragging, then the final dimension without it. Cancel with just `id` and `is_cancelled` true. A drag holds that lamp and dimension until completion. The reply reports `ids` and `undo_steps`. Mix changes share level history and stay out of saved data.
+The editor sends `level_lamp` with a group `id` and one of `reach` (positive metres), `radius` (finite, nonnegative metres), `cone` (full spot angle strictly between 0 and 180 degrees), `solo` or `mute` (booleans). Send absolute dimensions with `is_preview` true while dragging, then the final dimension without it. Cancel with just `id` and `is_cancelled` true. A drag holds that lamp and dimension until completion. The reply reports `ids` and `undo_steps`. Mix changes share level history and stay out of saved data.
+
+For soft shadows, set `radius` on a point or spot lamp. The radius in the command, level and reply is local to the group. The renderer multiplies it by `scale`. Missing or zero selects the fixed filter. Changing radius leaves output and the shadow switch intact.
 
 The lamp row also returns optional `output`. Send `level_lamp` with `{"id":4,"output":{"unit":"Lumen","value":800,"kelvin":2700}}` or select `"Candela"` for axial intensity. Set all three fields as one step. Output must be finite and nonnegative and temperature must be in 1667–25000 K. Send `{"id":4,"legacy":true}` to restore the original controls. Only dimensions support dragging.
 
