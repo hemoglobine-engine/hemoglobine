@@ -26,7 +26,7 @@ A group holds modules of one subject. It says nothing about which module may use
 
 | Folder | Modules |
 |---|---|
-| `modules/foundation/` | `platform`, `interfaces`, `geometry`, `rand`, `easing`, `curves`, `format`, `polygons`, `spatial_index`, `copy_on_write`, `file_watch`, `saved_files`, `data_tables`, `asset_cache` |
+| `modules/foundation/` | `platform`, `checksum`, `interfaces`, `geometry`, `rand`, `easing`, `curves`, `format`, `polygons`, `spatial_index`, `copy_on_write`, `file_watch`, `saved_files`, `data_tables`, `asset_cache` |
 | `modules/app/` | `application`, `frame_loop`, `timing`, `fps`, `settings`, `controls`, `save`, `localization`, `game_log`, `debug`, `replay`, `harness`, `inspection`, `agent_protocol`, `game_art`, `web_package`, `edit_history`, `code_view`, `workbench`, `game_rules`, `goals`, `rules_game`, `clip_corrections`, `rig_clips` |
 | `modules/rendering/` | `camera`, `camera_rig`, `shader_library`, `resolution_scale`, `shadows`, `lighting`, `atmosphere`, `skylight`, `environment_light`, `models`, `model_renderer`, `probe_light`, `volumetric_fog`, `character_renderer`, `halftone`, `render_graph`, `flat_renderer`, `line_renderer`, `tile_streaming`, `portrait`, `effects`, `effects_view` |
 | `modules/characters/` | `body_measure`, `armature`, `skeleton`, `ik`, `grip`, `contact_sheet`, `animation`, `authoring`, `animation_check`, `clip_editor`, `compendium_run`, `compendium_animal`, `gait_editor`, `compendium_hand`, `first_person_reload`, `ragdoll`, `character_animator`, `motion_capture`, `character_mesh`, `appearance`, `locomotion`, `retarget`, `long_bodies` |
@@ -62,7 +62,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, a pointer that a stick moves, a button that tells a tap from a hold, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
-| `save` | Versioned save slots with in-memory upgrades, per-slot refusal reasons and protected autosaves. A worker reads and writes one game struct per slot. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
+| `checksum` | 64-bit FNV-1a for checking file contents | |
+| `save` | Versioned save slots with state checksums, in-memory upgrades, per-slot refusal reasons and protected autosaves. A worker reads and writes one game struct per slot. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | `checksum` |
 | `mixer` | A bus hierarchy for streaming and spatial sound, with virtual voices, distance and Doppler, headphone filters, delay and convolution reverb, ducking and sample-accurate scheduling | |
 | `acoustics` | Rooms and openings, sound absorption by walls and the path around a corner | `interfaces`, `mixer` |
 | `game_audio` | Loads and synthesises sounds, controls moving voices, streams, loops and layered playback, reports beat events, applies the room response and recovers the audio device | `acoustics`, `interfaces`, `mixer`, `platform`, `rand` |
