@@ -708,6 +708,16 @@ All shadow cascades follow each change of direction together. A change in daylig
 
 Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderSettings.cloud_cover` raises it. Set both to zero for a clear view. `Air.cloud_wind` gives the velocity along x and z in meters per second.
 
+### Cloud lighting
+
+In **Light → Physical**, set some cloud cover and scrub past sunset. Watch **Cloud base** and **Cloud tops** as the ground loses direct light. The sun can still reach the underside of the layer through a long path of air that filters out most of the blue. As it sinks lower, only the tops catch its light. Try a moonlit night, then raise **Haze** and look at the distant banks near the horizon.
+
+The two rows show which discs reach the air above you at 1500 and 4000 meters above sea level. The dots show the hue of their combined direct light, normalized to the brightest channel. **Sky only** means both direct contributions are zero. These readings describe incoming light before cloud shadows. They appear only when the volume is active.
+
+The volume follows the [Frostbite cloud lighting model](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf). At each occupied point both discs have their own local horizon, atmospheric transmission and shadow through the cloud. The ground keeps its single shadow direction. Diffuse fill uses the clear hemisphere measured at the camera, with ground reflection at the bottom of the layer. This approximates the sky seen by the particles.
+
+For each cloud ray the renderer integrates foreground air to one depth weighted by the visible cloud opacity, using the same [atmosphere](https://sebh.github.io/publications/egsr2020.pdf) as the sky. Gaps still show the sky behind the layer. This works outside the camera view too. The layer stays flat, with a maximum range of 128 km, and separate banks on one ray share one haze estimate. At the horizon, coverage fades where even the broad cloud shapes fall below the map’s angular resolution. Changes of haze, large changes of either light direction and motion near the horizon refresh the cloud map.
+
 ### Cloud detail
 
 In **Light → Physical**, move **Cloud detail** to adjust fine wisps without changing the weather or ground shadows. The readout shows the strength and current ray step count. **Inactive** means the game has no cloud volume. In a rules game, use **Keep in level** and save to retain the choice. The equivalent fields are `RenderSettings.cloud_detail` and the optional `LevelLight.cloud_detail`. At 0 you see the underlying cloud march. At 1 (the default) the renderer resolves the fine edges at each shading sample.

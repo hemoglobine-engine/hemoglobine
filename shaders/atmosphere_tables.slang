@@ -1,29 +1,13 @@
 // Fills the tables of the air: Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (2020). `Atmosphere.record` runs these functions in their order.
-#include "atmosphere.slang"
+#include "atmosphere_walk.slang"
 
 // Each function has one output. On Metal a storage texture takes the first number that is free, in the order of these two rows.
 [[vk::binding(0, 1)]] [format("rgba16f")] WTexture2D<float4> table_output : register(u0);
 [[vk::binding(1, 1)]] [format("rgba16f")] WTexture3D<float4> volume_output : register(u1);
-[[vk::binding(2, 1)]] Texture2D<float4> multiple_scattering : register(t2);
 // The four colours of `SkyData`: the light that casts the shadows, the zenith, the horizon and the ground.
 [[vk::binding(1, 0)]] RWStructuredBuffer<float4> measured_colors : register(u1);
 
-static const float PI = 3.14159265;
 static const float3 BRIGHTNESS = float3(0.2126, 0.7152, 0.0722);
-
-struct AirPoint { float3 gases; float dust; float3 lost; };
-
-// What one kilometre of the air at this height throws around, and what it takes out of the light.
-[ForceInline] AirPoint air_at(float height) {
-    float gases = exp(-height / RAYLEIGH_SCALE_HEIGHT), dust = air.sun_light.w * exp(-height / MIE_SCALE_HEIGHT), ozone = max(1 - abs(height - OZONE_HEIGHT) / OZONE_HALF_WIDTH, 0.0);
-    return { RAYLEIGH_SCATTERING * gases, MIE_SCATTERING * dust, RAYLEIGH_SCATTERING * gases + MIE_EXTINCTION * dust + OZONE_ABSORPTION * ozone };
-}
-
-// The height after a way through the air.
-[ForceInline] float height_after(float height, float cosine, float way) {
-    float rise = height * (2 * GROUND_RADIUS + height) + way * (2 * (GROUND_RADIUS + height) * cosine + way);
-    return max(rise / (sqrt(GROUND_RADIUS * GROUND_RADIUS + rise) + GROUND_RADIUS), 0.0);
-}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -64,33 +48,6 @@ void multiple_scattering_cs(uint2 cell : SV_DispatchThreadID) {
         }
     }
     table_output.Store(cell, float4(light / (WAYS * WAYS) / (1 - returned / (WAYS * WAYS)), 1));
-}
-
-// A light above the air, as a way through the air meets it. `strength` is what arrives on a surface that faces it.
-struct FarLight { float3 strength; float cosine, along, radius, gases_share, dust_share; };
-
-[ForceInline] FarLight far_light(float3 color, float3 direction, float radius, float3 way) {
-    float along = dot(way, direction), g = MIE_FORWARD_SHARE;
-    // The gases throw light by the law of Rayleigh, and the dust by that of Cornette and Shanks.
-    return { color * PI, direction.y, along, radius, 3 / (16 * PI) * (1 + along * along), 3 / (8 * PI) * (1 - g * g) / (2 + g * g) * (1 + along * along) / pow(1 + g * g - 2 * g * along, 1.5) };
-}
-
-[ForceInline] float3 thrown_light(FarLight light, AirPoint point, float height, float place, float at) {
-    float cosine = clamp(((GROUND_RADIUS + height) * light.cosine + at * light.along) / (GROUND_RADIUS + place), -1.0, 1.0);
-    float3 direct = transmittance_to_top(place, cosine) * disc_above_horizon(place, cosine, light.radius);
-    float3 multiple = sample_linear(multiple_scattering, table_place(float2(cosine * 0.5 + 0.5, saturate(place / AIR_HEIGHT)), MULTIPLE_SCATTERING_SIZE)).rgb;
-    return light.strength * (direct * (point.gases * light.gases_share + point.dust * light.dust_share) + multiple * (point.gases + point.dust));
-}
-
-struct Walk { float3 light, through; };
-
-// `at` is where the light is measured in this step.
-[ForceInline] void walk(inout Walk done, FarLight sun, FarLight moon, float height, float cosine, float at, float step) {
-    float place = height_after(height, cosine, at);
-    AirPoint point = air_at(place);
-    float3 kept = exp(-point.lost * step), thrown = thrown_light(sun, point, height, place, at) + thrown_light(moon, point, height, place, at);
-    done.light += done.through * thrown * (1 - kept) / point.lost;
-    done.through *= kept;
 }
 
 static const int SKY_VIEW_STEPS = 30;
@@ -145,6 +102,9 @@ void sky_colors_cs(uint2 cell : SV_DispatchThreadID, uint index : SV_GroupIndex)
     measured_colors[1] = float4(lerp(zenith, CLOUD_COLOR * cloud_light * 0.8, covered), covered);
     measured_colors[2] = float4(lerp(horizon, CLOUD_COLOR * cloud_light, covered), cloud_light);
     measured_colors[3] = float4(air.ground_color.rgb, 0);
+    // Cosine-weighted clear hemisphere (irradiance / pi). Keep it outside
+    // SkyData so clouds never light themselves with the overcast fit.
+    measured_colors[4] = float4(light_sum / weight, 0);
 }
 
 static const int STEPS_PER_LAYER = 2;

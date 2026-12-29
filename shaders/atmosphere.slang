@@ -18,9 +18,8 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 // From a share of a side of a table to its place in the texture, so that 0 and 1 are the middles of the outer texels.
 [ForceInline] float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
 
-// The low layer of Schneider and Vos (2015), 1500 to 4000 metres.
-// CLOUD_ROUGH_SCALE is the original fine erosion repeat in clouds.slang.
-static const float CLOUD_BASE = 1500, CLOUD_THICKNESS = 4000 - CLOUD_BASE, CLOUD_ROUGH_SCALE = 1024;
+// Original shape and erosion repeats from clouds.slang (no source).
+static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024;
 
 // Longitude wraps between the end columns. Latitude stays between
 // the polar texel centres even with the repeating sampler.
@@ -71,7 +70,17 @@ static const float CLOUD_BASE = 1500, CLOUD_THICKNESS = 4000 - CLOUD_BASE, CLOUD
         float density = smoothstep(threshold, threshold + 0.22, amount) * smoothstep(0.01, 0.12, direction.y);
         return float4(0, 0, 0, 1 - density);
     }
-    return resolved_cloud(direction);
+    // Near the horizon one angular row can span kilometres of the flat
+    // layer. The broadest noise has four cells per repeat. Project one
+    // cell at the layer entrance and fade below two angular samples.
+    // Apply this after detail so the fade itself never grows wisps.
+    float4 cloud = resolved_cloud(direction);
+    float height = view.eye.y + air.moon_light.w * 1000;
+    float gap = max(CLOUD_BASE - height, height - (CLOUD_BASE + CLOUD_THICKNESS));
+    if (gap <= 0) return cloud;
+    float angle = (CLOUD_SHAPE_PERIOD / 4) * direction.y * direction.y / gap;
+    float resolved = smoothstep(0.0, 6.2831853 / (CLOUD_VIEW_SIZE.y - 1), angle);
+    return lerp(float4(0, 0, 0, 1), cloud, resolved);
 }
 
 // The share of the light that comes from outside of the air. The places in the table are those of Bruneton and Neyret, "Precomputed Atmospheric Scattering" (2008).

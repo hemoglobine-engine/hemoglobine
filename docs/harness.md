@@ -109,6 +109,8 @@ With a round clock, a positive length advances the start hour by 24 × elapsed s
 
 For a day sky, `rendering.daylight` describes the prepared light. `direction` points from a surface toward the directional light and `color` gives the linear beam after cloud cover and noon calibration. `sun_height` and physical `moon_height` are sines of elevation. `moon_share` runs from 0 at the solar horizon to 1 at −5°. It measures the handoff even if the moon is below the horizon. `ev100` is the manual setting if present. `exposure_blend` is the new frame’s adaptation weight. `rooms` counts installed room probes and `room_share` weights their light before spatial blending.
 
+When a cloud volume is active, `rendering.clouds.base` and `rendering.clouds.top` estimate the incoming direct light above the viewer before cloud self-shadowing. Each reports `sun` and `moon` as separate linear luminances and `red`, `green`, `blue` as their combined linear color in scene units. The estimates use the prepared light and air with the horizon at each layer boundary. See [Cloud lighting](guide/picture.md#cloud-lighting).
+
 Read `frame` for the last picture and `last_change` for the frame when the beam last changed. `refreshed` and `waiting` count shadow cascades, `environment` marks publication of a complete filtered sky and `bounce_layers` counts updated grid layers. These are rendering decisions, independent of GPU timings.
 
 Use editor action `light` with the field name and numeric text. Use `scrub` for a temporary hour and `follow` to return to playback. Only the person can keep the authored values as a single undo step. Save the level to write them. See [Day cycle in a level](guide/picture.md#day-cycle-in-a-level).
