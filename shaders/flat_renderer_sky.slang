@@ -1,5 +1,6 @@
 // What the camera sees where nothing stands: the sky, the disc of the sun and the clouds.
 #include "flat_renderer_data.slang"
+#include "flat_renderer_mist.slang"
 #include "sky.slang"
 
 // The cosines at the outer and the inner edge of the disc.
@@ -56,6 +57,12 @@ struct Clouds { float amount, threshold, density; };
     float2 ndc = ((pixel - view.jitter) * view.size.zw * float2(2, -2) + float2(-1, 1)) / view.projection_scale;
     float3 direction = view.ortho_span > 0 ? -view.back.xyz : normalize(view.right.xyz * ndc.x + view.up.xyz * ndc.y - view.back.xyz);
     float3 sky = sky_with_sun(direction, SUN_DISC);
-    if (has_air()) return sky;
-    return clouded(direction, sky, view.pixels_per_meter_at_1m);
+    if (!has_air()) sky = clouded(direction, sky, view.pixels_per_meter_at_1m);
+    if (settings.level_mist.x > 0) {
+        // A slanted ray traverses a longer layer. At the horizon it sees
+        // the same limit as distant geometry, including gaps in foliage.
+        float kept = direction.y > 0 ? mist_kept(settings.level_mist.y / direction.y) : 0;
+        sky = lerp(level_mist_light(), sky, kept);
+    }
+    return sky;
 }

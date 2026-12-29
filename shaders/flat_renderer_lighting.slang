@@ -19,6 +19,10 @@
 [ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0, float2 local = float2(1), float3 bounced = float3(0), float probe_coverage = 0, bool is_quick = false, bool is_skin = false) {
     ReflectedLight sum = reflected_light(surface, direction_to_eye(surface.position), sky, local, probe_coverage, is_quick);
     sum.diffuse += bounced * local.x;
+    // A dry canopy represents many rough leaves. The plain gloss lobe
+    // otherwise reflects the sun even on leaf cards facing away from us.
+    // Keep diffuse backlighting below, and retain gloss as rain smooths leaves.
+    if (transmission > 0 && !surface.has_material) sum.shine *= 1 - surface.roughness;
     // Thin leaves scatter sunlight from the back. Query the lit side of the
     // shadow map and keep the same cloud cover as the direct reflection.
     float back = -dot(surface.normal, view.sun.xyz);
