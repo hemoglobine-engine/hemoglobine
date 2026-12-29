@@ -471,6 +471,32 @@ These values stay out:
 
 A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `Controller`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
 
+### Compare two runs step by step
+
+Room, Crates and Driving write one number for each fixed step with `--fingerprints FILE`:
+
+```sh
+samples/crates/run.sh --script "wait 1; keys D 2; wait 1" --fingerprints out/first.txt
+samples/crates/run.sh --script "wait 1; keys D 2; wait 1" --fingerprints out/second.txt
+cmp samples/crates/out/first.txt samples/crates/out/second.txt
+```
+
+A line holds the count of the step, which begins at 1, and its fingerprint in 16 hexadecimal digits. A frame that plays several steps writes a line for each of them. A fingerprint mixes the state after the step, the count of the step and the fingerprint before it. The chain begins with the start number of the random numbers. When one step differs, that line and the lines after it differ.
+
+The same start number, inputs and starting state give the same list on the same build and Mac. Another build or another Mac can give another list.
+
+In a game of your own, compute one number from the state of the rules with `checksum.StateHash`. Take `CharacterBody.fingerprint` for a figure and `RigidBodies.checksum` for the bodies. A `StateHash` is also an `interfaces.StateSink`, so `RigidBodies.visit_state` can add sleep and impulses, which the checksum leaves out. Include the random numbers, and leave out what only the picture uses. Call `add` of a `replay.Fingerprints` after each fixed step, and `save` at the end:
+
+```blood
+let fingerprints = replay.Fingerprints.from_arguments(seed)
+for _ in 0..app.steps.count {
+    rules.step(app.steps.seconds)
+    if fingerprints.enabled() { fingerprints.add(rules.state_number()) }
+}
+```
+
+`samples/crates/fingerprint.blood` shows the number of a whole game. Values that change with the length of a frame, such as a camera that turns, belong to the input of a step and not to its state.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
