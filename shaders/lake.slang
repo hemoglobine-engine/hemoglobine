@@ -4,12 +4,13 @@
 #include "screen_trace.slang"
 #include "sky_openness.slang"
 
-struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; };
+struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; float3 flow : FLOW; };
 
 [shader("vertex")]
 LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
     LakeFragment out;
     out.world = vertices[vertex_id].position.xyz;
+    out.flow = vertices[vertex_id].flow.xyz;
     out.depth = vertices[vertex_id].position.w;
     out.position = to_clip(out.world);
     return out;
@@ -51,6 +52,15 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     float3 to_eye = view.ortho_span > 0 ? view.back.xyz : -ray / distance;
     float pixel_size = 1 / (pixels_per_meter_at(distance) * max(abs(to_eye.y), 0.05));
     float2 slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
+    // A pattern fixed in stream coordinates travels around bends.
+    // No source for the 1 m/s drift, streak scale, contrast or tint.
+    float foam = 0;
+    if (in.flow.z > 0) {
+        float2 current = float2(in.flow.x - view.time, in.flow.y);
+        float detail = noise2(current * float2(1.5, 8));
+        foam = smoothstep(0.62, 0.9, detail) * 0.4;
+        slope += (detail - 0.5) * 0.16;
+    }
     float3 normal = normalize(float3(-slope.x, 1, -slope.y));
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
     float3 reflected = reflect(-to_eye, normal);
@@ -62,6 +72,7 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     float3 shine = sky_to(reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
     float shore = saturate(in.depth / 0.08), opacity = saturate(cover + mirror) * shore;
     float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
+    color = lerp(color, float4(sky_light, 1), foam * shore);
     return fogged(float4(misted(in.world, color), color.a), in.world);
 }
 
@@ -71,7 +82,7 @@ LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
     float4 p = vertices[vertex_id].position;
     float displacement = sample_tile_base(wave_map, p.xz * optics.absorption.w).z * smoothstep(0.0, 0.5, p.w);
     float3 world = p.xyz + float3(0, displacement, 0);
-    return { to_clip(world), world, p.w + displacement };
+    return { to_clip(world), world, p.w + displacement, float3(0) };
 }
 
 // Trace to the estimated bed, then use the opaque depth there to shorten the

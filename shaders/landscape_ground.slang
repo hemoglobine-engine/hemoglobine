@@ -35,6 +35,16 @@ SurfaceOutput landscape_material_fs(LandscapeGroundFragment in) {
     float2 uv = (in.ground_position - land_data.origin) / land_data.extent;
     float3 color = sample_linear(colors, uv).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
     SurfaceOutput surface = painted_ground(world, normal, color, uv);
+    // The same absorption and roughness as flat_renderer_weather.
+    // Align alpha with grid vertices, including the outermost row.
+    uint w, h;
+    colors.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float wet = 1 - sample_linear(colors, (uv * (size - 1) + 0.5) / size).a;
+    if (wet > 0) {
+        surface.tint.rgb = to_srgb(to_linear(surface.tint.rgb) * (1 - 0.45 * wet));
+        surface.material.g = lerp(surface.material.g, min(surface.material.g, 0.25), wet);
+    }
     // Only visible terrain fragments carry the cursor. Measure the radius in
     // metres and feather the rim in pixels, even at a grazing angle.
     if (ground_layers.brush.z > 0) {
