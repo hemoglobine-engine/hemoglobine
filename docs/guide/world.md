@@ -293,6 +293,14 @@ Paint stores four premultiplied coverages. A dab multiplies all four by the unco
 
 The workbench checks the original manifest and installs new blocks before the manifest in a guarded save. A missing or damaged block prevents loading the candidate. Previously written blocks remain on disk so old manifests can still open. Standard builds follow the referenced blocks. The existing grid limits still apply.
 
+### Road curves
+
+The optional `stack.roads` array in the manifest holds one `landscape.RoadCurve` per [editor road](start.md#roads-and-paths). Each stores `points` with world `x` and `z` in metres, positive full `width`, positive `verge` in metres and a zero-based material `channel`. A curve needs at least two distinct successive points on the grid. The authoring limits are 128 roads, 4096 points and 65536 metres of control lines in total (no source). The legacy grid and existing layer blocks need no road data.
+
+After changing the vectors, check `stack.road_problem(file.grid())`. After editing lower layers, compose the changed samples first. Call `stack.rebuild_roads(mut file)` in either case. It restores the previous footprint from the stack and returns those indices. The new indices are in `stack.road_samples`. Refresh both sets. Loading through `build_layers` already performs these steps.
+
+`join_roads` rounds the control lines and brings nearby ends together. The road beds sample the same lower ground and ramp to meetings. At each grid point the closest section of each road gives its grade and a smooth fade from the edge of the bed through the verge, including around free ends. Overlaps average the profiles and materials by their coverage, with the strongest coverage controlling the blend against the ground. The output is one surface at terrain resolution. Keep paths wide enough for the grid to resolve them. No traffic network is generated.
+
 ### Stream a forest
 
 Use `--trees` in `samples/mountains` for 122,880 trees on the same height field. Add `--waves` for a lake under the starting view. The basin changes the terrain cache key and removes submerged tree and rock placements. The dry layout retains the full tree count. `--materials` can be combined with it. The example stores the tree rows and bounds in the level cache. When placements change, change the group name or cache key.
