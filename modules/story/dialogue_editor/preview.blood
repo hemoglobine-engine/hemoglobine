@@ -1,0 +1,174 @@
+namespace dialogue_editor
+
+// An answer that the person can pick now. `answer` counts from 0 in the answers of the line. `needed` 0 means no check.
+pub struct Offer { pub answer: u64, pub text: str, pub roll: str, pub needed: u64, pub chance: u64 }
+
+pub struct Preview {
+    pub talk: str
+    // What was said and what changed, oldest first, each as one text.
+    pub rows: Vec<str> = []
+    pub offers: Vec<Offer> = []
+    pub is_over: bool = false
+    pub problem: str = ""
+    priv story: Option<dialogue.Story> = .None
+    priv index: u64 = 0
+    priv session: Option<dialogue.Session> = .None
+    priv values: Vec<dialogue.Flag> = []
+}
+
+// Memory.flag uses zero when a name has no value.
+priv fn worth(values: [dialogue.Flag], name: str) -> f64 {
+    for flag in values { if flag.name == name { return flag.value } }
+    0.0
+}
+
+// Two six-sided dice (Story.choose). Half the 36 outcomes rounds the percentage to nearest.
+pub fn chance(bonus: i64, needed: u64) -> u64 {
+    let wins: u64 = 0
+    for a in 1..=6 { for b in 1..=6 { if (a + b).to_i64() + bonus >= needed.to_i64() { wins += 1 } } }
+    (wins * 100 + 18) / 36
+}
+
+pub fn Offer.text(offer: Offer) -> str {
+    let out = "${offer.answer + 1} ${offer.text}"
+    if offer.needed > 0 { out.push(" [${offer.roll} ${offer.needed}: ${offer.chance}%]") }
+    out
+}
+
+priv fn Preview.apply(mut preview: Preview, actions: [dialogue.FlagChange]) {
+    for action in actions {
+        let (name, value, add) = match action {
+            .Set(name, value) => (name.clone(), value, false)
+            .Add(name, value) => (name.clone(), value, true)
+            .Call(call) => {
+                preview.rows.push("call ${call.name} ${std.json.encode(call.args)}")
+                continue
+            }
+        }
+        let old = worth(preview.values, name)
+        let next = if add { old + value } else { value }
+        if preview.values.find_index({ f => f.name == name }) is .Some(i) { preview.values[i].value = next }
+        else { preview.values.push(dialogue.Flag { name: name.clone(), value: next }) }
+        if next != old { preview.rows.push("$name: ${number_text(old)} to ${number_text(next)}") }
+    }
+}
+
+priv fn Preview.run(mut preview: Preview, story: dialogue.Story, mut session: dialogue.Session) {
+    let talk: view dialogue.Conversation<str, dialogue.FlagChange, dialogue.SpokenLine, dialogue.ChoiceText> = story.conversations[preview.index]
+    let entered: Vec<u64> = []
+    preview.offers.clear()
+    loop {
+        match session.advance(talk, story.interjections, { name => worth(preview.values, name) }) {
+            .Line(i) => {
+                if entered.contains(i) {
+                    preview.problem = "The talk came to the line ${talk.nodes[i].id} a second time without an answer. Change a value to see another way."
+                    return
+                }
+                entered.push(i)
+                preview.rows.push("${talk.nodes[i].line.speaker}: ${talk.nodes[i].line.text}")
+                preview.apply(talk.nodes[i].actions)
+            }
+            .Interjection(k) => {
+                preview.rows.push("${story.interjections[k].line.speaker}: ${story.interjections[k].line.text}")
+                preview.apply(story.interjections[k].actions)
+            }
+            .Advanced => ()
+            .Ended => {
+                preview.is_over = true
+                return
+            }
+            .AwaitingChoice => {
+                for i in 0..talk.nodes[session.node].choices.len() {
+                    if !session.is_available(talk, i, { name => worth(preview.values, name) }) { continue }
+                    let c = talk.nodes[session.node].choices[i].content.clone()
+                    let percent = chance(worth(preview.values, c.skill).to_i64(), c.difficulty)
+                    preview.offers.push(Offer { answer: i, text: c.text, roll: c.skill, needed: c.difficulty, chance: percent })
+                }
+                if !preview.offers.is_empty() { return }
+                session.skip_choices(talk, { name => worth(preview.values, name) })
+            }
+        }
+    }
+}
+
+pub fn Preview.start(document: Document, talk: str, from: str, values: [dialogue.Flag]) -> Preview {
+    // Preview uses explicit outcomes, never a random throw (Plan 25 S4).
+    let story = dialogue.Story.parse(document.text(), "the document", 0) catch {
+        data_tables.DataError { message } => return Preview { talk: talk.clone(), is_over: true, problem: "Fix the problems first: $message" }
+    }
+    let .Some(index) = story.conversations.find_index({ t => t.id == talk }) else {
+        return Preview { talk: talk.clone(), is_over: true, problem: "No talk $talk." }
+    }
+    if from != "" { if story.conversations[index].nodes.find_index({ n => n.id == from }) is .Some(i) {
+        story.conversations[index].start = dialogue.Transition { branches: [dialogue.Branch { node: i, conditions: [] }] }
+    } }
+    let preview = Preview { talk: talk.clone(), index, values: [flag.clone() for flag in values] }
+    let session = story.conversations[index].start { name => worth(preview.values, name) }
+    preview.run(story, mut session)
+    preview.story = .Some(move story)
+    preview.session = .Some(move session)
+    preview
+}
+
+// False when the answer is not among the offers. `passes` counts only for an answer with a check.
+pub fn Preview.choose(mut preview: Preview, answer: u64, passes: bool) -> bool {
+    let .Some(i) = preview.offers.find_index({ o => o.answer == answer }) else { return false }
+    let .Some(story) = preview.story.take() else { return false }
+    let .Some(session) = preview.session.take() else { return false }
+    let offer = preview.offers[i].clone()
+    preview.rows.push("You: ${offer.text}")
+    let won = offer.needed == 0 || passes
+    if offer.needed > 0 { preview.rows.push("${offer.roll} ${offer.needed}: ${if won { "passed" } else { "failed" }}") }
+    let choice = story.conversations[preview.index].nodes[session.node].choices[answer].clone()
+    if won { preview.apply(choice.actions) }
+    else if choice.on_fail is .Some(f) { preview.apply(f.actions) }
+    session.choose(story.conversations[preview.index], answer, won)
+    preview.problem = ""
+    preview.run(story, mut session)
+    preview.story = .Some(move story)
+    preview.session = .Some(move session)
+    true
+}
+
+priv fn include(mut names: Vec<str>, name: str) { if name != "" && !names.contains(name) { names.push(name.clone()) } }
+
+priv fn condition_names(mut names: Vec<str>, conditions: [str]) {
+    for c in conditions {
+        let parts = c.trim().split(" ")
+        if !parts.is_empty() { include(mut names, parts[0]) }
+    }
+}
+
+priv fn way_names(mut names: Vec<str>, way: Way) { for b in way.branches { condition_names(mut names, b.conditions) } }
+
+priv fn effect_names(mut names: Vec<str>, effects: [Effect]) { for e in effects { if !e.is_call { include(mut names, e.name) } } }
+
+// Every value used by the chosen talk and by asides, once in file order.
+pub fn Document.value_names(document: Document, talk: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for entry in document.talks {
+        if entry.id != talk { continue }
+        let .Some(t) = entry.talk else { continue }
+        way_names(mut names, t.start)
+        for line in t.lines {
+            condition_names(mut names, line.conditions)
+            effect_names(mut names, line.effects)
+            for a in line.answers {
+                include(mut names, a.roll)
+                condition_names(mut names, a.conditions)
+                effect_names(mut names, a.effects)
+                way_names(mut names, a.next)
+                if a.fail is .Some(f) {
+                    way_names(mut names, f.next)
+                    effect_names(mut names, f.effects)
+                }
+            }
+            way_names(mut names, line.next)
+        }
+    }
+    for entry in document.asides { if entry.aside is .Some(a) {
+        condition_names(mut names, a.conditions)
+        effect_names(mut names, a.effects)
+    } }
+    names
+}
