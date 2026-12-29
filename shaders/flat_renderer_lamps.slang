@@ -11,6 +11,34 @@
     return lamp_cluster(float2(0.5, -0.5) * ndc + 0.5, depth);
 }
 
+// An analytic approximation to the inverse LTC for GGX (no fitted tables).
+// In the mirror plane x, shear the reflected ray onto +Z. Reflection doubles
+// microfacet slopes, compressed across the plane by N.V. Blend to a cosine
+// for a fully rough surface. This interpolation has no source.
+[ForceInline] float3 panel_lobe(float3 v, float tilt, float cosine, float spread) {
+    return float3(cosine * v.x - tilt * v.z, v.y / cosine, v.z * spread / cosine);
+}
+
+void add_panel(inout ReflectedLight sum, Panel p, SurfacePoint surface, float3 eye, float3 color) {
+    float3 n = surface.normal;
+    float nv = saturate(dot(n, eye));
+    float3 t = n * dot(n, eye) - eye;
+    float sine = length(t);
+    p = face_in_frame(p, n, sine > 0 ? t / sine : panel_tangent(n));
+    float3 radiance = color / p.area;
+    sum.diffuse += radiance * panel_cosine(p);
+
+    // Same minimum alpha and Fresnel terms as the other lamps. The engine
+    // measures white diffuse response without the usual division by pi.
+    float alpha = max(surface.roughness * surface.roughness, surface.has_material ? MIN_ROUGHNESS * MIN_ROUGHNESS : 0.02);
+    float tilt = sine * (1 - alpha), cosine = lerp(nv, 1.0, alpha), spread = min(2 * alpha, 1.0);
+    p.center = panel_lobe(p.center, tilt, cosine, spread);
+    p.x = panel_lobe(p.x, tilt, cosine, spread);
+    p.y = panel_lobe(p.y, tilt, cosine, spread);
+    float3 reflectance = surface.has_material ? mirrored_share(surface, eye) : float3(fresnel(nv));
+    sum.shine += radiance * reflectance * panel_cosine(p);
+}
+
 [ForceInline] void add_lamps(inout ReflectedLight sum, SurfacePoint surface, float3 to_eye, Open sky, float probe_coverage = 0, bool is_quick = false) {
     if (lamps.count < 1) return;
     // Keep the wall approximation outside the grid. Inside, the traced
@@ -30,6 +58,12 @@
             float3 from_walls = lamp_light_from_walls(color, within, facing, distance) * surface.occlusion;
             sum.diffuse += from_walls;
             sum.shine += from_walls * wall_shine;
+        }
+        [branch] if (lamp.panel.w != 0) {
+            if (dot(from_lamp, lamp.direction_cone.xyz) <= 0) continue;
+            if (lamp.shadow_position.w > 0) color *= lamp_open(lamp, surface.position, is_quick, surface.normal);
+            add_panel(sum, emitting_face(lamp, -from_lamp), surface, to_eye, color);
+            continue;
         }
         bool has_size = any(lamp.half_tube != 0);
         if (on <= 0 && !has_size) continue;

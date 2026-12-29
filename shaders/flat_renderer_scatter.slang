@@ -90,7 +90,12 @@ static const float MILLIMETERS_PER_METER = 1000;
             // The same lower bound as in `add_lamps`.
             float3 to_lamp = -from_lamp / max(distance, 1e-4);
             if (dot(normal, to_lamp) >= 0) continue;
-            float3 color = lamp.color.rgb * lamps.night * lamp_attenuation(lamp, from_lamp, distance) / (distance * distance + lamp.color.w);
+            float3 color = lamp.color.rgb * lamps.night * lamp_attenuation(lamp, from_lamp, distance);
+            if (lamp.panel.w != 0) {
+                if (dot(from_lamp, lamp.direction_cone.xyz) <= 0) continue;
+                Panel p = emitting_face(lamp, -from_lamp);
+                color *= panel_solid_angle(p) / p.area;
+            } else color /= distance * distance + lamp.color.w;
             float path = lamp.shadow_position.w > 0 ? lamp_path(lamp, position) : -1;
             sum += light_through(normal, to_lamp, color, extinction, path > 0 ? path : fallback);
         }
