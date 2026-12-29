@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Assemble a Windows x64 folder using engine shaders without starting the game."""
 import argparse
+import json
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -184,6 +186,19 @@ def main():
         for item in data.values():
             shutil.copy2(item, resources / item.name)
         if "terrain.json" in data:
+            manifest = data["terrain.json"]
+            stack = json.loads(manifest.read_bytes()).get("stack")
+            if stack is not None:
+                blocks = manifest.parent / "landscape"
+                target = resources / "landscape"
+                target.mkdir(exist_ok=True)
+                for key in {stack["base"], *(layer["block"] for layer in stack["edits"])}:
+                    if not re.fullmatch("[0-9a-f]{64}", key):
+                        parser.error("invalid landscape block name")
+                    block = blocks / f"{key}.bin"
+                    if blocks.is_symlink() or block.is_symlink() or not block.is_file():
+                        parser.error(f"missing or linked landscape block {block}")
+                    shutil.copy2(block, target / block.name)
             presets = resources / "assets/terrain"
             presets.mkdir(exist_ok=True)
             for item in (ROOT / "assets/terrain").iterdir():

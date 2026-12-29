@@ -97,6 +97,14 @@ The action `dialogue` takes the button in `name` and its argument in `text`. Whi
 | `choose` | The number of an offer. `fail` after it lets a check fail |
 | `value` | `NAME=NUMBER` for the preview |
 
+### Day cycle
+
+The level's `light` table, `level_light` and `set_rendering` accept `year` (1901–2099), `month` (1–12), `day` (valid Gregorian day of that month), `latitude` (−80 to 80 degrees north), `hour` (0–24), `day_minutes` (0–60 simulation minutes) and physical `haze` (0–4, default 1). Invalid choices leave the previous state in place. The level defaults to June 12, 2026 and 47° north. A preview inherits the current game date and latitude for omitted fields. Each call replaces the previous preview. Send an empty object to clear it.
+
+With a round clock, a positive length advances the start hour by 24 × elapsed seconds / (60 × length), wrapping at midnight on the same date. Zero or an hour alone holds the start. Omitting both keeps game time. In `rendering`, `game` holds the unmodified sky and settings, `changed` holds temporary overrides, `clock` gives start hour, hours per second and round seconds when available, and `shown` reports the actual sky after preview.
+
+Use editor action `light` with the field name and numeric text. Use `scrub` for a temporary hour and `follow` to return to playback. Only the person can keep the authored values as a single undo step. Save the level to write them. See [Day cycle in a level](guide/picture.md#day-cycle-in-a-level).
+
 ### Level fog
 
 Use the same `fog` object in the level's `light` table, the temporary `set_rendering` command and the person-only `level_light` command. The latter replaces the full light table, so include any other choices to keep. An empty `set_rendering` clears preview. An empty `level_light` returns all lighting to the game.

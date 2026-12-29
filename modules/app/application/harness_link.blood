@@ -2,26 +2,6 @@ namespace application
 
 priv struct Answer { ticket: harness.Ticket, result: Result<str, str> }
 
-// What the harness changes in the pictures of the game until it is told otherwise.
-@std.Json(deny_unknown_fields) @derive(std.Json) struct RenderingChange {
-    sky_style: Option<levels.SkyStyle> = .None
-    hour: Option<f64> = .None
-    month: u64 = 6
-    day: u64 = 12
-    latitude: f64 = 47.0
-    fill_light: Option<f32> = .None
-    exposure: Option<f32> = .None
-    glow_strength: Option<f32> = .None
-    fog: Option<levels.LevelFog> = .None
-    mist_density: Option<f32> = .None
-    halo_strength: Option<f32> = .None
-    wetness: Option<f32> = .None
-    snow_cover: Option<f32> = .None
-    cloud_cover: Option<f32> = .None
-    edge_wear: Option<f32> = .None
-    joint_grime: Option<f32> = .None
-}
-
 // How the clock of the game moves in the next frame.
 @derive(Copy) enum Pace { Real(f64), Exact(u64), Held }
 
@@ -52,11 +32,13 @@ struct HarnessLink {
     camera_override: Option<camera.Camera> = .None
     held_objects: Vec<HeldObject> = []
     shown_alone: Option<flat_renderer.ProbeTarget> = .None
-    rendering: RenderingChange = RenderingChange {}
+    rendering: levels.LevelLight = levels.LevelLight {}
     // Rises with each `set_rendering` that the game took.
     rendering_revision: u64 = 0
     // What the game asked for in its last picture, without the change.
-    own_rendering: RenderingChange = RenderingChange {}
+    own_rendering: levels.LevelLight = levels.LevelLight {}
+    day_clock: Option<time_of_day.DayClock> = .None
+    shown_day: levels.LevelLight = levels.LevelLight {}
     // What would be lost with the game now, in a sentence, or nothing.
     unsaved_changes: str = ""
     // The process with which a game without a window ends, or 0.
@@ -122,9 +104,9 @@ pub fn App.has_harness(app: App) -> bool { app.link.is_on }
 
 // The sky and the settings as `set_rendering` of the harness changes them. `begin_shadow_pass` applies the same change to the frame.
 // They are for a picture that a game draws aside of its frames, such as a capture of its own.
-pub fn App.shown_sky(app: App, sky: skylight.Sky) -> skylight.Sky { app.link.rendering.change_sky(sky) }
+pub fn App.shown_sky(app: App, sky: skylight.Sky) -> skylight.Sky { change_sky(app.link.rendering, sky, app.link.day_clock) }
 
-pub fn App.shown_settings(app: App, settings: flat_renderer.RenderSettings) -> flat_renderer.RenderSettings { app.link.rendering.change_settings(settings) }
+pub fn App.shown_settings(app: App, settings: flat_renderer.RenderSettings) -> flat_renderer.RenderSettings { change_settings(app.link.rendering, settings) }
 
 // Rises with each `set_rendering` that the game took. A game compares it to know that `shown_sky` or `shown_settings` changed.
 pub fn App.rendering_revision(app: App) -> u64 { app.link.rendering_revision }
@@ -172,18 +154,23 @@ fn App.send_answers(mut app: App, mut server: harness.Server) needs { platform.R
     }
 }
 
-fn RenderingChange.change_sky(change: RenderingChange, sky: skylight.Sky) -> skylight.Sky {
-    if change.hour.is_none() && change.sky_style.is_none() && change.cloud_cover.is_none() { return sky }
+priv fn change_sky(change: levels.LevelLight, sky: skylight.Sky, clock: Option<time_of_day.DayClock>) -> skylight.Sky {
+    if change.hour.is_none() && change.day_minutes.is_none() && change.year.is_none() && change.month.is_none() && change.day.is_none()
+        && change.latitude.is_none() && change.haze.is_none() && change.sky_style.is_none() && change.cloud_cover.is_none() { return sky }
     let cover = change.cloud_cover ?? sky.cloud_cover
-    let day = if change.hour is .Some(hour) {
-        time_of_day.Day { month: change.month, day_of_month: change.day, hour, latitude: change.latitude }
-    } else if sky.day is .Some(current) { current } else {
-        // A hand-authored sky has no clock. Preserve its light when previewing cover.
-        return skylight.Sky { cloud_cover: cover, ..sky }
-    }
+    // Preserve hand-authored light unless an hour explicitly requests a day.
+    if sky.day.is_none() && change.hour.is_none() { return skylight.Sky { cloud_cover: cover, ..sky } }
+    let base = sky.day ?? levels.DEFAULT_DAY
+    let hour = if clock is .Some(current) && (change.hour.is_some() || change.day_minutes.is_some()) {
+        change.clock(current).hour()
+    } else if change.hour is .Some(value) { std.f64.rem_euclid(value.to_f64(), time_of_day.HOURS_IN_DAY) } else { base.hour }
+    let day = change.sky_day(base, hour)
+    // A custom game may advance its date under a partial month override.
+    day.day_of_month = std.num.min(day.day_of_month, time_of_day.days_in_month(day.year, day.month))
     let style = change.sky_style ?? sky_style(sky)
-    let air: Option<atmosphere.Air> = if sky.lit_air is .Some(lit) { .Some(lit.air) } else { skylight.DEFAULT_AIR }
-    let shown = if style == .Painted { skylight.Sky.painted(day, cover) } else { skylight.Sky.from_day(day, air, cover) }
+    let air = if sky.lit_air is .Some(lit) { lit.air } else { atmosphere.Air {} }
+    if change.haze is .Some(haze) { air.haze = haze }
+    let shown = if style == .Painted { skylight.Sky.painted(day, cover) } else { skylight.Sky.from_day(day, .Some(air), cover) }
     skylight.Sky { ground_color: sky.ground_color, ..shown }
 }
 
@@ -191,7 +178,7 @@ priv fn sky_style(sky: skylight.Sky) -> levels.SkyStyle {
     if sky.lit_air.is_some() { .Physical } else { .Painted }
 }
 
-fn RenderingChange.change_settings(change: RenderingChange, settings: flat_renderer.RenderSettings) -> flat_renderer.RenderSettings {
+fn change_settings(change: levels.LevelLight, settings: flat_renderer.RenderSettings) -> flat_renderer.RenderSettings {
     let shown = flat_renderer.RenderSettings {
         fill_light: change.fill_light ?? settings.fill_light, exposure: change.exposure ?? settings.exposure, glow_strength: change.glow_strength ?? settings.glow_strength,
         mist_density: change.mist_density ?? settings.mist_density, halo_strength: change.halo_strength ?? settings.halo_strength, wetness: change.wetness ?? settings.wetness,
@@ -200,12 +187,25 @@ fn RenderingChange.change_settings(change: RenderingChange, settings: flat_rende
     with_fog(shown, change.fog)
 }
 
-fn RenderingChange.of_game(sky: skylight.Sky, settings: flat_renderer.RenderSettings, fog: Option<levels.LevelFog>) -> RenderingChange {
-    RenderingChange {
+fn sky_values(sky: skylight.Sky) -> levels.LevelLight {
+    let light = levels.LevelLight { sky_style: .Some(sky_style(sky)) }
+    if sky.day is .Some(day) {
+        light.year = .Some(day.year)
+        light.month = .Some(day.month)
+        light.day = .Some(day.day_of_month)
+        light.hour = .Some(day.hour.to_f32())
+        light.latitude = .Some(day.latitude.to_f32())
+    }
+    if sky.lit_air is .Some(lit) { light.haze = .Some(lit.air.haze) }
+    light
+}
+
+fn game_rendering(sky: skylight.Sky, settings: flat_renderer.RenderSettings, fog: Option<levels.LevelFog>) -> levels.LevelLight {
+    levels.LevelLight {
         fog: game_fog(settings, fog)
-        sky_style: .Some(sky_style(sky))
         fill_light: .Some(settings.fill_light), exposure: .Some(settings.exposure), glow_strength: .Some(settings.glow_strength), mist_density: .Some(settings.mist_density)
         halo_strength: .Some(settings.halo_strength), wetness: .Some(settings.wetness), snow_cover: .Some(settings.snow_cover), cloud_cover: .Some(std.f32.max(sky.cloud_cover, settings.cloud_cover)), edge_wear: .Some(settings.edge_wear), joint_grime: .Some(settings.joint_grime)
+        ..sky_values(sky)
     }
 }
 
