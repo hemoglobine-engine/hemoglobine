@@ -1,5 +1,7 @@
 // The two scales of noise, the weather map and the layer follow Schneider and Vos, "The Real-time Volumetric Cloudscapes of Horizon Zero Dawn" (2015) and Schneider, "Nubis" (2017).
-#include "atmosphere.slang"
+#include "atmosphere_walk.slang"
+
+[[vk::binding(1, 0)]] StructuredBuffer<float4> measured_colors : register(t1);
 
 // Metal numbers the writable textures in declaration order.
 [[vk::binding(0, 1)]] [format("rgba16f")] WTexture3D<float4> noise_out : register(u0);
@@ -96,7 +98,7 @@ static const float CLOUD_EXTINCTION = 0.008;
     float top = lerp(0.25, 1.0, weather.y);
     float profile = smoothstep(0.0, 0.12, height) * (1 - smoothstep(top * 0.5, top, height));
     if (cover * profile == 0) return 0;
-    float4 base = repeat_volume(cloud_noise, position / 8192);
+    float4 base = repeat_volume(cloud_noise, position / CLOUD_SHAPE_PERIOD);
     float erosion = dot(base.yzw, float3(0.625, 0.25, 0.125));
     float density = saturate((base.x - (1 - erosion) * 0.45) * profile - (1 - cover)) * cover;
     if (detail && density > 0) {
@@ -133,11 +135,11 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
 // Each octave scatters more evenly, loses energy and sees less extinction.
 // Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite" (2016).
 // No source for the two lobes, weights or step lengths used here.
-[ForceInline] float cloud_light(float3 point, float cosine) {
+[ForceInline] float cloud_light(float3 point, float3 direction, float cosine) {
     float depth = 0, distance = 0;
     for (int i = 0; i < 5; i++) {
         float step = 64 << i;
-        depth += density_at(point + view.sun.xyz * (distance + 0.5 * step), false) * step;
+        depth += density_at(point + direction * (distance + 0.5 * step), false) * step;
         distance += step;
     }
     float light = 0, share = 1;
@@ -149,27 +151,60 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     return light;
 }
 
-// No source for the range or the cutoff. A ray close to the horizon fades into the haze.
+// Each light sees its own horizon and extinction at this particle. A
+// negative elevation can still light the base through a gap underneath.
+[ForceInline] float3 direct_cloud_light(FarLight source, float3 direction, float3 point, float height, float place, float at) {
+    float cosine = local_cosine(source, height, place, at);
+    float visible = disc_above_horizon(place, cosine, source.radius);
+    if (visible <= 0) return 0;
+    // far_light includes pi for the air phase functions. phase_lobe already includes it.
+    float3 beam = source.strength * (visible / PI) * transmittance_to_top(place, cosine);
+    return beam * cloud_light(point, direction, source.along);
+}
+
 [ForceInline] float4 march_clouds(float3 eye, float3 direction, float first, float last) {
     int samples = int(cloud_frame.steps);
     float step = (last - first) / samples;
-    float3 ambient = clear_sky(float3(0, 1, 0));
+    float height = camera_height();
+    FarLight sun = far_light(air.sun_light.rgb, air.sun.xyz, SUN_RADIUS, direction);
+    FarLight moon = far_light(air.moon_light.rgb, air.moon.xyz, air.moon.w, direction);
+    float3 sky = measured_colors[4].rgb;
     float3 light = 0;
-    float through = 1;
-    float cosine = dot(direction, view.sun.xyz);
+    float through = 1, weighted_distance = 0;
     for (int i = 0; i < samples; i++) {
         float distance = first + (i + 0.5) * step;
         float3 point = eye + direction * distance;
-        float density = density_at(point, true) * (1 - smoothstep(32000.0, 64000.0, distance));
+        float density = density_at(point, true);
         if (density <= 0) continue;
-        float height = (point.y - CLOUD_BASE) / CLOUD_THICKNESS;
-        float3 incoming = air.ground_light.rgb * cloud_light(point, cosine) + ambient * lerp(0.25, 1.0, height);
+        float at = distance / 1000;
+        float place = height_after(height, direction.y, at);
+        // Approximate diffuse fill between ground-reflected sky at the
+        // base and the unobstructed hemisphere at the top.
+        float level = (point.y - CLOUD_BASE) / CLOUD_THICKNESS;
+        float3 incoming = sky * lerp(air.ground_color.rgb, 1.0, level);
+        incoming += direct_cloud_light(sun, air.sun.xyz, point, height, place, at);
+        incoming += direct_cloud_light(moon, air.moon.xyz, point, height, place, at);
         float kept = exp(-density * CLOUD_EXTINCTION * step);
-        light += through * (1 - kept) * incoming;
+        float weight = through * (1 - kept);
+        light += weight * incoming;
+        weighted_distance += weight * at;
         through *= kept;
-        if (through < 0.005) break;
+        if (through < 0.005) break; // Existing early exit, no source.
     }
-    return float4(light, through);
+    if (through >= 1) return float4(0, 0, 0, 1);
+
+    // Hillaire 2016, fig. 42. Integrate air to the mean visible depth.
+    // Budget one midpoint per Mie scale height up to the layer top.
+    const int steps = int(ceil((CLOUD_BASE + CLOUD_THICKNESS) / (1000 * MIE_SCALE_HEIGHT)));
+    float opacity = 1 - through;
+    float interval = weighted_distance / (opacity * steps);
+    Walk path = { float3(0), float3(1) };
+    for (int j = 0; j < steps; j++) {
+        walk(path, sun, moon, height, direction.y, (j + 0.5) * interval, interval);
+    }
+    // sky_with_air already includes the entire air path in the gaps.
+    float3 haze = path.light + air.night_light.rgb * (1 - path.through);
+    return float4(path.through * light + opacity * haze, through);
 }
 
 // Schneider and Vos (2015), one ray per 4x4 tile. Visit the four
@@ -190,7 +225,7 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
 // number of rows puts the horizon between texels.
 [ForceInline] float2 cloud_segment(float height, float y) {
     float bottom = (CLOUD_BASE - height) / y, top = (CLOUD_BASE + CLOUD_THICKNESS - height) / y;
-    return float2(max(0.0, min(bottom, top)), min(64000.0, max(bottom, top)));
+    return float2(max(0.0, min(bottom, top)), min(1000 * HAZE_DEPTH, max(bottom, top)));
 }
 
 [shader("compute")]
