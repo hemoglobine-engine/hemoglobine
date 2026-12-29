@@ -12,6 +12,7 @@ struct SceneEffects {
     priv runs: Vec<EmitterRun> = []
     priv files: Vec<CurveFile> = []
     priv renderer: Option<effects_view.ParticleRenderer> = .None
+    priv sprites: Vec<effects.Sprite> = []
     priv failed: bool = false
 }
 
@@ -58,18 +59,27 @@ fn SceneEffects.prepare(mut scene: SceneEffects, mut app: application.App, folde
         scene.runs[count].particles.kinds[0] = kind
         for _ in 0..app.steps.count { scene.runs[count].step(group, emitter.rate, app.steps.seconds) }
         let curves = scene.curves_for(mut app, folder, editor.level.file, emitter.curves, file_time, group.id.number)
-        renderer.add_particles(app.renderer.view, scene.runs[count].particles, [particle_style(emitter)], (1.0 - app.steps.fraction) * app.steps.seconds, curves)
+        let back = (1.0 - app.steps.fraction) * app.steps.seconds
+        if effects.sprite_shape(emitter.sprite) is .Some(shape) {
+            scene.sprites.clear()
+            collect_sprites(mut scene.sprites, scene.runs[count].particles, group, emitter, shape, back, curves)
+            let _ = renderer.sprites.add(app.renderer.view, scene.sprites, if emitter.blend == "add" { .Add } else { .Cover })
+        } else {
+            renderer.add_particles(app.renderer.view, scene.runs[count].particles, [particle_style(emitter)], back, curves)
+        }
         count += 1
     }
     scene.runs.truncate(count)
     scene.files.retain({ file => file.used })
+    if renderer.sprites.counts.added + renderer.sprites.counts.covered > 0 { app.renderer.request_soft_depth() }
+    app.publish("sprite_batches_refused", renderer.sprites.counts.refused)
     if renderer.count() > 0 { renderer.upload() }
     scene.renderer = .Some(move renderer)
 }
 
-fn SceneEffects.draw(scene: SceneEffects, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+fn SceneEffects.draw(scene: SceneEffects, pass: platform.RenderPass, view: camera.View, depth: Option<platform.TextureRef>) needs { platform.Rt } {
     if scene.runs.len() == 0 { return }
-    if scene.renderer is .Some(renderer) { if renderer.count() > 0 { renderer.draw(pass, view) } }
+    if scene.renderer is .Some(renderer) { if renderer.count() > 0 { renderer.draw(pass, view, depth) } }
 }
 
 priv fn EmitterRun.step(mut run: EmitterRun, group: levels.Group, rate: f32, dt: f32) {
@@ -83,6 +93,28 @@ priv fn EmitterRun.step(mut run: EmitterRun, group: levels.Group, rate: f32, dt:
         let i = run.particles.all.len()
         run.particles.emit(0, group.position, .None, mut run.random)
         run.particles.all[i].velocity = turn.mul_vec3(run.particles.all[i].velocity)
+    }
+}
+
+// Keep the same trajectory, lifetime, and curve evaluation as the preset.
+// The seed belongs to the sprite, independent of slot and camera order.
+priv fn collect_sprites(mut out: Vec<effects.Sprite>, particles: effects.Particles, group: levels.Group, emitter: levels.Emitter, shape: effects.SpriteShape, back: f32, curves: effects.ParticleCurves) {
+    let facing: effects.Facing = match emitter.orientation {
+        "direction" => .Direction(levels.turn_of(group.rotation).mul_vec3(math.Vec3.Y))
+        "ground" => .Ground
+        _ => .Camera
+    }
+    let color = particle_style(emitter).color
+    for fleck in particles.all {
+        let kind = particles.kinds[fleck.kind]
+        let age = std.f32.max(fleck.age - back, 0.0)
+        let center = fleck.position_at(kind, age)
+        if center.y < fleck.origin.y - kind.max_drop { continue }
+        let t = age / fleck.lifetime
+        let radius = fleck.width * 0.5 * curves.size.sample(t)
+        let opacity = std.f32.clamp((1.0 - t) / kind.fade_fraction, 0.0, 1.0) * curves.opacity.sample(t)
+        if radius <= 0.0 || opacity <= 0.0 { continue }
+        out.push(effects.Sprite { center, radius, opacity, shape, facing, color: color.scale(curves.glow.sample(t)), seed: emitter.seed, soft_distance: radius })
     }
 }
 
@@ -150,4 +182,21 @@ fn SceneEffects.reset(mut scene: SceneEffects) {
     scene.runs.clear()
     scene.files.clear()
     scene.failed = false
+}
+
+test "a placed sprite follows the preset and the rotated emitter axis" {
+    let group = levels.Group { id: levels.ItemId { number: 2 }, position: math.Vec3.ZERO, rotation: math.Vec3.new(0.0, 0.0, 90.0) }
+    let emitter = levels.Emitter { effect: "dust", sprite: "flame", orientation: "direction", seed: 42 }
+    let kind = effects.ParticleKind.preset(emitter.effect, emitter.speed, emitter.size, emitter.life)
+    let particles = effects.Particles.new([kind])
+    let random = rand.Pcg.new(group.id.number)
+    particles.emit(0, group.position, .None, mut random)
+    let half = particles.all[0].lifetime * 0.5
+    particles.step(half)
+    let sprites: Vec<effects.Sprite> = []
+    collect_sprites(mut sprites, particles, group, emitter, .Flame, 0.0, effects.ParticleCurves { size: effects.LifeCurve { middle: 2.0 } })
+    assert sprites.len() == 1 && sprites[0].seed == 42 && sprites[0].shape == .Flame
+    assert sprites[0].radius == particles.all[0].width && sprites[0].center == particles.all[0].position_at(kind, half)
+    let .Direction(axis) = sprites[0].facing else { assert false; return }
+    assert axis.distance(math.Vec3.X.scale(-1.0)) < 1.0e-5
 }
