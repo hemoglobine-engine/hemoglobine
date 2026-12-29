@@ -67,6 +67,12 @@ An engine from before this section refuses a file that has it.
 
 L1. Very near, the surface shows the facets of the chosen level. L2. Texture coordinates are linear, so a picture shifts slightly on strongly rounded faces. L3. The points lie on the refined mesh, not on the limit surface. L4. Polygons with more than 4 corners arrive as quads and triangles.
 
+### Skinned bodies
+
+Skinned bodies use `BDM1` files. Refinement keeps all detail levels, part names and joints. The build averages the weights by joint, keeps the four largest at every round and normalizes them. Position, normal and tone channels share the same interpolation. The body format has no texture coordinates. The build holds open borders fixed and uses one index for a vertex shared by several parts.
+
+After the regular level data, a refined body has an `SDLT` tag. For each level it stores two `u32` counts for coarse points and interpolation terms. Coarse positions and geometric normals are arrays of three floats per point, followed by four joint bytes per point and four weight bytes per point. A sparse matrix follows, with one `u32` offset per refined point and a final offset equal to the term count, then one `u32` source index per term and one `f32` factor per term. Character creation applies these rows to the combined slider deltas, so storage is independent of the number of sliders.
+
 ## Materials
 
 `MATS` has a count as `i32` and the files of the pictures as texts, from the folder of the model on. Then it has a count as `i32` and the materials. Then it has for each level and each material the number of its indices as `i32`: the triangles of one material stand together in a level, in the order of the materials. The materials with one base colour texture are neighbours, and those without one come first.

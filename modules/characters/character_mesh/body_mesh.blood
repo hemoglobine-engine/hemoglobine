@@ -10,6 +10,7 @@ pub struct Surface {
     pub twins: Vec<u32>
     pub smooth: Vec<math.Vec3>
     pub follows: Vec<Follow>
+    pub slider_cage: Option<SliderCage> = .None
 }
 
 pub struct BodyMesh { pub levels: Vec<Surface>, pub guide: Guide }
@@ -32,8 +33,11 @@ priv fn read_header(file: [u8], rig: armature.Skeleton, name: str) -> (body_meas
 pub fn BodyMesh.decode(file: [u8], rig: armature.Skeleton, name: str) -> BodyMesh needs { std.tasks.Tasks } fails { data_tables.DataError } {
     let (header, bones, at) = read_header(file, rig, name)?
     let levels: Vec<Surface> = []
+    let start = at
     for level in header.levels {
-        levels.push(Surface.decode(file, at, level, bones, name)?)
+        let surface = Surface.decode(file, at, level, bones, name)?
+        surface.slider_cage = read_slider_cage(file, header, start, levels.len(), bones, name)?
+        levels.push(move surface)
         at += level.bytes()
     }
     let guide = Guide.new(levels[0].points, levels[0].normals, levels[0].weights, levels[0].triangles, levels[0].twins)
@@ -48,8 +52,11 @@ pub fn Surface.load(path: str, rig: armature.Skeleton, level: u64) -> Surface ne
     let file = std.sys.Fs.read(path)?
     let (header, bones, at) = read_header(file, rig, path)?
     if level >= header.levels.len() { fail data_tables.make_error("$path has no level $level") }
+    let start = at
     for before in 0..level { at += header.levels[before].bytes() }
-    Surface.decode(file, at, header.levels[level], bones, path)?
+    let surface = Surface.decode(file, at, header.levels[level], bones, path)?
+    surface.slider_cage = read_slider_cage(file, header, start, level, bones, path)?
+    surface
 }
 
 priv fn Surface.decode(file: [u8], from: u64, level: body_measure.LevelData, bones: [u32], name: str) -> Surface fails { data_tables.DataError } {
@@ -72,8 +79,7 @@ priv fn Surface.decode(file: [u8], from: u64, level: body_measure.LevelData, bon
 }
 
 fn Surface.reshaped(surface: Surface, deformer: Deformer) -> body_measure.SkinnedBody {
-    let points: Vec<math.Vec3> = Vec.with_capacity(surface.points.len())
-    for i in 0..surface.points.len() { points.push(deformer.point(surface.points[i], surface.smooth[i], surface.weights[i])) }
+    let points = surface.deformed(deformer)
     body_measure.SkinnedBody { points: move points, bones: [w.bone for w in surface.weights], shares: [w.share for w in surface.weights], triangles: body_measure.without_eyes(surface.triangles, surface.parts) }
 }
 
@@ -122,4 +128,88 @@ pub fn chunks(count: u64) -> Vec<(u64, u64)> {
         at = end
     }
     out
+}
+
+// Optional SDLT tail from assets/bodies/source/refine.py. A sparse row
+// interpolates any combination of body and face slider deltas, once at fit time.
+pub struct SliderCage {
+    points: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    weights: Vec<Weights>
+    starts: Vec<u32>
+    indices: Vec<u32>
+    factors: Vec<f32>
+}
+
+priv fn read_slider_cage(file: [u8], header: body_measure.BodyHeader, start: u64, level: u64, bones: [u32], name: str) -> Option<SliderCage> fails { data_tables.DataError } {
+    let at = start
+    for row in header.levels { at += row.bytes() }
+    if at == file.len() { return .None }
+    let bad = "$name has invalid subdivision weights"
+    // ASCII SDLT and two u32 counts per level, then 32 bytes per coarse point
+    // (two float triples, four joint numbers and four byte weights as in BDM1).
+    if at + 4 > file.len() || file[at] != 'S' || file[at + 1] != 'D' || file[at + 2] != 'L' || file[at + 3] != 'T' { fail data_tables.make_error(bad) }
+    at += 4
+    for i in 0..header.levels.len() {
+        if at + 8 > file.len() { fail data_tables.make_error(bad) }
+        let n = std.bytes.load_u32_le(file, at).to_u64()
+        let count = std.bytes.load_u32_le(file, at + 4).to_u64()
+        at += 8
+        // One u32 offset per refined point plus the end, one u32 and f32 per term.
+        let offsets = at + n * 32
+        let indices = offsets + (header.levels[i].points + 1) * 4
+        let end = indices + count * 8
+        if end > file.len() || n == 0 { fail data_tables.make_error(bad) }
+        if i != level { at = end; continue }
+        let weights: Vec<Weights> = Vec.with_capacity(n)
+        for j in 0..n {
+            let mix = Mix.new()
+            for k in 0..4 {
+                let index = at + n * 24 + j * 4 + k
+                let bone = file[index].to_u64()
+                if bone >= bones.len() { fail data_tables.make_error(bad) }
+                mix.add(bones[bone], file[index + n * 4].to_f32() / 255.0)
+            }
+            weights.push(mix.weights())
+        }
+        let starts: Vec<u32> = []
+        for j in 0..header.levels[i].points + 1 {
+            let next = std.bytes.load_u32_le(file, offsets + j * 4)
+            if next.to_u64() > count || j == 0 && next != 0 || j > 0 && next <= starts[j - 1] { fail data_tables.make_error(bad) }
+            starts.push(next)
+        }
+        if starts[header.levels[i].points].to_u64() != count { fail data_tables.make_error(bad) }
+        let source: Vec<u32> = Vec.with_capacity(count)
+        let factors: Vec<f32> = Vec.with_capacity(count)
+        for j in 0..count {
+            let index = std.bytes.load_u32_le(file, indices + j * 4)
+            let factor = std.f32.from_bits(std.bytes.load_u32_le(file, indices + (count + j) * 4))
+            if index.to_u64() >= n || !(factor >= 0.0 && factor <= 1.0) { fail data_tables.make_error(bad) }
+            source.push(index)
+            factors.push(factor)
+        }
+        return .Some(SliderCage { points: body_measure.read_vectors(file, at, n), normals: body_measure.read_vectors(file, at + n * 12, n), weights, starts, indices: source, factors })
+    }
+    fail data_tables.make_error(bad)
+}
+
+fn Surface.deformed(surface: Surface, deformer: Deformer) -> Vec<math.Vec3> {
+    let points: Vec<math.Vec3> = Vec.with_capacity(surface.points.len())
+    if surface.slider_cage is .Some(cage) {
+        let deltas: Vec<math.Vec3> = Vec.with_capacity(cage.points.len())
+        for i in 0..cage.points.len() {
+            let point = cage.points[i]
+            deltas.push(deformer.point(point, cage.normals[i], cage.weights[i]).sub(point))
+        }
+        for i in 0..surface.points.len() {
+            let delta = math.Vec3.ZERO
+            for k in cage.starts[i].to_u64()..cage.starts[i + 1].to_u64() {
+                delta = delta.add(deltas[cage.indices[k].to_u64()].scale(cage.factors[k]))
+            }
+            points.push(surface.points[i].add(delta))
+        }
+    } else {
+        for i in 0..surface.points.len() { points.push(deformer.point(surface.points[i], surface.smooth[i], surface.weights[i])) }
+    }
+    points
 }
