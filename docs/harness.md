@@ -45,6 +45,34 @@ The page Problems shows the change below each fault with a button **Repair**, an
 
 `tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one, and 2 when it cannot check. With `--repair` it counts what is left after the repair, and 2 also means that a level could not be repaired. `--repair --dry-run` ends with the code of the real repair. `--json` gives the changes and what is left as data.
 
+`tools/edit_scenes.sh LEVEL.json [--dry-run] [--json] OPERATION [-- OPERATION]...` changes a level from the command line, without the editor and without a running game:
+
+```
+tools/edit_scenes.sh samples/flooded_ruin/level.json --dry-run move 49 0 0 2 -- turn 49 90
+```
+
+| Operation | What it does |
+|---|---|
+| `add ITEM X Y Z [NAME=VALUE]...` | adds a kind of `kinds.json`, a point, an area, a path, a lamp or another fixture at a place, and sets its properties |
+| `remove ID` | takes a thing out of the level, with all that hangs on it, such as the parts of a prefab |
+| `duplicate ID [DX DY DZ]` | makes a copy this far away, or in the east beside the thing |
+| `rename ID NAME` | gives another name. The relations that name a point or an area follow |
+| `move ID DX DY DZ`, `move-to ID X Y Z` | moves by a distance, or to a place |
+| `turn ID DEGREES` | turns around the vertical axis |
+| `resize ID SIZE`, `resize ID X Y Z` | sets the scale. An area has `Width`, `Depth` and `Radius` for `set` |
+| `set ID NAME VALUE`, `clear ID NAME` | gives one property a value, or takes it out of the file again |
+
+ID is a number, a name such as `"Crate 12"`, or `new` for what the last `add` or `duplicate` has made. The operations run in their order, and when one fails the file stays as it was. All rows of other things keep their bytes. The answer lists the operations, each change with its old and its new value, whether the file changed, and the faults that the edit has brought. They do not refuse it. `--json` gives the same as data, also the reason of a refusal, and `--dry-run` lists it and saves nothing. A running game that holds the level makes the change itself, as `repair_levels` does.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done, also for a dry run and for an edit without effect |
+| 1 | it could not save, or a running game does not answer or is older than the command |
+| 2 | wrong use |
+| 3 | there is no such file |
+| 4 | the level is broken |
+| 5 | the edit is refused |
+
 `tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
 
 ## What the harness promises
@@ -238,9 +266,10 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 | Work | The agent says | The engine |
 |---|---|---|
-| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person or a repair put it there |
+| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person, `edit_level` or a repair put it there |
 | Level, `place` with `dry_run` | the same | does all of this and saves nothing. The answer lists each change with its old and its new value, says if the file would change, and gives the same list as JSON. The real call makes exactly these changes, and a call that it would refuse is refused with the same words |
 | Level, `repair_levels` | the level, when the project has several | plans the repair of all simple faults, saves once and checks again. The answer lists each change, also as JSON, and names each fault that is left with the reason. `dry_run` gives the same list and saves nothing |
+| Level, `edit_level` | operations in numbers, such as a move by meters or a turn by degrees, for what no relation says | runs them in their order, all or none, and saves once. The answer lists each operation and each change, also as JSON, and names the new faults. `dry_run` gives the same list and saves nothing. A thing that it moves or turns keeps no relation |
 | Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy without the tests of the person, then runs those tests and checks the level. It replaces the files only when all of it passed, and starts no game |
 | Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict. It tries values from 0.02 to 200, and saves none when a file of the game changed meanwhile |
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
@@ -270,7 +299,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent. `repair_levels` moves a thing only to mend a fault that the checks have measured, and it lists each change |
+| use the commands that move an object by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent. `edit_level` does the same work in numbers, and `repair_levels` moves a thing to mend a fault that the checks have measured. Both list each change |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents

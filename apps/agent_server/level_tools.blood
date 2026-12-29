@@ -1,8 +1,9 @@
 namespace agent_server
 
-// The tools with which an agent changes a level. They take names and a count, and no coordinate: the level computes each place, and the checks compute each repair.
+// The tools with which an agent changes a level. `place` takes names and a count, and the level computes each place. The checks compute each repair. Only `edit_level` takes numbers.
 const PLACE_TOOL: str = "place"
 const REPAIR_TOOL: str = "repair_levels"
+const EDIT_TOOL: str = "edit_level"
 priv const PLACE_NANOSECONDS: u64 = 15_000_000_000
 
 // How far a change of a level is. Each running game of the project is asked first which level it edits, because it may hold changes that no file has.
@@ -16,9 +17,9 @@ enum PlaceStep {
 }
 
 // What a call does with a level. Each kind of work has its own proof in `prove_level` and its own command in a running game. The way to the file and into the game is the same for all.
-@derive(Copy, Eq) enum LevelWork { Place, Repair }
+@derive(Copy, Eq) enum LevelWork { Place, Repair, Edit }
 
-fn LevelWork.command(work: LevelWork) -> str { match work { .Place => level_commands.PLACE_COMMAND, .Repair => level_commands.REPAIR_COMMAND } }
+fn LevelWork.command(work: LevelWork) -> str { match work { .Place => level_commands.PLACE_COMMAND, .Repair => level_commands.REPAIR_COMMAND, .Edit => level_commands.EDIT_COMMAND } }
 
 struct PlaceOrder { level: str, arguments: str, from_selection: bool = false, is_dry: bool = false, work: LevelWork = .Place }
 
@@ -42,6 +43,11 @@ fn level_tools(terminal: bool = false) -> Vec<agent_protocol.Tool> {
     [
         tool(PLACE_TOOL, "Place", "Changes a level by relations: puts a new thing `on`, `against`, `beside`, `between` or `in` something, arranges many, gives a thing that is there (`id`) new relations or properties, or removes it. The engine computes the place, keeps the relation in the file, and moves the thing along when its target moves. Before anything is saved, `check_levels` proves the result. When a relation cannot be kept, nothing changes, and the answer names it and what is in the way. A game that runs and edits the level makes the change itself, so that `undo` takes it back.", move parameters, false)
         tool(REPAIR_TOOL, "Repair levels", "Mends the simple faults of one level together: moves what floats, sinks, stands in something else or lies outside of the field, sets a suspicious scale to 1, and removes the name of a clip that is missing. It saves once and checks again, and the answer lists each change with its old and its new value and names each fault that is left, with the reason. What belongs to a prefab or stands by a relation is not moved. A game that runs and edits the level makes the changes itself, and one `undo` takes them all back.", [
+            parameter("dry_run", .Boolean, "Changes nothing. The answer lists each change that the same call would make, and says if the file would change.")
+            parameter("level", .Text, "The level file, such as `level.json`. Only needed when the project has several.")
+        ], false)
+        tool(EDIT_TOOL, "Edit level", "Changes a level by operations in numbers, in meters and degrees: all of them in their order, or none when one fails. Take `place` for whatever stands on, against or beside something, because the thing then follows. What this tool moves or turns keeps no relation. The answer lists the operations and each change with its old and its new value. A new fault does not refuse the edit: it comes with the answer, and `start_game` refuses while it stands. A game that runs and edits the level makes the change itself, and one `undo` takes all of it back.", [
+            parameter("operations", .Any, "A list such as [{\"action\": \"add\", \"item\": \"Crate\", \"numbers\": [1, 0, 2], \"values\": {\"color\": \"Red\"}}, {\"action\": \"turn\", \"thing\": \"new\", \"numbers\": [90]}, {\"action\": \"set\", \"id\": 12, \"name\": \"color\", \"value\": \"Blue\"}]. The actions: `add` with item, x, y and z. `remove`. `duplicate`, with the way from the old one or without. `rename` with name. `move` by x, y and z. `move-to` x, y and z. `turn` by degrees around the vertical axis. `resize` to one scale or three. `set` with name and value. `clear` with name. A thing is its number in `id`, or in `thing` its name, such as `Crate 12`, or `new` for what the last `add` or `duplicate` has made.", true)
             parameter("dry_run", .Boolean, "Changes nothing. The answer lists each change that the same call would make, and says if the file would change.")
             parameter("level", .Text, "The level file, such as `level.json`. Only needed when the project has several.")
         ], false)
@@ -82,6 +88,19 @@ fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.js
 fn Server.repair_levels(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     match server.find_level(data_tables.text_or(arguments, "level", "")) {
         .Ok(level) => server.begin_level_work(call, PlaceOrder { level: level.clone(), arguments: "{}", is_dry: data_flag(arguments, "dry_run"), work: .Repair })
+        .Err(reason) => server.refuse(call, reason)
+    }
+}
+
+fn Server.edit_level(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let is_dry = data_flag(arguments, "dry_run")
+    let request = "{\"operations\":${if arguments.get_view("operations") is .Some(list) { list.encode() } else { "[]" }},\"is_dry\":$is_dry}"
+    if level_commands.read_operations(request) is .Err(reason) {
+        server.refuse(call, reason)
+        return
+    }
+    match server.find_level(data_tables.text_or(arguments, "level", "")) {
+        .Ok(level) => server.begin_level_work(call, PlaceOrder { level: level.clone(), arguments: request, is_dry, work: .Edit })
         .Err(reason) => server.refuse(call, reason)
     }
 }
@@ -282,7 +301,26 @@ priv fn Server.prove_level(server: Server, order: PlaceOrder, base: str, locked:
     match order.work {
         .Place => server.prove_place(order, base)
         .Repair => .Ok(server.prove_repair(order, base, locked))
+        .Edit => server.prove_edit(order, base)
     }
+}
+
+// The operations run on a copy of the level. Numbers are what the caller wanted, so a new fault does not refuse them. It comes with the answer.
+priv fn Server.prove_edit(server: Server, order: PlaceOrder, base: str) -> Result<LevelProof, str> needs { std.sys.Fs } {
+    let operations = match level_commands.read_operations(order.arguments) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let editor = match level_commands.file_editor(order.level, base) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err("nothing was changed: $reason")
+    }
+    let done = match level_commands.run_operations(mut editor, operations, interfaces.FlatGround {}, true) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err("nothing was changed: $reason")
+    }
+    done.plan.file = server.short_path(order.level)
+    .Ok(LevelProof { text: done.text.clone(), words: done.words.clone(), plan: done.plan.clone(), arguments: order.arguments.clone() })
 }
 
 // The checks have proved a repair when they planned it: it never leaves more faults than it has found.

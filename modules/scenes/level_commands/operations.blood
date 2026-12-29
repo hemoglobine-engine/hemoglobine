@@ -1,0 +1,295 @@
+namespace level_commands
+
+// Runs several operations in numbers as one change. `tools/edit_scenes.sh` and the tool `edit_level` of an agent go through it.
+pub const EDIT_COMMAND: str = "level_edit"
+priv const ACTIONS: str = "add, remove, duplicate, rename, move, move-to, turn, resize, set and clear"
+
+// One change of a level in numbers. The words of the command line, the tool of an agent and the command of a game mean the same.
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct Operation {
+    pub action: str
+    // The thing by its number, or by a name such as `Crate 12`. `new`, or none of both, is what the last `add` or `duplicate` has made.
+    @std.Json(omit_empty) pub id: Option<u64> = .None
+    @std.Json(omit_empty) pub thing: str = ""
+    // What `add` makes, and the property of `set` and `clear` or the new name of `rename`.
+    @std.Json(omit_empty) pub item: str = ""
+    @std.Json(omit_empty) pub name: str = ""
+    @std.Json(omit_empty) pub numbers: Vec<f32> = []
+    @std.Json(omit_empty) pub value: Option<std.json.Value> = .None
+    // The properties that `add` sets at once.
+    @std.Json(omit_empty) pub values: Option<std.json.Value> = .None
+}
+
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct EditArguments { operations: Vec<Operation>, is_dry: bool = false }
+
+// An operation as a person writes it, with the numbers of the things that it changed.
+@derive(std.Json) pub struct DoneOperation { pub words: str, pub ids: Vec<u64> }
+
+// `text` is the whole level after the operations, for who saves or checks it. `is_saved` says that the file holds it.
+@derive(std.Json) pub struct EditAnswer { pub words: str, pub operations: Vec<DoneOperation>, pub is_saved: bool, pub plan: levels.ChangePlan, pub text: str }
+
+@derive(std.Json) priv struct ChangedIds { ids: Vec<u64> }
+
+// The arguments of `level_edit`.
+pub fn edit_arguments(operations: [Operation], is_dry: bool) -> str { std.json.encode(EditArguments { operations: [operation.clone() for operation in operations], is_dry }) }
+
+// The operations in such arguments, or what is wrong with them.
+pub fn read_operations(arguments: str) -> Result<Vec<Operation>, str> {
+    match harness.decode_arguments<EditArguments>(arguments) {
+        .Ok(found) => .Ok(found.operations.clone())
+        .Err(reason) => .Err(reason.clone())
+    }
+}
+
+// The editor of a level that no game holds. Its palette is the kinds beside the level.
+pub fn file_editor(path: str, text: str) -> Result<level_editor.Editor<str, std.json.Value>, str> needs { std.sys.Fs } {
+    let level = match levels.read_level_text(path, text) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err(reason.clone())
+    }
+    level.file_text = .Some(text.clone())
+    for fault in level.arrange() { if fault.is_broken { return .Err("the level is broken: ${level.object_name(fault.id)}: ${fault.message}") } }
+    let palette: Vec<level_editor.PaletteEntry<str, std.json.Value>> = []
+    let folder = std.path.parent(path) catch { NotFound { .. } => "." }
+    // Without a table nothing can be added, and the checks name what is wrong with it.
+    if (try { levels.KindTable.load("$folder/${levels.KINDS_FILE}")? }).ok() is .Some(table) {
+        for look in table.looks {
+            let .Some(data) = (try { std.json.Value.parse(look.data)? }).ok() else { continue }
+            let size = level.layout.sizes.find_index({ size => size.name == look.name })
+            let bounds = if size is .Some(i) { level.layout.sizes[i].bounds } else { math.Aabb.new(math.Vec3.new(-0.5, 0.0, -0.5), math.Vec3.new(0.5, 1.0, 0.5)) }
+            palette.push(level_editor.PaletteEntry { model: look.file(), kind: look.name.clone(), name: look.name.clone(), bounds, data })
+        }
+    }
+    .Ok(level_editor.Editor.new(move level, move palette))
+}
+
+// Runs the operations in their order, as one step of `undo`. The first one that fails takes back those before it. A dry run takes all of them back at the end.
+pub fn run_operations<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, operations: [Operation], land: T, is_dry: bool = false) -> Result<EditAnswer, str> {
+    if operations.len() == 0 { return .Err("there is no operation. There are $ACTIONS") }
+    let old_text = editor.level.file_text.clone() ?? ""
+    // A level without other changes is compared with its file, and not with how the engine would write it.
+    let before = if old_text != "" && !editor.has_unsaved_changes() { old_text.clone() } else { editor.level.to_json(old_text) }
+    let start = editor.begin_edit()
+    let done: Vec<DoneOperation> = []
+    let made: Option<u64> = .None
+    for i in 0..operations.len() {
+        match run_operation(mut editor, operations[i], made, land) {
+            .Ok(ids) => {
+                let words = operations[i].line()
+                if operations[i].makes_things() && ids.len() > 0 {
+                    made = .Some(ids[0])
+                    words.push(" makes ${ids[0]}")
+                }
+                done.push(DoneOperation { words: move words, ids: ids.clone() })
+            }
+            .Err(reason) => {
+                editor.end_edit(move start, false)
+                return .Err("operation ${i + 1}, `${operations[i].line()}`: $reason")
+            }
+        }
+    }
+    let text = editor.level.to_json(old_text)
+    let plan = levels.ChangePlan.new(editor.level.file, before, text)
+    editor.end_edit(move start, !is_dry)
+    let count = if done.len() == 1 { "1 operation" } else { "${done.len()} operations" }
+    let list: Vec<str> = [one.words.clone() for one in done]
+    .Ok(EditAnswer { words: "$count: ${std.text.join(list, ", ")}", operations: move done, is_saved: false, plan: move plan, text: move text })
+}
+
+// The command of a game. As with `level_place`, a level without other changes is saved at once, and else the person or the agent still has to save.
+fn edit_items<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, command: harness.Command, land: T) -> Result<str, str> needs { std.sys.Fs } {
+    let arguments = match command.decode<EditArguments>() {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err(reason.clone())
+    }
+    if foreign_file(editor) is .Some(problem) { return .Err(problem) }
+    let was_saved = !editor.has_unsaved_changes()
+    let start = editor.begin_edit()
+    match run_operations(mut editor, arguments.operations, land, arguments.is_dry) {
+        .Err(reason) => {
+            editor.end_edit(move start, false)
+            .Err(reason.clone())
+        }
+        .Ok(found) => {
+            let answer = found.clone()
+            // Beside other changes that are not saved the file stays as it is.
+            answer.plan.changes_file = answer.plan.changes_file && was_saved
+            if !arguments.is_dry && was_saved {
+                if answer.plan.changes_file { if save_level(mut editor, SaveArguments {}) is .Err(reason) {
+                    editor.end_edit(move start, false)
+                    return .Err(reason)
+                } }
+                answer.is_saved = true
+                answer.plan.is_saved = true
+            }
+            editor.end_edit(move start, !arguments.is_dry)
+            .Ok(std.json.encode(answer))
+        }
+    }
+}
+
+// The operation as a person writes it on the command line.
+pub fn Operation.line(operation: Operation) -> str {
+    let words: Vec<str> = [operation.action.clone()]
+    if operation.action != "add" { words.push(if operation.id is .Some(id) { "$id" } else if operation.thing == "" { "new" } else { quoted(operation.thing) }) }
+    for name in [operation.item.clone(), operation.name.clone()] { if name != "" { words.push(quoted(name)) } }
+    for number in operation.numbers { words.push(std.json.encode(number)) }
+    if operation.value is .Some(value) { words.push(quoted(plain_text(value))) }
+    if operation.values is .Some(values) { for key in data_tables.object_keys(values) { if values.get_view(key) is .Some(value) { words.push(quoted("$key=${plain_text(value)}")) } } }
+    std.text.join(words, " ")
+}
+
+priv fn quoted(text: str) -> str { if text == "" || text.contains(" ") { "\"$text\"" } else { text.clone() } }
+
+priv fn plain_text(value: std.json.Value) -> str { if value.is_str() { value.as_str() ?? "" } else { value.encode() } }
+
+fn Operation.makes_things(operation: Operation) -> bool { operation.action == "add" || operation.action == "duplicate" }
+
+// What is wrong with the numbers of an operation, or nothing.
+fn Operation.number_problem(operation: Operation) -> Option<str> {
+    if operation.numbers.any({ number => !number.is_finite() }) { return .Some("a number is too large") }
+    let count = operation.numbers.len()
+    let (fits, wanted) = match operation.action {
+        "add" | "move-to" => (count == 3, "x, y and z")
+        "move" => (count == 3, "how far it goes along x, y and z")
+        "duplicate" => (count == 0 || count == 3, "no number, or how far the copy stands away along x, y and z")
+        "turn" => (count == 1, "the degrees")
+        "resize" => (count == 1 || count == 3, "one size, or one for each of x, y and z")
+        _ => (count == 0, "no number")
+    }
+    if fits { .None } else { .Some("it takes $wanted") }
+}
+
+// The numbers of the things that are different now.
+priv fn run_operation<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, operation: Operation, made: Option<u64>, land: T) -> Result<Vec<u64>, str> {
+    let known = ["add", "remove", "duplicate", "rename", "move", "move-to", "turn", "resize", "set", "clear"]
+    if !known.any({ action => action == operation.action }) { return .Err("there is no such operation. There are $ACTIONS") }
+    if operation.number_problem() is .Some(problem) { return .Err(problem) }
+    let numbers = operation.numbers.clone()
+    if operation.action == "add" { return add_thing(mut editor, operation, land) }
+    let id: u64 = match find_thing(editor, operation, made) {
+        .Ok(number) => number
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let answer = match operation.action {
+        "remove" => {
+            // What hangs on it goes too, such as the parts of a prefab, because nobody can name them in one operation.
+            let ids: Vec<u64> = [id]
+            for child in editor.level.descendants([levels.ItemId { number: id }]) { ids.push(child.number) }
+            delete_items(mut editor, ids)
+        }
+        "duplicate" => change_items(mut editor, ChangeArguments { ids: [id], copy: true, copy_offset: if numbers.len() == 3 { .Some(numbers.clone()) } else { .None } }, land)
+        "rename" => change_items(mut editor, ChangeArguments { ids: [id], values: table_of([("Name", std.json.encode(operation.name))]) }, land)
+        // `level_change` would add the height of the ground.
+        "move" => transform_items(mut editor, TransformArguments { ids: [id], move_by: .Some(numbers.clone()) }, land)
+        "move-to" => change_items(mut editor, ChangeArguments { ids: [id], values: three_numbers("Position", numbers) }, land)
+        "turn" => change_items(mut editor, ChangeArguments { ids: [id], turn: .Some(numbers[0]) }, land)
+        "resize" => {
+            // One size counts for all three axes.
+            while numbers.len() < 3 { numbers.push(numbers[0]) }
+            change_items(mut editor, ChangeArguments { ids: [id], values: three_numbers("Scale", numbers) }, land)
+        }
+        "set" => {
+            let .Some(value) = operation.value else { return .Err("it needs a value. `clear` takes a property away") }
+            if operation.name == "" { return .Err("it needs the name of a property") }
+            let values = table_of([(operation.name.clone(), value.encode())])
+            if values is .Some(table) { if value_problem(mut editor, id, table) is .Some(problem) { return .Err(problem.clone()) } }
+            change_items(mut editor, ChangeArguments { ids: [id], values }, land)
+        }
+        _ => clear_item(mut editor, id, operation.name)
+    }
+    match answer {
+        .Ok(text) => .Ok(changed_ids(text))
+        .Err(reason) => .Err(reason.clone())
+    }
+}
+
+priv fn changed_ids(text: str) -> Vec<u64> { if (try { std.json.decode<ChangedIds>(text)? }).ok() is .Some(changed) { changed.ids.clone() } else { [] } }
+
+priv fn add_thing<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, operation: Operation, land: T) -> Result<Vec<u64>, str> {
+    let wanted = std.text.lower(operation.item)
+    if !editor.palette.any({ entry => std.text.lower(entry.name) == wanted }) && !PLAIN_ITEMS.any({ plain => std.text.lower(plain.0) == wanted }) {
+        let plain: Vec<str> = [name.clone() for (name, _) in PLAIN_ITEMS]
+        return .Err("nothing here has the name ${operation.item}. `add` takes a kind of ${levels.KINDS_FILE}, or one of: ${std.text.join(plain, ", ")}")
+    }
+    let numbers = operation.numbers.clone()
+    let ids = match add_item(mut editor, AddArguments { item: operation.item.clone(), at: [numbers[0], numbers[2]], values: three_numbers("Position", numbers) }, land) {
+        .Ok(text) => changed_ids(text)
+        .Err(reason) => return .Err(reason.clone())
+    }
+    if operation.values is .Some(values) && ids.len() > 0 {
+        if value_problem(mut editor, ids[0], values) is .Some(problem) { return .Err(problem.clone()) }
+        if change_items(mut editor, ChangeArguments { ids: ids.clone(), values: .Some(values.clone()) }, land) is .Err(reason) { return .Err(reason.clone()) }
+    }
+    .Ok(ids)
+}
+
+// The number of the thing that an operation means. Lists and checks name an object by its kind and number.
+priv fn find_thing<K: std.Json, D>(editor: level_editor.Editor<K, D>, operation: Operation, made: Option<u64>) -> Result<u64, str> {
+    if operation.id is .Some(id) { return if editor.level.find(levels.ItemId { number: id }).is_some() { .Ok(id) } else { .Err("the level has no item $id") } }
+    if operation.thing == "" || operation.thing == "new" {
+        let .Some(id) = made else { return .Err("it needs the number or the name of a thing. Only after an `add` or `duplicate` of the same call it can go without") }
+        return .Ok(id)
+    }
+    let wanted = std.text.lower(operation.thing.trim())
+    let found: Vec<u64> = []
+    for object in editor.level.objects { if std.text.lower("${levels.kind_name(object.kind)} ${object.id.number}") == wanted || std.text.lower(object.name) == wanted { found.push(object.id.number) } }
+    for group in editor.level.groups { if std.text.lower("${group.name} ${group.id.number}") == wanted || std.text.lower(group.name) == wanted { found.push(group.id.number) } }
+    for point in editor.level.points { if std.text.lower(point.name) == wanted { found.push(point.id.number) } }
+    for area in editor.level.areas { if std.text.lower(area.name) == wanted { found.push(area.id.number) } }
+    for path in editor.level.paths { if std.text.lower(path.name) == wanted { found.push(path.id.number) } }
+    if found.len() == 1 { return .Ok(found[0]) }
+    if found.len() == 0 { return .Err("the level has no ${operation.thing}") }
+    let numbers: Vec<str> = ["$number" for number in found]
+    .Err("several things have the name ${operation.thing}. Give the number of one: ${std.text.join(numbers, ", ")}")
+}
+
+// The data of a level without a game has no types, so a word would go into the file where the game wants a number.
+priv fn value_problem<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut editor: level_editor.Editor<K, D>, id: u64, values: std.json.Value) -> Option<str> {
+    if !values.is_object() { return .Some("the values are a table of names and values") }
+    let selection = editor.selection.clone()
+    editor.select([levels.ItemId { number: id }], .Replace)
+    let properties = editor.properties()
+    let problem: Option<str> = .None
+    for key in data_tables.object_keys(values) {
+        let .Some(value) = values.get_view(key) else { continue }
+        let wanted = std.text.lower(key)
+        let kind: Option<level_editor.PropertyKind> = if properties.find_index({ property => std.text.lower(property.name) == wanted }) is .Some(i) { .Some(properties[i].kind) } else if editor.missing_data(key) is .Some(missing) { .Some(missing.kind) } else { .None }
+        let text = plain_text(value)
+        if kind == .Some(.Number) && !is_number(text) { problem = .Some("$key must be a number") }
+        if kind == .Some(.Flag) && text != "true" && text != "false" { problem = .Some("$key must be true or false") }
+        if kind == .Some(.Json) && (try { std.json.Value.parse(text)? }).ok().is_none() { problem = .Some("$key must be JSON") }
+    }
+    editor.select(selection, .Replace)
+    problem
+}
+
+priv fn is_number(text: str) -> bool { if (try { std.num.parse_f64(text.trim())? }).ok() is .Some(number) { number.to_f32().is_finite() } else { false } }
+
+priv fn clear_item<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut editor: level_editor.Editor<K, D>, id: u64, name: str) -> Result<str, str> {
+    let item = levels.ItemId { number: id }
+    if locked_refusal(editor, [item]) is .Some(reason) { return .Err(reason) }
+    let selection = editor.selection.clone()
+    let count = editor.undo_count()
+    editor.select([item], .Replace)
+    let properties = editor.properties()
+    let wanted = std.text.lower(name)
+    let problem: Option<str> = .None
+    if properties.find_index({ property => std.text.lower(property.name) == wanted }) is .Some(i) { if editor.clear_property(properties[i].id) is .Some(reason) { problem = .Some("$name: $reason") } }
+    // What the row leaves out already needs no change.
+    else if editor.missing_data(name).is_none() {
+        let names: Vec<str> = [property.name.clone() for property in properties]
+        problem = .Some("the item has no property $name. It has: ${std.text.join(names, ", ")}")
+    }
+    editor.select(selection, .Replace)
+    if problem is .Some(reason) { return .Err(reason) }
+    .Ok(std.json.encode(ChangeAnswer { ids: [id], undo_steps: editor.undo_count() - count }))
+}
+
+// A table from names and values that are JSON already.
+priv fn table_of(members: [(str, str)]) -> Option<std.json.Value> {
+    let parts: Vec<str> = []
+    for (name, value) in members { parts.push("${std.json.encode(name)}:$value") }
+    (try { std.json.Value.parse("{${std.text.join(parts, ",")}}")? }).ok()
+}
+
+priv fn three_numbers(name: str, numbers: [f32]) -> Option<std.json.Value> { table_of([("$name X", std.json.encode(numbers[0])), ("$name Y", std.json.encode(numbers[1])), ("$name Z", std.json.encode(numbers[2]))]) }
