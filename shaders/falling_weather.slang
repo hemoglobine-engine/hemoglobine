@@ -129,7 +129,15 @@ float4 sheet_fs(SheetFragment in) : SV_Target {
     float spacing = skylight.rain.w / (2 * (LAYERS + 1));
     float fade = smoothstep(0.38 * fall.extent.x, 0.5 * fall.extent.x, range)
                * (1 - smoothstep(LAYERS * spacing, (LAYERS + 0.5) * spacing, range));
-    if (fade <= 0 || under_cover(in.world, 0)) discard;
+    if (fade <= 0) discard;
+    // Ease the curtain into the same ground or roof that shelters the rain.
+    // A hard depth cut here otherwise draws the plane across the floor.
+    float surface_y;
+    if (rain_surface(in.world.xz, surface_y)) {
+        const float contact_fade = 1.0; // # no source: metres above the exposed surface
+        fade *= smoothstep(0.0, contact_fade, in.world.y - surface_y);
+        if (fade <= 0) discard;
+    }
     float2 axis = in.axis, across = axis.yx;
     float facing = abs(dot(axis, view.ortho_span > 0 ? view.back.xz : relative.xz / range));
     float2 drift = fall.field[0].w > 0 ? wind_at(fall.field, in.world.xz) * fall.velocity.w : fall.velocity.xz;

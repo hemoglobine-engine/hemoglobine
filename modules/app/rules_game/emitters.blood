@@ -6,11 +6,11 @@ priv struct EmitterRun {
     random: rand.Pcg
     particles: effects.Particles
     carry: f32 = 0.0
-    shape: CurveFile = CurveFile {}
 }
 
 struct SceneEffects {
     priv runs: Vec<EmitterRun> = []
+    priv files: Vec<CurveFile> = []
     priv renderer: Option<effects_view.ParticleRenderer> = .None
     priv failed: bool = false
 }
@@ -33,8 +33,7 @@ priv fn SceneEffects.start(mut scene: SceneEffects, mut app: application.App) ne
 
 fn SceneEffects.prepare(mut scene: SceneEffects, mut app: application.App, folder: str, editor: level_editor.Editor<str, std.json.Value>, hidden: [u64]) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if !editor.level.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) {
-        scene.runs.clear()
-        scene.failed = false
+        scene.reset()
         return
     }
     if scene.failed { return }
@@ -42,6 +41,7 @@ fn SceneEffects.prepare(mut scene: SceneEffects, mut app: application.App, folde
     let .Some(renderer) = scene.renderer.take() else { return }
     let file_time = if app.has_harness() { std.sys.Clock.now().to_f64() * 1.0e-9 } else { 0.0 }
     renderer.clear()
+    for file in mut scene.files { file.used = false }
     let count: u64 = 0
     for group in editor.level.groups {
         let .Some(.Emitter(emitter)) = group.fixture else { continue }
@@ -57,11 +57,12 @@ fn SceneEffects.prepare(mut scene: SceneEffects, mut app: application.App, folde
         }
         scene.runs[count].particles.kinds[0] = kind
         for _ in 0..app.steps.count { scene.runs[count].step(group, emitter.rate, app.steps.seconds) }
-        scene.runs[count].shape.follow(mut app, folder, emitter.curves, file_time, group.id.number)
-        renderer.add_particles(app.renderer.view, scene.runs[count].particles, [particle_style(emitter)], (1.0 - app.steps.fraction) * app.steps.seconds, scene.runs[count].shape.curves)
+        let curves = scene.curves_for(mut app, folder, editor.level.file, emitter.curves, file_time, group.id.number)
+        renderer.add_particles(app.renderer.view, scene.runs[count].particles, [particle_style(emitter)], (1.0 - app.steps.fraction) * app.steps.seconds, curves)
         count += 1
     }
     scene.runs.truncate(count)
+    scene.files.retain({ file => file.used })
     if renderer.count() > 0 { renderer.upload() }
     scene.renderer = .Some(move renderer)
 }
@@ -91,37 +92,62 @@ priv fn particle_style(emitter: levels.Emitter) -> effects_view.ParticleStyle {
     effects_view.ParticleStyle { color, opacity: if emitter.effect == "smoke" { 0.25 } else { 0.6 }, softness: 1.0 }
 }
 
-// A bad edit keeps the last good curves. Poll only during editing and log once per file version.
+// One reader per path in the scene. Keep the last good curve on a bad
+// edit and give each affected item its own navigable diagnostic.
 priv struct CurveFile {
-    path: str = ""
+    path: str
+    used: bool = false
     modified: Option<i64> = .None
     next: f64 = 0.0
     curves: effects.ParticleCurves = effects.ParticleCurves {}
+    error: str = ""
+    cause: game_log.Cause = game_log.Cause {}
+    reported: Vec<u64> = []
 }
 
-priv fn CurveFile.follow(mut file: CurveFile, mut app: application.App, folder: str, path: str, file_time: f64, item: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let replaced = path != file.path
-    if replaced { file = CurveFile { path: path.clone() } }
-    if path == "" || !replaced && (!app.has_harness() || file_time < file.next) { return }
+priv fn SceneEffects.curves_for(mut scene: SceneEffects, mut app: application.App, folder: str, level_file: str, path: str, file_time: f64, item: u64) -> effects.ParticleCurves needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if path == "" { return effects.ParticleCurves {} }
+    let index = scene.files.find_index({ file => file.path == path }) ?? scene.files.len()
+    if index == scene.files.len() { scene.files.push(CurveFile { path: path.clone() }) }
+    if !scene.files[index].used {
+        scene.files[index].used = true
+        scene.files[index].refresh(folder, file_time, app.has_harness())
+    }
+    if scene.files[index].error != "" && !scene.files[index].reported.contains(item) {
+        let cause = scene.files[index].cause.clone()
+        cause.item = item
+        cause.level_file = level_file.clone()
+        app.log.write(.Error, "$path: ${scene.files[index].error}", cause)
+        scene.files[index].reported.push(item)
+    }
+    scene.files[index].curves
+}
+
+priv fn CurveFile.refresh(mut file: CurveFile, folder: str, file_time: f64, watching: bool) needs { std.sys.Fs } {
+    let first = file.next == 0.0
+    if !first && (!watching || file_time < file.next) { return }
     file.next = file_time + 0.5
-    let full = "$folder/$path"
+    let full = "$folder/${file.path}"
     let modified: Option<i64> = (try { std.sys.Fs.stat(full)?.modified.ns }).ok()
-    if !replaced && modified == file.modified { return }
+    if !first && modified == file.modified { return }
     file.modified = modified
+    file.error = ""
+    file.cause = game_log.Cause {}
+    file.reported.clear()
     let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { kind, .. } => {
-        app.log.write(.Error, "$path: ${kind.message()}", game_log.Cause { item })
+        file.error = kind.message()
         return
     } }
     try { file.curves = effects.ParticleCurves.read(bytes)? } catch {
         effects.CurveError { message, offset } => {
-            let cause = if offset is .Some(at) { game_log.Cause.at_byte(full, bytes, at) } else { game_log.Cause {} }
-            cause.item = item
-            app.log.write(.Error, "$path: $message", cause)
+            file.error = move message
+            if offset is .Some(at) { file.cause = game_log.Cause.at_byte(full, bytes, at) }
         }
     }
 }
 
 fn SceneEffects.reset(mut scene: SceneEffects) {
     scene.runs.clear()
+    scene.files.clear()
     scene.failed = false
 }

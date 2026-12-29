@@ -188,22 +188,28 @@ def prepare(source, stage, smoothing=None, project=None, overrides=None, automat
     if source.name.startswith(".") or ext not in MODELS | {".png", ".ogg", ".wav"}:
         raise ValueError("Choose a Blender, FBX, GLB, glTF, PNG, WAV or Ogg file")
     stage.mkdir(parents=True, exist_ok=False)
-    if ext in MODELS:
-        prepare_model(source, stage, project, smoothing, overrides, automatic)
-    else:
-        with source.open("rb") as file:
-            header = file.read(12)
-        valid = {".png": header.startswith(b"\x89PNG\r\n\x1a\n"),
-                 ".wav": header.startswith(b"RIFF") and header[8:] == b"WAVE",
-                 ".ogg": header.startswith(b"OggS")}
-        if not valid[ext]:
-            raise ValueError(f"Unrecognized {ext} file")
-        folder = stage / ("assets/textures" if ext == ".png" else "assets/sounds")
-        folder.mkdir(parents=True)
-        shutil.copyfile(source, folder / (source.stem + ext))
-    for path in sorted(stage.rglob("*")):
-        if path.is_file():
-            print("Prepared", path.relative_to(stage))
+    # Only a successful conversion transfers this new folder to the editor.
+    # Keep mkdir outside the guard so a pre-existing path is never removed.
+    try:
+        if ext in MODELS:
+            prepare_model(source, stage, project, smoothing, overrides, automatic)
+        else:
+            with source.open("rb") as file:
+                header = file.read(12)
+            valid = {".png": header.startswith(b"\x89PNG\r\n\x1a\n"),
+                     ".wav": header.startswith(b"RIFF") and header[8:] == b"WAVE",
+                     ".ogg": header.startswith(b"OggS")}
+            if not valid[ext]:
+                raise ValueError(f"Unrecognized {ext} file")
+            folder = stage / ("assets/textures" if ext == ".png" else "assets/sounds")
+            folder.mkdir(parents=True)
+            shutil.copyfile(source, folder / (source.stem + ext))
+        for path in sorted(stage.rglob("*")):
+            if path.is_file():
+                print("Prepared", path.relative_to(stage))
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
 
 
 if __name__ == "__main__":
