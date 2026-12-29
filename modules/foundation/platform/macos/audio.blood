@@ -5,24 +5,25 @@ namespace platform
 //
 // What the game orders is heard after the block of the mixer, its limiter, the buffer of the device and the device itself. The buffer has
 // 512 frames when nobody asks for another size (Apple, Technical Note TN2321), which are 10.7 ms at 48000 Hz.
+// `AudioEngine.keep_buffer` asks for another size.
 @derive(Copy) pub struct AudioEngine { priv control: u64, priv worker: u64, priv queue: u64, pub realtime: bool }
 
 pub struct AudioStartup { priv engine: AudioEngine }
 
-@derive(Copy, Eq) enum OutputOrder { Nothing, Prepare, Start, Rebuild, Stop }
+@derive(Copy, Eq) enum OutputOrder { Nothing, Prepare, Start, Rebuild, Stop, Fit }
 
 // What the game and the worker of the output share. A start can take long, so only the worker does it.
-struct OutputState { order: std.sync.Atomic<u64>, pending: std.sync.Atomic<u64>, context: std.sync.Atomic<u64>, latency: std.sync.Atomic<u64> }
+struct OutputState { order: std.sync.Atomic<u64>, pending: std.sync.Atomic<u64>, context: std.sync.Atomic<u64>, latency: std.sync.Atomic<u64>, buffer: BufferState }
 linear struct OutputControl { state: std.sync.Shared<OutputState> }
-linear struct OutputWorker { state: std.sync.Shared<OutputState>, unit: u64, is_ready: bool }
+linear struct OutputWorker { state: std.sync.Shared<OutputState>, feed: u64, unit: u64, is_ready: bool, is_running: bool }
 priv const OUTPUT_WORKER: std.hot.BoxKey<OutputWorker> = std.hot.box_key()
 
-priv fn OutputOrder.code(order: OutputOrder) -> u64 { match order { .Nothing => 0, .Prepare => 1, .Start => 2, .Rebuild => 3, .Stop => 4 } }
-fn order_of(code: u64) -> OutputOrder { match code { 1 => .Prepare, 2 => .Start, 3 => .Rebuild, 4 => .Stop, _ => .Nothing } }
+priv fn OutputOrder.code(order: OutputOrder) -> u64 { match order { .Nothing => 0, .Prepare => 1, .Start => 2, .Rebuild => 3, .Stop => 4, .Fit => 5 } }
+fn order_of(code: u64) -> OutputOrder { match code { 1 => .Prepare, 2 => .Start, 3 => .Rebuild, 4 => .Stop, 5 => .Fit, _ => .Nothing } }
 
 pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
     if !live { return AudioStartup { engine: AudioEngine { control: 0, worker: 0, queue: 0, realtime: false } } }
-    let state = std.sync.Shared.new(OutputState { order: std.sync.Atomic.new<u64>(0), pending: std.sync.Atomic.new<u64>(0), context: std.sync.Atomic.new<u64>(0), latency: std.sync.Atomic.new<u64>(0) })
+    let state = std.sync.Shared.new(OutputState { order: std.sync.Atomic.new<u64>(0), pending: std.sync.Atomic.new<u64>(0), context: std.sync.Atomic.new<u64>(0), latency: std.sync.Atomic.new<u64>(0), buffer: BufferState.new() })
     let control = match std.hot.try_box_new_shared(OutputControl { state: state.share() }) {
         .Ok(handle) => handle
         .Err(refused) => {
@@ -31,7 +32,8 @@ pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
             0
         }
     }
-    let worker = match std.hot.try_box_new_shared_with_key(OutputWorker { state: move state, unit: 0, is_ready: false }, OUTPUT_WORKER) {
+    let feed = if std.os.target() is .Windows { 0 } else { box_output_feed(state.share()) }
+    let worker = match std.hot.try_box_new_shared_with_key(OutputWorker { state: move state, feed, unit: 0, is_ready: false, is_running: false }, OUTPUT_WORKER) {
         .Ok(handle) => handle
         .Err(refused) => {
             let OutputWorker { state: unused, .. } = move refused
@@ -39,9 +41,12 @@ pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
             0
         }
     }
-    let queue = if std.os.target() is .Windows { if worker == 0 { 0 } else { windows_audio_queue(worker) } } else { Rt.create_queue(c"hemoglobine.audio.output", 0) }
+    let queue = if std.os.target() is .Windows { if worker == 0 { 0 } else { windows_audio_queue(worker) } } else if feed == 0 { 0 } else { Rt.create_queue(c"hemoglobine.audio.output", 0) }
     let engine = AudioEngine { control, worker, queue, realtime: true }
-    if control != 0 && worker != 0 && queue != 0 { engine.give_order(.Prepare) }
+    if control != 0 && worker != 0 && queue != 0 {
+        engine.with_state({ state => state.buffer.queue.store(queue, .Release) })
+        engine.give_order(.Prepare)
+    }
     AudioStartup { engine }
 }
 
@@ -56,9 +61,9 @@ pub fn AudioEngine.open(audio_startup: AudioStartup, context: u64) -> AudioEngin
     engine
 }
 
-priv fn AudioEngine.with_state<R>(engine: AudioEngine, f: |OutputState| -> R from { f }) -> R { std.hot.with_box<OutputControl, R>(engine.control, { control => control.state.with(f) }) }
+fn AudioEngine.with_state<R>(engine: AudioEngine, f: |OutputState| -> R from { f }) -> R { std.hot.with_box<OutputControl, R>(engine.control, { control => control.state.with(f) }) }
 
-priv fn AudioEngine.give_order(engine: AudioEngine, order: OutputOrder) needs { Rt } {
+fn AudioEngine.give_order(engine: AudioEngine, order: OutputOrder) needs { Rt } {
     if std.os.target() is .Windows {
         engine.with_state({ state => state.order.store(order.code(), .Release) })
         wake_windows_audio(engine.queue)
@@ -99,31 +104,48 @@ fn run_windows_output(worker: u64, event: u64) needs { Rt } {
 priv fn update_output(context: u64) needs { Rt } {
     if std.os.target() is .Windows { return }
     let .Claimed((lease, taken)) = std.hot.try_box_lease(context, OUTPUT_WORKER) else { return }
-    let OutputWorker { state, unit, is_ready } = move taken
+    let OutputWorker { state, feed, unit, is_ready, is_running } = move taken
     let pool = Rt.pool_push()
-    let (order, sound) = state.with({ shared => (order_of(shared.order.swap(0, .AcqRel)), shared.context.load(.Acquire)) })
+    let order = state.with({ shared => order_of(shared.order.swap(0, .AcqRel)) })
     if order == .Rebuild && unit != 0 {
         close_unit(unit)
         unit = 0
+        is_running = false
     }
-    if order == .Stop && unit != 0 { let _ = Rt.stop_unit(unit) }
+    if order == .Stop && unit != 0 {
+        let _ = Rt.stop_unit(unit)
+        is_running = false
+    }
     if (order == .Prepare || order == .Start || order == .Rebuild) && unit == 0 {
         unit = open_unit()
         is_ready = false
     }
     if (order == .Start || order == .Rebuild) && unit != 0 {
-        is_ready = is_ready || connect_unit(unit, sound)
+        is_ready = is_ready || connect_unit(unit, feed)
+        if is_ready && !is_running {
+            let tick = Rt.f_u(Rt.cls(c"AVAudioTime"), Rt.sel(c"secondsForHostTime:"), 1_000_000_000) * 1.0e-9
+            state.with({ shared =>
+                let _ = shared.buffer.fit(unit, false)
+                shared.buffer.begin_run(tick)
+            })
+        }
         if is_ready && Rt.start_unit(unit) == 0 {
+            is_running = true
             let latency = unit_latency(unit)
             state.with({ shared => shared.latency.store(latency.to_bits(), .Relaxed) })
         } else {
             close_unit(unit)
             unit = 0
+            is_running = false
         }
     }
+    let running = is_running
+    let (delay, queue) = state.with({ shared => (if running { shared.buffer.fit(unit, true) } else { shared.buffer.put_off() }, shared.buffer.queue.load(.Acquire)) })
     Rt.pool_pop(pool)
-    let _ = state.with({ shared => shared.pending.fetch_sub(1, .AcqRel) })
-    std.hot.box_restore(move lease, OutputWorker { state: move state, unit, is_ready })
+    let _ = state.with({ shared => if delay > 0.0 { 0 } else { shared.pending.fetch_sub(1, .AcqRel) } })
+    std.hot.box_restore(move lease, OutputWorker { state: move state, feed, unit, is_ready, is_running })
+    // This job stays pending until the one after the fade is done.
+    if delay > 0.0 { Rt.run_later(Rt.time_after(0, (delay * 1.0e9).to_i64()), queue, context, Rt.output_job()) }
 }
 
 // The numbers of the headers AUComponent.h, AudioUnitProperties.h, CoreAudioBaseTypes.h and AudioHardwareBase.h.
@@ -150,7 +172,10 @@ priv fn open_unit() -> u64 needs { Rt } {
     0
 }
 
-priv fn connect_unit(unit: u64, context: u64) -> bool needs { Rt } { Rt.set_unit_property(unit, RENDER_CALLBACK, INPUT_SCOPE, 0, [Rt.output_callback().raw(), context], 16) == 0 && Rt.initialize_unit(unit) == 0 }
+priv fn connect_unit(unit: u64, context: u64) -> bool needs { Rt } {
+    prepare_unit(unit)
+    Rt.set_unit_property(unit, RENDER_CALLBACK, INPUT_SCOPE, 0, [Rt.output_callback().raw(), context], 16) == 0 && Rt.initialize_unit(unit) == 0
+}
 
 priv fn close_unit(unit: u64) needs { Rt } {
     let _ = Rt.stop_unit(unit)
@@ -171,15 +196,28 @@ priv fn unit_latency(unit: u64) -> f64 needs { Rt } {
 }
 
 // The system calls this on the thread of the sound. Everything below it allocates nothing, takes no lock and never waits.
-// The host time is the second word of an AudioTimeStamp. The list has one buffer of left and right in turn, whose address is its third word.
+// An AudioTimeStamp has eight words: the sample time first, then the host time, and the flags in the last one. The list has one buffer of left
+// and right in turn, whose address is its third word.
 @c_fn("hemoglobine_fill_audio_output")
 priv fn fill_output(context: u64, _flags: u64, time: u64, _bus: u32, frame_count: u32, buffers: u64) -> i32 needs { Rt } {
     if std.os.target() is .Windows { return 0 }
-    let stamp: [u64; 2] = [0, 0]
+    let stamp: [u64; 8] = [0; 8]
     let list: [u64; 3] = [0, 0, 0]
-    let _ = Rt.words_at(mut stamp, time, 16)
+    let _ = Rt.words_at(mut stamp, time, 64)
     let _ = Rt.words_at(mut list, buffers, 24)
-    if list[2] != 0 { Rt.render_sound(context, stamp[1], list[2], 2 * frame_count.to_u64()) }
+    let (out, frames) = (list[2], frame_count.to_u64())
+    if out == 0 || frames == 0 { return 0 }
+    let .Claimed((lease, taken)) = std.hot.try_box_lease(context, OUTPUT_FEED) else {
+        let _ = Rt.clear_memory(out, 0, 8 * frames)
+        return 0
+    }
+    let OutputFeed { state, last, gain } = move taken
+    let start = BlockStart { sample_time: std.f64.from_bits(stamp[0]), host_time: stamp[1].to_f64(), frames, run: 0 }
+    let ((run, goal), sound) = state.with({ shared => (shared.buffer.note_block(last, start), shared.context.load(.Acquire)) })
+    Rt.render_sound(sound, stamp[1], out, 2 * frames)
+    if gain != goal || goal < 1.0 { gain = fade_block(out, frames, gain, goal) }
+    let next: Option<BlockStart> = if stamp[7] & VALID_TIMES == VALID_TIMES { .Some(BlockStart { run, ..start }) } else { .None }
+    std.hot.box_restore(move lease, OutputFeed { state: move state, last: next, gain })
     0
 }
 
