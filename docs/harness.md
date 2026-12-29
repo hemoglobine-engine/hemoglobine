@@ -131,6 +131,14 @@ For a day sky, `rendering.daylight` describes the prepared light. `direction` po
 
 When a cloud volume is active, `rendering.clouds.base` and `rendering.clouds.top` estimate the incoming direct light above the viewer before cloud self-shadowing. Each reports `sun` and `moon` as separate linear luminances and `red`, `green`, `blue` as their combined linear color in scene units. The estimates use the prepared light and air with the horizon at each layer boundary. See [Cloud lighting](guide/picture.md#cloud-lighting).
 
+For [cloud types and the cloud map](guide/picture.md#cloud-types-and-cloud-map), send `{"cloud_field":{"kind":"Broken"}}` to `set_rendering`. The level light and `level_light` take the same field. Include all other lighting to keep when replacing level light. Valid kinds are `Fair`, `Broken`, `Overcast` and `Storm` with initial cover 0.25, 0.6, 1 and 0.95. Explicit `cloud_cover` overrides that value. An active weather front still controls cover.
+
+Add an optional `mask` inside `cloud_field` with exactly 256 integers from 0 (clear) to 255 (full). Each of the 16 rows runs west to east, starting in the north. The cell at column i and row j is centered at X = (i − 7.5) × 512 and Z = (j − 7.5) × 512 meters, counting from zero. Omit the mask to use procedural coverage. An all-zero mask leaves the lower layer empty. A malformed field refuses the command. Read `rendering.game` for authored settings, `rendering.changed` for preview and `rendering.clouds.field_revision` for changes applied to the active volume.
+
+The editor action `light` accepts `cloud_type` with a kind as text and `cloud_map` with `Open`, `Close`, `Paint`, `Erase`, `Clear` or `Automatic`. Send `cloud_start`, optional `cloud_move` and `cloud_end` with text containing a normalized [x,z] pair, from [0,0] in the northwest to [1,1] in the southeast. Release applies the preview. Keeping a level remains a person’s action.
+
+Use the Light action `quality` to open the Quality tab. The active `clouds` record includes `width`, `height` and `shadow_size` in pixels.
+
 Use `high_clouds` (0–1, default 1) in the level light, `level_light` or `set_rendering` to control the streaks above that layer. With the volume active, `rendering.clouds.high_clouds` gives the strength sent to the shader and `rendering.clouds.high` gives the same direct light estimate at 9000 m, or null at zero strength. See [High clouds](guide/picture.md#high-clouds).
 
 Read `frame` for the last picture and `last_change` for the frame when the beam last changed. `refreshed` and `waiting` count shadow cascades, `environment` marks publication of a complete filtered sky and `bounce_layers` counts updated grid layers. These are rendering decisions, independent of GPU timings.

@@ -23,17 +23,17 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_
 
 // Longitude wraps between the end columns. Latitude stays between
 // the polar texel centres even with the repeating sampler.
-[ForceInline] float2 cloud_place(float3 direction) {
+[ForceInline] float2 cloud_place(float3 direction, float rows) {
     float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
     float up = asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5;
-    return float2(around, (0.5 + up * (CLOUD_VIEW_SIZE.y - 1)) / CLOUD_VIEW_SIZE.y);
+    return float2(around, (0.5 + up * (rows - 1)) / rows);
 }
 
 // Reconstruct the fine boundary at the actual shading sample, outside
 // history. The detail follows the same wind as density_at. Use the
 // lower quarter of the layer as the proxy for visible edges (no source).
-[ForceInline] float4 resolved_cloud(float3 direction, out float opening) {
-    float4 cloud = sample_tile_base(cloud_view, cloud_place(direction));
+[ForceInline] float4 resolved_cloud(float3 direction, float rows, out float opening) {
+    float4 cloud = sample_tile_base(cloud_view, cloud_place(direction, rows));
     opening = cloud.a;
     float strength = air.cloud_detail.z;
     if (strength <= 0) return cloud;
@@ -76,12 +76,14 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 1024, WEATHER_
     // layer. The broadest noise has four cells per repeat. Project one
     // cell at the layer entrance and fade below two angular samples.
     // Apply this after detail so the fade itself never grows wisps.
-    float4 cloud = resolved_cloud(direction, opening);
+    uint columns, rows;
+    cloud_view.GetDimensions(columns, rows);
+    float4 cloud = resolved_cloud(direction, float(rows), opening);
     float height = view.eye.y + air.moon_light.w * 1000;
     float gap = max(CLOUD_BASE - height, height - (CLOUD_BASE + CLOUD_THICKNESS));
     if (gap <= 0) return cloud;
     float angle = (CLOUD_SHAPE_PERIOD / 4) * direction.y * direction.y / gap;
-    float resolved = smoothstep(0.0, 6.2831853 / (CLOUD_VIEW_SIZE.y - 1), angle);
+    float resolved = smoothstep(0.0, 6.2831853 / (float(rows) - 1), angle);
     opening = lerp(1.0, opening, resolved);
     return lerp(float4(0, 0, 0, 1), cloud, resolved);
 }

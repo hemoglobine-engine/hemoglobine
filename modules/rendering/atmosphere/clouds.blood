@@ -3,9 +3,14 @@ namespace atmosphere
 // The noise volume holds both the large shapes and the fine edges. These sizes are quality choices with no source.
 priv const NOISE_SIZE: u64 = 64
 priv const WEATHER_SIZE: u64 = 256
-priv const SHADOW_SIZE: u64 = 256
+// Keep every row count divisible by the tile and dispatch group.
+// Target dimensions and shadow budgets have no source. An unqualified
+// scene retains its original maps even when its Air uses fewer steps.
+priv fn CloudQuality.rows(quality: CloudQuality) -> u64 {
+    match quality { .Low => 128, .Medium => 256, .High => CLOUD_VIEW_SIZE[1], .Highest => 1024 }
+}
 // The number of meters across the ground under the map. No source.
-const SHADOW_WIDTH: f32 = 8192.0
+pub const SHADOW_WIDTH: f32 = 8192.0
 // In shaders/clouds.slang the noise fills a volume, and the other passes each fill one plane.
 priv const NOISE_GROUP: platform.Extent = platform.Extent { w: 4, h: 4, d: 4 }
 priv const MAP_GROUP: platform.Extent = platform.Extent { w: 8, h: 8 }
@@ -15,6 +20,7 @@ priv const NOISE_INPUT: u64 = 2
 priv const WEATHER_INPUT: u64 = 3
 priv const HISTORY_INPUT: u64 = 4
 priv const RAYS_INPUT: u64 = 5
+priv const MASK_INPUT: u64 = 7
 priv const CLOUD_DATA: u64 = 2
 
 @derive(Copy, Eq) pub enum CloudQuality { Low, Medium, High, Highest }
@@ -47,8 +53,13 @@ struct Clouds {
     last_moon: math.Vec3 = math.Vec3.ZERO
     last_sun_light: math.Vec3 = math.Vec3.ZERO
     last_moon_light: math.Vec3 = math.Vec3.ZERO
+    mask: Option<platform.Texture> = .None
+    field: Option<weather.CloudField> = .None
+    revision: u64 = 0
     last_cover: f32 = 0.0
     last_haze: f32 = 0.0
+    rows: u64 = 0
+    shadow_size: u64 = 0
     steps: f32 = 0.0
     current: u64 = 0
     phase: u64 = 0
@@ -70,20 +81,46 @@ fn Clouds.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Clouds need
     }
 }
 
-fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32, quality: Option<CloudQuality>, continuous: bool) needs { platform.Rt } {
+fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32, quality: Option<CloudQuality>, continuous: bool, field: Option<weather.CloudField>) needs { platform.Rt } {
     let was_enabled = clouds.enabled
     clouds.enabled = false
     let .Some(lit) = air else { return }
     if cover <= 0.0 { return }
     clouds.enabled = true
+    let changed = field != clouds.field
+    let rows = if quality is .Some(tier) { tier.rows() } else { CLOUD_VIEW_SIZE[1] }
     clouds.is_new = clouds.maps.is_none()
+    let resized = rows != clouds.rows
+    clouds.rows = rows
+    clouds.shadow_size = std.num.max(rows / 2, 128)
+    if changed || resized {
+        clouds.field = field
+        clouds.revision += 1
+    }
     if clouds.is_new {
+        let size = [2 * rows, rows]
         clouds.maps = .Some(CloudMaps {
             noise: gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: NOISE_SIZE, h: NOISE_SIZE, shape: .Volume(NOISE_SIZE), shader_write: true })
-            weather: new_table(gpu, [WEATHER_SIZE, WEATHER_SIZE]), shadows: new_table(gpu, [SHADOW_SIZE, SHADOW_SIZE])
-            rays: new_table(gpu, [CLOUD_VIEW_SIZE[0] / 2, CLOUD_VIEW_SIZE[1] / 2])
-            views: [new_table(gpu, CLOUD_VIEW_SIZE), new_table(gpu, CLOUD_VIEW_SIZE)]
+            weather: new_table(gpu, [WEATHER_SIZE, WEATHER_SIZE]), shadows: new_table(gpu, [clouds.shadow_size, clouds.shadow_size])
+            rays: new_table(gpu, [rows, rows / 2])
+            views: [new_table(gpu, size), new_table(gpu, size)]
         })
+    } else if resized && clouds.maps.take() is .Some(maps) {
+        // Keep the noise volume and weather map. Only the view targets
+        // and the shadow budget depend on the selected quality.
+        let size = [2 * rows, rows]
+        maps.rays.replace(new_table(gpu, [rows, rows / 2]))
+        maps.views[0].replace(new_table(gpu, size))
+        maps.views[1].replace(new_table(gpu, size))
+        if maps.shadows.w != clouds.shadow_size {
+            maps.shadows.replace(new_table(gpu, [clouds.shadow_size, clouds.shadow_size]))
+        }
+        clouds.maps = .Some(move maps)
+    }
+    // Previous frames retain their own binding until the GPU is done.
+    if changed || clouds.mask.is_none() {
+        let next = coverage_map(gpu, field)
+        if std.mem.replace(mut clouds.mask, .Some(move next)) is .Some(old) { old.free() }
     }
     // Integrate wind so a change of direction does not move the clouds by a day of travel in one frame.
     let elapsed = view.time - clouds.last_time
@@ -108,7 +145,7 @@ fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air:
         && same_source(moon, clouds.last_moon, lit.moon_light, clouds.last_moon_light)
         && change == 0.0 && clouds.last_haze == lit.air.haze
     clouds.continuous = continuous
-    clouds.has_history = continuous && was_enabled && same_daylight && elapsed >= 0.0 && elapsed < 0.25 && clouds.relative_move.length_sq() < 25.0 && clouds.steps == steps
+    clouds.has_history = continuous && was_enabled && !changed && !resized && same_daylight && elapsed >= 0.0 && elapsed < 0.25 && clouds.relative_move.length_sq() < 25.0 && clouds.steps == steps
     clouds.steps = steps
     clouds.current = 1 - clouds.current
     // The seed at every even column and row already contains phases
@@ -124,6 +161,25 @@ fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air:
     clouds.last_cover = cover
     clouds.last_haze = lit.air.haze
 }
+
+priv fn coverage_map(gpu: platform.Gpu, field: Option<weather.CloudField>) -> platform.Texture needs { platform.Rt } {
+    if field is .Some(choice) && choice.mask is .Some(mask) {
+        let side = weather.CLOUD_SIDE
+        let texture = gpu.create_texture(.R8, side, side, false, false)
+        texture.write_level(0, side, side, mask.cells)
+        return move texture
+    }
+    // Keep the shader binding valid for a procedural sky.
+    let empty = gpu.create_texture(.R8, 1, 1, false, false)
+    empty.write_level(0, 1, 1, [0])
+    move empty
+}
+
+pub fn Atmosphere.cloud_mask(atmosphere: Atmosphere) -> platform.TextureRef {
+    if atmosphere.clouds.mask is .Some(mask) { mask.as_ref() } else { atmosphere.sky_view.as_ref() }
+}
+
+pub fn Atmosphere.cloud_revision(atmosphere: Atmosphere) -> u64 { atmosphere.clouds.revision }
 
 priv fn same_source(direction: math.Vec3, previous: math.Vec3, light: math.Vec3, last: math.Vec3) -> bool {
     if direction == previous { return light == last }
@@ -185,7 +241,7 @@ pub fn Atmosphere.record_cloud_shadows(atmosphere: Atmosphere, pass: platform.Co
     pass.set_pipeline(atmosphere.clouds.shadow_pipeline)
     atmosphere.bind_cloud_fields(pass, view, maps)
     pass.set_texture(MAP_OUTPUT, maps.shadows)
-    pass.dispatch_threads(platform.Extent { w: SHADOW_SIZE, h: SHADOW_SIZE }, MAP_GROUP)
+    pass.dispatch_threads(platform.Extent { w: atmosphere.clouds.shadow_size, h: atmosphere.clouds.shadow_size }, MAP_GROUP)
 }
 
 pub fn Atmosphere.record_cloud_view(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
@@ -196,7 +252,7 @@ pub fn Atmosphere.record_cloud_view(atmosphere: Atmosphere, pass: platform.Compu
     let stride = atmosphere.clouds.stride()
     let target = if atmosphere.interleaves_clouds() { maps.rays.as_ref() } else { atmosphere.cloud_view() }
     pass.set_texture(MAP_OUTPUT, target)
-    pass.dispatch_threads(platform.Extent { w: CLOUD_VIEW_SIZE[0] / stride, h: CLOUD_VIEW_SIZE[1] / stride }, MAP_GROUP)
+    pass.dispatch_threads(platform.Extent { w: 2 * atmosphere.clouds.rows / stride, h: atmosphere.clouds.rows / stride }, MAP_GROUP)
 }
 
 pub fn Atmosphere.record_cloud_resolve(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
@@ -206,13 +262,14 @@ pub fn Atmosphere.record_cloud_resolve(atmosphere: Atmosphere, pass: platform.Co
     pass.set_texture(RAYS_INPUT, maps.rays)
     pass.set_texture(HISTORY_INPUT, atmosphere.last_cloud_view())
     pass.set_texture(MAP_OUTPUT, atmosphere.cloud_view())
-    pass.dispatch_threads(platform.Extent { w: CLOUD_VIEW_SIZE[0], h: CLOUD_VIEW_SIZE[1] }, MAP_GROUP)
+    pass.dispatch_threads(platform.Extent { w: 2 * atmosphere.clouds.rows, h: atmosphere.clouds.rows }, MAP_GROUP)
 }
 
 priv fn Atmosphere.bind_cloud_fields(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View, maps: CloudMaps) needs { platform.Rt } {
     atmosphere.bind_cloud_frame(pass, view)
     pass.set_texture(NOISE_INPUT, maps.noise)
     pass.set_texture(WEATHER_INPUT, maps.weather)
+    pass.set_texture(MASK_INPUT, atmosphere.cloud_mask())
 }
 
 priv fn Atmosphere.bind_cloud_frame(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
@@ -221,5 +278,20 @@ priv fn Atmosphere.bind_cloud_frame(atmosphere: Atmosphere, pass: platform.Compu
     let clouds: view Clouds = atmosphere.clouds
     let reuse = if clouds.has_history { 1.0f32 } else { 0.0f32 }
     let delta = clouds.relative_move
-    pass.set_data(CLOUD_DATA, [clouds.phase.to_f32(), clouds.steps, clouds.stride().to_f32(), reuse, delta.x, delta.y, delta.z, 0.0])
+    // Nubis 2017 slide 29 gives the stratus falloff. No source for
+    // the other artistic profiles. Last component selects painted cover.
+    let profile: [f32; 4] = [0.0; 4]
+    if clouds.field is .Some(field) {
+        let (start, end) = match field.kind {
+            .Fair => (0.2f32, 0.5f32)
+            .Broken => (0.4f32, 0.8f32)
+            .Overcast => (0.2f32, 0.3f32)
+            .Storm => (0.7f32, 1.0f32)
+        }
+        profile = [start, end, field.kind.cover(), if field.mask.is_some() { 1.0 } else { 0.0 }]
+    }
+    pass.set_data(CLOUD_DATA, [
+        clouds.phase.to_f32(), clouds.steps, clouds.stride().to_f32(), reuse, delta.x, delta.y, delta.z, clouds.rows.to_f32()
+        profile[0], profile[1], profile[2], profile[3]
+    ])
 }
