@@ -1,0 +1,297 @@
+namespace character_animator
+
+// How one hand stands to the walls after a step. The lengths are in metres.
+// `depth` is the overlap in the pose of the clips, `overlap` is what is left of it in the finished pose, and `push` is how far the hand stands from the pose of the clips.
+// `reach` is the distance from the shoulder to the wrist as a share of the length of the arm.
+@derive(std.Json, Copy) pub struct HandWall { pub pushed: bool = false, pub depth: f32 = 0.0, pub overlap: f32 = 0.0, pub push: f32 = 0.0, pub reach: f32 = 0.0 }
+
+// UPPER-1 gives this share of the arm without a source.
+const MOST_REACH: f32 = 0.98
+// GATE-11, TIME-4: the speed of a joint against the pelvis changes by at most 2.5 m/s in one frame, or by 1.5 times the speed of a fast body.
+const MOST_JOLT: f32 = 2.5
+const JOLT_OF_BODY: f32 = 1.5
+// The example of SANG takes half of the way that is left in each of 60 steps a second at the start of a contact, and 12 percent after it
+// (examples/weapon_proof/main.blood, line 777). As halflives for TIME-2: 1 / 60 s, and ln 2 / (-60 ln 0.88) s.
+const TAKE_HALFLIFE: f32 = 0.016_667
+const GIVE_HALFLIFE: f32 = 0.090_37
+// No source: a corner of a room needs two rounds, and a corner with a floor three. The fourth closes what the reach of the arm has moved.
+const PUSH_ROUNDS: u64 = 4
+// No source: five halvings find the share of a step to 3 percent.
+const SHARE_ROUNDS: u64 = 5
+
+@derive(Copy) priv struct SkinBall { at: math.Vec3, radius: f32 }
+
+// One hand between two steps. All places and ways are in the world.
+priv struct HandGuard {
+    hand: u64
+    arm: u64
+    ball: grip.HandBall
+    middle: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    skin: Vec<SkinBall> = []
+    hits: Vec<interfaces.WorldHit> = []
+    clip_hand: armature.Transform = armature.Transform.IDENTITY
+    depth: f32 = 0.0
+    goal: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    shift: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    speed: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    next: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+// `base` is the pose that the pushes start from.
+struct HandGuards { list: Vec<HandGuard> = [], height: f32 = 0.0, base: KeptPose = KeptPose {} }
+
+fn HandGuards.release(mut guards: HandGuards) {
+    for guard in mut guards.list {
+        guard.goal = math.Vec3.ZERO
+        guard.shift = math.Vec3.ZERO
+        guard.speed = math.Vec3.ZERO
+        guard.next = math.Vec3.ZERO
+    }
+}
+
+// A body of another size has other hands.
+priv fn HandGuards.measure(mut guards: HandGuards, skeleton: armature.Skeleton) {
+    if guards.height == skeleton.height { return }
+    guards.height = skeleton.height
+    guards.list.clear()
+    for i in 0..skeleton.hands.len() {
+        let .Some(arm) = animation.limb_of(skeleton, skeleton.hands[i].bone) else { continue }
+        let ball = grip.hand_ball(skeleton, i)
+        if ball.radius > 0.0 { guards.list.push(HandGuard { hand: i, arm, ball }) }
+    }
+}
+
+// One question for a hand in the open.
+priv fn HandGuard.is_near_wall<G: Ground>(mut guard: HandGuard, ground: G, hand: armature.Transform) -> bool {
+    guard.middle = hand.point(guard.ball.center)
+    ground.find_walls(guard.middle, guard.ball.radius, mut guard.hits)
+    !guard.hits.is_empty()
+}
+
+priv fn HandGuard.read_skin(mut guard: HandGuard, skeleton: armature.Skeleton, pose: armature.Pose, root: armature.Transform) {
+    let bone = skeleton.hands[guard.hand].bone
+    guard.middle = root.mul(pose.global[bone.to_u64()]).point(guard.ball.center)
+    guard.skin.clear()
+    for c in skeleton.capsules {
+        if c.ra + c.rb <= 0.0 || !skeleton.under(c.bone, bone) { continue }
+        let own = root.mul(pose.global[c.bone.to_u64()])
+        let (a, b) = (own.point(c.a), own.point(c.b))
+        guard.skin.push(SkinBall { at: a, radius: c.ra })
+        guard.skin.push(SkinBall { at: a.lerp(b, 0.5), radius: 0.5 * (c.ra + c.rb) })
+        guard.skin.push(SkinBall { at: b, radius: c.rb })
+    }
+}
+
+// The deepest place of the hand in a wall when the hand is moved by `shift`.
+priv fn HandGuard.deepest<G: Ground>(mut guard: HandGuard, ground: G, shift: math.Vec3) -> Option<interfaces.WorldHit> {
+    ground.find_walls(guard.middle.add(shift), guard.ball.radius, mut guard.hits)
+    if guard.hits.is_empty() { return .None }
+    let best: Option<interfaces.WorldHit> = .None
+    for ball in guard.skin {
+        ground.find_walls(ball.at.add(shift), ball.radius, mut guard.hits)
+        for hit in guard.hits {
+            if hit.distance >= 0.0 { continue }
+            if best is .Some(other) { if other.distance <= hit.distance { continue } }
+            best = .Some(hit)
+        }
+    }
+    best
+}
+
+// TIME-9. A hand that comes to a wall follows its surface at once: the push grows no faster than the hand moves.
+// What the push has to jump beyond that, at a corner or a moving door, dies away with the halflives above.
+priv fn HandGuard.follow(mut guard: HandGuard, hand: armature.Transform, goal: math.Vec3, jolt: f32, dt: f32) {
+    let turned = 2.0 * std.f32.acos(std.f32.clamp(guard.clip_hand.q.conjugate().mul(hand.q).w.abs(), 0.0, 1.0))
+    let moved = hand.p.distance(guard.clip_hand.p) + turned * (guard.ball.center.length() + guard.ball.radius)
+    let change = goal.sub(guard.goal)
+    let size = change.length()
+    let natural = if size <= moved { change } else { change.scale(moved / size) }
+    guard.next = guard.shift.add(natural).add(faded_step(goal.sub(guard.shift).sub(natural), goal, jolt, dt))
+    if goal == math.Vec3.ZERO && guard.next.length() < interfaces.TOUCH_TOLERANCE { guard.next = math.Vec3.ZERO }
+    guard.goal = goal
+}
+
+// TIME-2. The part of the way `left` that this step takes: fast toward the goal of a contact, and slow away from it. The cap lets the step brake within `jolt`.
+fn faded_step(left: math.Vec3, goal: math.Vec3, jolt: f32, dt: f32) -> math.Vec3 {
+    let share = 1.0 - std.f32.exp2(-dt / (if left.dot(goal) > 0.0 { TAKE_HALFLIFE } else { GIVE_HALFLIFE }))
+    let step = left.scale(share)
+    let long = step.length()
+    let most = jolt * dt / share
+    if long <= most { step } else { step.scale(most / long) }
+}
+
+// The push of a step that takes only a share of its change of speed. Share 0 keeps the speed of the last step.
+priv fn HandGuard.shift_at(guard: HandGuard, share: f32, dt: f32) -> math.Vec3 {
+    if share >= 1.0 { guard.next } else { guard.shift.add(guard.speed.scale(dt)).lerp(guard.next, share) }
+}
+
+// The largest change of the speed of one joint against the pelvis since the last drawn step, as GATE-11 counts it.
+fn CharacterAnimator.joint_jolt(body: CharacterAnimator, root: armature.Transform, bone: u32, dt: f32) -> f32 {
+    let b = bone.to_u64()
+    let now = root.point(body.local_pose.global[b].p).sub(root.point(body.local_pose.global[0].p))
+    let last = body.output.pose.global[b].p.sub(body.output.pose.global[0].p)
+    let before = body.output.previous_pose.global[b].p.sub(body.output.previous_pose.global[0].p)
+    now.sub(last.scale(2.0)).add(before).length() / dt
+}
+
+fn CharacterAnimator.arm_jolt(body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, arm: u64, dt: f32) -> f32 {
+    std.f32.max(body.joint_jolt(root, skeleton.limbs[arm].joint, dt), body.joint_jolt(root, skeleton.limbs[arm].end, dt))
+}
+
+fn Request.most_jolt(request: Request) -> f32 { std.f32.max(MOST_JOLT, JOLT_OF_BODY * std.f32.hypot(request.velocity.length(), request.vertical_speed)) }
+
+// UPPER-1. An arm that the clip holds straighter than 98 percent comes down to that share over the first millimetres of its push, so that the elbow does not jump.
+fn CharacterAnimator.within_reach(body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, arm: u64, shift: math.Vec3) -> math.Vec3 {
+    let from = root.point(body.local_pose.global[skeleton.limbs[arm].root.to_u64()].p)
+    let wrist = root.point(body.local_pose.global[skeleton.limbs[arm].end.to_u64()].p)
+    let way = wrist.add(shift).sub(from)
+    let far = way.length()
+    let most = std.f32.max(MOST_REACH * animation.limb_length(skeleton, arm), wrist.distance(from) - shift.length())
+    if far <= most { shift } else { from.add(way.scale(most / far)).sub(wrist) }
+}
+
+// The way that brings the hands `first` to `last` out of the walls, along the normals of the surfaces.
+// Both hands on one prop take the same way, so the prop does not move in them (HAND-8).
+priv fn CharacterAnimator.way_out<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, ground: G, root: armature.Transform, first: u64, last: u64) -> math.Vec3 {
+    let shift = math.Vec3.ZERO
+    for _ in 0..PUSH_ROUNDS {
+        let deepest: Option<interfaces.WorldHit> = .None
+        for i in first..=last {
+            let .Some(hit) = body.guards.list[i].deepest(ground, shift) else { continue }
+            if deepest is .Some(other) { if other.distance <= hit.distance { continue } }
+            deepest = .Some(hit)
+        }
+        let .Some(hit) = deepest else { break }
+        shift = shift.add(hit.normal.scale(interfaces.TOUCH_TOLERANCE - hit.distance))
+        for i in first..=last { shift = body.within_reach(skeleton, root, body.guards.list[i].arm, shift) }
+    }
+    shift
+}
+
+// A hand that a contact holds at its place belongs to the game.
+priv fn CharacterAnimator.free_share(body: CharacterAnimator, skeleton: armature.Skeleton, first: u64, last: u64) -> f32 {
+    let share: f32 = 1.0
+    for i in first..=last { share = std.f32.min(share, 1.0 - body.contact_share(skeleton.hands[body.guards.list[i].hand].bone)) }
+    share
+}
+
+// The solver keeps the plane of the elbow, so an elbow that the clip holds back, down and out stays there (UPPER-2).
+priv fn CharacterAnimator.place_hands(mut body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, share: f32, dt: f32) {
+    body.guards.base.give_back(mut body.joint_angles, mut body.local_pose)
+    for i in 0..body.guards.list.len() {
+        let shift = body.guards.list[i].shift_at(share, dt)
+        if shift == math.Vec3.ZERO { continue }
+        let (hand, arm) = (body.guards.list[i].hand, body.guards.list[i].arm)
+        let end = body.local_pose.global[skeleton.hands[hand].bone.to_u64()]
+        let to = armature.Transform { p: end.p.add(root.q.conjugate().mul_vec3(shift)), q: end.q }
+        body.limbs.reach(skeleton, arm, mut body.joint_angles, mut body.local_pose, to, 1.0, math.Vec3.ZERO, std.f32.INFINITY, true)
+        // Only this arm moves, so the rest of the body keeps its bits.
+        skeleton.globals_under(mut body.local_pose, top_of_arm(skeleton, arm))
+    }
+}
+
+priv fn CharacterAnimator.hands_jolt(body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, dt: f32) -> f32 {
+    let most: f32 = 0.0
+    for guard in body.guards.list { most = std.f32.max(most, body.arm_jolt(skeleton, root, guard.arm, dt)) }
+    most
+}
+
+// Takes the whole step, or the largest share of it that keeps the elbows and the wrists within `jolt`.
+priv fn CharacterAnimator.move_hands(mut body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, jolt: f32, dt: f32) -> f32 {
+    body.place_hands(skeleton, root, 1.0, dt)
+    if body.is_first_step || body.hands_jolt(skeleton, root, dt) <= jolt { return 1.0 }
+    body.place_hands(skeleton, root, 0.0, dt)
+    // The clip itself can jump. Then the push adds nothing to that jump.
+    let most = std.f32.max(jolt, body.hands_jolt(skeleton, root, dt))
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..SHARE_ROUNDS {
+        let middle = 0.5 * (low + high)
+        body.place_hands(skeleton, root, middle, dt)
+        if body.hands_jolt(skeleton, root, dt) <= most { low = middle } else { high = middle }
+    }
+    body.place_hands(skeleton, root, low, dt)
+    low
+}
+
+// Brings the hands out of the walls of the level. A hand that touches nothing keeps its pose to the last bit.
+fn CharacterAnimator.clear_hands<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, request: Request, ground: G, root: armature.Transform, dt: f32) {
+    body.output.hand_walls.clear()
+    for _ in 0..skeleton.hands.len() { body.output.hand_walls.push(HandWall {}) }
+    body.guards.measure(skeleton)
+    let count = body.guards.list.len()
+    if count == 0 { return }
+    if body.ragdoll.is_active() {
+        body.guards.release()
+        return
+    }
+    let is_near = false
+    for i in 0..count {
+        let hand = root.mul(body.local_pose.global[skeleton.hands[body.guards.list[i].hand].bone.to_u64()])
+        if body.guards.list[i].is_near_wall(ground, hand) { is_near = true }
+        body.guards.list[i].depth = 0.0
+    }
+    let touches = false
+    if is_near { for i in 0..count {
+        body.guards.list[i].read_skin(skeleton, body.local_pose, root)
+        let .Some(hit) = body.guards.list[i].deepest(ground, math.Vec3.ZERO) else { continue }
+        body.guards.list[i].depth = -hit.distance
+        touches = true
+    } }
+    if !body.keeps_out_of_walls {
+        body.guards.release()
+        for i in 0..count { body.report_hand(skeleton, ground, root, i, false) }
+        return
+    }
+    let jolt = request.most_jolt()
+    let joined = count == 2 && body.hold.other_weight.at >= FREE_WEIGHT
+    let is_pushed = false
+    for i in 0..count {
+        let hand = root.mul(body.local_pose.global[skeleton.hands[body.guards.list[i].hand].bone.to_u64()])
+        let goal = math.Vec3.ZERO
+        let (first, last) = if joined { (0u64, 1u64) } else { (i, i) }
+        if touches { goal = body.way_out(skeleton, ground, root, first, last).scale(body.free_share(skeleton, first, last)) }
+        if body.is_first_step {
+            body.guards.list[i].goal = goal
+            body.guards.list[i].next = goal
+        } else { body.guards.list[i].follow(hand, goal, jolt, dt) }
+        body.guards.list[i].clip_hand = hand
+        is_pushed = is_pushed || body.guards.list[i].next != math.Vec3.ZERO || body.guards.list[i].shift != math.Vec3.ZERO
+    }
+    if joined {
+        // One push for both hands, also in the step in which the second hand takes the prop.
+        let next = body.guards.list[0].next
+        body.guards.list[1].next = next
+    }
+    if !is_pushed {
+        for i in 0..count {
+            body.guards.list[i].speed = math.Vec3.ZERO
+            body.report_hand(skeleton, ground, root, i, false)
+        }
+        return
+    }
+    body.keep_clip_pose()
+    body.guards.base.keep(body.joint_angles, body.local_pose)
+    let share = body.move_hands(skeleton, root, jolt, dt)
+    for i in 0..count {
+        let shift = body.guards.list[i].shift_at(share, dt)
+        let was = body.guards.list[i].shift
+        body.guards.list[i].speed = if body.is_first_step { math.Vec3.ZERO } else { shift.sub(was).scale(1.0 / dt) }
+        body.guards.list[i].shift = shift
+        body.report_hand(skeleton, ground, root, i, shift != math.Vec3.ZERO)
+    }
+}
+
+priv fn CharacterAnimator.report_hand<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, ground: G, root: armature.Transform, i: u64, pushed: bool) {
+    let depth = body.guards.list[i].depth
+    let overlap = depth
+    if pushed {
+        body.guards.list[i].read_skin(skeleton, body.local_pose, root)
+        overlap = if body.guards.list[i].deepest(ground, math.Vec3.ZERO) is .Some(hit) { -hit.distance } else { 0.0 }
+    }
+    let arm = body.guards.list[i].arm
+    let from = body.local_pose.global[skeleton.limbs[arm].root.to_u64()].p
+    let reach = body.local_pose.global[skeleton.limbs[arm].end.to_u64()].p.distance(from) / animation.limb_length(skeleton, arm)
+    let push = body.guards.list[i].shift.length()
+    body.output.hand_walls[body.guards.list[i].hand] = HandWall { pushed, depth, overlap, push, reach }
+}
