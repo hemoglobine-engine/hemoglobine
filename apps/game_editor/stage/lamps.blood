@@ -1,0 +1,117 @@
+namespace game_editor
+
+// The reach grip is at the end of the beam, or on the point light's ring.
+// A transverse radius lies in both the lamp plane and the camera plane.
+@derive(Copy) struct LampHandles {
+    id: u64
+    start: level_commands.LampRow
+    shape: level_commands.LampRow
+    end_on: bool = false
+    origin: math.Vec3
+    turn: math.Quat
+    along: math.Vec3
+    radial: math.Vec3
+    grip: level_editor.LampGrip = .Reach
+}
+
+priv fn Editor.lamp_handles(editor: Editor) -> Option<LampHandles> {
+    if editor.stage.drag is .Some(drag) { return drag.lamp }
+    if !editor.is_open(LIGHT) || editor.panels.level.chosen_rows.len() != 1 { return .None }
+    let .Some(level) = editor.panels.level.list else { return .None }
+    let row: view LevelRow = level.items[editor.panels.level.chosen_rows[0]]
+    if row.is_locked == .Some(true) { return .None }
+    let shape = row.lamp?
+    let item = row_box(row)
+    let down = item.turn.mul_vec3(math.Vec3.NEG_Y)
+    let cam = editor.stage.view.cam
+    let side = cam.back.cross(down).try_normalize() ?? cam.right
+    if side.dot(cam.right) < 0.0 { side = side.scale(-1.0) }
+    .Some(LampHandles { id: row.id, start: shape, shape, origin: item.position, turn: item.turn, along: if shape.is_spot { down } else { side }, radial: side })
+}
+
+priv fn LampHandles.length(lamp: LampHandles) -> f32 { lamp.shape.reach * lamp.shape.scale }
+priv fn LampHandles.axis(lamp: LampHandles) -> math.Vec3 { if lamp.grip == .Reach { lamp.along } else { lamp.radial } }
+priv fn LampHandles.base(lamp: LampHandles) -> math.Vec3 { if lamp.grip == .Reach { lamp.origin } else { lamp.origin.add(lamp.along.scale(lamp.length())) } }
+priv fn LampHandles.radius(lamp: LampHandles) -> f32 { lamp.length() * std.f32.tan(lamp.shape.cone * std.f32.PI / 360.0) }
+
+// Keep the grips separately pickable even for a very narrow cone. The press offset is subtracted during the drag.
+priv fn Editor.lamp_tip(editor: Editor, lamp: LampHandles) -> Option<(f32, f32)> {
+    let base = lamp.base()
+    let distance = if lamp.grip == .Reach { lamp.length() } else {
+        let depth = base.sub(editor.stage.view.cam.eye).dot(editor.stage.view.cam.back.scale(-1.0))
+        std.f32.max(lamp.radius(), GRAB_POINTS * 2.0 / editor.stage.view.pixels_per_meter(depth))
+    }
+    editor.project(base.add(lamp.axis().scale(distance)))
+}
+
+fn Editor.draw_lamp_handles(editor: Editor, mut canvas: ui.canvas.Ctx) {
+    let .Some(shape) = editor.lamp_handles() else { return }
+    for grip in [level_editor.LampGrip.Reach, level_editor.LampGrip.Cone] {
+        if grip == .Cone && !shape.shape.is_spot { continue }
+        let lamp = LampHandles { grip, ..shape }
+        let .Some(end) = editor.lamp_tip(lamp) else { continue }
+        let tint = if grip == .Reach { AMBER } else { BLUE }
+        let hot = if editor.stage.drag.is_some() { grip == shape.grip } else { editor.over_lamp_tip(end) }
+        // Same strokes and grip radius as the transform handles and corner marker.
+        if editor.project(lamp.base()) is .Some(from) { canvas.line(point(from), point(end), stroke(tint, 2.0)) }
+        canvas.arc(point(end), 7.0, 0.0, std.f32.TAU, stroke(WINDOW, 5.0))
+        canvas.arc(point(end), 7.0, 0.0, std.f32.TAU, stroke(if hot { INK } else { tint }, 3.0))
+    }
+}
+
+priv fn Editor.over_lamp_tip(editor: Editor, end: (f32, f32)) -> bool {
+    std.f32.hypot(editor.stage.pointer.x - end.0, editor.stage.pointer.y - end.1) <= GRAB_POINTS
+}
+
+fn Editor.begin_lamp_drag(mut editor: Editor) -> bool {
+    let .Some(shape) = editor.lamp_handles() else { return false }
+    for grip in [level_editor.LampGrip.Reach, level_editor.LampGrip.Cone] {
+        if grip == .Cone && !shape.shape.is_spot { continue }
+        let lamp = LampHandles { grip, ..shape }
+        let .Some(end) = editor.lamp_tip(lamp) else { continue }
+        if !editor.over_lamp_tip(end) { continue }
+        let base = lamp.base()
+        let from = axis_point(editor.pointer_ray(), base, lamp.axis())
+        editor.stage.things = editor.chosen_things()
+        editor.stage.typed = ""
+        editor.stage.has_news = false
+        editor.stage.drag = .Some(Drag {
+            lamp: .Some(LampHandles { end_on: from.is_none(), ..lamp }), handle: .Select, grip: .Middle, is_item: true, space: .World, pivot: .Each
+            origin: base, axes: lamp.turn, from: from ?? base, start_y: editor.stage.pointer.y
+            base: level_editor.Transformation {}, change: level_editor.Transformation {}
+        })
+        return true
+    }
+    false
+}
+
+fn Editor.move_lamp(editor: Editor, mut drag: Drag, initial: LampHandles, typed: [f32]) {
+    let lamp = initial
+    let axis = lamp.axis()
+    let at = axis_point(editor.pointer_ray(), drag.origin, axis)
+    let delta = if !lamp.end_on && at is .Some(place) { place.sub(drag.from).dot(axis) } else {
+        // Looking straight down a beam, pull up to extend it.
+        let depth = drag.origin.sub(editor.stage.view.cam.eye).dot(editor.stage.view.cam.back.scale(-1.0))
+        (drag.start_y - editor.stage.pointer.y) / editor.stage.view.pixels_per_meter(depth)
+    }
+    // The stored shape at press stays fixed even if the game is still rendering an earlier preview.
+    let start = initial.start
+    lamp.shape = start
+    let reach = lamp.grip == .Reach
+    let value = if typed.len > 0 { typed[0] } else if delta == 0.0 { if reach { start.reach } else { start.cone } }
+        else if reach { start.reach + delta / start.scale }
+        else { std.f32.atan2(lamp.radius() + delta, lamp.length()) * 2.0 * DEGREES }
+    // Same open intervals as levels.Fixture.problem.
+    if !value.is_finite() || value <= 0.0 || !reach && value >= 180.0 { return }
+    if reach { lamp.shape.reach = value } else { lamp.shape.cone = value }
+    drag.lamp = .Some(lamp)
+}
+
+fn LampHandles.text(lamp: LampHandles) -> str {
+    if lamp.grip == .Reach { "Reach  ${format.decimal(lamp.shape.reach, 2)} m" } else { "Cone  ${format.decimal(lamp.shape.cone, 1)}°" }
+}
+
+fn LampHandles.arguments(lamp: LampHandles, preview: bool) -> str {
+    let part = if lamp.grip == .Reach { "\"reach\":${lamp.shape.reach}" } else { "\"cone\":${lamp.shape.cone}" }
+    "{\"id\":${lamp.id},$part,\"is_preview\":$preview}"
+}
