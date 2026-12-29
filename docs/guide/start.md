@@ -56,6 +56,17 @@ Start a rules game and open **Terrain**. For a flat project choose **Create terr
 
 Release for one **Undo** step. Escape cancels the current stroke. **Stop painting in 3D** returns to the map and **Play** restores the saved ground in the game. Both keep the draft in the panel. **Reset** discards the draft. **Save** writes `terrain.json` beside the level, exits the tool and lets the game reload it. Use the overhead map to place plants and assign materials. Save those changes before previewing them in the picture.
 
+### Height and paint layers
+
+Open **Terrain** and choose **Ground** on the map or **Paint in 3D** in the game. Your original ground stays at the bottom as a read-only base. The first stroke above a bare base creates a layer. Use **+ Height layer** for sculpting and **+ Paint layer** for the four material channels. You can add up to eight layers. Selecting a row picks the matching brush type. The highlighted row is the target.
+
+- Layers apply from the base upward. **Up** moves the selected layer closer to the top. **Down** moves it closer to the base. The layer keeps its number.
+- **Hide** reveals what lies below. **Show** restores the contribution. **Lock** blocks strokes until you choose **Unlock**. A hidden layer also refuses strokes. You can still change a locked layer’s visibility, strength and order.
+- Drag **Layer strength** and click **Set layer to …%**. Zero gives the same ground as hiding the layer. **Brush strength** affects new strokes only.
+- Try a hill below a flattened patch, then move the hill above the patch. Two additive height strokes alone have the same effect in either order. Paint order matters where the colors overlap.
+
+Use **Undo** and **Redo** for layer changes as well as strokes. Hand-placed trees and the material palette are shared across the stack. Replacing a material changes every use of its channel. **Save** writes the [landscape blocks](world.md#landscape-layers) and updates `terrain.json`. Keep them together when moving a project. Old terrain opens without conversion until you save.
+
 Projects without that file keep their flat field. Use `world.ground_at(x, z)` in rules to read the sculpted height at any position. The goal solver uses the same surface for landings and the edge of the field. Existing rules that read `world.ground` still get the flat field height.
 
 The project template samples the ground under the player at the start and end of each step. It keeps the level’s solid objects, allows small steps up and down, and blocks a rise above the ball’s step height. Older projects can adopt `move_ball` from [the project template](../../templates/new_game/rules.blood.txt). Each actor needs its own sample. The check uses the feet at each end of the step and can miss a narrow ridge crossed entirely within one step.
@@ -165,7 +176,7 @@ The destination must be new. By default the packer checks the executable, builds
 
 The executable sits beside `Resources`. At startup that folder becomes the working directory. The game can open `assets` and the engine reads `shaders` and `compiled_shaders`.
 
-For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project /path/to/your/game` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
+For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project /path/to/your/game` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and its linked landscape blocks and fill missing presets in `assets/terrain` from the engine.
 
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 

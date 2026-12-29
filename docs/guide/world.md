@@ -281,6 +281,18 @@ In a rules game, the editor connection sends `terrain_preview` with the digest o
 
 The shader uses displacement to blend the boundaries, projects the maps from three sides on cliffs and fades detail with distance. The same sky exposure, wetness and snow applied to other materials reach these layers too.
 
+### Landscape layers
+
+The [Terrain panel](start.md#height-and-paint-layers) keeps the original height and four material weights of each sample. Decode `terrain.json` into a `landscape.TerrainFile` and call `file.build_layers(folder)` once with its project folder. This validates the source, fills the built arrays and returns a `landscape.TerrainStack` for editing. Rules games, scene checks and the workbench use this reader. Old grids without a stack supply the base directly.
+
+Each edit layer holds only touched indices. `stack.compose(mut file, i)` restarts sample i at the base and applies visible layers bottom to top. A height mark maps the incoming height h to `keep * h + offset` in metres. Raise, Lower and Noise change the offset. Flatten and Smooth blend the mark toward a target. Smooth reads through the selected layer at full strength and ignores higher layers. Layer strength mixes the incoming height with the transformed height.
+
+Paint stores four premultiplied coverages. A dab multiplies all four by the uncovered fraction, then adds the dab coverage to the chosen channel. The sum, capped at one and multiplied by layer strength, controls the blend toward the normalized color. Rounding cumulative channel boundaries keeps the four byte weights at exactly 255 in total. Recomposition never tries to reverse that rounding.
+
+`stack.snapshot(file)` returns the manifest and blocks. The manifest keeps grid geometry, material names and plants. Its inline height and weight arrays are empty. The stack holds a base digest and ordered edits with settings and a block digest each. Files are named `landscape/<BLAKE3 hex>.bin`. The base contains little-endian 32-bit float heights followed by four bytes per sample. Edit records start with a little-endian 32-bit sample index in increasing order, followed by two floats for height or four for paint. No saved composite is required.
+
+The workbench checks the original manifest and installs new blocks before the manifest in a guarded save. A missing or damaged block prevents loading the candidate. Previously written blocks remain on disk so old manifests can still open. Standard builds follow the referenced blocks. The existing grid limits still apply.
+
 ### Stream a forest
 
 Use `--trees` in `samples/mountains` for 122,880 trees on the same height field. Add `--waves` for a lake under the starting view. The basin changes the terrain cache key and removes submerged tree and rock placements. The dry layout retains the full tree count. `--materials` can be combined with it. The example stores the tree rows and bounds in the level cache. When placements change, change the group name or cache key.
