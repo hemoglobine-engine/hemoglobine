@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes a macOS app from a built program and its files.
 #   tools/app.sh --profile [--program out/my_game] [--compiled-shaders DIR]
-# --profile uses the saved Mac settings and defaults to out/<package>.
+# --profile uses the saved Mac settings. Without --program it links the game with --release, as the Build panel of the editor does.
 #   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--quality PRESET] [FILE ...]
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
 # path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
@@ -55,6 +55,24 @@ blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 packer=$(mktemp -d "${TMPDIR:-/tmp}/hemoglobine-app.XXXXXXXX")
 trap 'rm -rf "$packer"' EXIT
 (cd "$engine" && "$blood" build mac_app.main -o "$packer/mac_app")
+if [ "$profile" = yes ] && [ -z "$program" ]; then
+	# The Build panel links the current source with --release (modules/app/workbench/pack_app.blood, AppPlan.steps). Link the same program here.
+	manifest=$project/package.blood
+	[ -f "$manifest" ] || fail "there is no $manifest"
+	package=$(grep -o 'name:[^"]*"[^"]*"' "$manifest" | head -n 1 | sed 's/^[^"]*"\(.*\)"$/\1/' || true)
+	entry=$(grep -o 'entry:[^"]*"[^"]*"' "$manifest" | head -n 1 | sed 's/^[^"]*"\(.*\)"$/\1/' || true)
+	[ -n "$entry" ] || fail "cannot find the entry in $manifest"
+	case $package in ''|.*|*/*|*\\*) fail "the package in $manifest needs a valid program name" ;; esac
+	workspace=$project
+	while [ ! -f "$workspace/workspace.blood" ]; do
+		[ "$workspace" != / ] || fail "there is no workspace.blood in $project or above it"
+		workspace=$(dirname "$workspace")
+	done
+	mkdir "$packer/program"
+	echo "app.sh: linking $entry with --release" >&2
+	(cd "$workspace" && "$blood" build "$entry" --release -o "$packer/program/$package")
+	program=$packer/program/$package
+fi
 if [ "$profile" = yes ]; then
 	"$packer/mac_app" "$engine" "$project" --profile "$program" "$compiled"
 else

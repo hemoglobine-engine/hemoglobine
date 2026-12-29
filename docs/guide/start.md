@@ -90,7 +90,7 @@ Mac build profiles link Metal libraries offline. The packer checks them against 
 
 The legacy file-list mode without a profile or a supplied pack can start the game once with `--pack-shaders` to collect project-specific Slang entries. That mode still compiles Metal source on the player's Mac. List the game’s own shaders in `AppConfig.shader_files`.
 
-Use `tools/app.sh --profile` from a game folder after **Save profiles**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. It expects the built program at `out/<package>`. Supply `--program PATH` for a different executable or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change in the Build panel so you can review unsaved settings before choosing **Reset**.
+Use `tools/app.sh --profile` from a game folder after **Save profiles**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. Without `--program` it links the current source with `--release`, as **Build** in the editor does. Supply `--program PATH` to pack an existing executable instead, or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change in the Build panel so you can review unsaved settings before choosing **Reset**.
 
 Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
 
@@ -172,6 +172,30 @@ python3 -I tools/inspect_bundles.py outpost out/PACK/compiled_shaders \
 ```
 
 It checks the project and shared files, fonts, shader sources, compiled entries and quality setting. On macOS it checks the signed manifest, arm64 architecture, deployment floor and signature. Pass `--compare-mac SECOND.app` to compare two Mac resource manifests. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
+
+### Compare two Mac apps and check delivery
+
+Compare the file lists, property lists, resources, unsigned executables and signatures of two exports.
+
+```sh
+python3 -I tools/mac_delivery.py compare out/Editor.app out/CommandLine.app --executable exact --shaders exact
+```
+
+Start with exact comparisons. Use `--executable linkage` to compare architectures, minimum macOS and linked libraries when independent links differ. Use `--shaders keys` to compare compiled shader names without their content hashes when independent packs differ.
+
+Check one app for a valid signature, arm64 support, system dependencies, deployment target and complete profile resources.
+
+```sh
+python3 -I tools/mac_delivery.py standalone out/Editor.app
+```
+
+Extract the ZIP into a temporary directory, compare every file with the original signed app and verify the extracted signature.
+
+```sh
+python3 -I tools/mac_delivery.py archive out/Editor.zip --expect out/Editor.app
+```
+
+For launch and relaunch checks on a Mac without developer tools, copy `tools/clean_mac_check.sh` with the archives and follow the [clean Mac instructions](../mac-engine/builds.md#live-sessions).
 
 ## The editor
 

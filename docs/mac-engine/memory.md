@@ -76,3 +76,29 @@ Require `hills_switch_available=true` for the interruption. Verify the cancelled
 Use `values` to match `prop_stream_bindings` with `prop_stream_cells` by slot. Inspect every registered slot, including evicted ones. Require `base == links` outside a ready group, `detail == links` in a ready group and zero missing or foreign bindings. `published_mips` lists the levels actually bound to the group's images in index order. The replacement image is separate until publication. For these maps, levels 0 through 4 mean 512, 256, 128, 64 and 32 pixels. A bound detail group can still be showing its starting 32-pixel image.
 
 Move slowly through the [distance bands](../guide/streaming.md#stream-the-outdoor-routes), using distance from the previous route focus to the cell center. Compare the requested level, the pending image and the displayed levels. At fixed positions allow the uploads to settle. Crossing a band quickly or losing one of the nine available slots can skip a level. Confirm the visual result separately at seams and on reversals.
+
+## Measured routes
+
+Base revision 203ab601, session 1, Apple M5. Window harness, full display, Metal, High, clock factor 1, release build. The tool is `tools/stream_route.py`. The raw runs stay under `out/streaming-09/` on the build machine.
+
+| Scenario | Result | Snapshots | Counted frames | Largest combined payload | Ceiling | Largest copies per update | Ceiling | Dropped tiles | Attributed frames over 33.3 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| hills-levels | RESULT PASS | 144 | 1195 | 7255832 | 58720256 | 262144 | 262144 | none | 0 |
+| hills-levels-one-worker | RESULT FAIL 1 | 149 | 1035 | 7255832 | 58720256 | 262144 | 262144 | none | 2 |
+| hills-failure | RESULT FAIL 1 | 94 | 574 | 7255832 | 58720256 | 262144 | 262144 | none | 3 |
+| hills-displays | RESULT FAIL 1 | 302 | 2081 | 8657088 | 58720256 | 262144 | 262144 | none | 13 |
+| forest | RESULT FAIL 1 | 505 | 2134 | 21836120 | 250488392 | 1994676 | 3073716 | 0 | 769 |
+| mountains | RESULT FAIL 1 | 146 | 718 | 23617664 | 261892008 | 2069444 | 9835476 | 0 | 268 |
+
+All routes were measured under load. The stutter verdict is **under load, not an acceptance**. The table preserves the raw H2 failures. The other checks passed on every route, including the interrupted level change and the missing-file retry. Forest kept 1,415 collision solids. The Hills probes stopped 2.75 m from spawn. The Forest count alone cannot establish contact with individual props.
+
+Repeat on an idle machine with the following command.
+
+```sh
+python3 -I tools/stream_route.py run-all --bin out/streaming-09/bin --out out/streaming-09/session-2
+```
+
+The picture checks used separate player-camera replays of the recorded inputs so that inspection frames stayed out of the timed runs. The pictures in `session-1/pictures/` show sampled positions and cannot rule out flicker between captures.
+
+- In Forest, did a ground tile or a prop disappear, flicker or show a wrong texture? **No** (answered by Codex).
+- In Mountains, did a ground tile or a prop disappear, flicker or show a wrong texture? **No** (answered by Codex).

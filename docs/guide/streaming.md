@@ -133,6 +133,12 @@ Set `HEMOGLOBINE_STREAM_CELLS=worlds` with the window harness. Hills opens the n
 3. The gameplay serial should rise just once. Require slot 2, four solids and a ticket matching the newly ready cell. Compare `hills_player` to the spawn and floor values while stationary. Walk into the new crate. Verify that later mip swaps leave the player and serial alone.
 4. Press **2** without arming the interruption and check three solids. Return to **1**, require a fresh ticket and repeat the drain check. Keep the old ticket's retirement record until its last GPU consumer finishes. Check the return to the original resident set separately from the stream's historical peaks.
 
+## Run the routes from the shell
+
+A person runs `tools/stream_route.py run-all --bin FOLDER --out FOLDER` on the reference Mac. The tool starts Hills, Forest and Mountains one after the other in a full-screen window, travels each route through the harness and writes a `verdict.txt` per route. Each line names one rule, the worst measured value, its limit and the source of the limit. The scenarios are `hills-levels`, `hills-levels-one-worker`, `hills-failure`, `hills-displays`, `forest` and `mountains`. `run SCENARIO` travels one of them. `judge FOLDER` reads a finished run again and starts nothing.
+
+A frame record of the `profile` history carries a `Cell stream` row when the model stream had a read, an upload, a detail change, a copy or a GPU release outstanding in that frame. The row gives the time of the stream update on the frame thread. Forest publishes `forest_solids`, the count of collision solids.
+
 ## Order of calls
 
 1. Create a `CellWorker`. In a task scope, fork `worker.run()` for interactive loading when the task pool has another worker.

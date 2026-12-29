@@ -308,6 +308,33 @@ app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position, 
 - It lies on what is within 15 cm above and below `ground_position`, so it does not darken the figure in the air.
 - These shadows do not count for the limit of 256 decals.
 
+## Edge bands
+
+Two thin bands make edges read as worn, with no change of a model. The edge band lies along each hard convex edge: it makes the colour lighter and turns the normal to the mean of the two faces, as a rounded edge does. The joint band lies in each concave joint, such as where a floor meets a wall: it makes the colour darker and takes the gloss away. The renderer finds the edges in the picture. A band is no geometry, so it casts no shadow and no model file holds it.
+
+```blood
+let wall = app.renderer.instances.add(model_renderer.ModelInstance { model, position, edge_bands: true })
+let render_settings = flat_renderer.RenderSettings { edge_wear: 1.0, joint_grime: 1.0 }
+```
+
+- `edge_bands` of an instance says that its solid surfaces take the bands. It is false unless the game sets it. Give it to props, walls and floors. Leave it away from the bodies of people and animals and from plants.
+- `edge_wear` and `joint_grime` are the strengths of the two bands for the whole picture, from 0 to 1. Both are 0 unless the game sets them, and then the bands cost nothing.
+- A game with levels needs no code. Each kind of `kinds.json` takes the bands unless its row says `"edge_bands": false`. The `light` table of a level file holds `"edge_wear"` and `"joint_grime"`. The flat ground takes the bands, and actors do not.
+- In the editor the Light panel has the sliders Edge wear and Joint grime. Keep in level writes them into the level.
+- `HEMOGLOBINE_EDGE_BANDS` in the environment replaces the strengths of the game: `0` hides both bands, `1` shows both, `wear` and `grime` show one, and `all` shows both on every model, also on grass and tree crowns. `app.renderer.edge_band_override` does the same from code, with a `flat_renderer.EdgeBandOverride`.
+- The edge band is 3.175 mm wide on each face, the radius of an eased edge on lumber of 2 inches (NELMA, "Standard Grading Rules for Northeastern Lumber", 2021, paragraph 710.0). The joint band is 20 mm wide on each face. That width has no source.
+- At strength 1 the edge band doubles the colour on the edge, and the joint band keeps 0.29 of the colour in the joint and makes the surface matt. The two colour factors are the usual ridge and valley of the curvature in the Workbench of Blender 3.6. From there each band falls off evenly to its far side.
+- Two faces form a hard edge when they turn by more than 35 degrees from each other, as in `tools/levels.py`.
+- A band that is narrower than half a pixel is not drawn. At a picture height of 1000 pixels and a lens of 60 degrees the edge band ends about 5.5 m from the eye and the joint band about 35 m.
+- The preset Low turns both bands off.
+
+What the bands do not do:
+
+- An edge band shows where both faces are in the picture, and where a face ends against something farther away. In the second case it has half its strength and no turned normal.
+- Relief of a normal map that turns by more than 35 degrees counts as a hard edge.
+- The picture that flat water mirrors shows no bands. Blended surfaces, glass, terrain, grass and the instances of streamed level cells take none.
+- `samples/room` shows both bands on its walls, floor and wooden props.
+
 ## Particles, lines and your own drawing in the scene
 
 A game opens the scene pass itself when it draws more than models. These lines replace `app.present`:
