@@ -97,15 +97,26 @@ void cloud_weather_cs(uint2 cell : SV_DispatchThreadID) {
 // All positions are in metres. No source for the legacy extinction and noise scales.
 static const float CLOUD_EXTINCTION = 0.017;
 
+// The stratus gradient ends at 0.3 and its base rises by at most
+// 0.08. Cumulus cells can extend to the top of the volume.
+[ForceInline] float cloud_ceiling() {
+    return CLOUD_BASE + (cloud_frame.profile.z >= 1 ? 0.38 : 1.0) * CLOUD_THICKNESS;
+}
+
 // Low frequencies define a bank. Successively smaller Worley fields
 // can only subtract from it, so search and self-shadow rays can omit
 // the fine erosion. No source for the art weights or noise frequencies.
-[ForceInline] float cloud_density(float3 position, float detail, float lod, out float bulk) {
+float cloud_density(float3 position, float detail, float lod, out float bulk, out float h) {
     bulk = 0;
+    h = 0;
     float4 shape = cloud_frame.profile;
+    // Height above the ground rises by d²/(2R) along a tangent.
+    // At 30 km the fourth-order term is below a millimetre.
+    float2 offset = position.xz - view.eye.xz;
+    position.y += dot(offset, offset) / (2000 * GROUND_RADIUS);
     float height = (position.y - CLOUD_BASE) / CLOUD_THICKNESS;
     float top = shape.z > 0 ? shape.y : 1;
-    if (height <= 0 || height >= top) return 0;
+    if (height <= 0 || height >= 1) return 0;
     float amount = air.night_light.w;
     float mask = 1;
     if (shape.w > 0) {
@@ -116,74 +127,72 @@ static const float CLOUD_EXTINCTION = 0.017;
         amount = shape.z;
     }
 
-    position.xz -= air.cloud_detail.xy;
-    float2 weather = shape.w > 0 ? float2(0.5) : sample_tile_base(weather_map, position.xz / WEATHER_PERIOD).xy;
-    if (shape.z <= 0) top = lerp(0.36, 1.0, weather.y);
-    float h = height / top;
-    if (h >= 1) return 0;
+    // Nubis 2017, slides 53-59. Sample the two coverage signals
+    // and a continuous cloud type. Keep the weather texture layout
+    // used by cirrus, reading the island field from the noise volume.
+    float2 region = position.xz / WEATHER_PERIOD;
+    float4 weather = sample_tile_base(weather_map, region);
+    float4 islands = repeat_volume(cloud_noise, float3(region * 1.87, 0.37));
     bool deck = shape.z >= 1;
     bool storm = shape.z > 0 && top >= 1;
-    float shoulder = shape.z > 0 ? shape.x / top : 0.34;
-    float cover = saturate(0.346 + 0.41 * amount + (weather.x - 0.5) * 0.51 + (weather.y - 0.5) * 0.18);
+    float kind = saturate(0.5 + (weather.y - 0.5) * 1.65 + weather.z * 0.73);
+    float type = deck ? 0 : storm ? 1 : (shape.z > 0 ? lerp(0.25, 1, kind) : kind);
+    float footprints = lerp(weather.x, islands.x, type);
+    float cover = saturate(0.345 + 0.43 * amount + 0.24 * (footprints - 0.5) + 0.41 * (weather.x - 0.5));
     if (shape.w > 0) cover = max(cover, 0.60);
-    if (storm) {
-        // Nubis (2017), anvil expansion and shear near the top.
-        cover = lerp(cover, sqrt(cover), smoothstep(0.7, 0.8, h));
-        position.x += 940 * h * h;
-    }
+    if (cover <= 0) return 0;
+
+    // Two linear ramps per type. Stratus uses the slide 29 limits.
+    // The other ranges and spatial variation have no source.
+    float base = saturate(0.5 + weather.z) * (deck ? 0.08 : 0.16);
+    float span = min(1 - base, lerp(0.3, 1, type));
+    if (deck) span = top;
+    h = (height - base) / span;
+    if (h <= 0 || h >= 1) return 0;
+    float shoulder = shape.z > 0 ? lerp(0.67, shape.x / top, type) : lerp(0.67, 0.40, type);
+    float profile = saturate(h * span / 0.10) * saturate((1 - h) / (1 - shoulder));
+
+    // Offset internal noise with wind. The weather map and a painted
+    // mask stay in place. Schneider 2017, slides 45 and 47-50.
     float3 p = position;
-    if (deck) p.xz *= float2(0.46, 1.35);
-    else if (shape.z > 0 && top == 0.5) p.xz *= 1.13;
-    p.y = CLOUD_BASE + (p.y - CLOUD_BASE) * (deck ? 1.2 : 0.92);
+    p.xz -= air.cloud_detail.xy + 500 * h * cloud_frame.lighting.yz;
+    if (storm) cover = pow(cover, lerp(1, 0.5, saturate((h - 0.7) / 0.1)));
 
-    float4 n = repeat_volume(cloud_noise, p / CLOUD_SHAPE_PERIOD);
-    // Drop the finer octaves as the light cone widens. Keep a larger
-    // search envelope when probing a group of intervals.
-    float rounded = dot(n.yzw, float3(0.63, 0.26, 0.11));
-    float body = 0.38 * n.x + 0.62 * lerp(rounded, n.y, saturate(lod));
-    if (deck) body = lerp(body, 1, 0.42);
-    // Big domes establish the mass. The next octave shares the same
-    // envelope but displaces the base, cap and sides in three dimensions.
-    float taper = smoothstep(shoulder * 0.8, 1, h);
-    float envelope = body + cover - 1;
-    if (envelope < -0.24) return 0;
-    float3 q = p.zxy / 3460 + n.yzw * 0.17;
-    float4 lobe = repeat_volume(cloud_noise, q);
-    float mass = dot(lobe.xyz - 0.5, float3(0.11, 0.32, 0.12));
-    float relief = deck ? 0.28 : 1.0;
-    float floorHeight = 0.12 + relief * (lobe.x - 0.5) * 0.095;
-    float crown = 1 - 0.42 * smoothstep(0.4, 0.91, n.x * 0.55 + lobe.y * 0.45);
-    body += mass * relief;
-    body -= (storm ? 0.32 : 0.39) * taper * crown;
-    body -= 0.50 * (1 - smoothstep(0, floorHeight, h));
-    if (lod < 0) body -= 0.035;
-    float boundary = body - (1 - cover);
-    if (boundary <= 0) return 0;
-    float profile = smoothstep(0, 0.085, h) * (1 - smoothstep(0.82, 1, h));
-    float weight = mask * profile * saturate(amount * 4);
-    // Match the mean erosion on light and shadow rays. The search
-    // envelope is deliberately wider than any of the detailed lobes.
-    float meanErosion = deck ? 0.055 : 0.184;
-    bulk = weight * saturate((boundary - (lod < 0 ? 0 : meanErosion)) * 9);
-    if (detail <= 0 || boundary >= 0.52) return bulk;
+    // Slides 34-40. Remap rather than multiplying away the core.
+    float4 n = repeat_volume(cloud_noise, p / (CLOUD_SHAPE_PERIOD * 0.72));
+    // The last cone sample uses only the broadest field.
+    float4 secondary = lod >= 1 ? float4(0) : repeat_volume(cloud_noise, p.zxy / 2870 + n.yzw * 0.20);
+    float low = dot(n.yzw, float3(0.625, 0.25, 0.125));
+    float primary = dot(n.xy, float2(0.44, 0.56));
+    float billows = dot(secondary.xyz, float3(0.34, 0.47, 0.19));
+    float baseNoise = lerp(0.52 * primary + 0.16 * low + 0.32 * billows, primary, saturate(lod));
+    if (deck) baseNoise = lerp(baseNoise, 1, 0.44);
+    float body = remap_cloud(baseNoise * profile, 1 - cover);
+    if (body <= 0) return 0;
+    // Use less erosion than the average used for shadows. The
+    // three-step search needs a wider margin around thin wisps.
+    float weight = mask * saturate(amount * 4);
+    float meanCut = lerp(0.10, 0.30, type);
+    if (lod < 0) return remap_cloud(body, meanCut * (cloud_frame.steps > 32 ? 0.25 : 0.52));
+    bulk = weight * saturate(remap_cloud(body, meanCut) * 3.5);
+    if (detail <= 0 || body >= 0.85) return bulk;
 
-    // Folds in the surface follow the moving volume. A second octave
-    // is confined to the transition between empty and opaque.
-    float3 uv = p.zxy / (CLOUD_ROUGH_SCALE * 0.40) + lobe.yzw * 0.21;
-    float3 fine = repeat_volume(cloud_noise, uv).yzw;
-    float erosion = dot(1 - fine, float3(0.68, 0.23, 0.09));
-    float edge = boundary - lerp(meanErosion, (deck ? 0.11 : 0.285) * erosion, detail);
-    if (edge <= 0) return 0;
-    if (!deck && edge < 0.20 && detail > 0.45) {
-        float3 rough = repeat_volume(cloud_noise, p / 363 + fine * 0.12).yzw;
-        edge -= 0.068 * detail * smoothstep(0.45, 0.72, detail) * dot(1 - rough, float3(0.6, 0.3, 0.1));
+    // The higher Worley octaves erode the base shape. Use the
+    // inverted field to expose billows towards the top of a bank.
+    float3 fine = repeat_volume(cloud_noise, p / (CLOUD_ROUGH_SCALE * 0.39) + secondary.yzw * 0.16).yzw;
+    float high = dot(fine, float3(0.625, 0.25, 0.125));
+    float cut = lerp(high, 1 - high, saturate(h * 10)) * lerp(0.20, 0.48, type);
+    float edge = remap_cloud(body, lerp(meanCut, cut, detail));
+    if (edge > 0 && edge < 0.36 && detail > 0.5) {
+        float3 small = repeat_volume(cloud_noise, p.yzx / 410 + fine * 0.12).yzw;
+        edge = remap_cloud(edge, dot(1 - small, float3(0.14, 0.05, 0.03)) * (2 * detail - 1));
     }
-    return weight * saturate(edge * lerp(9, 21, detail));
+    return weight * saturate(edge * lerp(3.5, 7, detail));
 }
 
 [ForceInline] float bulk_density(float3 point) {
-    float bulk;
-    return cloud_density(point, 0, 0, bulk);
+    float bulk, rise;
+    return cloud_density(point, 0, 0, bulk, rise);
 }
 
 // Integrate from the bottom of the layer along the direction that casts shadows.
@@ -198,8 +207,7 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     float3 slope = float3(view.sun.x / max(view.sun.y, 0.05), 1, view.sun.z / max(view.sun.y, 0.05));
     float3 start = float3(ground.x, 0, ground.y) + slope * (CLOUD_BASE - 1000 * air.moon_light.w);
     start.y = CLOUD_BASE;
-    float end = cloud_frame.profile.z > 0 ? cloud_frame.profile.y : 1;
-    float3 step = slope * (end * CLOUD_THICKNESS / 12);
+    float3 step = slope * ((cloud_ceiling() - CLOUD_BASE) / 12);
     float depth = 0;
     float extinction = length(step) * CLOUD_EXTINCTION;
     for (int i = 0; i < 12; i++) {
@@ -215,52 +223,44 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     return 0.25 * (1 - g * g) / pow(max(1 + g * g - 2 * g * cosine, 1e-4), 1.5);
 }
 
-// Each octave scatters more evenly, loses energy and sees less extinction.
-// Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite" (2016).
-// No source for the two lobes, weights or step lengths used here.
-[ForceInline] float3 cloud_phase(float cosine) {
-    // The phase depends only on the ray and the disc. Evaluate it once
-    // outside both the density march and the self-shadow march.
-    float3 phase;
-    for (int i = 0; i < 3; i++) {
-        float share = 1.0 / (1 << i);
-        phase[i] = share * lerp(phase_lobe(cosine, -0.2 * share), phase_lobe(cosine, 0.75 * share), 0.8);
-    }
-    return phase;
+// Schneider 2017, slides 80-85. The wider lobe supplies daylight
+// away from the silver lining. No source for its strength or spread.
+[ForceInline] float cloud_phase(float cosine) {
+    return max(phase_lobe(cosine, 0.6), 0.45 * phase_lobe(cosine, 0.99 - 0.12));
 }
 
 // Schneider (2017), Ray-march optimizations. Five cone samples.
 // The widening footprint drops successively finer noise octaves.
 // No source for the spread or spacing. Keep the cone stable in world
 // space so the terminator stays put on a camera turn.
-[ForceInline] float cloud_light(float3 point, float3 direction, float3 phase, float detail) {
+[ForceInline] float cloud_light(float3 point, float3 direction, float phase, float detail) {
     // Offset about the incoming light axis.
     static const float3 offset[5] = {
         float3(0, 0, 0), float3(0.15, 0, -0.05), float3(-0.06, 0.12, 0.1),
         float3(-0.12, -0.08, -0.05), float3(0.08, 0.05, 0.14)
     };
     float depth = 0;
-    float ceiling = CLOUD_BASE + CLOUD_THICKNESS * (cloud_frame.profile.z > 0 ? cloud_frame.profile.y : 1);
+    float ceiling = cloud_ceiling();
     for (int i = 0; i < 5; i++) {
         float step = 48 << i;
         float along = 1.5 * step - 48;
         float3 center = point + direction * along;
-        if (center.y - 0.18 * step > ceiling || center.y + 0.18 * step < CLOUD_BASE) break;
+        float2 delta = center.xz - view.eye.xz;
+        float altitude = center.y + dot(delta, delta) / (2000 * GROUND_RADIUS);
+        if (altitude - 0.19 * step > ceiling || altitude + 0.19 * step < CLOUD_BASE) break;
         float3 lateral = offset[i] - direction * dot(direction, offset[i]);
-        float bulk;
-        float surface = i < 2 ? detail : 0;
-        depth += cloud_density(center + lateral * step, surface, saturate((i - 1) / 3.0), bulk) * step;
+        float bulk, rise;
+        float surface = i == 0 ? detail : (i == 1 ? 0.5 * detail : 0);
+        depth += cloud_density(center + lateral * step, surface, saturate((i - 1) / 3.0), bulk, rise) * step;
     }
-    // The three orders use the same optical depth. Two squares
-    // reconstruct the other exponentials from the weakest extinction.
     float e = exp(-0.25 * depth * CLOUD_EXTINCTION);
     float e2 = e * e;
-    return dot(phase, float3(e2 * e2, e2, e));
+    return phase * max(e2 * e2, 0.7 * e);
 }
 
 // Each light sees its own horizon and extinction at this particle. A
 // negative elevation can still light the base through a gap underneath.
-[ForceInline] float3 direct_cloud_light(FarLight source, float3 phase, float3 direction, float3 point, float height, float place, float at, float detail) {
+[ForceInline] float3 direct_cloud_light(FarLight source, float phase, float3 direction, float3 point, float height, float place, float at, float detail) {
     float cosine = local_cosine(source, height, place, at);
     float visible = disc_above_horizon(place, cosine, source.radius);
     if (visible <= 0) return 0;
@@ -269,54 +269,86 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     return beam * cloud_light(point, direction, phase, detail);
 }
 
-[ForceInline] float4 march_clouds(float3 eye, float3 direction, float first, float last) {
+[ForceInline] float4 march_clouds(float3 eye, float3 direction, float first, float last, float jitter) {
     // Nubis (2017), Ray-March Optimizations. At Extreme the horizon
     // has 96 intervals, the zenith 54. Smaller tiers keep at least
-    // their first 16. Coarse probes span at most one shape texel.
+    // their first 16. Coarse probes cost at most one iteration.
     float intervals = lerp(cloud_frame.steps, min(54.0, cloud_frame.steps), abs(direction.y));
     int samples = int(ceil(intervals));
-    float spacing = (last - first) / intervals;
-    float fineStep = min(spacing, 1820.0 / cloud_frame.steps);
-    float cursor = first;
+    // Share one sequence of distances across each latitude and keep
+    // the coarse probes aligned with it. The recurrence integrates a
+    // regular grid in sqrt(distance + offset). No source for spacing.
+    float pitch = (cloud_frame.steps <= 32 ? 17.5 : 23.0) / intervals;
+    float skip = cloud_frame.steps >= 64 ? 3 : 2;
+    float origin = floor(sqrt(2048 + first) / (pitch * skip)) * (pitch * skip);
+    float cursor = max(0, origin * origin - 2048);
+    float step = (2 * origin + pitch) * pitch;
+    float slope = 2 * pitch * pitch;
+    // Shallow rays starting in the layer must reach the next bank
+    // even when wisps trigger short steps. Add up to 3 km over
+    // a full sequence of short steps. No source for these distances.
+    if (cloud_frame.steps > 32) {
+        float grazing = smoothstep(4800, 12500, last - first) * (1 - smoothstep(0, 2500, first));
+        slope += 6000 * grazing / (intervals * intervals);
+    }
     int empty = 10;
     float height = camera_height();
     FarLight sun = far_light(air.sun_light.rgb, air.sun.xyz, SUN_RADIUS, direction);
     FarLight moon = far_light(air.moon_light.rgb, air.moon.xyz, air.moon.w, direction);
-    float3 sun_phase = cloud_phase(sun.along), moon_phase = cloud_phase(moon.along);
-    // Soften the forward peak before self-shadowing. One gain for all
-    // orders keeps hue and local shadow contrast. Leave moon, ambient,
-    // aerial perspective and camera exposure alone. No source for knee.
-    float peak = sun_phase.x + sun_phase.y + sun_phase.z;
-    sun_phase /= 1 + cloud_frame.lighting.x * max(peak - 0.12, 0.0);
+    float sun_phase = cloud_phase(sun.along), moon_phase = cloud_phase(moon.along);
+    // Keep 04.5's sunlight rolloff independent of the moon, ambient,
+    // aerial perspective and camera exposure. No source for the knee.
+    sun_phase /= 1 + cloud_frame.lighting.x * max(sun_phase - 0.12, 0.0);
+    // Discard only a light below half-float relative precision, when
+    // the brighter disc is itself above the horizon. Keep twilight.
+    float strongestSun = max(sun.strength.x, max(sun.strength.y, sun.strength.z));
+    float strongestMoon = max(moon.strength.x, max(moon.strength.y, moon.strength.z));
+    bool useMoon = sun.cosine < 0.1 || strongestMoon * 65536 > strongestSun;
     float3 sky = measured_colors[4].rgb;
-    sky = lerp(sky, sky.ggg, 0.62);
+    sky = lerp(sky, sky.ggg, 0.55);
     float3 light = 0;
-    float through = 1, weighted_distance = 0;
+    float through = 1, weighted_distance = 0, halfDepth = 0;
+    const float fullDetailRange = 5400; // metres, no source
     for (int i = 0; i < samples && cursor < last; i++) {
         // March cheaply up to the bank. On a possible hit keep the
         // cursor at the near end and integrate short steps. A ray can
         // leave and re-enter the expensive path any number of times.
-        float far = smoothstep(5400, 23000, cursor);
-        // Reserve enough of the remaining budget to reach the back
-        // of the bank. Spend the smallest intervals on the near face.
-        float remaining = last - cursor;
-        float average = remaining / max(1, intervals - i);
-        float step = min(remaining, max(fineStep * (1 + 3 * far), average * lerp(0.42, 1.0, smoothstep(0.25, 0.8, i / intervals))));
+        float far = smoothstep(fullDetailRange, 23000, cursor);
         if (empty >= 10) {
-            float search = min(remaining, max(average, min(175, 4 * step)));
-            float envelope;
-            if (cloud_density(eye + direction * (cursor + 0.5 * search), 0, -1, envelope) <= 0) {
+            // Keep probes on the same grid and retrace a potential
+            // hit from the start of the interval.
+            float search = skip * (step + (skip - 1) * 0.5 * slope);
+            float envelope, localHeight;
+            if (cloud_density(eye + direction * (cursor + 0.5 * search), 0, -1, envelope, localHeight) <= 0) {
                 cursor += search;
+                step += slope * skip;
                 continue;
             }
             empty = 0;
         }
-        float distance = cursor + 0.5 * step;
-        cursor += step;
+        float ds = step;
+        float split = (cloud_frame.steps <= 32 || cursor < fullDetailRange) ? 0.25 : 0;
+        float distance = max(0, cursor + (lerp(0.5, jitter, 0.36) - split) * ds);
+        cursor += ds;
+        step += slope;
+        float bulk, rise;
+        // Integrate two halves for coarse steps and nearby erosion.
+        // Evaluate lighting only once, at their centre of extinction.
+        float resolve_detail = air.cloud_detail.z * (1 - 0.62 * far) * (1 - smoothstep(70.0, 200.0, ds * (1 - 2 * split)));
+        float density = cloud_density(eye + direction * distance, resolve_detail, 0, bulk, rise);
+        if (split > 0) {
+            float b, h;
+            float d = cloud_density(eye + direction * (distance + 0.5 * ds), resolve_detail, 0, b, h);
+            float sum = density + d;
+            if (sum > 0) {
+                distance += 0.5 * ds * (d / sum);
+                rise = saturate((density * rise + d * h) / sum);
+                bulk = saturate((density * bulk + d * b) / sum);
+            }
+            density = 0.5 * sum;
+        }
         float3 point = eye + direction * distance;
-        float bulk;
-        float resolve_detail = air.cloud_detail.z * (1 - 0.62 * far) * (1 - smoothstep(90.0, 300.0, step));
-        float density = cloud_density(point, resolve_detail, 0, bulk);
+        density *= 1 - smoothstep(0.80, 1, i / intervals);
         if (density <= 0) {
             empty++;
             continue;
@@ -324,36 +356,36 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
         empty = 0;
         float at = distance / 1000;
         float place = height_after(height, direction.y, at);
-        // Approximate diffuse fill between ground-reflected sky at the
-        // base and the unobstructed hemisphere at the top.
-        float level = (point.y - CLOUD_BASE) / CLOUD_THICKNESS;
-        // Skylight fills the shadowed side, with a cooler base and a
-        // brighter exposed crown. No source for these artistic weights.
-        float rise = saturate(level / (cloud_frame.profile.z > 0 ? cloud_frame.profile.y : 1));
+        // Keep fill tied to this bank's local altitude and occlusion.
         float openness = saturate(1.0 - bulk + 0.32 * density);
-        float3 incoming = sky * lerp(0.72 + 0.62 * air.ground_color.rgb, 1.52, rise) * lerp(0.80, 1.45, openness);
+        float3 incoming = sky * lerp(0.68 + 0.62 * air.ground_color.rgb, 1.68, rise) * lerp(0.80, 1.45, openness);
         // Nubis 2017 slides 90–92. Use local bulk density for the
         // in-scattering probability and reduce it near the cloud base.
         float depthPower = lerp(0.5, 2.0, saturate((rise - 0.3) / 0.55));
         float vertical = pow(lerp(0.1, 1.0, saturate((rise - 0.07) / 0.07)), 0.8);
-        float scatter = (0.48 + 0.52 * pow(lerp(bulk, density, 0.4), depthPower)) * (0.48 + 0.52 * vertical);
+        float probability = 0.05 + pow(max(0, bulk), depthPower);
+        float scatter = probability * vertical;
         float3 beam = direct_cloud_light(sun, sun_phase, air.sun.xyz, point, height, place, at, resolve_detail);
-        beam += direct_cloud_light(moon, moon_phase, air.moon.xyz, point, height, place, at, resolve_detail);
-        incoming += beam * (1.78 * scatter);
-        float kept = exp(-density * CLOUD_EXTINCTION * step);
+        if (useMoon) beam += direct_cloud_light(moon, moon_phase, air.moon.xyz, point, height, place, at, resolve_detail);
+        incoming += beam * (4.2 * scatter);
+        float kept = exp(-density * CLOUD_EXTINCTION * ds);
         float weight = through * (1 - kept);
         light += weight * incoming;
         weighted_distance += weight * at;
+        if (through > 0.5 && through * kept <= 0.5) halfDepth = at;
         through *= kept;
         if (through < 0.005) break; // Existing early exit, no source.
     }
     if (through >= 1) return float4(0, 0, 0, 1);
 
-    // Hillaire 2016, fig. 42. Integrate air to the mean visible depth.
+    // Nubis, slide 103. Integrate foreground air up to half opacity.
+    // Thin edges that never reach it use the opacity-weighted depth
+    // from Hillaire 2016, fig. 42. Blend across the crossing.
     // Budget one midpoint per Mie scale height up to the layer top.
     const int steps = int(ceil((CLOUD_BASE + CLOUD_THICKNESS) / (1000 * MIE_SCALE_HEIGHT)));
     float opacity = 1 - through;
-    float interval = weighted_distance / (opacity * steps);
+    float visibleDepth = lerp(weighted_distance / opacity, halfDepth, smoothstep(0.50, 0.65, opacity));
+    float interval = visibleDepth / steps;
     Walk path = { float3(0), float3(1) };
     for (int j = 0; j < steps; j++) {
         walk(path, sun, moon, height, direction.y, (j + 0.5) * interval, interval);
@@ -362,7 +394,7 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     float3 haze = path.light + air.night_light.rgb * (1 - path.through);
     // At ranges where a stratum spans most of a lobe, fade
     // unresolved contrast into the in-scattered sky.
-    float resolved = 1 - smoothstep(4.0, 30.0, weighted_distance / opacity);
+    float resolved = 1 - smoothstep(4.0, 30.0, visibleDepth);
     return float4((path.through * light + opacity * haze) * resolved, 1 - opacity * resolved);
 }
 
@@ -383,12 +415,21 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     return float3(cos(angles.x) * cos(angles.y), sin(angles.y), sin(angles.x) * cos(angles.y));
 }
 
-// Clip to the layer before marching or moving the old ray. An even
-// number of rows puts the horizon between texels.
+// Clip to the nearest visible part of the spherical shell. Use
+// differences of heights to retain metre precision at Earth radius.
 [ForceInline] float2 cloud_segment(float height, float y) {
-    float end = cloud_frame.profile.z > 0 ? cloud_frame.profile.y : 1;
-    float bottom = (CLOUD_BASE - height) / y, top = (CLOUD_BASE + end * CLOUD_THICKNESS - height) / y;
-    return float2(max(0.0, min(bottom, top)), min(30000.0, max(bottom, top)));
+    float top = cloud_ceiling();
+    float radius = GROUND_RADIUS * 1000;
+    float along = (radius + height) * y;
+    float2 layers = float2(CLOUD_BASE, top);
+    float2 rise = (layers - height) * (2 * radius + layers + height);
+    float2 discriminant = along * along + rise;
+    float2 chord = sqrt(max(0, discriminant));
+    float2 near = abs(rise) / max(abs(along) + chord, 1e-4);
+    if (discriminant.y <= 0 || (height >= top && y >= 0) || (height < CLOUD_BASE && y <= 0)) return float2(0);
+    float first = height > top ? near.y : (height < CLOUD_BASE ? near.x : 0);
+    float last = y < 0 && discriminant.x > 0 ? near.x : (y < 0 ? chord.y - along : near.y);
+    return float2(first, min(30000.0, last));
 }
 
 [shader("compute")]
@@ -399,7 +440,9 @@ void cloud_view_cs(uint2 cell : SV_DispatchThreadID) {
     float3 eye = view.eye.xyz + float3(0, air.moon_light.w * 1000, 0);
     float2 segment = cloud_segment(eye.y, direction.y);
     float4 result = float4(0, 0, 0, 1);
-    if (segment.x < segment.y) result = march_clouds(eye, direction, segment.x, segment.y);
+    // Keep the sub-interval offset fixed in the sky atlas.
+    float jitter = feature(float3(at, 1), 4096).x;
+    if (segment.x < segment.y) result = march_clouds(eye, direction, segment.x, segment.y, jitter);
     map_out.Store(cell, result);
 }
 

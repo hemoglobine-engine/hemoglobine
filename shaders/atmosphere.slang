@@ -39,7 +39,9 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 3072, WEATHER_
 
 // Density, fine erosion and optical depth are integrated together.
 // RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
-[ForceInline] float4 lower_clouds(float3 direction, out float opening) {
+// Let the compiler share this lookup across surface and reflection
+// paths. Forced inlining duplicates it in each lighting kernel.
+float4 lower_clouds(float3 direction, out float opening) {
     opening = 1;
     if (air.ground_color.w <= 0) {
         // Low uses the painted layer's scale, thresholds and horizon fade (flat_renderer_sky.slang).
@@ -52,7 +54,7 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 3072, WEATHER_
         float density = smoothstep(threshold, threshold + 0.22, amount) * smoothstep(0.01, 0.12, direction.y);
         return float4(0, 0, 0, 1 - density);
     }
-    // Near the horizon one angular row can span kilometres of the flat
+    // Near the horizon one angular row can span kilometres of the lower
     // layer. The broadest noise has four cells per repeat. Project one
     // cell at the layer entrance and fade below two angular samples.
     float2 latitude = cloud_latitudes();
@@ -67,7 +69,7 @@ static const float CLOUD_SHAPE_PERIOD = 8192, CLOUD_ROUGH_SCALE = 3072, WEATHER_
     float angle = (CLOUD_SHAPE_PERIOD / 4) * direction.y * direction.y / gap;
     float resolved = smoothstep(0.0, 2 * latitude.y / rows, angle);
     // Fade across the final part of the finite march as well. Even at
-    // high angular resolution a long flat layer ends before the horizon.
+    // high angular resolution the cloud march ends before the horizon.
     resolved *= 1 - smoothstep(0.5, 1.0, gap / (abs(direction.y) * 1000 * HAZE_DEPTH));
     opening = lerp(1.0, opening, resolved);
     return lerp(float4(0, 0, 0, 1), cloud, resolved);
