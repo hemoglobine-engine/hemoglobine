@@ -1,0 +1,457 @@
+namespace dialogue_editor
+
+// One target line of a way. The conditions are texts as the file holds them: "coins >= 5".
+@derive(Eq) pub struct Branch { pub to: str, pub conditions: Vec<str> = [] }
+// Where a talk goes next. No branch: the talk ends there.
+@derive(Eq) pub struct Way { pub branches: Vec<Branch> = [] }
+@derive(Eq) pub struct Effect { pub name: str, pub is_added: bool = false, pub value: f64 = 1.0, pub is_call: bool = false, pub args: Vec<str> = [] }
+@derive(Eq) pub struct Fail { pub next: Way = Way {}, pub effects: Vec<Effect> = [] }
+// `needed` holds the JSON key "needs", because `needs` is a word of Blood. 0 means no check.
+@derive(Eq) pub struct Answer { pub text: str = "", pub roll: str = "", pub needed: u64 = 0, pub conditions: Vec<str> = [], pub effects: Vec<Effect> = [], pub next: Way = Way {}, pub fail: Option<Fail> = .None }
+@derive(Eq) pub struct Line { pub id: str, pub who: str = "", pub text: str = "", pub tags: Vec<str> = [], pub conditions: Vec<str> = [], pub effects: Vec<Effect> = [], pub answers: Vec<Answer> = [], pub next: Way = Way {} }
+@derive(Eq) pub struct Talk { pub start: Way = Way {}, pub lines: Vec<Line> = [] }
+@derive(Eq) pub struct Aside { pub on: Vec<str> = [], pub who: str = "", pub text: str = "", pub conditions: Vec<str> = [], pub effects: Vec<Effect> = [] }
+
+// How an entry stood in the file. A new entry has `is_new` true and no text of the file.
+pub struct Source { pub is_new: bool = true, pub id: str = "", pub before_comma: str = "", pub lead: str = "", pub key_text: str = "", pub value_text: str = "", pub indent: str = "" }
+// `talk` is `.None` for an unreadable entry. `read` is the talk as the file held it.
+pub struct TalkEntry { pub id: str, pub talk: Option<Talk>, pub read: Option<Talk>, pub source: Source }
+pub struct AsideEntry { pub id: str, pub aside: Option<Aside>, pub read: Option<Aside>, pub source: Source }
+// One line of a talk in reading order. `is_reached` is false for a line that no way from the start reaches.
+pub struct ScriptRow { pub line: str, pub depth: u64, pub is_reached: bool }
+
+pub struct Document {
+    pub talks: Vec<TalkEntry> = []
+    pub asides: Vec<AsideEntry> = []
+    // False when the cut pieces do not give back the text of the file. Such a document is not saved.
+    pub is_exact: bool = true
+    // The text of the file outside the two objects, and the order of the two objects in the file: "talks", "asides".
+    priv pieces: Vec<str> = []
+    priv sections: Vec<str> = []
+    priv talks_tail: str = ""
+    priv asides_tail: str = ""
+    // The indent of a new entry of each object.
+    pub talks_indent: str = ""
+    pub asides_indent: str = ""
+    priv top_indent: str = ""
+    // How many talks and asides the file held when it was read.
+    priv read_talks: u64 = 0
+    priv read_asides: u64 = 0
+    pub actions: str = ""
+    pub speakers: str = ""
+    priv read_actions: str = ""
+    priv read_speakers: str = ""
+}
+
+// Byte positions are zero based. Space, escapes and delimiters follow RFC 8259 sections 2, 4, 5 and 7.
+priv fn space(b: u8) -> bool { b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d }
+
+priv fn skip_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && space(text.byte(i)) { i += 1 }
+    i
+}
+
+fn skip_string(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0x22 { return i + 1 }
+        i += if b == 0x5c { 2 } else { 1 }
+    }
+    text.len()
+}
+
+priv fn skip_value(text: str, at: u64) -> u64 {
+    if text.byte(at) == 0x22 { return skip_string(text, at) }
+    let depth: u64 = 0
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0x22 {
+            i = skip_string(text, i)
+            continue
+        }
+        if b == 0x7b || b == 0x5b { depth += 1 }
+        if b == 0x7d || b == 0x5d {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        if depth == 0 && (space(b) || b == 0x2c) { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn indent_at(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != 0x0a { start -= 1 }
+    let i = start
+    while i < at && (text.byte(i) == 0x20 || text.byte(i) == 0x09) { i += 1 }
+    "${text[start..i]}"
+}
+
+priv fn next_key(text: str, last: u64) -> u64 {
+    let i = skip_space(text, last)
+    if text.byte(i) == 0x2c { skip_space(text, i + 1) } else { i }
+}
+
+priv fn member(text: str, at: u64) -> (str, u64, u64) {
+    let end = skip_string(text, at)
+    let id = std.json.decode<str>("${text[at..end]}") catch { std.json.Bad { .. } => "" }
+    let start = skip_space(text, skip_space(text, end) + 1)
+    (id, start, skip_value(text, start))
+}
+
+// The file has already passed JSON parsing. Cut each occurrence separately, even for repeated ids.
+priv fn Document.read_entries(mut document: Document, text: str, begin: u64, talks: bool) -> u64 {
+    let last = begin
+    loop {
+        let p = next_key(text, last)
+        if text.byte(p) == 0x7d {
+            if talks { document.talks_tail = "${text[last..p]}" } else { document.asides_tail = "${text[last..p]}" }
+            return p
+        }
+        let (id, start, end) = member(text, p)
+        let source = Source { is_new: false, id: id.clone(), key_text: "${text[p..start]}", value_text: "${text[start..end]}", indent: indent_at(text, p) }
+        if last == begin { source.lead = "${text[last..p]}" }
+        else {
+            let comma = skip_space(text, last)
+            source.before_comma = "${text[last..comma]}"
+            source.lead = "${text[comma + 1..p]}"
+        }
+        let value = (try { std.json.Value.parse(source.value_text)? }).ok()
+        if talks {
+            let talk: Option<Talk> = if value is .Some(v) { read_talk(v) } else { .None }
+            document.talks.push(TalkEntry { id, read: talk.clone(), talk, source })
+        } else {
+            let aside: Option<Aside> = if value is .Some(v) { read_aside(v) } else { .None }
+            document.asides.push(AsideEntry { id, read: aside.clone(), aside, source })
+        }
+        last = end
+    }
+    last
+}
+
+pub fn Document.read(text: str) -> Result<Document, str> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("the file is no JSON") }
+    if !(root.get_view("talks") is .Some(all) && all.is_object()) { return .Err("the file has no object talks") }
+    let d = Document {}
+    let at = skip_space(text, 0) + 1
+    let done: u64 = 0
+    while at < text.len() {
+        at = next_key(text, at)
+        if text.byte(at) == 0x7d { break }
+        let (key, start, end) = member(text, at)
+        if !d.sections.contains(key) {
+            if (key == "talks" || key == "asides") && text.byte(start) == 0x7b {
+                d.pieces.push("${text[done..start + 1]}")
+                d.sections.push(key.clone())
+                // New entries use the two-space indent of TT:TalkStore.cs:182.
+                if key == "talks" {
+                    d.top_indent = indent_at(text, at)
+                    d.talks_indent = "${indent_at(text, start)}  "
+                } else { d.asides_indent = "${indent_at(text, start)}  " }
+                done = d.read_entries(text, start + 1, key == "talks")
+            } else if key == "actions" || key == "speakers" {
+                d.pieces.push("${text[done..start]}")
+                d.sections.push(key.clone())
+                if key == "actions" { d.actions = "${text[start..end]}" } else { d.speakers = "${text[start..end]}" }
+                done = end
+            }
+        }
+        at = end
+    }
+    d.pieces.push("${text[done..]}")
+    d.read_talks = d.talks.len()
+    d.read_asides = d.asides.len()
+    d.read_actions = d.actions.clone()
+    d.read_speakers = d.speakers.clone()
+    if !d.sections.contains("asides") { d.asides_indent = "${d.top_indent}  " }
+    if d.read_talks > 0 { d.talks_indent = d.talks[0].source.indent.clone() }
+    if d.read_asides > 0 { d.asides_indent = d.asides[0].source.indent.clone() }
+    d.is_exact = d.text() == text
+    .Ok(d)
+}
+
+priv fn known(v: std.json.Value, keys: [str]) -> bool {
+    v.is_object() && data_tables.object_keys(v).all({ k => data_tables.contains_name(keys, k) })
+}
+
+priv fn word(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .Some("") }
+}
+
+priv fn texts(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(x) = v.get_view(key) else { return .Some([]) }
+    if key == "if" { if x.as_str() is .Some(s) { return .Some([s]) } }
+    if !x.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..x.len() { out.push(x.at_view(i)?.as_str()?) }
+    .Some(out)
+}
+
+priv fn read_way(v: std.json.Value, key: str) -> Option<Way> {
+    let .Some(x) = v.get_view(key) else { return .Some(Way {}) }
+    if x.as_str() is .Some(id) { return .Some(Way { branches: [Branch { to: id }] }) }
+    if !x.is_array() { return .None }
+    let way = Way {}
+    for i in 0..x.len() {
+        let b = x.at_view(i)?
+        if !known(b, ["to", "if"]) { return .None }
+        way.branches.push(Branch { to: b.get_view("to")?.as_str()?, conditions: texts(b, "if")? })
+    }
+    .Some(way)
+}
+
+priv fn effects(v: std.json.Value) -> Option<Vec<Effect>> {
+    let .Some(list) = v.get_view("do") else { return .Some([]) }
+    if !list.is_array() { return .None }
+    let out: Vec<Effect> = []
+    for i in 0..list.len() {
+        let e = list.at_view(i)?
+        if e.get_view("action") is .Some(name) {
+            if !known(e, ["action", "args"]) { return .None }
+            out.push(Effect { name: name.as_str()?, is_call: true, args: texts(e, "args")? })
+        } else {
+            let added = e.get_view("add").is_some()
+            if !known(e, ["set", "add", "value"]) || added == e.get_view("set").is_some() { return .None }
+            out.push(Effect { name: e.get_view(if added { "add" } else { "set" })?.as_str()?, is_added: added, value: e.get_view("value")?.as_f64()? })
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_answer(v: std.json.Value) -> Option<Answer> {
+    if !known(v, ["text", "roll", "needs", "if", "do", "next", "fail"]) { return .None }
+    let a = Answer { text: word(v, "text")?, roll: word(v, "roll")?, conditions: texts(v, "if")?, effects: effects(v)?, next: read_way(v, "next")? }
+    if v.get_view("roll").is_some() && a.roll == "" { return .None }
+    if v.get_view("needs") is .Some(n) {
+        a.needed = n.as_u64()?
+        if a.needed == 0 { return .None }
+    }
+    if v.get_view("fail") is .Some(f) {
+        if !known(f, ["next", "do"]) { return .None }
+        a.fail = .Some(Fail { next: read_way(f, "next")?, effects: effects(f)? })
+    }
+    .Some(a)
+}
+
+priv fn read_talk(value: std.json.Value) -> Option<Talk> {
+    if !known(value, ["start", "nodes"]) { return .None }
+    let talk = Talk { start: read_way(value, "start")? }
+    if value.get_view("nodes") is .Some(nodes) {
+        if !nodes.is_object() { return .None }
+        for id in data_tables.object_keys(nodes) {
+            let v = nodes.get_view(id)?
+            if !known(v, ["who", "text", "tags", "if", "do", "choices", "next"]) { return .None }
+            let line = Line { id: id.clone(), who: word(v, "who")?, text: word(v, "text")?, tags: texts(v, "tags")?, conditions: texts(v, "if")?, effects: effects(v)?, next: read_way(v, "next")? }
+            if v.get_view("choices") is .Some(choices) {
+                if !choices.is_array() || choices.len() == 0 { return .None }
+                for i in 0..choices.len() { line.answers.push(read_answer(choices.at_view(i)?)?) }
+            }
+            talk.lines.push(move line)
+        }
+    }
+    .Some(talk)
+}
+
+priv fn read_aside(value: std.json.Value) -> Option<Aside> {
+    if !known(value, ["on", "who", "text", "if", "do"]) { return .None }
+    .Some(Aside { on: texts(value, "on")?, who: word(value, "who")?, text: word(value, "text")?, conditions: texts(value, "if")?, effects: effects(value)? })
+}
+
+pub fn TalkEntry.is_changed(entry: TalkEntry) -> bool { entry.source.is_new || entry.id != entry.source.id || entry.talk != entry.read }
+pub fn AsideEntry.is_changed(entry: AsideEntry) -> bool { entry.source.is_new || entry.id != entry.source.id || entry.aside != entry.read }
+
+pub fn Document.is_changed(document: Document) -> bool {
+    document.talks.len() != document.read_talks || document.asides.len() != document.read_asides ||
+    document.actions != document.read_actions || document.speakers != document.read_speakers ||
+    document.talks.any({ e => e.is_changed() }) || document.asides.any({ e => e.is_changed() })
+}
+
+pub fn Document.line_count(document: Document) -> u64 {
+    let n: u64 = 0
+    for e in document.talks { if e.talk is .Some(t) { n += t.lines.len() } }
+    n
+}
+
+pub fn TalkEntry.value_text(entry: TalkEntry) -> str {
+    if entry.is_changed() { if entry.talk is .Some(talk) { return talk.text(entry.source.indent) } }
+    entry.source.value_text.clone()
+}
+
+pub fn AsideEntry.value_text(entry: AsideEntry) -> str {
+    if entry.is_changed() { if entry.aside is .Some(aside) { return aside.text() } }
+    entry.source.value_text.clone()
+}
+
+priv fn Source.prefix(source: Source, id: str, changed: bool, first: bool) -> str {
+    let comma = if first { "" } else { "${source.before_comma}," }
+    let key = if changed { "${std.json.encode(id)}: " } else { source.key_text.clone() }
+    "$comma${source.lead}$key"
+}
+
+priv fn Document.aside_section(d: Document) -> str {
+    let out = ""
+    for i in 0..d.asides.len() {
+        let e: view AsideEntry = d.asides[i]
+        out.push(e.source.prefix(e.id, e.is_changed(), i == 0))
+        out.push(e.value_text())
+    }
+    out.push(d.asides_tail)
+    out
+}
+
+pub fn Document.text(document: Document) -> str {
+    let out = ""
+    for i in 0..document.pieces.len() {
+        out.push(document.pieces[i])
+        if i == document.sections.len() { break }
+        match document.sections[i] {
+            "actions" => out.push(document.actions)
+            "speakers" => out.push(document.speakers)
+            "asides" => out.push(document.aside_section())
+            _ => {
+                for k in 0..document.talks.len() {
+                    let e: view TalkEntry = document.talks[k]
+                    out.push(e.source.prefix(e.id, e.is_changed(), k == 0))
+                    out.push(e.value_text())
+                }
+                out.push(document.talks_tail)
+                for (key, body) in [("actions", document.actions.clone()), ("speakers", document.speakers.clone())] {
+                    if body != "" && !document.sections.contains(key) { out.push("},\n${document.top_indent}\"$key\": ${body[..body.len() - 1]}") }
+                }
+                if !document.sections.contains("asides") && !document.asides.is_empty() {
+                    out.push("},\n${document.top_indent}\"asides\": {${document.aside_section()}\n${document.top_indent}")
+                }
+            }
+        }
+    }
+    out
+}
+
+// Member order, punctuation and indentation follow samples/dialogue_tree/dialogue.json.
+priv fn array_text(words: [str]) -> str { "[${std.text.join([std.json.encode(w) for w in words], ", ")}]" }
+
+priv fn members(fields: Vec<str>) -> str { if fields.is_empty() { "{}" } else { "{ ${std.text.join(fields, ", ")} }" } }
+
+priv fn guards(mut fields: Vec<str>, conditions: [str]) {
+    if conditions.len() == 1 { fields.push("\"if\": ${std.json.encode(conditions[0])}") }
+    else if conditions.len() > 1 { fields.push("\"if\": ${array_text(conditions)}") }
+}
+
+priv fn changes(mut fields: Vec<str>, list: [Effect]) {
+    if list.len() == 0 { return }
+    let out: Vec<str> = []
+    for e in list {
+        let name = std.json.encode(e.name)
+        if e.is_call { out.push("{ \"action\": $name, \"args\": ${array_text(e.args)} }") }
+        else {
+            let key = if e.is_added { "add" } else { "set" }
+            out.push("{ \"$key\": $name, \"value\": ${number_text(e.value)} }")
+        }
+    }
+    fields.push("\"do\": [${std.text.join(out, ", ")}]")
+}
+
+priv fn Way.json(way: Way) -> str {
+    if way.branches.len() == 1 && way.branches[0].conditions.is_empty() { return std.json.encode(way.branches[0].to) }
+    let list: Vec<str> = []
+    for b in way.branches {
+        let fields: Vec<str> = ["\"to\": ${std.json.encode(b.to)}"]
+        guards(mut fields, b.conditions)
+        list.push(members(fields))
+    }
+    "[${std.text.join(list, ", ")}]"
+}
+
+priv fn onward(mut fields: Vec<str>, way: Way) {
+    if !way.branches.is_empty() { fields.push("\"next\": ${way.json()}") }
+}
+
+priv fn Answer.json(a: Answer) -> str {
+    let fields: Vec<str> = ["\"text\": ${std.json.encode(a.text)}"]
+    if a.roll != "" { fields.push("\"roll\": ${std.json.encode(a.roll)}") }
+    if a.needed > 0 { fields.push("\"needs\": ${a.needed}") }
+    guards(mut fields, a.conditions)
+    changes(mut fields, a.effects)
+    onward(mut fields, a.next)
+    if a.fail is .Some(loss) {
+        let other: Vec<str> = []
+        onward(mut other, loss.next)
+        changes(mut other, loss.effects)
+        fields.push("\"fail\": ${members(other)}")
+    }
+    members(fields)
+}
+
+priv fn Line.json(line: Line, indent: str) -> str {
+    let fields: Vec<str> = ["\"who\": ${std.json.encode(line.who)}", "\"text\": ${std.json.encode(line.text)}"]
+    if !line.tags.is_empty() { fields.push("\"tags\": ${array_text(line.tags)}") }
+    guards(mut fields, line.conditions)
+    changes(mut fields, line.effects)
+    if !line.answers.is_empty() {
+        let answers = ["$indent      ${a.json()}" for a in line.answers]
+        fields.push("\"choices\": [\n${std.text.join(answers, ",\n")}\n$indent    ]")
+    }
+    onward(mut fields, line.next)
+    members(fields)
+}
+
+pub fn Talk.text(talk: Talk, indent: str) -> str {
+    let start = if talk.start.branches.is_empty() { "" } else { "$indent  \"start\": ${talk.start.json()},\n" }
+    let lines = ["$indent    ${std.json.encode(l.id)}: ${l.json(indent)}" for l in talk.lines]
+    "{\n$start$indent  \"nodes\": {\n${std.text.join(lines, ",\n")}\n$indent  }\n$indent}"
+}
+
+pub fn Aside.text(aside: Aside) -> str {
+    let fields: Vec<str> = ["\"on\": ${array_text(aside.on)}", "\"who\": ${std.json.encode(aside.who)}", "\"text\": ${std.json.encode(aside.text)}"]
+    guards(mut fields, aside.conditions)
+    changes(mut fields, aside.effects)
+    members(fields)
+}
+
+// Depth counts answers, including their failure paths (Plan 25 S2).
+priv fn Talk.walk_line(talk: Talk, id: str, depth: u64, reached: bool, mut rows: Vec<ScriptRow>) {
+    if rows.any({ row => row.line == id }) { return }
+    let .Some(i) = talk.lines.find_index({ l => l.id == id }) else { return }
+    rows.push(ScriptRow { line: id.clone(), depth, is_reached: reached })
+    for a in talk.lines[i].answers {
+        for b in a.next.branches { talk.walk_line(b.to, depth + 1, reached, mut rows) }
+        if a.fail is .Some(loss) { for b in loss.next.branches { talk.walk_line(b.to, depth + 1, reached, mut rows) } }
+    }
+    for b in talk.lines[i].next.branches { talk.walk_line(b.to, depth, reached, mut rows) }
+}
+
+pub fn Talk.script_rows(talk: Talk) -> Vec<ScriptRow> {
+    let rows: Vec<ScriptRow> = []
+    for b in talk.start.branches { talk.walk_line(b.to, 0, true, mut rows) }
+    for line in talk.lines { talk.walk_line(line.id, 0, false, mut rows) }
+    rows
+}
+
+pub fn Aside.is_called_by(aside: Aside, line: Line) -> bool { !aside.on.is_empty() && aside.on.all({ tag => line.tags.contains(tag) }) }
+
+pub fn Document.calls(document: Document, line: Line, aside: Aside) -> bool {
+    if aside.is_called_by(line) { return true }
+    if document.speakers == "" { return false }
+    let table = std.json.Value.parse(document.speakers) catch { std.json.Bad { .. } => return false }
+    let tags = data_tables.optional_texts(table, line.who)
+    !aside.on.is_empty() && aside.on.all({ tag => line.tags.contains(tag) || tags.contains(tag) })
+}
+
+pub fn find_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for prefix in ["", "assets/"] {
+        let entries = std.sys.Fs.list("$folder/$prefix") catch { std.sys.IoError { .. } => continue }
+        let names = [e.name.clone() for e in entries if e.kind != .Dir && e.name.ends_with(".json")]
+        names.sort()
+        for name in names {
+            let .Some(file) = (try { data_tables.read_json("$folder/$prefix$name")? }).ok() else { continue }
+            if file.get_view("talks") is .Some(t) && t.is_object() { out.push("$prefix$name") }
+        }
+    }
+    out
+}
