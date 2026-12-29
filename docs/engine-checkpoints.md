@@ -208,6 +208,8 @@ Each invocation sets up independent hinges over flat ground and makes 24 warm-up
 
 Alex runs `python3 -I tools/physics_parity.py capture FOLDER` on a Mac. `FOLDER` holds release builds of Crates and Driving. The command starts both without a window. It runs the scripted Crates yard four times each with one worker and with the default pool, in alternating order. It then records fixed steps of six scenarios with `BLOOD_THREADS=1`, `BLOOD_THREADS=2` and the default pool, each without a restore, with a restore in memory and with a restore through the JSON text. `python3 -I tools/physics_parity.py report FOLDER` starts nothing. It reads the phase report of steps 25 to 144 and compares the rows byte for byte. `FOLDER/results.md` holds the tables and the first difference of every failed comparison. Add `--baseline FOLDER` to compare the one-worker rows with an earlier capture.
 
+The report also compares `rigid.checksum`, one number for all bodies. D8 requires the same number with one, two and the default number of workers, and D9 the same number after each restore. `FOLDER/checksums.tsv` lists the number of each step with one column for each run. D10 takes three runs of Crates over 10,000 fixed steps: two that are alike, and one with a body 100 m away that is removed at the end. All three must give the same number. `capture --jobs N` runs N captures at once after the timing pairs, which stay alone.
+
 Measured on `Apple M5` with a working tree based on `48ad9ae0`. Pool width 10. Both workloads were measured under load. The speed verdict for both is **under load, not an acceptance**.
 
 | Workload | One ms | Default ms | One / default | Rows across workers | Rows after a restore |
