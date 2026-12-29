@@ -141,7 +141,12 @@ def summed(count, index, rows):
     return total
 
 
-def refined(mesh):
+def child_sharpness(sharp):
+    # OpenSubdiv uniform decay.
+    return np.where(sharp == INFINITE, INFINITE, np.maximum(sharp - 1, 0))
+
+
+def refined(mesh, pin_boundary=False):
     """One Catmull-Clark step. All fractions below are the face, edge,
     smooth vertex and crease masks in the scheme and OpenSubdiv crease.h.
     """
@@ -152,7 +157,7 @@ def refined(mesh):
     middle = (p[a] + p[b]) / 2
     smooth = (p[a] + p[b] + f[mesh.face[mesh.first]] + f[mesh.face[mesh.last]]) / 4
     edges = s * middle + (1 - s) * smooth
-    child = np.where(mesh.sharp == INFINITE, INFINITE, np.maximum(mesh.sharp - 1, 0))
+    child = child_sharpness(mesh.sharp)
 
     ends = mesh.ends.reshape(-1)
     neighbours = mesh.ends[:, ::-1].reshape(-1)
@@ -178,15 +183,23 @@ def refined(mesh):
         w = np.divide(total, count, out=np.ones(len(p)), where=count > 0).clip(0, 1)[:, None]
         points = w * points + (1 - w) * rule(child)
 
+    if pin_boundary:
+        rim = mesh.ends[mesh.counts != 2]
+        points[rim] = p[rim]
+    return split_faces(mesh, np.vstack([points, edges, f]), child)
+
+
+def split_faces(mesh, positions, child):
+    c, edge = mesh.corners, mesh.edge
     # OpenSubdiv FVAR_LINEAR_ALL. Each old corner starts one new quad.
     u = mesh.linear
     half = (u + u[mesh.after]) / 2
     center = np.add.reduceat(u, mesh.starts) / mesh.sizes[:, None]
     linear = np.stack([u, half, center[mesh.face], half[mesh.before]], axis=1).reshape(len(c) * 4, u.shape[1])
-    corners = np.column_stack([c, len(p) + edge, len(p) + len(edges) + mesh.face, len(p) + edge[mesh.before]])
+    corners = np.column_stack([c, len(mesh.points) + edge, len(mesh.points) + len(mesh.ends) + mesh.face, len(mesh.points) + edge[mesh.before]])
     sharp = np.zeros_like(corners, dtype=float)
     sharp[:, 0], sharp[:, 3] = child[edge], child[edge[mesh.before]]
-    return Mesh(np.vstack([points, edges, f]), np.full(len(c), 4), corners.reshape(-1), linear,
+    return Mesh(positions, np.full(len(c), 4), corners.reshape(-1), linear,
                 mesh.material[mesh.face], mesh.part[mesh.face], sharp.reshape(-1))
 
 
@@ -225,7 +238,8 @@ def smooth(m, source, model):
     mesh = cage_of(m, model, angle, crease)
     cage = section(mesh, levels)
     for _ in range(levels):
-        mesh = refined(mesh)
+        # Forma also builds unbound garments. Preserve their open cuffs.
+        mesh = refined(mesh, pin_boundary=m.coordinates is None)
     # Quad diagonal 0-2 preserves the winding and the face attributes.
     at = np.arange(len(mesh.corners)).reshape(-1, 4)[:, [0, 1, 2, 0, 2, 3]].reshape(-1)
     places = mesh.points[mesh.corners[at]]
