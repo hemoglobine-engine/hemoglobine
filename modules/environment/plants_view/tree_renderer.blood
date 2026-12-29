@@ -3,7 +3,14 @@ namespace plants_view
 priv const SORT_BUCKETS: u64 = 16384
 priv const TREE_BLOCK_SIZE: u64 = 4
 
-@derive(Copy) pub struct TreeBounds { pub height: f32 = 13.0, pub half_width: f32 = 3.2, pub crown_radius: f32 = 2.4, pub view_distance: f32 = 1700.0 }
+// Cascades cover the whole light volume for reuse as the camera turns.
+// Focused cards use their authored bounds and one camera-dependent receiver mask.
+@derive(Copy, Eq) pub enum TreeShadows { Cascades, FocusedCards }
+
+@derive(Copy) pub struct TreeBounds {
+    pub height: f32 = 13.0, pub half_width: f32 = 3.2, pub crown_radius: f32 = 2.4, pub view_distance: f32 = 1700.0
+    pub shadows: TreeShadows = .Cascades
+}
 
 @derive(Copy, Eq) pub enum TreePass { Camera, Shadow }
 
@@ -56,9 +63,10 @@ priv fn TreeRenderer.with_pool(move trees: TreeStore, move highs: Vec<f32>, tree
     assert platform.shader_size<TreeData>() == FLOATS_PER_TREE * 4
     let most = std.num.max(trees.trees.len() / FLOATS_PER_TREE, 1)
     let pool_padding_bytes = tile_streaming.buffer_padding_bytes(pool.buffer)
+    let maps = if tree_bounds.shadows == .FocusedCards { 1 } else { shadows.CASCADE_COUNT }
     TreeRenderer {
         pool, pool_padding_bytes, store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most)
-        shadow_lists: [ShadowList { trees: InstanceList.new(gpu, most), mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, matrix: [0.0; 16] } for _ in 0..shadows.CASCADE_COUNT]
+        shadow_lists: [ShadowList { trees: InstanceList.new(gpu, most), mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, matrix: [0.0; 16] } for _ in 0..maps]
         sort_keys: Vec.filled(most, 0.0), found_ids: Vec.filled(most, 0), bucket_starts: Vec.filled(SORT_BUCKETS + 1, 0),
     }
 }
@@ -84,11 +92,13 @@ fn TreeRenderer.update_cards(mut tree_renderer: TreeRenderer, gpu: platform.Gpu,
 }
 
 // Once for each cascade whose pass is open. `light` is the view of the sun for the same cascade.
-// The trees fill the whole map, and not only the part that the camera sees now, because the map stays when the camera turns.
+// Focused cards use the default slot and refresh when the camera leaves the cached mask.
 pub fn TreeRenderer.update_shadow_casters(
     mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, light: camera.View, sun: math.Vec3, terrain: landscape.Terrain, redraw: bool, hidden: (math.Vec2, math.Vec2) -> bool, cascade: u64 = 0
 ) needs { platform.Rt } {
-    let needed = LightMask.new(light, light, terrain, tree_renderer.bounds.height)
+    let needed = if tree_renderer.bounds.shadows == .FocusedCards {
+        LightMask.new(view, light, terrain, tree_renderer.bounds.height)
+    } else { LightMask.new(light, light, terrain, tree_renderer.bounds.height) }
     if tree_renderer.shadow_lists[cascade].is_current && !redraw && tree_renderer.shadow_lists[cascade].has_matrix(light) && tree_renderer.shadow_lists[cascade].mask.contains(needed) { return }
     let lit = needed.grown()
     let n = tree_renderer.collect_shadow_casters(gpu, view.cam.detail_center(), hidden, lit, sun)
@@ -270,9 +280,11 @@ priv fn TreeRenderer.collect_shadow_casters(
     let n: u64 = 0
     let ax = std.f32.abs(light_mask.matrix[0]) + std.f32.abs(light_mask.matrix[2])
     let ay = std.f32.abs(light_mask.matrix[4]) + std.f32.abs(light_mask.matrix[6])
-    let radius = tree_renderer.bounds.card_radius()
-    let low = math.Vec3.new(-radius, -tree_renderer.bounds.height * 0.1, -radius)
-    let top = math.Vec3.new(radius, tree_renderer.bounds.height * 1.1, radius)
+    let focused = tree_renderer.bounds.shadows == .FocusedCards
+    let radius = if focused { tree_renderer.bounds.half_width } else { tree_renderer.bounds.card_radius() }
+    // Root allowance and crown extents for upright cards follow the single-map fit at 571cf876.
+    let low = math.Vec3.new(-radius, if focused { -0.5 } else { -tree_renderer.bounds.height * 0.1 }, -radius)
+    let top = math.Vec3.new(radius, if focused { tree_renderer.bounds.height } else { tree_renderer.bounds.height * 1.1 }, radius)
     let view_distance = tree_renderer.bounds.view_distance
     tree_renderer.cull_chunks(eye, view_distance, hidden, { lo, hi => light_mask.coverage(lo.add(low), hi.add(top)) > 0 })
     for m in 0..tree_renderer.chunks.len() {
@@ -288,12 +300,14 @@ priv fn TreeRenderer.collect_shadow_casters(
             if scale <= 0.0 { continue }
             if some == 1 {
                 let half = tree_renderer.heights[tree.variant.to_u64()] * scale * 0.5
-                let width = std.f32.max(tree_renderer.bounds.crown_radius * scale, half * 1.2)
+                let crown = tree_renderer.bounds.crown_radius * scale
+                let extent = if focused { half } else { half * 1.2 }
+                let width = if focused { crown } else { std.f32.max(crown, extent) }
                 let y = fy + half
                 let cx = light_mask.matrix[0] * fx + light_mask.matrix[1] * y + light_mask.matrix[2] * fz + light_mask.matrix[3]
                 let cy = light_mask.matrix[4] * fx + light_mask.matrix[5] * y + light_mask.matrix[6] * fz + light_mask.matrix[7]
-                let ex = ax * width + std.f32.abs(light_mask.matrix[1]) * half * 1.2
-                let ey = ay * width + std.f32.abs(light_mask.matrix[5]) * half * 1.2
+                let ex = ax * width + std.f32.abs(light_mask.matrix[1]) * extent
+                let ey = ay * width + std.f32.abs(light_mask.matrix[5]) * extent
                 if cx + ex <= 0.0 || cy + ey <= 0.0 || cx - ex >= 64.0 || cy - ey >= 64.0 { continue }
                 let b = bit_range(std.f32.max(cx - ex, 0.0).to_u64(), std.f32.min(cx + ex, 63.0).to_u64())
                 let on = for r in std.f32.max(cy - ey, 0.0).to_u64()..std.f32.min(cy + ey, 63.0).to_u64() + 1 {
