@@ -46,7 +46,10 @@
         if (attenuation <= 0) continue;
         if (lamp.shadow_position.w > 0) attenuation *= lamp_open(lamp, position);
         float angle = -dot(delta, ray) / max(distance, 1e-4);
-        result += lamp.color.rgb * (lamps.night * attenuation * fog_phase(angle) / max(distance * distance + lamp.color.w, 1e-4));
+        if (lamp.panel.w != 0) {
+            Panel p = emitting_face(lamp, -delta);
+            result += lamp.color.rgb * (lamps.night * attenuation * fog_phase(angle) * panel_solid_angle(p) / p.area);
+        } else result += lamp.color.rgb * (lamps.night * attenuation * fog_phase(angle) / max(distance * distance + lamp.color.w, 1e-4));
     }
     return result;
 }

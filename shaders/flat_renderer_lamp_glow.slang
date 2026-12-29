@@ -18,7 +18,7 @@ LampGlowVertex lamp_glow_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstan
     float3 way = lamp.position_range.xyz - view.eye.xyz;
     float distance = length(way), nearest = 1.5 * view.near_distance;
     // The light of a cone goes only one way, and a lamp behind the eye glows for nobody.
-    if (lamp.direction_cone.w != LIGHT_NO_CONE || dot(way, view.back.xyz) > -nearest) return out;
+    if (lamp.panel.w != 0 || lamp.direction_cone.w != LIGHT_NO_CONE || dot(way, view.back.xyz) > -nearest) return out;
     way /= distance;
     float3 right = normalize(cross(way, abs(way.y) > 0.99 ? float3(1, 0, 0) : float3(0, 1, 0))), up = cross(right, way);
     float2 corner = float2(i == 1 || i == 2 || i == 4 ? 1 : -1, i == 2 || i == 4 || i == 5 ? 1 : -1);

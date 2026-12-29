@@ -111,7 +111,9 @@ float3 probe_lamps(float3 hit, float3 normal, float3 to_probe) {
         if (distance >= lamp.position_range.w || distance < 1e-4) continue;
         float attenuation = lamp_attenuation(lamp, delta, distance);
         if (attenuation <= 0) continue;
-        float incident = lamp_reflection(lamp, normal, to_probe, -delta, 1).irradiance;
+        float incident;
+        if (lamp.panel.w != 0) incident = panel_diffuse(emitting_face(lamp, -delta), normal);
+        else incident = lamp_reflection(lamp, normal, to_probe, -delta, 1).irradiance;
         if (incident <= 0) continue;
         float3 toward = lamp.position_range.xyz - origin;
         float extent = length(toward);

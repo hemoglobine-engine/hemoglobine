@@ -1,4 +1,5 @@
 #include "samplers.slang"
+#include "area_lights.slang"
 
 // The number of the list for a point of the picture. `place` goes from 0 to 1 to the right and down, and modules/rendering/lighting/clusters.blood makes the lists.
 [ForceInline] uint lamp_cluster(float2 place, float depth) {
@@ -150,6 +151,7 @@ struct LampReceiver {
 [ForceInline] float lamp_attenuation(LightData light, float3 from_light, float distance) {
     float squared_share = distance * distance / (light.position_range.w * light.position_range.w), attenuation = saturate(1 - squared_share * squared_share);
     attenuation *= attenuation;
+    if (light.panel.w != 0 && dot(from_light, light.direction_cone.xyz) <= 0) return 0;
     if (light.direction_cone.w == LIGHT_NO_CONE) return attenuation;
     float cone_share = (1 - max(dot(from_light / max(distance, 1e-4), light.direction_cone.xyz), light.direction_cone.w)) / (1 - light.direction_cone.w);
     return cone_share >= 1 ? 0 : attenuation * (1 - pow(max(cone_share, 1e-4), 0.6));
