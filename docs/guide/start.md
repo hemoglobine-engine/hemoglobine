@@ -323,6 +323,14 @@ Press **⌘J** to switch between code and the game without losing edits. **⌘W*
 
 If another program changes or removes the file, saving stops and your draft stays open. Copy any edits you want to keep before discarding the draft and reopening the file. In a recorded project review outside changes in **Problems**. To use another editor, choose **Open in external editor** from ⌘K. The view reads UTF-8 files up to 8 MB. File types unknown to the Blood syntax package use plain text.
 
+#### Results after saving
+
+Save a Blood file to run `blood check` for its project in the background. **Checking…** changes to **Check passed** on success. A failed check opens **Problems**. Click a location there to jump to the line. Red line numbers and underlines mark errors in the saved text. Editing hides the marks in the draft. Save again to refresh them. A check leaves the running program alone. Use **⌘R** to build and run the new code.
+
+While a development game is connected, save a watched shader or data file and use **⌘J** to see the result. Rules games watch `level.json`, `kinds.json`, `numbers.json` and linked assets. For a project shader, put the file in the project's `shaders/` folder before starting the game. A rules game started with the harness looks there first and uses the configured shader directory for the remaining files. Keep the same file name and shader interface, including for an overridden include.
+
+A failed reload keeps the last working version in the game. Save a correction to try again. The editor checks JSON syntax even without a running game. For live errors it uses the reported location in the saved file. Messages without a location stay in **Problems** or **Log**. A file the game doesn't watch has no live preview. A level with unsaved scene changes keeps those changes until you resolve them.
+
 ### Terminal
 
 Open **Terminal** on the bottom shelf. Blood Terminal starts your interactive shell in the open project’s folder. Drag the divider up to make more room for `vim`. The shell runs with your account’s permissions. Commands typed here can change files directly. The editor’s existing review of outside changes still applies.

@@ -1,0 +1,165 @@
+namespace game_editor
+
+// Keep save diagnostics separate from builds, level checks and outside edits.
+// A project check outlives the document that started it.
+struct SaveResults {
+    job: u64 = 0
+    again: bool = false
+    checked: bool = false
+    compiler: str = ""
+    marks: Vec<SourceMark> = []
+    inputs: Vec<SavedInput> = []
+}
+
+struct SourceMark { file: str, line: u64, message: str }
+
+struct SavedInput {
+    file: str
+    relative: str
+    shader: bool
+    syntax_error: bool = false
+    // Retain only row offsets when a typed reader might answer after
+    // the document has closed or another file has taken its place.
+    starts: Vec<u64> = []
+    errors: Vec<SourceMark> = []
+    output: str = ""
+}
+
+fn SaveResults.has_errors(results: SaveResults) -> bool {
+    results.compiler != "" || results.inputs.any({ input => input.output != "" })
+}
+
+fn ProblemsPanel.report(panel: ProblemsPanel) -> str {
+    let parts: Vec<str> = []
+    if panel.results.compiler != "" { parts.push(panel.results.compiler.clone()) }
+    for input in panel.results.inputs { if input.output != "" { parts.push(input.output.clone()) } }
+    if panel.text != "" { parts.push(panel.text.clone()) }
+    std.text.join(parts, "\n")
+}
+
+fn SaveResults.error_at(results: SaveResults, file: str, line: u64) -> Option<str> {
+    for mark in results.marks { if mark.line == line && mark.file == file { return .Some(mark.message.clone()) } }
+    for input in results.inputs {
+        if input.file != file { continue }
+        for mark in input.errors { if mark.line == line { return .Some(mark.message.clone()) } }
+    }
+    .None
+}
+
+fn Editor.check_saved_code(mut editor: Editor, mut bench: workbench.Workbench, project: u64) needs { std.sys.Process, std.sys.Clock } {
+    let file = editor.panels.code.place.file.clone()
+    if file.ends_with(".blood") {
+        editor.panels.problems.results.marks.clear()
+        editor.panels.problems.results.compiler = ""
+        if editor.panels.problems.results.job != 0 {
+            // One follow-up covers every save made while this check runs.
+            editor.panels.problems.results.again = true
+        } else { editor.panels.problems.results.job = bench.check_source(project) }
+        return
+    }
+    let shader = file.ends_with(".slang") || file.ends_with(".metal")
+    if !shader && !file.ends_with(".json") && !file.ends_with(".material") && !file.ends_with(".mat") && !file.ends_with(levels.PREFAB_ENDING) { return }
+    let folder = editor.projects[project].folder.clone()
+    if !file.starts_with("$folder/") { return }
+    let input = SavedInput { relative: file[folder.len() + 1..].clone(), file: file.clone(), shader }
+    if !shader {
+        // The runtime can reject malformed JSON before it has a typed
+        // value. Use the original bytes, including CRLF and UTF-8.
+        let text: view str = editor.panels.code.source.baseline
+        try {
+            let _ = std.json.Value.parse(text)?
+            if editor.is_running() { input.starts = [line.start for line in editor.panels.code.source.lines] }
+        } catch {
+            std.json.Bad { at, expected, .. } => {
+                input.syntax_error = true
+                input.at_byte(text, at, "Invalid JSON, expected $expected")
+            }
+        }
+    }
+    editor.panels.problems.results.inputs.retain({ other => other.file != file })
+    if input.syntax_error { editor.open_panel(PROBLEMS) }
+    if input.syntax_error || editor.is_running() { editor.panels.problems.results.inputs.push(move input) }
+}
+
+// A superseded check may finish, but it never publishes its output.
+fn Editor.finish_source_check(mut editor: Editor, mut bench: workbench.Workbench) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let number = editor.panels.problems.results.job
+    if number == 0 { return }
+    let .Some(at) = bench.find_job(number) else { return }
+    if bench.jobs[at].is_running() { return }
+    editor.panels.problems.results.job = 0
+    let .Some(project) = editor.project else { return }
+    if editor.panels.problems.results.again {
+        editor.panels.problems.results.again = false
+        editor.panels.problems.results.job = bench.check_source(project)
+        return
+    }
+    editor.panels.problems.results.checked = true
+    if bench.jobs[at].state == .Passed { return }
+    let output = bench.jobs[at].output.trim()
+    editor.panels.problems.results.compiler = if output == "" { "Source check stopped." } else { output.clone() }
+    let previous = ""
+    for raw in std.text.split(output, "\n") {
+        let row = raw.trim()
+        if find_place(row) is .Some(location) {
+            let place = SourcePlace.read(location)
+            let .Some(line) = (try { std.num.parse_u64(place.line)? }).ok() else { continue }
+            let file = workbench.whole_path(place.file, editor.root)
+            editor.panels.problems.results.marks.push(SourceMark { file, line, message: previous.clone() })
+        } else if row != "" { previous = row.clone() }
+    }
+    editor.open_panel(PROBLEMS)
+}
+
+priv fn SavedInput.add(mut input: SavedInput, line: u64, column: u64, message: str) {
+    if line == 0 || input.errors.any({ mark => mark.line == line && mark.message == message }) { return }
+    input.errors.push(SourceMark { file: input.file.clone(), line, message: message.clone() })
+    let gap = if input.output == "" { "" } else { "\n" }
+    input.output = "${input.output}${gap}error: $message\n --> ${input.file}:$line:$column"
+}
+
+priv fn SavedInput.at_byte(mut input: SavedInput, text: str, at: u64, message: str) {
+    let cause = game_log.Cause.at_byte(input.file, std.bytes.of_str(text), at)
+    input.add(cause.line, cause.column, message)
+}
+
+// Slang and Metal name the include in the diagnostic. The log can prefix
+// the first line with a different library name, e.g. "film.slang: shader: ".
+priv fn SavedInput.shader_error(mut input: SavedInput, row: str) {
+    let parts = std.text.split(row, ": error:")
+    if parts.len() < 2 { return }
+    let place = SourcePlace.read(parts[0])
+    let label = std.text.split(place.file, ": ")
+    let name = label[label.len() - 1].trim()
+    if name != input.relative && name != input.file && name != format.last_part(input.file) { return }
+    let .Some(line) = (try { std.num.parse_u64(place.line)? }).ok() else { return }
+    let .Some(column) = (try { std.num.parse_u64(place.column)? }).ok() else { return }
+    input.add(line, column, parts[1].trim())
+}
+
+fn Editor.source_error(mut editor: Editor, text: str, cause: game_log.Cause) {
+    let found = false
+    for input in mut editor.panels.problems.results.inputs {
+        if input.syntax_error { continue }
+        let before = input.errors.len()
+        if cause.line != 0 && (cause.file == input.file || cause.file == input.relative || cause.file == "./${input.relative}") {
+            input.add(cause.line, cause.column, text)
+        } else if input.shader {
+            for row in std.text.split(text, "\n") { input.shader_error(row) }
+        } else if text.starts_with("./${input.relative}:") || text.starts_with("${input.relative}:") || text.starts_with("${input.file}:") {
+            let parts = std.text.split(text, " at byte ")
+            if parts.len() == 2 && (try { std.num.parse_u64(parts[1])? }).ok() is .Some(at) {
+                if editor.panels.code.place.file == input.file { input.at_byte(editor.panels.code.source.baseline, at, parts[0]) }
+                else {
+                    let line = input.starts.len()
+                    while line > 0 && input.starts[line - 1] > at { line -= 1 }
+                    // A byte offset alone can't give a Unicode column.
+                    input.add(line, 1, parts[0])
+                }
+            }
+            if input.errors.is_empty() { input.output = "error: $text" }
+        } else { continue }
+        if input.errors.len() > before || !input.shader { found = true }
+    }
+    if found { editor.open_panel(PROBLEMS) }
+}
