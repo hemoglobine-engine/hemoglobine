@@ -1,3 +1,4 @@
+#include "weather.slang"
 #include "sky.slang"
 #include "flat_renderer_fog.slang"
 
@@ -23,7 +24,27 @@ FallFragment fall_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_V
     float3 random = float3(hash21(float2(seed, 1.7)), hash21(float2(seed, 5.3)), hash21(float2(seed, 9.1))), extent = fall.extent.xyz;
     float pace = (14 + floor(5 * hash21(float2(seed, 13.9)))) / PACE_STEPS, angle = random.z * 6.2831853 + fall.seconds * (0.9 + random.x);
     float3 place = random * extent + fall.offset.xyz * pace + fall.flutter * float3(sin(angle), 0, cos(angle * 0.83));
-    float3 share = frac((place - view.eye.xyz) / extent) - 0.5, end = view.eye.xyz + share * extent, start = end - fall.velocity.xyz * (pace * fall.streak_seconds);
+    float3 share = frac((place - view.eye.xyz) / extent) - 0.5, end = view.eye.xyz + share * extent;
+    float3 velocity = fall.velocity.xyz;
+    if (fall.field[0].w > 0 && fall.streak_seconds > 0) {
+        // Keep the integrated prevailing travel. Accumulate the difference
+        // along this drop's path since entering the top of the rain box.
+        // Sample earlier phases by moving downwind in the current field.
+        float2 way = fall.field[0].xy;
+        float2 base = way * fall.field[0].z;
+        float age = (0.5 - share.y) * extent.y / (-velocity.y * pace);
+        const int slices = 4; // # no source: midpoint quadrature budget
+        float dt = age / slices;
+        float2 drift = 0;
+        for (int i = 0; i < slices; i++) {
+            float ago = (slices - i - 0.5) * dt;
+            float2 point = end.xz + drift + (way * GUST_SPEED - base * fall.velocity.w * pace) * ago;
+            drift += (wind_at(fall.field, point) - base) * (dt * fall.velocity.w * pace);
+        }
+        end.xz += drift;
+        velocity.xz = wind_at(fall.field, end.xz) * fall.velocity.w;
+    }
+    float3 start = end - velocity * (pace * fall.streak_seconds);
     FallFragment out;
     out.world = end;
     out.position = float4(0, 0, -1, 1);
