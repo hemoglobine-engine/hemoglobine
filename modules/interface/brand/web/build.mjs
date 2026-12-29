@@ -4,6 +4,7 @@ import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writ
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {headline} from './headline.mjs';
 
 const web = fileURLToPath(new URL('.',import.meta.url));
 const root = join(web,'../../../..');
@@ -24,7 +25,8 @@ try {
   const mod = new WebAssembly.Module(bytes);
   if (WebAssembly.Module.imports(mod).length) throw Error('Expected a standalone module');
   const html = text(join(web,'page.html'))
-    .replace('<!-- LANDSCAPE -->', () => text(join(web,'landscape.svg')))
+    .replace('__HEADLINE__', () => headline(['write games','in blood'], text(join(web,'../lettering.blood')), text(join(web,'letters.txt'))))
+    .replace('__FLOW__', () => text(join(web,'flow.js')).trimEnd())
     .replace('__GAME_FRAME__', () => scriptString('page.html'))
     .replace('__FIRST_PERSON__', () => scriptString('first_person.js'))
     .replace('__WASM__',bytes.toString('base64'));

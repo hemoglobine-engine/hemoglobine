@@ -80,7 +80,7 @@ logo.draw(mut app.canvas, area.expand(-area.w * 0.08))
 - In an iframe the background is transparent. Opened alone, the page is dark and fills the window. `?dark` and `?transparent` set the background.
 - `?loop` repeats the entrance and the exit. Without it the logo comes in once, and the glint repeats.
 - The canvas follows the pixel density of the screen, up to 3840 × 2160. With reduced motion the logo stands still.
-- `node modules/interface/brand/web/build.mjs` makes the page again from `web/page.html`, `web/render.blood` and `lettering.blood`. It needs Node 18, Blood 0.0.26 and wasm-ld. `BLOOD` and `BLOOD_WASM_LD` name the programs when they are not on the PATH.
+- `node modules/interface/brand/web/build.mjs` makes the page again from `web/page.html`, `web/flow.js`, `web/render.blood` and `lettering.blood`. `web/flow.js` holds the shader behind the headline of the engine section. `web/headline.mjs` sets that headline in the letters of the wordmark. `web/letters.txt` holds the six letters that the wordmark lacks: a, d, r, s, t and w. It needs Node 18, Blood 0.0.26 and wasm-ld. `BLOOD` and `BLOOD_WASM_LD` name the programs when they are not on the PATH.
 
 ### Stage the website
 
