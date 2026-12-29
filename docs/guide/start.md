@@ -88,6 +88,14 @@ Start a rules game with saved terrain. In **Terrain**, choose **Roads and paths*
 - Choose **New road** to start another curve. Cross the first road, end near its centre or Shift-click an existing ring to join it. The engine rebuilds junctions from the current positions. The two roads keep separate control points.
 - **Remove road** reveals the layers below. **Finish roads** returns to the map with the changes in your draft. **Save** keeps the [editable curves](world.md#road-curves) and reloads the game. An isolated first point stays outside the saved data.
 
+### Rivers and lakes
+
+Start a rules game with saved terrain. Choose **Terrain → Rivers and lakes**. Click two points on the ground to cut a river, then click again to extend the bend. The higher end becomes the source. On level ground, start upstream. Adjust **Width** and **Depth** in metres. Make the width several grid cells across for a clear channel. Dark, glossy banks follow the water.
+
+Choose **New lake** and click inside a depression. **Level** sets the surface elevation in world metres. Each click moves one grid interval. **Fine level** moves a tenth of a metre. Lowering the surface to the seed's height empties the lake. Above a saddle the water can spread into a neighbouring valley, all the way to the map edge.
+
+Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. **Finish water** leaves the draft in Terrain and returns the game to its saved ground. **Save** keeps the [water shapes](world.md#painted-water) for play.
+
 ### Grass and scatter
 
 In **Terrain** choose **Paint in 3D**, then **Scatter**. Select **Grass**, **Flowers** or **Rocks** and **Paint**. Set **Radius** and **Density**, then drag on the ground. The patch fills as you drag and thins at its edges. Painting again keeps the greater density at each point. Choose **Erase** to clear just the selected kind across the brush, even where several kinds overlap.

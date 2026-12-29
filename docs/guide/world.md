@@ -334,6 +334,14 @@ After changing the vectors, check `stack.road_problem(file.grid())`. After editi
 
 A centripetal Catmull–Rom curve interpolates the points. `join_roads` smooths the sampled line and brings nearby ends together. The editor draws the resulting `stack.courses` over the surface. The road beds sample the same lower ground and ramp to meetings. At each grid point the closest section of each road gives its grade and a smooth fade from the edge of the bed through the verge, including around free ends. Overlaps average the profiles and materials by their coverage, with the strongest coverage controlling the blend against the ground. The output is one surface at terrain resolution. Keep paths wide enough for the grid to resolve them. No traffic network is generated.
 
+### Painted water
+
+The optional `stack.waters` holds [editor water](start.md#rivers-and-lakes) as `landscape.WaterShape` vectors. A river has two or more world x,z points in `points`, a `width` of at least two grid intervals and a positive centre `depth`, in metres. The editor starts with the brush diameter or the minimum width and one interval of depth. A lake has one point and a finite absolute `level`, initially one interval above the closest sample. Water uses the road limits on count, points and length separately.
+
+Check `stack.water_problem(file.grid())` after editing. The same `stack.rebuild_roads(mut file)` call restores previous cuts, cuts rivers after sculpting, builds roads and then fills lakes through orthogonal neighbours strictly below the chosen height. Refresh the returned indices, `stack.river_samples`, `stack.road_samples` and changes to `stack.water`. This last grid holds derived `WaterCell` values including elevation, downstream and lateral distances in metres and bank wetness from 0 to 255. Empty means dry. The game and editor preview draw it through `water_view.Lake` and apply the bank film to the painted terrain. The original blocks survive curve edits.
+
+The surface follows the falling envelope of the smooth course, half a depth below the uncut ground with a minimum fall of one metre per kilometre. A radius of smooth falloff outside the channel blends into the banks. The steeper cut wins at overlaps where it leaves a lower bed. Higher lake surfaces cover lower ones. These are grid approximations. Sharp turns, crossings and steep cross slopes can truncate the current. The geometry models neither flow volume nor spill physics. The clearance, minimum grade and 1 m/s visual drift have no source.
+
 ### Scatter placement
 
 The optional `stack.scatter` digest in the manifest names one binary block. `TerrainStack.scatter` holds its bytes in grid order, three per sample for grass, flowers and rocks. An empty vector means bare ground. A fully cleared map needs no block. Preview tiles use the same layout. An absent or empty tile mask leaves densities alone, while explicit zeroes clear them.
