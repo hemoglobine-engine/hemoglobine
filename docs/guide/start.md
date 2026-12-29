@@ -466,10 +466,10 @@ These values stay out:
 
 - The debug displays: the frame counter, the profiler, `--develop`, and the switches for physics traces and solver timings.
 - Picture settings: resolution, quality, accessibility options and the size of the window.
-- Values that serve only the picture: the previous poses between two steps, sparks, camera smoothing, notices and open sounds.
+- Values that serve only the picture: the previous poses between two steps, the phase and weight of a stride, sparks, camera smoothing, notices and open sounds.
 - Values that each step computes again before it reads them, such as the bounds and pairs of the bodies.
 
-A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `Controller`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
 
 ## Tools for development
 
