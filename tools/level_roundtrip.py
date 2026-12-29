@@ -88,6 +88,16 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def parse_level(text):
+    """On disk and in level_text, a hash outside a JSON string starts a remark."""
+    # Consume strings whole, including escaped quotes, so e.g. lamp colours survive.
+    return json.loads(re.sub(r'("(?:\\.|[^"\\])*")|#[^\r\n]*', r'\1', text))
+
+
+def read_level(path):
+    return parse_level(path.read_text(encoding="utf-8-sig"))
+
+
 def write(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False) + "\n")
 
@@ -102,7 +112,7 @@ class Backup:
         if changes := status(folder):
             raise Setup(f"{folder} is not clean: {changes!r}")
         self.level = folder / "level.json"
-        if self.level.is_symlink() or read(self.level) != read(TEMPLATE / "level.json"):
+        if self.level.is_symlink() or read_level(self.level) != read_level(TEMPLATE / "level.json"):
             raise Setup("fixture edits require the untouched level of a new project")
         self.fixtures = [folder / name for name in (*PREFABS, TERRAIN, TIMELINE)]
         for path in [*self.fixtures, *folder.glob("level.json.replaced-*")]:
@@ -371,7 +381,7 @@ def structure(game, action, name, **more):
 def edit(report, folder, program):
     first, second, third, fourth, instance = PLACES
     level_file = folder / "level.json"
-    next_id = read(level_file)["next_id"]
+    next_id = read_level(level_file)["next_id"]
     game = report.start_game(folder, program)
     _, r0 = rows(game)
     # S5 E01-E04. Each command addresses a single history step.
@@ -404,7 +414,7 @@ def edit(report, folder, program):
                    [[LAYER, LAYER], True, [b, c], True, True], "layers, loaded, undo ids, undo/redo rows equal")
     structure(game, "edit_layer", LAYER, loaded=False)
     r2 = by_id(rows(game)[1])
-    saved_objects = by_id(json.loads(require(game, "level_text")["text"])["objects"])
+    saved_objects = by_id(parse_level(require(game, "level_text")["text"])["objects"])
     d, = add(game, fourth)
     structure(game, "edit_layer", LAYER, loaded=True)
     r3 = by_id(rows(game)[1])
@@ -445,10 +455,10 @@ def edit(report, folder, program):
     problem = ""
     has_stack = False
     try:
-        groups.extend(read(level_file).get("groups", []))
+        groups.extend(read_level(level_file).get("groups", []))
         has_stack = any(group.get("prefab") == STACK for group in groups)
         for path in files:
-            groups.extend(read(path).get("groups", []))
+            groups.extend(read_level(path).get("groups", []))
     except (ValueError, OSError) as error:
         problem = str(error)
     overrides = any(isinstance(g.get("changes"), list) and g["changes"] for g in groups)
@@ -705,7 +715,7 @@ def play_fixture(report, folder, program):
     if not same(bindings(w1), bindings(w2)):
         differences.append("movements")
     report.compare("C2", differences, [], "changed on reopen")
-    objects = by_id(read(folder / "level.json")["objects"])
+    objects = by_id(read_level(folder / "level.json")["objects"])
     tracks = check_timeline(report, timeline, w2)
     check_motion(report, "M0", game, w2, tracks, objects)
     check_things(report, game, w2, objects)
@@ -743,7 +753,7 @@ def play_saved(report, folder, program):
         check_ground(report, world, terrain, points, heights)
     else:
         report.skip("T1 T2 T3", "no terrain")
-    objects = by_id(read(folder / "level.json")["objects"])
+    objects = by_id(read_level(folder / "level.json")["objects"])
     check_things(report, game, world, objects)
     if timeline_path.is_file():
         timeline = read(timeline_path)

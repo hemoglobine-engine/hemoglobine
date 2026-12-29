@@ -20,6 +20,19 @@ screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a l
 screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 ```
 
+Level and prefab files allow remarks. Outside a quoted string, `#` starts a remark through the end of the line. Put a row's remark above it or after its comma. Removing that row removes those remarks. File remarks go outside the braces. Inside a string, a hash is part of the value, as in a lamp colour.
+
+```text
+# The quay
+{
+  "next_id": 2,
+  "objects": [
+    # Keep this crate beside the ramp.
+    {"id": 1, "kind": "Crate", "position": [1, 0, 2]} # landing
+  ]
+}
+```
+
 - `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. See [the project palette](../../templates/new_game/kinds.json). With a `terrain.json` in the same folder, float and sink count from the sculpted height under the object.
 - `rules.json` beside the level says what must be true in it. `{"rules": [{"rule": "reach", "from": "PlayerStart", "to": "Gem", "within": 0.8}, {"rule": "count", "of": "Gem", "at_least": 1}]}` means that a player walks from the point to each gem, and that there is a gem. `from` and `to` are a kind, a point or an area. `walker` gives the `radius`, `height` and `step_height` of the player, and `"levels": ["level.json"]` in a rule names the levels that it is for.
 - An object has a `position`, which means that a person put it there, or relations, never both. `{"id": 25, "kind": "Crate", "against": "wall 8", "at": "south edge"}` stands at the wall and follows it when the wall moves. The keys are `on`, `against`, `beside`, `between`, `in`, `at`, `gap` and `facing`, and `row`, `ring`, `grid` or `scatter` as `"2 of 5"`. A thing is named by its kind and its number. Beside, between or against something the front takes the quarter turn that is nearest to `facing`. An area that is called `floor` or `north` is meant before the ground or the compass. North is -z, and the front of a thing is +z.
