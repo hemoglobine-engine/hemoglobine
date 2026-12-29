@@ -51,14 +51,26 @@ SurfaceOutput landscape_material_fs(LandscapeGroundFragment in) {
     surface = draining_ground(surface, land, height, bias);
     // Only visible terrain fragments carry the cursor. Measure the radius in
     // metres and feather the rim in pixels, even at a grazing angle.
+    float edge = 0, ink = 0;
     if (ground_layers.brush.z > 0) {
         float radial = distance(in.ground_position, ground_layers.brush.xy);
         float pixel = fwidth(radial);
         float rim = abs(radial - ground_layers.brush.z);
         // No source for the dark keyline, gold tint or rim widths.
-        float edge = 1 - smoothstep(2 * pixel, 3 * pixel, rim);
-        float ink = 1 - smoothstep(pixel, 2 * pixel, rim);
-        surface.tint.rgb = lerp(surface.tint.rgb * (1 - edge), float3(1, 0.88, 0.38), ink);
+        edge = 1 - smoothstep(2 * pixel, 3 * pixel, rim);
+        ink = 1 - smoothstep(pixel, 2 * pixel, rim);
     }
+    // River absorption and roughness from flat_renderer_weather at 967b733f.
+    // Align alpha with grid vertices, including the outermost row.
+    uint w, h;
+    colors.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float wet = 1 - sample_linear(colors, (uv * (size - 1) + 0.5) / size).a;
+    if (wet > 0) {
+        surface.tint.rgb = to_srgb(to_linear(surface.tint.rgb) * (1 - 0.45 * wet));
+        surface.material.g = lerp(surface.material.g, min(surface.material.g, 0.25), wet);
+    }
+    // Keep the gold cursor visible over wet banks.
+    surface.tint.rgb = lerp(surface.tint.rgb * (1 - edge), float3(1, 0.88, 0.38), ink);
     return surface;
 }
