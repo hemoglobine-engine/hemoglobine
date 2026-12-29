@@ -45,13 +45,29 @@ The Level panel becomes available after the running game answers `level` with it
 
 | Project | Level commands | What works during play |
 |---|---|---|
-| [New projects](start.md#new-project-files) | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
+| [New projects](start.md#new-project-files) | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 18 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
 | [Flooded Ruin](../../samples/flooded_ruin/main.blood) | Its custom frame loop registers the `.Workbench` commands. | Level edits refresh the scene and collision data. The game can refuse changes it cannot display. |
 | [Hills](../../samples/hills/cells.blood) | Open. No level commands. | The optional stream loads three display cells. The editor cannot change or save their contents. |
 | [Room](../../samples/room/main.blood) and [Country Roads](../../samples/country_roads/main.blood) | Open. No level commands. | Room reads a scene file and Country Roads reads a road network. Neither has a Level panel for editing that source. |
 | Forest, Mountains, Outpost, Crates, Driving, Tactics, Short Story, Hello and Widget Gallery | Open. No level commands. | These samples construct their scenes in code or use game-specific data. Project panels such as Assets, Material, Terrain, Particles and Timeline can open independently of support for those files in play. |
 
 The table covers the unprotected windowed samples. [Scene Objects](../../samples/scene_objects/main.blood) is a console example that parses an embedded scene. It has no editor connection.
+
+### Edit lamps in Light
+
+Start the game and open **Light**. The list includes point and spot lamps from the whole level, regardless of the Level search. Each name has its group ID. Load an unloaded layer in Level before editing its lamps.
+
+Click a row to frame the lamp in Inspect. Drag the amber ring for reach or the blue ring for the full angle of a spot. Reach is in metres before group scale. A locked lamp needs unlocking before a drag. Press Escape to cancel or release to keep one undo step. Save the level to keep the dimensions.
+
+**Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file only keeps the shape. The sky controls work independently.
+
+### Set fog in Light
+
+Start the game, open **Light** and turn **Fog** on. Use a perspective view. **Density** controls how quickly the air hides distant objects. **Height** sets how far the fog extends above the ground plane. Lower it to keep the air clearer overhead. **Distance** ends the grid at the chosen depth. More distant objects see all the fog up to that depth. The red, green and blue sliders set the colour of scattered light. The square beside the switch shows the chosen colour.
+
+Watch the game as you move the sliders. Choose **Keep in level** to record all the Light choices in one undo step, then save the level. Switching Fog off keeps its values for next time. **Give the light back to the game** clears all level lighting choices. Games without level editing can still preview the effect.
+
+New projects start with fog on. An older file keeps its original mist or game settings until you choose fog. [Volumetric fog](picture.md#volumetric-fog) explains how to use the saved choice in a custom game.
 
 ### Keep a selection through edits
 
@@ -64,6 +80,8 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 ### Connect a custom loop
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
+
+For a custom lamp renderer, read the active ID from `editor.solo_lamp()` once per frame and skip other level lamps while it is present. Skip muted IDs with `editor.is_muted(id)` alongside your usual visibility checks. [Rules game](../../modules/app/rules_game/fixtures.blood) does this automatically.
 
 Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. Check any required spawn points and paths before accepting a change.
 
@@ -138,6 +156,12 @@ bodies.wake_area(gone.min, gone.max)
 - `contains` tells if a solid is still there. All other calls stop the program for an id that is gone, so ask it first for an id that is older than this step.
 - `rigid_bodies` that sleep do not see that a solid has gone, moved or been switched off. `wake_area` wakes them. Take the `bounds` from before the change.
 - `set_enabled` hides a solid from all questions, and it keeps its id. It costs less than `remove_solid` and `add_solid`.
+
+## Weather in rules games
+
+The optional top-level field `"weather": {"preset":"storm","seconds":6}` in `level.json` chooses the initial air and the transition time offered by the Weather tab. The preset is `clear` or `storm`. Use a finite time from 0 to 60 seconds. Omit the field to leave existing levels unchanged. The initial preset takes effect immediately, and ground water accumulates as the game steps.
+
+In the rules' `show` function use `let _ = shown.change_weather("storm", seconds)` on the `game_rules.Shown` you return. The method returns false for invalid input. The first timed change in a level without weather starts from Clear. Repeating a request lets it continue. Omitting the request leaves the running weather alone. Use a new request to change back. A request changes the round only. The level stores the starting choice, never a snapshot of a running transition.
 
 ## Trees, grass, a lake and weather
 

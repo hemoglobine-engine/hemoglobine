@@ -52,13 +52,17 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Left | Above, the scene: the objects of the game, its level if it has one, and the animations. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
 | Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation |
-| Below | The timeline of the clip while the tab Animation is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity and the Speed frame history |
+| Below | The timeline of the clip while the tab Animation is open. Build profiles and logs, problems, published values, Goals and Requests, agent activity, the Speed frame history and the Memory history of streamed bytes |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
 ⌘K finds everything: buttons, projects, and each command that an agent has. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
 
 Save (⌘S) submits unfinished fields together and writes the level after the game accepts them. If a value is invalid, correct it or press Escape to discard the edit. Start, Stop and opening another folder ask before discarding unsaved level changes. Only a person can repeat that action to discard them. Closing the editor window requests a final save for games it started offscreen.
+
+The Light panel reads `lamp` on each lamp group in the `level` reply. It carries `is_spot`, `reach`, `cone`, the maximum group `scale`, `solo` and `mute`. The last unfiltered page also lists `unloaded_lamps` by ID, name and kind when any exist.
+
+The editor sends `level_lamp` with a group `id` and one of `reach` (positive metres), `cone` (full spot angle strictly between 0 and 180 degrees), `solo` or `mute` (booleans). Send absolute dimensions with `is_preview` true while dragging, then the final dimension without it. Cancel with just `id` and `is_cancelled` true. A drag holds that lamp and dimension until completion. The reply reports `ids` and `undo_steps`. Mix changes share level history and stay out of saved data.
 
 The Level panel pages through filtered results in groups of 300. Selecting an item reveals its page. The editor fetches large levels from current games in batches and waits for a complete revision before replacing the hierarchy.
 
@@ -70,11 +74,25 @@ A clip that plays with a second person shows both bodies while the tab Animation
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
-### Weather preview
+### Level fog
 
-Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear` or `reset` uses the same controls as the panel. Changes are temporary and leave the level and the Light panel settings intact.
+Use the same `fog` object in the level's `light` table, the temporary `set_rendering` command and the person-only `level_light` command. The latter replaces the full light table, so include any other choices to keep. An empty `set_rendering` clears preview. An empty `level_light` returns all lighting to the game.
 
-Send `preview_weather` to the game with `{"target":"storm"}` to start a transition. Target `clear` changes back gradually. Target `reset` immediately hands the picture back to the game. Use `weather` to read the last rendered scene. When `active` is false the game is drawing its own scene without a weather reading. When `preview` is true, `towards_storm` distinguishes the two targets.
+```json
+{"fog":{"enabled":true,"density":0.018,"height":12,"color":{"red":0.85,"green":0.9,"blue":0.95},"distance":120}}
+```
+
+Omit `fog` to inherit the game's choice and preserve any legacy `mist_density`. Within the object, `enabled` defaults to false and the numbers default to the example above. Density ranges from 0 to 0.2 per metre, scale height from 0.1 to 120 m, distance from 1 to 1200 m and linear RGB components from 0 to 1. Invalid values refuse the entire change.
+
+The `rendering` reply includes the game's request in `game`, preview in `changed`, render size in `view` and actual cell counts in `fog_grid` (columns, rows, layers). All three counts are zero when the volume is inactive. The editor action `light` accepts numeric text with `fog_enabled` (0 or 1), `fog_density`, `fog_height`, `fog_distance`, `fog_red`, `fog_green` and `fog_blue` for preview.
+
+### Weather preview and level settings
+
+Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear` or `reset` uses the same controls as the panel. These actions only preview. In rules games a person can drag **Transition time**, choose **Keep in level**, then save. **Remove level weather** clears the starting choice. Each edit takes one step in level history and leaves Light intact.
+
+The person-only `level_weather` command accepts `{"preset":"storm","seconds":6}` or `{}` to remove the pair. A full `level` reply includes `weather`. The preset is `clear` or `storm`. Seconds must be finite and in [0, 60]. Only games offering the command can keep weather.
+
+Send `preview_weather` to the game with `{"target":"storm"}` to start a transition. Target `clear` changes back gradually. Target `reset` immediately hands the picture back to the game. Use `weather` to read the last rendered scene. When `active` is false the game is drawing its own scene without a weather reading. For active weather, `towards_storm` identifies the target, `seconds` gives the whole duration, `progress` the completed fraction and `preview` the override status. An optional `seconds` on `preview_weather` adjusts the pace at the current fraction. Zero finishes immediately. Omit the time on reset.
 
 The reply reports elapsed simulation seconds, transition progress, cloud cover, horizontal wind in XZ, rainfall in mm/h, streak count and XYZ velocity, fog contribution and total mist density per metre, wetness, and the magnitude of the direct light colour. Speeds are in m/s. Use `hold` and `step` for repeatable observations. A look consumes no step.
 
@@ -106,7 +124,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents

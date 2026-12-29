@@ -9,21 +9,65 @@ fn weather_panel() -> Panel {
     }
 }
 
-fn Editor.receive_weather(mut editor: Editor, target: str) {
+struct WeatherPanel {
+    report: Option<application.WeatherReport> = .None
+    stored: Option<weather.Transition> = .None
+    pending: Option<weather.Transition> = .None
+}
+
+enum WeatherMsg { Pick(str), Seconds(f32), Keep, Remove }
+
+priv fn WeatherPanel.choice(panel: WeatherPanel) -> weather.Transition {
+    if panel.pending is .Some(change) { return change.clone() }
+    if panel.report is .Some(report) && report.active {
+        return weather.Transition { preset: if report.towards_storm { "storm" } else { "clear" }, seconds: report.seconds }
+    }
+    weather.Transition { preset: "clear", seconds: weather.DEFAULT_SECONDS }
+}
+
+fn Editor.receive_weather(mut editor: Editor, move msg: WeatherMsg) {
     if !editor.has_command("preview_weather") { editor.refuse("Start a game with weather preview first."); return }
-    editor.ask_for_panel(WEATHER, "change", "preview_weather", "{\"target\":${std.json.encode(target)}}")
+    let change = editor.panels.weather.choice()
+    let keeps = msg is .Keep
+    match move msg {
+        .Pick(target) => {
+            if target == "reset" { editor.end_weather_preview(); return }
+            change.preset = move target
+        }
+        .Seconds(value) => change.seconds = value
+        .Keep | .Remove => {
+            if editor.serves_agent { editor.refuse("Only a person can keep level weather."); return }
+            let arguments = if keeps { std.json.encode(change) } else { "{}" }
+            editor.run_level_command(level_commands.WEATHER_COMMAND, arguments, .Panel { name: WEATHER, about: "stored" })
+            return
+        }
+    }
+    let seconds = if editor.takes_parameter("preview_weather", "seconds") { ",\"seconds\":${change.seconds}" } else { "" }
+    editor.ask_for_panel(WEATHER, "change", "preview_weather", "{\"target\":${std.json.encode(change.preset)}$seconds}")
+    editor.panels.weather.pending = .Some(move change)
+}
+
+priv fn Editor.end_weather_preview(mut editor: Editor) {
+    editor.panels.weather.pending = .None
+    editor.ask_for_panel(WEATHER, "change", "preview_weather", "{\"target\":\"reset\"}")
 }
 
 priv fn Editor.poll_weather(mut editor: Editor) {
-    if editor.has_command("weather") && !editor.has_asked_for(WEATHER, "") { editor.ask_for_panel(WEATHER, "", "weather", "{}") }
+    if editor.has_command("weather") && !editor.has_asked_for(WEATHER, "") && !editor.has_asked_for(WEATHER, "change") {
+        editor.ask_for_panel(WEATHER, "", "weather", "{}")
+    }
 }
 
 priv fn Editor.take_weather(mut editor: Editor, answer: Answer) {
-    if answer.is_refusal { editor.say(answer.text); return }
-    if answer.about == "" { editor.panels.weather = (try { std.json.decode<application.WeatherReport>(answer.text)? }).ok() }
+    if answer.is_refusal { editor.panels.weather.pending = .None; editor.say(answer.text); return }
+    if answer.about == "stored" { editor.end_weather_preview() }
+    if answer.about == "" && !editor.has_asked_for(WEATHER, "change") {
+        editor.panels.weather.report = (try { std.json.decode<application.WeatherReport>(answer.text)? }).ok()
+        editor.panels.weather.pending = .None
+    }
 }
 
-priv fn Editor.forget_weather(mut editor: Editor) { editor.panels.weather = .None }
+priv fn Editor.forget_weather(mut editor: Editor) { editor.panels.weather = WeatherPanel {} }
 
 priv fn weather_row(mut v: ui.View<Msg>, label: str, value: str) {
     v.row(label, ui.Box { h: .Hug }) { mut v =>
@@ -37,16 +81,23 @@ priv fn percent_of_weather(share: f32) -> str { "${format.decimal(share * 100.0,
 priv fn Editor.draw_weather(editor: Editor, mut v: ui.View<Msg>) {
     if !editor.is_running() { note(mut v, "start", "Start a game to preview the weather."); return }
     if !editor.has_command("preview_weather") { note(mut v, "missing", "This game has no weather preview."); return }
-    let .Some(report) = editor.panels.weather else { note(mut v, "pending", "Reading the weather…"); return }
+    let panel: view WeatherPanel = editor.panels.weather
+    let .Some(report) = panel.report else { note(mut v, "pending", "Reading the weather…"); return }
+    let choice = panel.choice()
+    let active = report.active || panel.pending.is_some()
     tab_row(mut v, "target", [
-        ("Clear", report.preview && !report.towards_storm, Msg.Weather("clear"))
-        ("Storm", report.preview && report.towards_storm, Msg.Weather("storm"))
+        ("Clear", active && choice.preset == "clear", Msg.Weather(.Pick("clear")))
+        ("Storm", active && choice.preset == "storm", Msg.Weather(.Pick("storm")))
     ], true)
-    if report.preview {
-        weather_row(mut v, "Transition", percent_of_weather(report.progress))
-        if editor.is_held { note(mut v, "held", "Resume the game to advance the weather.") }
-    } else { note(mut v, "game", "The game controls the weather.") }
+    if editor.takes_parameter("preview_weather", "seconds") {
+        weather_row(mut v, "Transition time", if choice.seconds == 0.0 { "Instant" } else { "${format.decimal(choice.seconds, 1)} s" })
+        // As in Light, divide the track into 200 increments.
+        let spec = ui.kit.SliderSpec { min: 0.0, max: weather.MAX_SECONDS, step: weather.MAX_SECONDS / 200.0, width: editor.right_width - 21.0 }
+        ui.kit.slider(mut v, "seconds", "Transition time", choice.seconds, spec, .Dark) { chosen => .Weather(.Seconds(chosen)) }
+    }
     if report.active {
+        weather_row(mut v, "Progress", percent_of_weather(report.progress))
+        if editor.is_held && report.progress < 1.0 { note(mut v, "held", "Resume the game to advance the weather.") }
         let speed = std.f32.sqrt(report.wind_x * report.wind_x + report.wind_z * report.wind_z)
         weather_row(mut v, "Cloud cover", percent_of_weather(report.cloud_cover))
         weather_row(mut v, "Wind", "${format.decimal(speed, 1)} m/s")
@@ -55,6 +106,16 @@ priv fn Editor.draw_weather(editor: Editor, mut v: ui.View<Msg>) {
         weather_row(mut v, "Wet ground", percent_of_weather(report.wetness))
         weather_row(mut v, "Sunlight", format.decimal(report.sunlight, 2))
     }
-    if report.preview { text_button(mut v, "reset", "Return to game weather", .Plain, .Weather("reset"), .Fill) }
-    note(mut v, "hint", "Preview only. The level stays unchanged.")
+    if editor.has_command(level_commands.WEATHER_COMMAND) {
+        if panel.stored is .Some(saved) {
+            let title = if saved.preset == "storm" { "Storm" } else { "Clear" }
+            weather_row(mut v, "Level start", "$title · ${format.decimal(saved.seconds, 1)} s")
+        } else { weather_row(mut v, "Level start", "Game default") }
+        if report.preview && panel.stored != .Some(choice) {
+            text_button(mut v, "keep", "Keep in level", .Strong, .Weather(.Keep), .Fill)
+        }
+        if panel.stored.is_some() { text_button(mut v, "remove", "Remove level weather", .Plain, .Weather(.Remove), .Fill) }
+        note(mut v, "hint", "Keep the preset and time together, then save the level.")
+    } else { note(mut v, "hint", "Preview only. The level stays unchanged.") }
+    if report.preview { text_button(mut v, "reset", "Return to game weather", .Plain, .Weather(.Pick("reset")), .Fill) }
 }

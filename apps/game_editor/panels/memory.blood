@@ -1,0 +1,166 @@
+namespace game_editor
+
+const MEMORY: str = "memory"
+
+priv const MEMORY_NO_GAME: str = "No game runs. Start a game to record its streaming memory."
+priv const MEMORY_ENDED: str = "The game has ended. This is its last history."
+priv const MEMORY_SILENT: str = "This game publishes no streaming memory. This tab reads the values prop_stream and route_stream."
+priv const MEMORY_WAITING: str = "Waiting for the first sample."
+priv const MEMORY_UNREADABLE: str = "The streaming values of this game cannot be read. The Values tab shows them as text."
+priv const MEMORY_HELP: str = "Green is the streamed model payload, live and retiring. Blue is the whole route, live and retiring. Red is the budget of the model stream. Padding is outside the lines. The tab samples up to five times a second while it is in front and keeps 70 seconds."
+
+struct MemoryPanel {
+    history: debug.MemoryHistory = debug.MemoryHistory {}
+    // Ticks since the editor began. Editor.ticks returns to 0 at apps/game_editor/panel.blood:71, so the tab counts its own.
+    clock: u64 = 0
+    // The clock at the last question to the game.
+    asked_at: u64 = 0
+    // True after an answer without prop_stream and without route_stream.
+    is_silent: bool = false
+    problem: str = ""
+}
+
+// What the state answer of the editor session holds while the tab is in front.
+@derive(std.Json) struct MemoryState { samples: u64, dropped: u64, budget_bytes: Option<u64>, peak_bytes: u64, newest: Option<debug.MemorySample>, note: str }
+
+fn memory_panel() -> Panel {
+    Panel {
+        name: MEMORY, place: .Bottom, label: { _ => "Memory" }, draw: Editor.draw_memory
+        poll: .Some(Editor.poll_memory), take: .Some(Editor.take_memory)
+        tick: .Some(Editor.tick_memory), forget_game: .Some(Editor.forget_memory)
+    }
+}
+
+priv fn Editor.tick_memory(mut editor: Editor) { editor.panels.memory.clock += 1 }
+
+priv fn Editor.poll_memory(mut editor: Editor) {
+    if editor.panels.memory.clock < editor.panels.memory.asked_at + debug.MEMORY_SAMPLE_TICKS { return }
+    if editor.has_asked_for(MEMORY, "") { return }
+    editor.panels.memory.asked_at = editor.panels.memory.clock
+    editor.ask_for_panel(MEMORY, "", "values", debug.MEMORY_QUESTION)
+}
+
+priv fn Editor.take_memory(mut editor: Editor, answer: Answer) {
+    if answer.is_refusal { return }
+    let clock = editor.panels.memory.clock
+    let reading = editor.panels.memory.history.record_answer(answer.text, clock)
+    // At the default height (state.blood) the graph and details fill the shelf.
+    // Leave two more rows for the wrapped help and one for the end note (look.blood).
+    // Only expand the default once, without overriding a size chosen by dragging.
+    if reading == .Sample && editor.panels.memory.history.samples.len() == 1 && editor.panels.memory.history.dropped == 0 && editor.is_open(MEMORY) && editor.bottom_height == 190.0 {
+        editor.bottom_height += 3.0 * ROW_HEIGHT
+    }
+    match reading {
+        .Sample | .Silent => {
+            editor.panels.memory.is_silent = reading == .Silent
+            editor.panels.memory.problem = ""
+        }
+        .Unreadable => { editor.panels.memory.problem = MEMORY_UNREADABLE }
+    }
+}
+
+priv fn Editor.forget_memory(mut editor: Editor) {
+    editor.panels.memory.history = debug.MemoryHistory {}
+    editor.panels.memory.is_silent = false
+    editor.panels.memory.problem = ""
+}
+
+fn Editor.memory_note(editor: Editor) -> str {
+    let panel: view MemoryPanel = editor.panels.memory
+    if panel.problem != "" { return panel.problem.clone() }
+    let empty = panel.history.samples.len() == 0
+    if !editor.is_running() { return if empty { MEMORY_NO_GAME } else { MEMORY_ENDED } }
+    if empty && panel.is_silent { return MEMORY_SILENT }
+    if empty { return MEMORY_WAITING }
+    ""
+}
+
+fn Editor.memory_state(editor: Editor) -> Option<MemoryState> {
+    if !editor.is_open(MEMORY) { return .None }
+    let history: view debug.MemoryHistory = editor.panels.memory.history
+    .Some(MemoryState {
+        samples: history.samples.len(), dropped: history.dropped, budget_bytes: history.budget_bytes
+        peak_bytes: history.peak_bytes(), newest: history.newest(), note: editor.memory_note()
+    })
+}
+
+// MiB and precision as in frame_history.blood.
+priv fn memory_text(bytes: u64) -> str { "${format.decimal(bytes.to_f32() / 1048576.0, 1)} MiB" }
+
+// The newest tick is at the right edge of the full history window.
+priv fn memory_x(width: f32, age: u64) -> f32 { width * (1.0 - age.to_f32() / debug.MEMORY_HISTORY_TICKS.to_f32()) }
+
+// Same vertical scale, canvas height and baseline as frame_history.blood.
+priv fn memory_y(bytes: u64, top: f32) -> f32 { 61.0 - bytes.to_f32() * 57.0 / top }
+
+// Keep the byte scale fixed even when the two payloads are closer than one stroke.
+// A single series has the full height available (frame_history.blood).
+priv fn memory_separation(sample: debug.MemorySample, top: f32) -> f32 {
+    if !sample.has_route { return 64.0 }
+    (memory_y(sample.route_bytes, top) - memory_y(sample.models_bytes, top)).abs()
+}
+
+priv fn Editor.draw_memory(editor: Editor, mut v: ui.View<Msg>) {
+    let text = editor.memory_note()
+    if text != "" { note(mut v, "status", text) }
+    let history: view debug.MemoryHistory = editor.panels.memory.history
+    let .Some(newest) = history.newest() else { return }
+    let readout = "Models ${memory_text(newest.models_bytes)}"
+    if newest.has_route { readout.push("  ·  Route ${memory_text(newest.route_bytes)}") }
+    if history.budget_bytes is .Some(budget) { readout.push("  ·  Model budget ${memory_text(budget)}") }
+    line_of(mut v, "readout", readout, TEXT_SIZE, INK, ui.FACE_TABULAR_MONO)
+
+    // Panel margins and minimum width from speed.blood. Strokes and markers from particles.blood.
+    let width = std.f32.max(250.0, editor.window.w - editor.left_width - editor.right_width - 32.0)
+    let top = history.top_bytes().to_f32()
+    // One physical pixel, using the same backing scale as stage/stage.blood.
+    let pixel = 1.0 / std.f32.max(editor.window.scale, 1.0)
+    let size = ui.Size { w: width, h: 64.0 }
+    v.stack("history", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: size.h } }) { mut v =>
+        v.canvas("graph", size) { mut canvas, _ =>
+            canvas.line(point((0.0, 62.0)), point((width, 62.0)), stroke(QUIET, 1.0, 0.5))
+            if history.budget_bytes is .Some(budget) {
+                let y = memory_y(budget, top)
+                canvas.line(point((0.0, y)), point((width, y)), stroke(RED, 1.0))
+            }
+        }
+        // View.canvas drops strokes past CTX_STROKES (ui/view.blood). Each batch owns
+        // the segments ending at its indices, including the join to the previous batch.
+        for route in [true, false] {
+            let name = if route { "route" } else { "models" }
+            let first = 1u64
+            while first < history.samples.len() {
+                let end = std.num.min(first + ui.canvas.CTX_STROKES, history.samples.len())
+                v.canvas("$name-$first", size) { mut canvas, _ =>
+                    for i in first..end {
+                        let a: view debug.MemorySample = history.samples[i - 1]
+                        let b: view debug.MemorySample = history.samples[i]
+                        if b.tick - a.tick > debug.MEMORY_GAP_TICKS { continue }
+                        if route && !(a.has_route && b.has_route) { continue }
+                        let x1 = memory_x(width, newest.tick - a.tick)
+                        let x2 = memory_x(width, newest.tick - b.tick)
+                        let y1 = memory_y(if route { a.route_bytes } else { a.models_bytes }, top)
+                        let y2 = memory_y(if route { b.route_bytes } else { b.models_bytes }, top)
+                        // Allow a pixel between the two strokes where possible, down to a hairline.
+                        let space = std.f32.min(memory_separation(a, top), memory_separation(b, top))
+                        let weight = std.f32.clamp(space - pixel, pixel, 2.0)
+                        canvas.line(point((x1, y1)), point((x2, y2)), stroke(if route { BLUE } else { GREEN }, weight))
+                    }
+                }
+                first = end
+            }
+        }
+        v.canvas("newest", size) { mut canvas, _ =>
+            // The outer diameter spans two radii plus one stroke of equal width.
+            // Coincident readings, including two zeros, share one visible marker.
+            let space = memory_separation(newest, top)
+            let radius = if space < pixel { 2.0f32 } else { std.f32.min(2.0, space / 3.0) }
+            canvas.arc(point((width, memory_y(newest.models_bytes, top))), radius, 0.0, std.f32.TAU, stroke(INK, radius))
+            if newest.has_route && space >= pixel { canvas.arc(point((width, memory_y(newest.route_bytes, top))), radius, 0.0, std.f32.TAU, stroke(INK, radius)) }
+        }
+    }
+    // KiB as in samples/hills/main.blood.
+    let details = "Peak in this history ${memory_text(history.peak_bytes())}. Padding ${memory_text(newest.padding_bytes)}, CPU staging ${memory_text(newest.staging_bytes)}, CPU retained ${memory_text(newest.retained_cpu_bytes)}, copied in the last update ${newest.uploaded_bytes / 1024} KiB, whole device ${memory_text(newest.device_bytes)}."
+    note(mut v, "details", details)
+    note(mut v, "help", MEMORY_HELP)
+}

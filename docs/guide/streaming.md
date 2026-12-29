@@ -50,6 +50,18 @@ In Forest and Mountains, read `route_stream` and `route_stream_peaks` with the h
 
 Use the terrain fields `retiring_bound_bytes` and `retiring_padding_bound_bytes` for conservative overlap during recording. A separate inspection camera can add an in-flight submission beyond the two display frames. The route totals describe samples at the end of recording. Check the component peaks for a mip swap or staging allocation that began and ended inside one update. The prop totals include reservations for partial uploads, so they can exceed the amount already allocated.
 
+### Watch memory in the editor
+
+The Memory tab at the bottom of the editor draws these values over time. While the tab is in front, it asks the game for `prop_stream_budget`, `prop_stream` and `route_stream` up to five times a second. It keeps the last 70 seconds.
+
+| On the graph | Value |
+| --- | --- |
+| Green line, Models | `prop_stream.reserved_bytes` plus `prop_stream.retiring_bytes` |
+| Blue line, Route | `route_stream.live_bytes` plus `route_stream.retiring_bytes`, in Forest and Mountains |
+| Red line, Model budget | `prop_stream_budget.gpu_bytes` plus `prop_stream_budget.retiring_gpu_bytes` |
+
+Padding is outside the lines, as in the [route ceilings](../mac-engine/memory.md#reading-actual-use). The line below the graph gives padding, CPU staging, retained CPU bytes, the copies of the last update and the whole device. A game that the editor starts gets no options. Start Forest or Mountains with their options and `HEMOGLOBINE_HARNESS=window` from a shell, then open the game on the start screen under RUNNING NOW. Hills publishes these values only with `HEMOGLOBINE_STREAM_CELLS=1` in its environment. The `state` command of the editor session gives the same numbers in `memory` while the tab is in front.
+
 ## Describe the cells
 
 Give `application.LevelStream.new` a list of `application.LevelCell` entries and one `application.StreamBudget`. [The Hills list](../../samples/hills/cells.blood) uses the [ordinary level format](../../samples/hills/cells/near.json). Each object kind names a model in the cell's model folder, without the `.body` extension. Give each cell a distinct group name. A worker reads the level, resolves parent transforms, relations and prefabs, then packs geometry and decodes material images. Cells place decorative models. They do not create solid bodies or change game rules.
