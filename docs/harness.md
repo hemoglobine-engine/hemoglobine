@@ -141,6 +141,8 @@ Use the same `fog` object in the level's `light` table, the temporary `set_rende
 
 Omit `fog` to inherit the game's choice and preserve any legacy `mist_density`. Within the object, `enabled` defaults to false and the numbers default to the example above. Density ranges from 0 to 0.2 per metre, scale height from 0.1 to 120 m, distance from 1 to 1200 m and linear RGB components from 0 to 1. Invalid values refuse the entire change.
 
+The optional fog fields `wisps` and `pooling` range from 0 to 1 and default to zero. `wisp_size` ranges from 0.1 to 120 m and defaults to 6 m. `pool_level` ranges from −120 to 120 m in world Y and defaults to 1 m. For the editor action `light`, use `fog_wisps`, `fog_wisp_size`, `fog_pooling` and `fog_pool_level`. In `describe`, `rendering.fog_travel` gives the prepared horizontal [X, Z] wind displacement in metres before any local gust. It reads zero with an inactive grid.
+
 The `rendering` reply includes the game's request in `game`, preview in `changed`, render size in `view` and actual cell counts in `fog_grid` (columns, rows, layers). All three counts are zero when the volume is inactive. The editor action `light` accepts numeric text with `fog_enabled` (0 or 1), `fog_density`, `fog_height`, `fog_distance`, `fog_red`, `fog_green` and `fog_blue` for preview.
 
 ### Weather preview and level settings
