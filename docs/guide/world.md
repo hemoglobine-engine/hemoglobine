@@ -59,6 +59,8 @@ Start the game and open **Light**. The list includes point and spot lamps from t
 
 Click a row to frame the lamp in Inspect. Drag the amber ring for reach or the blue ring for the full angle of a spot. Reach is in metres before group scale. A locked lamp needs unlocking before a drag. Press Escape to cancel or release to keep one undo step. Save the level to keep the dimensions.
 
+Enter the emitting radius in **Radius (m)** and press **Enter** or **Set**. With shadows enabled, a chair leg casts a sharp shadow at its foot that softens across the floor. Increase the radius for a softer edge or enter zero for the original fixed softness. The radius also widens highlights. Like reach, it uses local metres before scaling. Undo reverses one edit. Save the level to keep it.
+
 **Solo** isolates a single lamp. Click another lamp's Solo to switch, or Unsolo to return to the mix. **Mute** switches off just that lamp, including when soloed. Hidden lamps stay hidden. Undo and Redo include the mix, but the level file keeps the shape and output. The sky controls work independently.
 
 ### Set physical light units
@@ -89,7 +91,7 @@ Nested prefab overrides refer to item IDs in the source prefab. Combine changes 
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
 
-For a custom lamp renderer, read the active ID from `editor.solo_lamp()` once per frame and skip other level lamps while it is present. Skip muted IDs with `editor.is_muted(id)` alongside your usual visibility checks. [Rules game](../../modules/app/rules_game/fixtures.blood) does this automatically.
+For a custom lamp renderer, multiply the optional lamp radius (zero when absent) by the largest group scale component and pass it to `lighting.Light.radius`. Read the active ID from `editor.solo_lamp()` once per frame and skip other level lamps while it is present. Skip muted IDs with `editor.is_muted(id)` alongside your usual visibility checks. [Rules game](../../modules/app/rules_game/fixtures.blood) does this automatically.
 
 Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. Check any required spawn points and paths before accepting a change.
 
