@@ -237,7 +237,7 @@ struct GroundSample { float height, hollow; float2 slope; float2 shading_slope; 
     return out;
 }
 
-struct PatchVertex { float3 position; float2 ground_position; };
+struct PatchVertex { float3 position; float2 ground_position; float height_offset; };
 
 [ForceInline] PatchVertex patch_vertex(LandscapePatch patch, uint vertex_index) {
     float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = land_data.backdrop_size.x > 0 ? land_data.backdrop_origin : land_data.origin;
@@ -251,7 +251,8 @@ struct PatchVertex { float3 position; float2 ground_position; };
         ground_position = clamp((grid_cell - fmod(patch_cell, 2.0) * morph) * patch.cell_size, area_min, area_max);
         height = sample_landscape(view.eye.xz, ground_position, false).height;
     }
-    return { float3(ground_position.x, height - 0.15 * patch.cell_size * (1 + morph), ground_position.y), ground_position };
+    float height_offset = 0.15 * patch.cell_size * (1 + morph);
+    return { float3(ground_position.x, height - height_offset, ground_position.y), ground_position, height_offset };
 }
 
 [ForceInline] bool is_in_hole(float2 position) {

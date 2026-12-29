@@ -234,7 +234,7 @@ template <bool HAS_BACKDROP = true, bool HAS_TRENCHES = true> static inline Grou
 
 #define LANDSCAPE_TEXTURES (LandscapeTextures{ land_heights, land_cliffs, land_floors, land_backdrop })
 
-struct PatchVertex { float3 position; float2 ground_position; };
+struct PatchVertex { float3 position; float2 ground_position; float height_offset; };
 
 static inline PatchVertex patch_vertex(constant View& view, constant LandscapeData& data, LandscapeTextures textures, constant LandscapePatch& patch, uint vertex_index) {
     float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = data.backdrop_size.x > 0 ? data.backdrop_origin : float2(0);
@@ -247,7 +247,8 @@ static inline PatchVertex patch_vertex(constant View& view, constant LandscapeDa
         ground_position = clamp((grid_cell - fmod(patch_cell, 2.0) * morph) * patch.cell_size, area_min, area_max);
         height = sample_landscape(data, textures, view.eye.xz, ground_position, false).height;
     }
-    return PatchVertex{ float3(ground_position.x, height - 0.15 * patch.cell_size * (1 + morph), ground_position.y), ground_position };
+    float height_offset = 0.15 * patch.cell_size * (1 + morph);
+    return PatchVertex{ float3(ground_position.x, height - height_offset, ground_position.y), ground_position, height_offset };
 }
 
 static inline bool is_in_hole(constant float4* holes, float hole_count, float2 position) {
