@@ -105,7 +105,11 @@ static const float DITHER_RANKS[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 
 
 [ForceInline] float4 on_screen(float3 color, float2 pixel) {
     color = with_grain(color, pixel);
-    return float4(film.color_levels > 0 ? in_levels(color, pixel) : color + (hash21(pixel) - 0.5) / 255, 1);
+    if (film.color_levels > 0) return float4(in_levels(color, pixel), 1);
+    // Sum two centred uniforms. Use the grain's decorrelation offset but
+    // stay on the output pixel grid, independent of the film clock.
+    float noise = (hash21(pixel) - 0.5) + (hash21(pixel + float2(47, 113)) - 0.5);
+    return float4(color + noise * (film.dither_strength / 255), 1);
 }
 
 [shader("fragment")]
