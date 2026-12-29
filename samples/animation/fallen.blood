@@ -1,0 +1,206 @@
+namespace animation_sample
+
+priv const FALL_COMMAND: str = "fall_body"
+// The falls by direction: back, forward, left and right. Studio records no fall to the right, so the last one is the fall to the left, mirrored.
+priv const FALL_CLIPS: [str; 4] = ["death_back", "death_forward", "death_side", "death_side"]
+priv const RIGHT_FALL: u64 = 3
+// The middle of the speeds that a slide may start with.
+priv const FALL_SPEED: f32 = 0.5 * (corpse_slide.SLOWEST_START + corpse_slide.FASTEST_START)
+
+// What the command `fall_body` takes. Without a place the body falls where the person stands.
+@derive(std.Json) struct FallOrder { at: Vec<f32> = [], yaw: Option<f32> = .None, direction: Vec<f32> = [], speed: f32 = FALL_SPEED, clip: str = "", delay: f32 = 0.0 }
+
+@derive(std.Json) priv struct FallStarted { slot: u64, serial: u64, clip: str }
+@derive(std.Json) priv struct BodyRow { slot: u64, serial: u64, clip: str, state: str, seconds: f32, place: Vec<f32>, turn: f32, tilt: f32, speed: f32, steps: u64, questions: u64 }
+// `questions` counts what all bodies asked the level, and `poses` how often the sample made a pose for a picture. Both stand still while all bodies rest.
+@derive(std.Json) priv struct FallenState { count: u64, moving: u64, resting: u64, questions: u64, poses: u64, bodies: Vec<BodyRow> }
+// The newest body after the last step, for the checks of the compendium. `row` has the names of the track of the person. Each mark is [x, y, z, radius].
+// `turns` and `recorded` hold the bits of the turn of each bone against its parent, from the shown body and from the clip of the library.
+// The first bone carries the place of the body and is left out.
+@derive(std.Json) priv struct FallTrack { row: TrackRow, serial: u64, clip: str, state: str, seconds: f32, root: Vec<f32>, marks: Vec<Vec<f32>>, turns: Vec<u32>, recorded: Vec<u32> }
+
+@derive(Copy) priv struct FallKind { model: u64, clip: u64 }
+@derive(Copy) priv struct DrawnFall { serial: u64 = 0, is_resting: bool = false }
+
+// The bodies that a hit killed. They play a recorded fall, and `corpse_slide` moves each of them as a whole.
+struct FallenBodies {
+    slides: corpse_slide.Slides = corpse_slide.Slides.new(corpse_slide.Config { step_height: STEP_HEIGHT })
+    clips: Vec<animation.Clip> = []
+    // What the falls of `slides` play, in the same order.
+    kinds: Vec<FallKind> = []
+    drawn: Vec<DrawnFall> = Vec.filled(corpse_slide.CAPACITY, DrawnFall {})
+    // The recorded pose and the pose in the level. All bodies share them, so each list has one entry.
+    recorded: Vec<armature.Pose> = []
+    placed: Vec<armature.Pose> = []
+    pose_count: u64 = 0
+    newest: Option<corpse_slide.BodyId> = .None
+}
+
+// A body falls away from the hit: the direction of the hit against the way that the body faces.
+priv fn fall_direction(direction: math.Vec2, yaw: f32) -> u64 {
+    let (sine, cosine) = std.f32.sin_cos(yaw)
+    let forward = -direction.x * sine - direction.y * cosine
+    let right = direction.x * cosine - direction.y * sine
+    if forward.abs() >= right.abs() { return if forward > 0.0 { 1 } else { 0 } }
+    if right < 0.0 { 2 } else { RIGHT_FALL }
+}
+
+priv fn FallenBodies.read_clips(mut fallen: FallenBodies, library: animation.Library, skeleton: armature.Skeleton) fails { data_tables.DataError } {
+    if !fallen.clips.is_empty() { return }
+    let clips: Vec<animation.Clip> = []
+    for i in 0..FALL_CLIPS.len() {
+        let clip: view animation.Clip = library.clips[library.index(FALL_CLIPS[i])?]
+        clips.push(if i == RIGHT_FALL { clip.mirrored(skeleton) } else { clip.clone() })
+    }
+    fallen.clips = move clips
+}
+
+// The way of the marks through a clip depends on the size of the body, so each model has its own.
+priv fn FallenBodies.find_fall(mut fallen: FallenBodies, model: u64, clip: u64, body: CharacterModel) -> u64 fails { data_tables.DataError } {
+    if fallen.kinds.find_index({ kind => kind.model == model && kind.clip == clip }) is .Some(known) { return known }
+    let skeleton: view armature.Skeleton = body.character.skeleton
+    let fall = corpse_slide.Fall.new(fallen.clips[clip], skeleton, corpse_slide.find_marks(skeleton), body.scale)?
+    fallen.kinds.push(FallKind { model, clip })
+    fallen.slides.add_fall(move fall)
+}
+
+priv fn Game.start_fall(mut game: Game, order: FallOrder) -> corpse_slide.BodyId fails { data_tables.DataError } {
+    let model = game.model_index
+    let yaw = order.yaw ?? game.actor.body.facing
+    let position = if order.at.len() == 3 { math.Vec3.new(order.at[0], order.at[1], order.at[2]) } else { game.actor.position }
+    let direction = if order.direction.len() == 2 { math.Vec2.new(order.direction[0], order.direction[1]) } else { math.Vec2.ZERO }
+    let clip = if order.clip == "" { fall_direction(direction, yaw) } else {
+        FALL_CLIPS.find_index({ name => name == order.clip }) ?? fail data_tables.make_error("there is no recorded fall ${order.clip}. There are death_back, death_forward and death_side")
+    }
+    game.fallen.read_clips(game.actor.animations.set.library, game.library.reference_skeleton)?
+    let fall = game.fallen.find_fall(model, clip, game.library.models[model])?
+    if game.fallen.recorded.is_empty() {
+        game.fallen.recorded.push(game.library.reference_skeleton.rest_pose())
+        game.fallen.placed.push(game.library.reference_skeleton.rest_pose())
+    }
+    let id = game.fallen.slides.start(fall, position, yaw, corpse_slide.Hit { direction, speed: order.speed }, order.delay)
+    game.fallen.newest = .Some(id)
+    id
+}
+
+// The key of the player: the hit comes out of the picture, so the body falls away from the camera.
+fn Game.fall_here(mut game: Game) fails { data_tables.DataError } {
+    let (sine, cosine) = std.f32.sin_cos(game.view_camera.yaw())
+    let _ = game.start_fall(FallOrder { direction: [-sine, -cosine] })?
+}
+
+fn FallenBodies.step(mut fallen: FallenBodies, level: Level) { if level.walls is .Some(world) { fallen.slides.step(world, STEP_SECONDS) } }
+
+priv fn FallenBodies.make_pose(mut fallen: FallenBodies, library: CharacterModels, fall: u64, seconds: f32, root: armature.Transform) {
+    let kind = fallen.kinds[fall]
+    let body: view CharacterModel = library.models[kind.model]
+    corpse_slide.recorded_pose(fallen.clips[kind.clip], body.character.skeleton, body.scale, seconds, mut fallen.recorded[0])
+    body.character.skeleton.place(fallen.recorded[0], root, mut fallen.placed[0])
+}
+
+// The person is the first character of the renderer, and the fallen bodies follow. A resting body keeps its matrices, so it costs no pose.
+fn FallenBodies.show(mut fallen: FallenBodies, mut renderer: flat_renderer.Renderer, library: CharacterModels, fraction: f32) {
+    for slot in 0..fallen.slides.bodies.len() {
+        let body = fallen.slides.bodies[slot]
+        let drawn = fallen.drawn[slot]
+        if body.serial == 0 || drawn.serial == body.serial && drawn.is_resting { continue }
+        fallen.make_pose(library, body.fall, body.seconds_between(fraction), body.root_between(fraction))
+        let model: view CharacterModel = library.models[fallen.kinds[body.fall].model]
+        while renderer.characters.len() <= slot + 1 { renderer.characters.push(character_renderer.CharacterInstance { model: model.draw_model, matrices: [] }) }
+        renderer.characters[slot + 1].model = model.draw_model
+        renderer.characters[slot + 1].is_moving = !body.is_resting
+        model.character.matrices(fallen.placed[0], mut renderer.characters[slot + 1].matrices)
+        fallen.pose_count += 1
+        fallen.drawn[slot] = DrawnFall { serial: body.serial, is_resting: body.is_resting }
+    }
+}
+
+fn fall_commands() -> Vec<harness.CommandInfo> {
+    [harness.CommandInfo {
+        name: FALL_COMMAND.clone(), about: "Lets a body fall in a recorded fall. It slides on from the hit and rests on the ground. The value fallen_bodies tells its place, turn, tilt and state."
+        parameters: [
+            harness.Parameter { name: "at", kind: .Point, about: "The place of the feet, x, y and z in metres. Without it the body falls where the person stands." }
+            harness.Parameter { name: "yaw", kind: .Number, about: "The turn of the body about up in radians. With 0 it faces negative z." }
+            harness.Parameter { name: "direction", kind: .Any, about: "The direction of the hit as [x, z]. Without it the body does not slide." }
+            harness.Parameter { name: "speed", kind: .Number, about: "The speed of the slide at its start, 1.5 to 3.4 metres a second." }
+            harness.Parameter { name: "clip", kind: .Text, about: "The recorded fall. Without it the direction of the hit decides.", choices: ["death_back", "death_forward", "death_side"] }
+            harness.Parameter { name: "delay", kind: .Number, about: "The seconds that the body stands before the hit." }
+        ]
+    }]
+}
+
+fn Game.serve_falls(mut game: Game, mut app: application.App) {
+    if !app.has_harness() { return }
+    for command in app.take_commands() {
+        if command.name != FALL_COMMAND {
+            app.refuse(command, "the sample has no command ${command.name}")
+            continue
+        }
+        match command.decode<FallOrder>() {
+            .Ok(order) => {
+                try {
+                    let id = game.start_fall(order)?
+                    app.label_character(id.slot + 1, "fallen ${id.serial}")
+                    app.answer(command, FallStarted { slot: id.slot, serial: id.serial, clip: game.fallen.clip_name(game.fallen.slides.bodies[id.slot].fall) })
+                } catch { data_tables.DataError { message } => app.refuse(command, message) }
+            }
+            .Err(reason) => app.refuse(command, reason)
+        }
+    }
+}
+
+priv fn FallenBodies.clip_name(fallen: FallenBodies, fall: u64) -> str { fallen.clips[fallen.kinds[fall].clip].name.clone() }
+
+priv fn FallenBodies.state_of(fallen: FallenBodies, body: corpse_slide.Body) -> str {
+    if body.is_resting { "resting" } else if body.seconds <= 0.0 { "standing" } else if body.seconds < fallen.slides.falls[body.fall].seconds { "falling" } else { "settling" }
+}
+
+// `track` is there with --track. The newest body then publishes its joints beside those of the person.
+fn Game.publish_falls(mut game: Game, mut app: application.App, track: Option<StepTrack>, steps: u64) {
+    if !app.has_harness() { return }
+    let state = FallenState { count: 0, moving: 0, resting: 0, questions: game.fallen.slides.questions(), poses: game.fallen.pose_count, bodies: [] }
+    for slot in 0..game.fallen.slides.bodies.len() {
+        let body = game.fallen.slides.bodies[slot]
+        if body.serial == 0 { continue }
+        state.count += 1
+        if body.is_resting { state.resting += 1 } else { state.moving += 1 }
+        state.bodies.push(BodyRow {
+            slot, serial: body.serial, clip: game.fallen.clip_name(body.fall), state: game.fallen.state_of(body), seconds: body.seconds, place: inspection.from_point(body.root.p)
+            turn: body.yaw() / RADIANS_PER_DEGREE, tilt: body.tilt() / RADIANS_PER_DEGREE, speed: body.speed, steps: body.steps, questions: body.questions
+        })
+    }
+    app.publish("fallen_bodies", state)
+    if track is .Some(own) { if game.track_fall(own, steps) is .Some(row) { app.publish("fall_track", row) } }
+}
+
+priv fn turn_bits(pose: armature.Pose) -> Vec<u32> {
+    let bits: Vec<u32> = []
+    for i in 1..pose.local.len() { for x in [pose.local[i].x, pose.local[i].y, pose.local[i].z, pose.local[i].w] { bits.push(std.f32.to_bits(x)) } }
+    bits
+}
+
+// CHECK-1. The joints come from the pose that the body has after the step.
+priv fn Game.track_fall(mut game: Game, track: StepTrack, steps: u64) -> Option<FallTrack> {
+    let id = game.fallen.newest?
+    let body = game.fallen.slides.find(id)?
+    let kind = game.fallen.kinds[body.fall]
+    game.fallen.make_pose(game.library, body.fall, body.seconds, body.root)
+    let model: view CharacterModel = game.library.models[kind.model]
+    let skeleton: view armature.Skeleton = model.character.skeleton
+    let library: view animation.Library = game.actor.animations.set.library
+    let recorded = skeleton.rest_pose()
+    if kind.clip == RIGHT_FALL { game.fallen.clips[kind.clip].pose_at(skeleton, body.seconds, mut recorded) } else { library.clips[library.find(FALL_CLIPS[kind.clip])?].pose_at(skeleton, body.seconds, mut recorded) }
+    let pose: view armature.Pose = game.fallen.placed[0]
+    let row = track.read_pose(game, skeleton, pose, steps)
+    row.position = inspection.from_point(body.root.p)
+    row.yaw = body.yaw()
+    let marks: Vec<Vec<f32>> = []
+    for mark in game.fallen.slides.falls[body.fall].marks {
+        let at = pose.global[mark.bone.to_u64()].point(mark.at)
+        marks.push([at.x, at.y, at.z, mark.radius])
+    }
+    .Some(FallTrack {
+        row: move row, serial: body.serial, clip: game.fallen.clip_name(body.fall), state: game.fallen.state_of(body), seconds: body.seconds
+        root: [body.root.p.x, body.root.p.y, body.root.p.z, body.root.q.x, body.root.q.y, body.root.q.z, body.root.q.w], marks: move marks, turns: turn_bits(pose), recorded: turn_bits(recorded)
+    })
+}
