@@ -229,6 +229,7 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0, 1, 2, 3 | Grid dimensions, spacing and steps remaining, terrain and water, outgoing flux, net soil transfer | `landscape` | `erosion` |
 | 1, 2, 3, 4 | Placement window, ground heights and density bytes, roots, indirect draws | `plants_view` | `scatter` |
 | 0, 2, 3, 4, 5, 6 | View, particles, sorted indices, dispatch settings, bursts, indirect draw arguments | `effects_view` | `gpu_particles` |
 | 0 | Wave spectrum and time | `water_view` | `water_waves` |
