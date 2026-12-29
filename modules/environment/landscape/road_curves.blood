@@ -1,0 +1,148 @@
+namespace landscape
+
+@std.Json(deny_unknown_fields) @derive(Copy, Eq, std.Json)
+pub struct RoadPoint {
+    pub x: f32
+    pub z: f32
+}
+
+pub fn RoadPoint.position(p: RoadPoint) -> math.Vec2 { math.Vec2.new(p.x, p.z) }
+
+@std.Json(deny_unknown_fields) @derive(std.Json)
+pub struct RoadCurve {
+    pub points: Vec<RoadPoint>
+    pub width: f32
+    pub verge: f32
+    pub channel: u64
+}
+
+// Bound history, pairwise junction work and resampling even on grids with
+// very large spacing. No source for these authoring limits.
+pub const MAX_CURVES: u64 = 128
+pub const MAX_ROAD_POINTS: u64 = 4096
+priv const MAX_ROAD_LENGTH: f32 = 65536.0
+
+pub fn TerrainStack.road_problem(stack: TerrainStack, grid: HeightGrid) -> Option<str> {
+    if stack.roads.len() > MAX_CURVES { return .Some("Use at most $MAX_CURVES roads.") }
+    let hi = grid.max_corner()
+    let total = 0.0f32
+    let count = 0u64
+    for road in stack.roads {
+        if road.channel >= TERRAIN_LAYERS { return .Some("Choose a terrain material for the road.") }
+        if !road.width.is_finite() || !road.verge.is_finite() || road.width <= 0.0 || road.verge <= 0.0 || !(road.width + road.verge).is_finite() {
+            return .Some("Road width and verge must be finite and positive.")
+        }
+        count += road.points.len()
+        if count > MAX_ROAD_POINTS { return .Some("Use at most $MAX_ROAD_POINTS road points in total.") }
+        if road.points.len() < 2 { return .Some("A road needs at least two points.") }
+        for i in 0..road.points.len() {
+            let p = road.points[i]
+            if !p.x.is_finite() || !p.z.is_finite() || p.x < grid.origin.x || p.x > hi.x || p.z < grid.origin.y || p.z > hi.y {
+                return .Some("A road point lies outside the terrain.")
+            }
+            if i > 0 {
+                let length = p.position().distance(road.points[i - 1].position())
+                // Minimum length from polygons.smooth_polyline.
+                if length < 0.001 { return .Some("Separate neighbouring road points.") }
+                total += length
+            }
+        }
+    }
+    if total > MAX_ROAD_LENGTH { return .Some("Keep the total road length within $MAX_ROAD_LENGTH metres.") }
+    .None
+}
+
+// Interpolate the authored points before joining. A change of width
+// must not displace the centre line. Use the same spacing as join_roads.
+priv fn RoadCurve.sketch(curve: RoadCurve, index: u64) -> RoadSketch {
+    let trace = curves.Curve.smooth([math.Vec3.new(p.x, 0.0, p.z) for p in curve.points])
+    let segments = std.num.max(1u64, (trace.length() / RESAMPLE_SPACING).ceil().to_u64())
+    let line: Vec<math.Vec2> = []
+    for k in 0..segments + 1 {
+        let q = trace.point(trace.length() * (k.to_f32() / segments.to_f32()))
+        line.push(math.Vec2.new(q.x, q.z))
+    }
+    // Unique kinds keep the two source widths at an end-to-end join.
+    RoadSketch { kind: index, can_join: true, line }
+}
+
+@derive(Copy) priv struct Section { distance: f32, height: f32 }
+
+priv fn RoadBed.sections(bed: RoadBed, grid: HeightGrid) -> Map<u64, Section> {
+    let reach = bed.road.half_width + bed.road.verge_width
+    let margin = math.Vec2.splat(reach)
+    let nearest: Map<u64, Section> = Map.new()
+    for k in 1..bed.road.line.len() {
+        let a = bed.road.line[k - 1]
+        let b = bed.road.line[k]
+        let cells = grid.cells_in(a.min(b).sub(margin), a.max(b).add(margin))
+        for row in cells.first_row..cells.last_row + 1 {
+            for col in cells.first_col..cells.last_col + 1 {
+                let p = grid.point(col, row)
+                let t = polygons.segment_fraction(p, a, b)
+                let distance = p.distance(a.lerp(b, t))
+                if distance >= reach { continue }
+                let i = row * grid.cols + col
+                if nearest.lookup(i) is .Some(old) && old.distance <= distance { continue }
+                nearest.insert(i, Section { distance, height: std.f32.lerp(bed.heights[k - 1], bed.heights[k], t) })
+            }
+        }
+    }
+    nearest
+}
+
+@derive(Copy) priv struct RoadCover {
+    height: f32 = 0.0
+    total: f32 = 0.0
+    cover: f32 = 0.0
+    paint: LayerSample = LayerSample {}
+}
+
+// The caller composes changed lower samples first. Return the previous
+// footprint so a live preview can invalidate both sides of a move.
+pub fn TerrainStack.rebuild_roads(mut stack: TerrainStack, mut file: TerrainFile) -> Vec<u64> {
+    let old = std.mem.take(mut stack.road_samples)
+    for i in old { stack.compose(mut file, i) }
+    stack.courses.clear()
+    if stack.roads.is_empty() { return old }
+    let grid = file.grid()
+    let sketches = [stack.roads[i].sketch(i) for i in 0..stack.roads.len()]
+    let courses: Vec<Road> = []
+    stack.courses = join_roads(grid, move sketches)
+    for path in stack.courses {
+        let curve: view RoadCurve = stack.roads[path.kind]
+        courses.push(Road { kind: path.kind, line: path.line.clone(), half_width: curve.width * 0.5, verge_width: curve.verge })
+    }
+    let beds: Vec<RoadBed> = []
+    provide { std.tasks.Tasks.Deterministic } {
+        beds = build_road_beds(grid, courses, file.heights, [], [], [])
+    }
+    let surface: Map<u64, RoadCover> = Map.new()
+    for bed in beds {
+        let nearest = bed.sections(grid)
+        let half = bed.road.half_width
+        let channel = stack.roads[bed.road.kind].channel
+        for i in nearest.keys_view() {
+            let .Some(s) = nearest.lookup(i) else { continue }
+            let w = 1.0 - geometry.smoothstep(half, half + bed.road.verge_width, s.distance)
+            if w <= 0.0 { continue }
+            // One union mask. An overlapping verge cannot cut a hole in
+            // the main road, and neither road samples the other's paint.
+            let m = surface.lookup(i) ?? RoadCover {}
+            m.total += w
+            m.height = std.f32.lerp(m.height, s.height, w / m.total)
+            m.cover = std.f32.max(m.cover, w)
+            m.paint.value[channel] += w
+            surface.insert(i, m)
+        }
+    }
+    stack.road_samples = surface.keys()
+    for i in stack.road_samples {
+        let .Some(m) = surface.lookup(i) else { continue }
+        file.heights[i] = std.f32.lerp(file.heights[i], m.height, m.cover)
+        let paint = m.paint
+        for c in 0..TERRAIN_LAYERS { paint.value[c] *= m.cover / m.total }
+        paint.mix(mut file.weights, i * TERRAIN_LAYERS, 1.0)
+    }
+    old
+}
