@@ -29,7 +29,7 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     return out;
 }
 
-[ForceInline] float3 material_light(float4 uv) { return emission_of(uv) * settings.glow_strength; }
+[ForceInline] float3 material_light(float4 uv, float3 position) { return moving_emission(uv, position) * settings.glow_strength; }
 
 // KHR_materials_diffuse_transmission with KHR_materials_volume: the light of the sun and the lamps that comes through a body with a thickness. The thickness is the path where no shadow map gives one.
 // It takes the metal of the material without its map and the normal of the surface without its map, because this draw binds neither.
@@ -46,7 +46,7 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
 float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
     float4 color = base_color(in.uv, in.tint);
     float3 normal = normalize(in.normal);
-    float4 light = fogged(instance_light(in.position, in.emissive + material_light(in.uv) + volume_light(in, color.rgb, is_behind ? -normal : normal), in.flash), in.position);
+    float4 light = fogged(instance_light(in.position, in.emissive + material_light(in.uv, in.position) + volume_light(in, color.rgb, is_behind ? -normal : normal), in.flash), in.position);
     if (is_cut_out(color.a)) discard;
     return light;
 }
@@ -88,7 +88,7 @@ struct BlendedPoint { SurfacePoint surface; float opacity, roughness; bool is_cu
 }
 
 // The light and the flash of the instance, together with the light of the material.
-[ForceInline] float4 own_light(BlendedVertex in) { return instance_light(in.position, in.emissive + material_light(in.uv), in.flash); }
+[ForceInline] float4 own_light(BlendedVertex in) { return instance_light(in.position, in.emissive + material_light(in.uv, in.position), in.flash); }
 
 [shader("fragment")]
 float4 blended_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
