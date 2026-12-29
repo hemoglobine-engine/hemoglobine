@@ -10,10 +10,21 @@ namespace probe_light
     pub layers: u64
     pub strength: f32 = 1.0
     pub reach: f32 = 80.0
+    // A following grid uses origin as a lattice anchor. Fixed grids retain their first point.
+    pub follow_focus: bool = false
+    pub bounces: u64 = 2
 }
 
 priv struct Field {
     grid: Grid
+    anchor: math.Vec3
+    offset: math.Vec3 = math.Vec3.ZERO
+    shift: math.Vec3 = math.Vec3.ZERO
+    wrap: math.Vec3 = math.Vec3.ZERO
+    refresh: f32 = -1.0
+    traced: u64 = 0
+    scrolls: u64 = 0
+    reused: u64 = 0
     scene: Geometry
     moving: MovingGeometry = MovingGeometry {}
     acceleration: Option<Acceleration> = .None
@@ -39,7 +50,7 @@ pub struct Diffuse {
     priv ray_pipeline: Option<platform.ComputePipeline> = .None
     priv ray_problem: str = ""
     priv field: Option<Field> = .None
-    priv data: [f32; 20] = [0.0; 20]
+    priv data: [f32; 24] = [0.0; 24]
 }
 
 pub fn Diffuse.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Diffuse needs { platform.Rt } fails { platform.GpuError } {
@@ -87,7 +98,7 @@ pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
         colors.free()
         depths.free()
     }
-    light.data = [0.0; 20]
+    light.data = [0.0; 24]
 }
 
 // Rebuild explicitly after a static scene edit. A rejected replacement
@@ -97,13 +108,14 @@ pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: m
         !(grid.spacing > 0.0 && grid.reach >= grid.spacing && grid.reach <= 255.0 && grid.strength > 0.0) {
         fail platform.GpuError { message: "Probe grids need 2 to 32 samples per axis, positive spacing and strength, and a reach from one spacing to 255 m." }
     }
+    if grid.bounces < 1 || grid.bounces > 2 { fail platform.GpuError { message: "Choose one or two diffuse bounces." } }
     let scene = geometry(gpu, draws, instances, highest && light.ray_pipeline.is_some())?
     light.clear()
     let (w, h) = (grid.columns * 6, grid.rows * grid.layers)
     let colors = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
     let depths = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
     light.field = .Some(Field {
-        grid, scene, colors, depths, moving_nodes: gpu.create_ring_buffer(32), moving_faces: gpu.create_ring_buffer(64)
+        grid, anchor: grid.origin, scene, colors, depths, moving_nodes: gpu.create_ring_buffer(32), moving_faces: gpu.create_ring_buffer(64)
         lamps: gpu.create_ring_buffer(platform.shader_size<lighting.LightData>())
     })
 }
@@ -111,7 +123,7 @@ pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: m
 pub fn Diffuse.set_enabled(mut light: Diffuse, enabled: bool) {
     if enabled == light.enabled { return }
     light.enabled = enabled
-    light.data = [0.0; 20]
+    light.data = [0.0; 24]
     if light.field.take() is .Some(field) {
         field.fresh = true
         field.ray_requested = false
@@ -135,6 +147,10 @@ pub fn Diffuse.needs_update(light: Diffuse) -> bool { light.updated_layers() > 0
     pub path: str = "disabled"
     pub hardware_requested: bool = false, pub hardware_available: bool = false
     pub fallback_reason: str = ""
+    pub bounces: u64 = 0, pub following: bool = false
+    pub origin_x: f32 = 0.0, pub origin_y: f32 = 0.0, pub origin_z: f32 = 0.0, pub spacing: f32 = 0.0
+    pub columns: u64 = 0, pub rows: u64 = 0, pub layers: u64 = 0
+    pub traced_points: u64 = 0, pub scrolls: u64 = 0, pub reused_on_scroll: u64 = 0
     pub static_triangles: u64 = 0
     pub lamps: u64 = 0, pub dropped_lamps: u64 = 0
     pub moving_triangles: u64 = 0, pub skipped_models: u64 = 0
@@ -150,6 +166,10 @@ pub fn Diffuse.update_stats(light: Diffuse) -> UpdateStats {
     UpdateStats {
         path: if field.ray_active { "metal" } else { "software" }, fallback_reason: reason
         hardware_requested: field.ray_requested, hardware_available: light.ray_pipeline.is_some()
+        bounces: field.grid.bounces, following: field.grid.follow_focus
+        origin_x: field.grid.origin.x, origin_y: field.grid.origin.y, origin_z: field.grid.origin.z, spacing: field.grid.spacing
+        columns: field.grid.columns, rows: field.grid.rows, layers: field.grid.layers
+        traced_points: field.traced, scrolls: field.scrolls, reused_on_scroll: field.reused
         static_triangles: field.scene.triangles
         lamps: field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>(), dropped_lamps: field.dropped_lamps
         moving_triangles: field.moving.tree.faces.len() / 16, skipped_models: field.moving.skipped
@@ -163,11 +183,36 @@ priv fn same_lamps(a: [f32], b: [f32]) -> bool {
     true
 }
 
+// Integer coordinates relative to the original lattice avoid accumulating
+// rounding error on long walks. Floor division also wraps negative travel.
+priv fn wrap_axis(offset: f32, count: u64) -> f32 {
+    let size = count.to_f32()
+    offset - std.f32.floor(offset / size) * size
+}
+
+priv fn Field.follow(mut field: Field, focus: math.Vec3) {
+    let grid = field.grid
+    if !grid.follow_focus { return }
+    let center = focus.sub(field.anchor).scale(1.0 / grid.spacing)
+    let offset = math.Vec3.new((center.x - (grid.columns - 1).to_f32() * 0.5).round(),
+        (center.y - (grid.rows - 1).to_f32() * 0.5).round(), (center.z - (grid.layers - 1).to_f32() * 0.5).round())
+    field.shift = offset.sub(field.offset)
+    if field.shift == math.Vec3.ZERO { return }
+    field.offset = offset
+    field.grid.origin = field.anchor.add(offset.scale(grid.spacing))
+    field.wrap = math.Vec3.new(wrap_axis(offset.x, grid.columns), wrap_axis(offset.y, grid.rows), wrap_axis(offset.z, grid.layers))
+    if !field.fresh { field.scrolls += 1 }
+    if field.shift.x.abs() >= grid.columns.to_f32() || field.shift.y.abs() >= grid.rows.to_f32() || field.shift.z.abs() >= grid.layers.to_f32() {
+        field.fresh = true
+    }
+}
+
 // Call after Lights.update. Never restart the slice cursor on motion. Each
 // layer is replaced within one grid cycle, even while an object keeps moving.
-priv fn Diffuse.gather(mut light: Diffuse, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights, keep_rays: bool) -> Option<Field> needs { platform.Rt, std.tasks.Tasks } {
+priv fn Diffuse.gather(mut light: Diffuse, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights, keep_rays: bool, focus: math.Vec3 = math.Vec3.ZERO) -> Option<Field> needs { platform.Rt, std.tasks.Tasks } {
     if !light.enabled { return .None }
     let .Some(field) = light.field.take() else { return .None }
+    field.follow(focus)
     let grid = field.grid
     let half = math.Vec3.new((grid.columns - 1).to_f32(), (grid.rows - 1).to_f32(), (grid.layers - 1).to_f32()).scale(0.5 * grid.spacing)
     let (rows, dropped) = lamps.probe_rows(grid.origin.add(half), grid.reach + half.length())
@@ -191,9 +236,9 @@ pub fn Diffuse.prepare_scene(mut light: Diffuse, sky: skylight.Sky, continuous: 
 }
 
 pub fn Diffuse.prepare_frame(mut light: Diffuse, sky: skylight.Sky, continuous: bool, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights,
-        gpu: platform.Gpu, frame: platform.Frame, highest: bool) needs { platform.Rt, std.tasks.Tasks } {
+        gpu: platform.Gpu, frame: platform.Frame, highest: bool, focus: math.Vec3 = math.Vec3.ZERO) needs { platform.Rt, std.tasks.Tasks } {
     let requested = highest && light.ray_pipeline.is_some()
-    let .Some(field) = light.gather(draws, instances, lamps, requested) else { return }
+    let .Some(field) = light.gather(draws, instances, lamps, requested, focus) else { return }
     let active = false
     if requested {
         if field.acceleration.is_none() && (field.ray_inputs_changed || !field.ray_requested) {
@@ -254,25 +299,49 @@ pub fn Diffuse.prepare(mut light: Diffuse, sky: skylight.Sky, continuous: bool) 
     let d = sky.sun_direction
     let c = sky.sun_color
     let z = sky.zenith_color
-    let data: [f32; 20] = [
+    let data: [f32; 24] = [
         g.origin.x, g.origin.y, g.origin.z, g.spacing,
         g.columns.to_f32(), g.rows.to_f32(), g.layers.to_f32(), g.strength,
         d.x, d.y, d.z, g.reach,
         c.x, c.y, c.z, field.scene.count.to_f32(),
-        z.x, z.y, z.z, 0.0
+        z.x, z.y, z.z, 0.0,
+        field.wrap.x, field.wrap.y, field.wrap.z, g.bounces.to_f32()
     ]
     for i in 8..19 { if light.data[i] != data[i] { field.fresh = true } }
+    let plane = g.columns * g.rows
+    field.refresh = -1.0
     if field.fresh || !continuous {
         field.count = g.layers
+        field.traced = plane * g.layers
+        field.shift = math.Vec3.ZERO
         field.next = 0
         field.remaining = 0
         field.fresh = false
-    } else if field.remaining > 0 {
-        data[19] = field.next.to_f32()
-        field.next = (field.next + 1) % g.layers
-        field.remaining -= 1
-        field.count = 1
-    } else { field.count = 0 }
+    } else {
+        field.count = 0
+        field.traced = 0
+        if field.remaining > 0 {
+            // Advance in physical storage order, so scrolling cannot starve a slice.
+            field.refresh = ((field.next + g.layers - field.wrap.z.to_u64()) % g.layers).to_f32()
+            data[19] = field.refresh
+            field.next = (field.next + 1) % g.layers
+            field.remaining -= 1
+            field.count = 1
+            field.traced = plane
+        }
+        if field.shift != math.Vec3.ZERO {
+            // Dispatch the union of entering slabs and the rolling slice. Whole
+            // groups in the overlap return before any trace or texture store.
+            data[19] = 0.0
+            let kept_plane = (g.columns - field.shift.x.abs().to_u64()) * (g.rows - field.shift.y.abs().to_u64())
+            let kept_layers = g.layers - field.shift.z.abs().to_u64()
+            let old_z = field.refresh + field.shift.z
+            if field.refresh >= 0.0 && old_z >= 0.0 && old_z < g.layers.to_f32() { kept_layers -= 1 }
+            field.traced = plane * g.layers - kept_plane * kept_layers
+            field.count = g.layers
+        }
+    }
+    if field.grid.follow_focus && field.shift != math.Vec3.ZERO { field.reused += plane * g.layers - field.traced }
     light.data = data
     light.field = .Some(move field)
 }
@@ -290,7 +359,8 @@ pub fn Diffuse.trace(light: Diffuse, pass: platform.ComputePass) needs { platfor
     pass.set_data(30, light.data)
     pass.set_buffer(3, field.scene.faces, 0)
     pass.set_buffer(5, field.moving_faces.current_buffer(), 0)
-    pass.set_data(6, [(field.moving.tree.nodes.len() / 8).to_f32(), (field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>()).to_f32(), field.scene.triangles.to_f32(), 0.0])
+    pass.set_data(6, [(field.moving.tree.nodes.len() / 8).to_f32(), (field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>()).to_f32(), field.scene.triangles.to_f32(), 0.0,
+        field.shift.x, field.shift.y, field.shift.z, field.refresh])
     pass.set_buffer(20, field.lamps.current_buffer(), 0)
     pass.set_texture(0, field.colors)
     pass.set_texture(1, field.depths)

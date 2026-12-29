@@ -9,7 +9,7 @@ struct ProbeTriangle { float4 a_r; float4 ab_g; float4 ac_b; float4 emission; };
 [[vk::binding(3, 0)]] StructuredBuffer<ProbeTriangle> probe_faces : register(t3);
 [[vk::binding(4, 0)]] StructuredBuffer<ProbeNode> moving_probe_nodes : register(t4);
 [[vk::binding(5, 0)]] StructuredBuffer<ProbeTriangle> moving_probe_faces : register(t5);
-struct ProbeInputs { float4 counts; };
+struct ProbeInputs { float4 counts; float4 shift_refresh; };
 [[vk::binding(6, 0)]] ConstantBuffer<ProbeInputs> probe_inputs : register(b6);
 [[vk::binding(0, 1)]] [format("rgba16f")] WTexture2D<float4> bounce_out : register(u0);
 [[vk::binding(1, 1)]] [format("rgba16f")] WTexture2D<float4> distance_out : register(u1);
@@ -124,37 +124,92 @@ float3 probe_lamps(float3 hit, float3 normal, float3 to_probe) {
     return result;
 }
 
+// The same direct radiance calculation serves both hits and both traversals.
+float3 surface_radiance(float3 hit, float3 n, float3 ray, ProbeTriangle t, float3 albedo) {
+    float3 sun = probe_grid.sun_distance.xyz;
+    float cosine = saturate(dot(n, sun));
+    if (cosine > 0) {
+        uint blocker;
+        if (probe_hit(hit + 0.002 * n, sun, probe_grid.sun_distance.w, true, 0, blocker) < probe_grid.sun_distance.w) cosine = 0;
+    }
+    float3 incident = cosine * probe_grid.light_nodes.xyz + saturate(n.y) * probe_grid.sky_first.xyz;
+    incident += probe_lamps(hit, n, -ray);
+    return t.emission.xyz + albedo * incident * (1 / 3.14159265);
+}
+
+// Spherical Fibonacci directions. As before, no source for the ray budget.
+float3 probe_direction(uint index) {
+    float y = (index + 0.5) / 32 - 1;
+    float angle = 2.39996323 * index;
+    float r = sqrt(1 - y * y);
+    return float3(r * cos(angle), y, r * sin(angle));
+}
+
 groupshared float4 probe_rays[64];
 groupshared float3 probe_light_samples[64];
+groupshared float4 exits[6];
+
+// RTXGI-style relocation. Look for the nearest outward crossing of a
+// thin solid along the six axes. Stay within the probe's own half cell.
+// No source for clearance or the short-ray limit.
+float3 relocation(float3 origin, uint lane) {
+    float step = probe_grid.origin_step.w;
+    float limit = 0.4 * step;
+    if (lane < 6) {
+        float3 direction = 0;
+        direction[lane / 2] = (lane & 1) == 0 ? 1 : -1;
+        uint face;
+        float d = probe_hit(origin, direction, limit, false, 0, face);
+        if (d < limit) {
+            ProbeTriangle t = probe_triangle(face);
+            if (dot(cross(t.ab_g.xyz, t.ac_b.xyz), direction) <= 0) d = limit;
+        }
+        exits[lane] = float4(direction, d);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float4 best = float4(0, 0, 0, limit);
+    [unroll] for (uint i = 0; i < 6; ++i) if (exits[i].w < best.w) best = exits[i];
+    return best.xyz * (best.w / step + 0.05);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void trace_probes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint3 cell = group;
     cell.z += uint(probe_grid.sky_first.w);
+    float4 shift = probe_inputs.shift_refresh;
+    float3 old = float3(cell) + shift.xyz;
+    if (any(shift.xyz != 0) && all(old >= 0) && all(old < probe_grid.size_strength.xyz) && cell.z != shift.w) return;
     float3 origin = probe_grid.origin_step.xyz + float3(cell) * probe_grid.origin_step.w;
-    // Spherical Fibonacci directions. No source for the sample budget.
-    float y = (lane + 0.5) / 32 - 1;
-    float angle = 2.39996323 * lane;
-    float r = sqrt(1 - y * y);
-    float3 ray = float3(r * cos(angle), y, r * sin(angle));
-    uint face;
-    float d = probe_hit(origin, ray, probe_grid.sun_distance.w, false, 0, face);
-    float3 light = 0; // Direct sky is already included in ambient lighting.
-    if (d < probe_grid.sun_distance.w) {
+    float3 offset = relocation(origin, lane);
+    origin += offset * probe_grid.origin_step.w;
+    float3 primary = probe_direction(lane);
+    float3 ray = primary;
+    float3 light = 0;
+    float3 throughput = 1;
+    float d = probe_grid.sun_distance.w;
+    [loop] for (uint bounce = 0; bounce < uint(probe_grid.wrap_bounces.w); ++bounce) {
+        uint face;
+        float distance = probe_hit(origin, ray, probe_grid.sun_distance.w, false, 0, face);
+        if (bounce == 0) d = distance; // Only the first distance belongs in visibility.
+        if (distance >= probe_grid.sun_distance.w) break; // Sky is already in the direct term.
         ProbeTriangle t = probe_triangle(face);
         float3 n = normalize(cross(t.ab_g.xyz, t.ac_b.xyz));
         if (dot(n, ray) > 0) n = -n;
-        float3 sun = probe_grid.sun_distance.xyz;
-        float cosine = saturate(dot(n, sun));
-        if (cosine > 0) {
-            uint blocker;
-            if (probe_hit(origin + ray * d + 0.002 * n, sun, probe_grid.sun_distance.w, true, 0, blocker) < probe_grid.sun_distance.w) cosine = 0;
-        }
-        float3 incident = cosine * probe_grid.light_nodes.xyz + saturate(n.y) * probe_grid.sky_first.xyz;
-        incident += probe_lamps(origin + ray * d, n, -ray);
-        light = t.emission.xyz + float3(t.a_r.w, t.ab_g.w, t.ac_b.w) * incident * (1 / 3.14159265);
+        float3 hit = origin + ray * distance;
+        float3 albedo = float3(t.a_r.w, t.ab_g.w, t.ac_b.w);
+        light += throughput * surface_radiance(hit, n, ray, t, albedo);
+        if (bounce != 0 || probe_grid.wrap_bounces.w < 2) break;
+        // Normal plus a uniform sphere vector samples cos(theta)/pi, so
+        // Lambert's cosine and 1/pi cancel the PDF. Reverse the six lane
+        // bits to decorrelate the two samples without temporal noise.
+        float3 secondary = n + probe_direction(reversebits(lane) >> 26);
+        if (dot(secondary, secondary) < 1e-9) break;
+        ray = normalize(secondary);
+        origin = hit + 0.002 * n;
+        throughput *= saturate(albedo);
     }
-    probe_rays[lane] = float4(ray, d);
+    probe_rays[lane] = float4(primary, d);
     probe_light_samples[lane] = light;
     GroupMemoryBarrierWithGroupSync();
     if (lane >= 6) return;
@@ -169,6 +224,6 @@ void trace_probes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         weight += w;
     }
     uint2 at = probe_corner(cell) + uint2(lane, 0);
-    bounce_out.Store(at, float4(sum / weight, 1));
-    distance_out.Store(at, float4(moments / weight, 0, 1));
+    bounce_out.Store(at, float4(sum / weight, offset.z));
+    distance_out.Store(at, float4(moments / weight, offset.xy));
 }
