@@ -1,0 +1,186 @@
+namespace game_editor
+
+struct PictureBrush {
+    active: bool = false
+    over: bool = false
+    down: bool = false
+    last: u64 = 0
+    previous: Option<math.Vec2> = .None
+    sent: Option<(math.Vec2, f32)> = .None
+    stroke: TerrainEdit = TerrainEdit {}
+    captured: Set<u64> = Set.new()
+}
+
+fn TerrainDocument.queue_tiles(mut doc: TerrainDocument, edit: TerrainEdit) {
+    for tile in edit.tiles {
+        let key = tile.row * doc.file.cols + tile.col
+        if doc.touched.lookup(key) ?? false { continue }
+        doc.pending.push(key)
+        doc.touched.insert(key, true)
+    }
+}
+
+priv fn TerrainDocument.next_preview(mut doc: TerrainDocument, cursor: Option<(math.Vec2, f32)>) -> landscape.TerrainPreview {
+    let change = landscape.TerrainPreview { base: doc.base.clone() }
+    if cursor is .Some((center, radius)) { change.ring = [center.x, center.y, radius] }
+    // The harness admits 16 MB per line. No source for this smaller batch
+    // of undo tiles. Leave headroom for decimal floats and byte weights.
+    while change.tiles.len() < 128 && !doc.pending.is_empty() {
+        let .Some(key) = (try { doc.pending.pop()? }).ok() else { break }
+        doc.touched.insert(key, false)
+        let tile = TerrainTile { col: key % doc.file.cols, row: key / doc.file.cols }
+        tile.capture(doc.file)
+        let TerrainTile { col, row, heights, weights } = move tile
+        change.tiles.push(landscape.BrushTile { col, row, heights: move heights, weights: move weights })
+    }
+    change
+}
+
+fn Editor.toggle_painting(mut editor: Editor) {
+    if editor.panels.terrain.stage.active { return editor.stop_painting() }
+    if !editor.is_running() || !editor.has_command(landscape.PREVIEW_TERRAIN) || editor.stage.frame.is_none() { return }
+    let .Some(taken) = editor.panels.terrain.document.take() else { return }
+    let doc = move taken
+    if doc.original.is_some() {
+        editor.cancel_stage_gesture()
+        editor.set_mode(.Inspect)
+        editor.send_camera()
+        editor.panels.terrain.planting = false
+        editor.panels.terrain.stage = PictureBrush { active: true }
+        editor.panels.terrain.problem = ""
+        doc.pending = [key for key in doc.touched.keys_view()]
+        for key in doc.pending { doc.touched.insert(key, true) }
+    }
+    editor.panels.terrain.document = .Some(move doc)
+}
+
+fn TerrainPanel.leave_picture(mut panel: TerrainPanel) {
+    panel.finish_picture_stroke(false)
+    panel.stage = PictureBrush {}
+    if !panel.busy && panel.action.is_none() { panel.action = .Some(.Refresh) }
+}
+
+fn Editor.stop_painting(mut editor: Editor) {
+    if !editor.panels.terrain.stage.active { return }
+    editor.panels.terrain.leave_picture()
+    editor.ask(landscape.PREVIEW_TERRAIN, "{\"reset\":true}", .Quiet)
+}
+
+fn Editor.terrain_reply(mut editor: Editor, answer: Answer) {
+    if answer.is_refusal && editor.panels.terrain.stage.active {
+        editor.stop_painting()
+        editor.say(answer.text)
+    }
+}
+
+priv fn Editor.brush_center(editor: Editor) -> Option<math.Vec2> {
+    let panel: view TerrainPanel = editor.panels.terrain
+    if !panel.stage.over || editor.stage.frame.is_none() { return .None }
+    let p = editor.stage.pointer
+    let area = editor.picture_area()
+    if p.x < 0.0 || p.x >= area.w || p.y < 0.0 || p.y >= area.h { return .None }
+    let .Some(doc) = panel.document else { return .None }
+    let .Some(hit) = doc.file.brush_hit(editor.pointer_ray()) else { return .None }
+    if editor.project(hit).is_none() { return .None }
+    .Some(math.Vec2.new(hit.x, hit.z))
+}
+
+priv fn TerrainPanel.dab(mut panel: TerrainPanel, center: Option<math.Vec2>, first: bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed = (now - panel.stage.last).to_f32() * 1.0e-9
+    panel.stage.last = now
+    let .Some(hit) = center else { panel.stage.previous = .None; return }
+    let .Some(taken) = panel.document.take() else { return }
+    let doc = move taken
+    let point = hit.sub(doc.file.grid().origin).scale(1.0 / doc.file.spacing)
+    let previous = panel.stage.previous ?? point
+    panel.stage.previous = .Some(point)
+    let brush = panel.brush
+    // One map dab on press. No source for four dab strengths per second
+    // after that. A stalled game cannot accumulate more than one dab.
+    if !first { brush.strength *= std.f32.min(1.0, elapsed * 4.0) }
+    let edit = brush.paint(mut doc.file, [previous, point], doc.seed)
+    doc.queue_tiles(edit)
+    for tile in move edit.tiles {
+        if panel.stage.captured.insert(tile.row * doc.file.cols + tile.col) { panel.stage.stroke.tiles.push(move tile) }
+    }
+    panel.document = .Some(move doc)
+}
+
+fn TerrainPanel.finish_picture_stroke(mut panel: TerrainPanel, keep: bool) {
+    if !panel.stage.down { return }
+    panel.stage.down = false
+    panel.stage.previous = .None
+    panel.stage.captured = Set.new()
+    let edit = std.mem.replace(mut panel.stage.stroke, TerrainEdit {})
+    if edit.tiles.is_empty() { return }
+    let .Some(taken) = panel.document.take() else { return }
+    let doc = move taken
+    if keep {
+        doc.seed += 1
+        doc.record(move edit)
+    } else {
+        edit.exchange(mut doc.file)
+        doc.queue_tiles(edit)
+    }
+    panel.document = .Some(move doc)
+}
+
+fn Editor.paint_pointer(mut editor: Editor, event: ui.InputEvent) -> bool needs { std.sys.Clock } {
+    if editor.serves_agent || editor.is_headless { return true }
+    match event.kind {
+        .Cancel | .Blur | .Key { key: .Escape, .. } => {
+            editor.panels.terrain.stage.over = false
+            editor.panels.terrain.finish_picture_stroke(false)
+            editor.stage.pointer.is_down = false
+        }
+        .Leave => { editor.panels.terrain.stage.over = false }
+        .Down { button: .Left, .. } => {
+            if event.mods.opt { return false }
+            editor.panels.terrain.stage.over = true
+            let hit = editor.brush_center()
+            if hit.is_some() && !editor.panels.terrain.stage.down {
+                editor.panels.terrain.stage.down = true
+                editor.panels.terrain.dab(hit, true)
+            }
+        }
+        .Up { button: .Left } => {
+            if editor.stage.pointer.is_down { return false }
+            if editor.panels.terrain.stage.down {
+                let hit = editor.brush_center()
+                editor.panels.terrain.dab(hit, false)
+                editor.panels.terrain.finish_picture_stroke(true)
+            }
+        }
+        .Move => {
+            editor.panels.terrain.stage.over = true
+            if editor.stage.pointer.is_down { return false }
+            if editor.panels.terrain.stage.down {
+                let hit = editor.brush_center()
+                editor.panels.terrain.dab(hit, false)
+            }
+        }
+        _ => return editor.panels.terrain.stage.down
+    }
+    true
+}
+
+// The game wakes the editor for each shown frame, even over a still pointer.
+// Coalesce samples behind a single outstanding preview.
+fn Editor.advance_picture_brush(mut editor: Editor) needs { std.sys.Clock } {
+    if !editor.panels.terrain.stage.active { return }
+    if !editor.is_open(TERRAIN) || editor.stage.mode != .Inspect || !editor.is_running() || editor.shows_body() { return editor.stop_painting() }
+    if editor.panels.terrain.busy || editor.panels.terrain.action.is_some() || editor.has_asked_for(TERRAIN, "brush") { return }
+    let center = editor.brush_center()
+    if editor.panels.terrain.stage.down { editor.panels.terrain.dab(center, false) }
+    let .Some(taken) = editor.panels.terrain.document.take() else { return }
+    let doc = move taken
+    let radius = std.f32.max(doc.file.spacing, editor.panels.terrain.brush.radius)
+    let cursor: Option<(math.Vec2, f32)> = if center is .Some(hit) { .Some((hit, radius)) } else { .None }
+    if !doc.pending.is_empty() || cursor != editor.panels.terrain.stage.sent {
+        editor.panels.terrain.stage.sent = cursor
+        let change = doc.next_preview(cursor)
+        editor.ask_for_panel(TERRAIN, "brush", landscape.PREVIEW_TERRAIN, std.json.encode(change))
+    }
+    editor.panels.terrain.document = .Some(move doc)
+}
