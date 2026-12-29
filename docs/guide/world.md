@@ -71,6 +71,14 @@ Type a nonnegative output and a temperature from 1667 to 25000 K, then press Ent
 
 In **Light**, **Noon sun** previews a cloudless sky with the clock fixed at hour 12, 105000 lux and EV100 15. A candle can be hard to see in sunlight. To compare the lamps indoors, try zero sun, zero fill and a lower EV100. **Auto exposure** returns to the game's metering. Use **Keep in level** and save to store the sky and exposure together. **Give the light back to the game** clears global choices and leaves the lamps alone. See [physical inputs](picture.md#physical-inputs) for the calibration.
 
+### Place a fog volume
+
+In a running level, choose **Level → + → Fog volume**. The box starts on the ground at the centre of the view. In **Object**, choose **Box** or **Ellipsoid**. Move, turn or resize it in Inspect, or enter the centre and full X, Y and Z dimensions in metres and the three angles in degrees. The outline follows the shape. Press Enter after editing a field.
+
+Set **Density** between 0 and 0.2 per metre and **Colour** as a hex RGB value. **Feather** fades from zero at the boundary to full strength inside. Use zero for a hard boundary. On an ellipsoid the distance is measured along the shortest radius and the other axes fade in proportion. A width greater than the shortest radius softens even the centre.
+
+Light the fog with a lamp. Overlapping volumes add together. **Light → Fog** controls the background independently, so a single cellar can be foggy in a clear level. Low omits placements. Use Medium or higher in perspective. The limit is 64 per level, including hidden and unloaded groups. Hide to compare, undo to revert an edit and save the level to keep the placement.
+
 ### Set fog in Light
 
 Start the game, open **Light** and turn **Fog** on. Use a perspective view. **Density** controls how quickly the air hides distant objects. **Height** sets how far the fog extends above the ground plane. Lower it to keep the air clearer overhead. **Distance** ends the grid at the chosen depth. More distant objects see all the fog up to that depth. The red, green and blue sliders set the colour of scattered light. The square beside the switch shows the chosen colour.
