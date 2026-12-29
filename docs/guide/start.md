@@ -130,7 +130,9 @@ Open **Build** in the bottom panel or press ⌘K and search for **Show Build pan
 
 **Build** uses the settings on screen and the saved game files. It makes a release build in a new `out/Name.app` or `out/Name-Windows` inside the project. Use a new name to keep an earlier build. The tab shows the current step, elapsed time and output. Choose **Stop build** to cancel.
 
-Both targets include engine shaders, starter fonts and these project files when present.
+Both targets include engine shaders and starter fonts. They supply missing night sky files in `assets/sky` from the engine. Project copies of `moon.png` and `stars.bin` take precedence. Keep both together to see the same [night sky](picture.md#sun-air-stars-and-moon) during development and after export.
+
+Both targets include these project files when present.
 
 - `assets/`, `materials/`, `levels/` and `prefabs/`
 - `level.json`, `kinds.json`, `numbers.json`, `rules.json` and `terrain.json`
