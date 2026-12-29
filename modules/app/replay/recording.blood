@@ -12,6 +12,9 @@ priv const FORMAT_VERSION: u64 = 1
 priv const HEADER_BYTES: u64 = 28
 priv const CHECKSUM_BYTES: u64 = 8
 priv const INPUT_BYTES: u64 = 4
+// The length in the header of a recording that has not ended yet. A reader of replays takes such a file for a cut one.
+priv const OPEN_LENGTH: u64 = std.u64.MAX
+const OPEN_ENDING: str = ".part"
 pub const MAX_RECORDING_BYTES: u64 = 64 * 1024 * 1024
 pub const MAX_RECORDED_STEPS: u64 = (MAX_RECORDING_BYTES - HEADER_BYTES - CHECKSUM_BYTES) / INPUT_BYTES
 
@@ -39,13 +42,17 @@ priv fn read_number(bytes: [u8], at: u64, size: u64) -> u64 {
     number
 }
 
-pub fn Recording.encode(recording: Recording) -> Vec<u8> {
-    let length = HEADER_BYTES + INPUT_BYTES * recording.inputs.len() + CHECKSUM_BYTES
-    let file = std.bytes.Bytes.with_capacity(length)
+priv fn push_header(mut file: std.bytes.Bytes, length: u64, start_number: u64) {
     file.push_bytes(MARK)
     file.push_u32_le(FORMAT_VERSION.to_u32())
     file.push_u64_le(length)
-    file.push_u64_le(recording.start_number)
+    file.push_u64_le(start_number)
+}
+
+pub fn Recording.encode(recording: Recording) -> Vec<u8> {
+    let length = HEADER_BYTES + INPUT_BYTES * recording.inputs.len() + CHECKSUM_BYTES
+    let file = std.bytes.Bytes.with_capacity(length)
+    push_header(mut file, length, recording.start_number)
     for input in recording.inputs { file.push_u32_le(input) }
     let sum = checksum.fnv1a64(file.view_of())
     file.push_u64_le(sum)
@@ -67,12 +74,53 @@ pub fn Recording.decode(bytes: [u8]) -> Recording fails { RecordingError } {
     Recording { start_number: read_number(bytes, 20, 8), inputs: move inputs }
 }
 
-pub fn Recording.load(path: str) -> Recording needs { std.sys.Fs } fails { RecordingError } {
+priv fn read_recording(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RecordingError } {
     // Look at the size first, so a huge file is never read.
     let info = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail RecordingError.Unreadable(kind.message()) }
     if info.len > MAX_RECORDING_BYTES { fail RecordingError.TooLarge }
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail RecordingError.Unreadable(kind.message()) }
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail RecordingError.Unreadable(kind.message()) }
+}
+
+pub fn Recording.load(path: str) -> Recording needs { std.sys.Fs } fails { RecordingError } {
+    let bytes = read_recording(path)?
     Recording.decode(bytes)?
+}
+
+// A program that crashes writes no replay. So a recorder also adds each input number to a file with the ending `.part`, before the step is
+// played. The last number in it belongs to the step in which the program ended.
+fn begin_open_file(path: str, start_number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.bytes.Bytes.with_capacity(HEADER_BYTES)
+    push_header(mut file, OPEN_LENGTH, start_number)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move file))?
+}
+
+// The `.part` file of a crashed run can be the only recording of that crash. So the next run with the same path gives it a name of its own,
+// and this function says which.
+fn keep_open_file(record_path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open_path = "$record_path$OPEN_ENDING"
+    if !std.sys.Fs.exists(open_path)? || std.sys.Fs.stat(open_path)?.len <= HEADER_BYTES { return .None }
+    let number: u64 = 1
+    while std.sys.Fs.exists("$record_path.$number$OPEN_ENDING")? { number += 1 }
+    std.sys.Fs.rename(open_path, "$record_path.$number$OPEN_ENDING")?
+    .Some("The recording of an earlier run that did not end lies in $record_path.$number$OPEN_ENDING.")
+}
+
+fn add_to_open_file(path: str, input: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let number = std.bytes.Bytes.with_capacity(INPUT_BYTES)
+    number.push_u32_le(input)
+    let file = std.sys.Fs.open(path, .Append)?
+    let written = try { std.sys.Fs.write_all(file, number.view_of())? }
+    std.sys.Fs.close(move file)?
+    written?
+}
+
+// Reads a replay, or the `.part` file that a crashed recorder left.
+pub fn Recording.recover(path: str) -> Recording needs { std.sys.Fs } fails { RecordingError } {
+    let bytes = read_recording(path)?
+    let is_open = bytes.len() >= HEADER_BYTES && bytes[..MARK.len()] == MARK[..] && read_number(bytes, 8, 4) == FORMAT_VERSION && read_number(bytes, 12, 8) == OPEN_LENGTH
+    if !is_open { return Recording.decode(bytes)? }
+    let inputs: Vec<u32> = [read_number(bytes, HEADER_BYTES + i * INPUT_BYTES, INPUT_BYTES).to_u32() for i in 0..(bytes.len() - HEADER_BYTES) / INPUT_BYTES]
+    Recording { start_number: read_number(bytes, 20, 8), inputs: move inputs }
 }
 
 // Puts the whole file in the place of an older one, or leaves the older one as it was.

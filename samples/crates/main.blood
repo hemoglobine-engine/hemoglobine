@@ -20,6 +20,8 @@ crates                  move boxes, open a gate and break a wall
   --state FILE          with --script: write the last state for tools/compare_states.py
   --character-fingerprint  with --script: print the fingerprint of the figure
                         after each fixed step
+  --record FILE         writes the input of each fixed step into a replay file
+  --play FILE           plays a replay file and ends after its last step
   --fingerprints FILE   writes the fingerprint of each fixed step, one line
                         per step, so that two runs can be compared
 """
@@ -71,6 +73,12 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     let with_course = std.os.args().contains("--course")
     let measure_yard = with_yard && is_script && std.sys.Env.var("HEMOGLOBINE_SOLVER_PHASES") == .Some("1")
     let prints_fingerprint = is_script && std.os.args().contains("--character-fingerprint")
+    // A broken replay ends here, before a window opens. Nothing in Crates draws random numbers, so the start number is zero.
+    let tape = match move replay.InputTape.from_arguments(0) {
+        .Ok(tape) => move tape
+        .Err(message) => fail application.ScriptError { message: message.clone() }
+    }
+    let fingerprints = replay.Fingerprints.from_arguments(tape.start_number)
     let setting: Option<str> = if is_script { std.sys.Env.var("HEMOGLOBINE_PHYSICS_TRACE") } else { .None }
     let .Some(physics) = rigid_bodies.StepTrace.read(setting) else {
         fail application.ScriptError { message: "HEMOGLOBINE_PHYSICS_TRACE needs a positive first step and count, with any restore inside that interval." }
@@ -86,8 +94,6 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     let course = Course.new()
     let course_view = CourseView {}
     let trace = YardTrace {}
-    // Nothing in Crates draws random numbers, so the start number is zero.
-    let fingerprints = replay.Fingerprints.from_arguments(0)
     if measure_yard { game.bodies.set_solver_profiling(true) }
     let shapes = app.renderer.shapes
     let display = Display.new(shapes, mut app.renderer.instances)
@@ -95,15 +101,24 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     if with_yard { display.rollers = game.install_yard() }
     let far_body: Option<rigid_bodies.BodyHandle> = if std.os.args().contains("--far-body") { .Some(game.add_far_body()) } else { .None }
     let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 10.0, latitude: 47.0 })
+    // Clicks and keys wait here for the next step. Each step takes one, in their order.
+    let actions: Vec<StepAction> = []
     let runner = app.start(config)
     app.run_frames(mut runner) { mut app, mut runner =>
         let .Some(context) = app.next_frame(mut runner) else { return }
         let direction = math.Vec2.new(key_axis(app.input, .A, .D), key_axis(app.input, .W, .S))
         game.hits.clear()
         for _ in 0..app.steps.count {
+            let live = StepInput { direction, action: actions.try_remove(0) ?? .None }
+            let .Some(number) = tape.next(live.encode()) else { break }
+            let input = StepInput.decode(number)
             let first_hit = game.hits.len()
+            let had_wall = game.is_wall_standing()
+            game.act(input.action)
+            // A search for the shortest replay of this event looks for the line.
+            if had_wall && !game.is_wall_standing() { std.sys.Stdio.eprintln("$TITLE step ${game.step_count + 1}: The wall broke") }
             if physics.enabled() { physics.begin(mut game.bodies) }
-            game.step(world, direction, app.steps.seconds)
+            game.step(world, input.direction, app.steps.seconds)
             if prints_fingerprint { std.sys.Stdio.eprintln("character step=${game.step_count} fingerprint=${game.figure.fingerprint()}") }
             if physics.enabled() && physics.record(game.bodies, app.steps.seconds, game.hits[first_hit..]) is .Some(row) {
                 let record = CratesStep { rigid: move row, wall: game.wall.clone(), net: game.net.save() }
@@ -122,6 +137,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
                 fingerprints.add(state.value())
             }
         }
+        if tape.is_finished() { app.input.quit_requested = true }
         play_hits(mut app, game.hits, hit_sound)
         display.update(game, shapes, mut app.renderer.instances, app.steps.fraction, app.steps.seconds)
         if with_course { course_view.update(course, shapes, mut app.renderer.instances, app.steps.fraction) }
@@ -130,9 +146,9 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         // Sweep course camera from plan 11 S4. The pitch and field of view match the yard.
         let view = if with_course { camera.Camera.orbit(focus_point, 0.0, 52.0, 60.0, 46.0) } else if with_yard { camera.Camera.orbit(focus_point, 0.0, 52.0, 26.0, 46.0) } else { camera.Camera.orbit(focus_point, 0.0, 38.0, 20.0, 40.0) }
         let _ = app.begin_scene(view)
-        if aimed_point(app, world, game.bodies) is .Some(target) {
-            if app.input.left_pressed { game.throw_ball(target) }
-            if app.input.pressed.contains(.E) { game.blast(target) }
+        if !tape.is_playing() && aimed_point(app, world, game.bodies) is .Some(target) {
+            if app.input.left_pressed { actions.push(.Throw(game.throw_direction(target))) }
+            if app.input.pressed.contains(.E) { actions.push(.Blast(target)) }
         }
         let text_color = app.canvas.draw_list.theme.text
         let _ = app.canvas.draw_text(24.0, 36.0, "Awake: ${game.bodies.awake_count()} of ${game.bodies.count()}", game_ui.semibold(18.0), text_color, .Left)
@@ -149,9 +165,12 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     app.write_state(config, { mut file =>
         game.visit_state(mut file)
         if with_course { course.visit_state(mut file) }
+        for action in actions { file.put("waiting_action", StepInput { direction: math.Vec2.ZERO, action }.encode().to_u64()) }
     })?
     if !physics.complete() { fail application.ScriptError { message: "The script ended before the requested physics trace was complete." } }
     if measure_yard { trace.report() }
+    if tape.save() is .Some(message) { fail application.ScriptError { message: message.clone() } }
+    if tape.note is .Some(note) { std.sys.Stdio.eprintln("$TITLE: $note") }
     if fingerprints.save() is .Some(message) { fail application.ScriptError { message: message.clone() } }
 }
 

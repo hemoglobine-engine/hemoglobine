@@ -456,7 +456,7 @@ These values belong to the state:
 | Part | Room | Crates |
 |---|---|---|
 | Clock | Step count and pause sign | Step count and pause sign |
-| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, keys that wait for a step, date and hour | Thrown balls and their count, health and stage of the wall |
+| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, keys that wait for a step, date and hour | Thrown balls and their count, clicks and keys that wait for a step, health and stage of the wall |
 | Character | Place, speed, facing, ground, slide, jump timers and path | The same |
 | Bodies | None. The door and the furniture are fixed solids | Every body, joint, contact and sensor visit, the pieces and bonds of the wall, and the nodes of the net. With `--course` also the bodies of the course |
 | Random numbers | The room, the conversations, the water fight and the shuffled songs | None |
@@ -508,7 +508,7 @@ for _ in 0..app.steps.count {
 
 ### Record a run and play it again
 
-Room writes its input into a small file and plays it later:
+Room and Crates write their input into a small file and play it later:
 
 ```sh
 samples/room/run.sh --record out/walk.replay
@@ -518,11 +518,33 @@ samples/room/run.sh --play out/walk.replay --script "wait 3600" --fingerprints o
 
 A replay starts from the fresh game, so begin a recording with it too and give both runs the same `--hour`. It plays in a window, or without one beside a long `--script`, and ends after its last step. The keys and the mouse do nothing meanwhile.
 
-The file holds the start number of the random numbers and one input number of 32 bits for each fixed step. A script, a bot and a person go through the same `replay.InputTape`. The game moves by the number that `next` returns, also in a live run, so the replay takes the same path. The game decides what a number means: `samples/room/step_input.blood` keeps the walking direction, the look direction and the pressed action in it.
+The file holds the start number of the random numbers and one input number of 32 bits for each fixed step. A script, a bot and a person go through the same `replay.InputTape`. The game moves by the number that `next` returns, also in a live run, so the replay takes the same path. The game decides what a number means: `samples/room/step_input.blood` keeps the walking direction, the look direction and the pressed action in it, and `samples/crates/step_input.blood` the walking direction, and the direction of a throw or the place of an explosion.
 
 A replay holds steps and no screens. A screen that changes nothing, such as the map or the menu, leaves no trace in it. The recording ends at the last step before the state changes in another way, and the program says so at the end: things moved in the backpack, a note, a talk, a night on the sofa, the water fight, a radio that plays behind a screen, a new game or a loaded save.
 
 The engine refuses a file that is foreign, cut, of the wrong size, damaged or of an unknown version, and a file larger than 64 MiB. It names the reason and starts no run. A failed write leaves the older file as it was.
+
+While a recording runs, a file with the ending `.part` beside it takes each input number before its step is played. A complete recording removes that file. After a crash it stays, and its last number belongs to the step that crashed. The next recording with the same path keeps it as `walk.replay.1.part` and says so at the end.
+
+### Shorten a replay that fails
+
+This command shortens a replay as long as the game fails in the same way:
+
+```sh
+blood build minimize_replay.main -o out/minimize_replay
+cd samples/crates
+../../out/minimize_replay out/long.replay out/short.replay --failure "The wall broke" -- out/crates
+```
+
+The words after `--` start the game. The failure is a text that the game prints as an error. With `--crash` instead, it is the crash in which the replay ends, and the first file can be the `.part` file of a crashed recording.
+
+1. The command finds the failing step and saves the replay up to it in `out/short.replay.cut`.
+2. It takes out connected pieces, halves first and single steps at the end. The order of the rest and the start number stay.
+3. It prints the number of steps before and after, and writes the short replay.
+
+Each attempt is a run of its own without a window, so a crash ends only that attempt. It counts only with the same failure, the same exit status and the same place of the crash. The place is the function and the expression of a trap, or the signal and the functions of its backtrace. At the end no single step can go without the failure. A shorter replay can still exist. `--jobs N` plays N attempts at the same time, and `--seconds N` stops an attempt that takes too long. Such an attempt is played once more alone. If it takes too long again, the command says so, writes the shortest replay so far and ends with status 3.
+
+The game must play `--play` and `--script`, and its runs must repeat exactly. In a game of your own, print a line when the event happens, as Crates does for its wall. `replay.Minimizer` holds the search for a tool of your own.
 
 ## Tools for development
 
