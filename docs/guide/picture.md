@@ -444,6 +444,20 @@ app.present_scene(mut runner, move context, move scene_pass)
 
 Set `.Direction(axis)` for a world direction, or `.Ground` for a horizontal quad. Radius and `soft_distance` are positive metres. An invalid sprite or more than 4096 sprites in either mode rejects the entire batch. `particles.sprites.counts.refused` counts rejected batches across frames. In Room, try `--shot sprites.png --at -0.6,1.9 --yaw 0 --pitch -50 --sprites` to see the three orientations and seed comparisons.
 
+### Ribbon trails
+
+`effects_view.ParticleRenderer` also draws one smooth band of light through a list of points, for a blade, a projectile or an electric arc.
+
+```blood
+let points = [effects.RibbonPoint { position: hilt, width: 0.0, opacity: 0.0 }, effects.RibbonPoint { position: middle, width: 0.08, opacity: 0.6 }, effects.RibbonPoint { position: tip, width: 0.16 }]
+let accepted = particles.ribbons.add(app.renderer.view, points, effects.RibbonLook { color: math.Vec3.new(0.4, 1.6, 3.0) }, .Add)
+app.renderer.request_soft_depth()
+```
+
+Upload and draw as for sprites, with `app.renderer.soft_depth()`. Between two points the width in metres and the opacity change evenly. The band faces the camera and has a brighter core and soft edges. It takes `.Add` or `.Cover`, fades over `soft_distance` metres in front of a surface, and lies behind solid things in front of it. A band thinner than two pixels keeps two pixels and loses opacity.
+
+One frame takes 4096 points for each blend mode. A trail with fewer than two points, an invalid number or more points than the mode has left is refused whole. `particles.ribbons.counts.refused` counts the refusals. Publish it to see it in the editor, as Room does with `ribbon_trails_refused`. In Room, try `--shot trails.png --at -0.6,1.9 --yaw 0 --pitch -50 --trails`.
+
 ### Volumetric fog
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
