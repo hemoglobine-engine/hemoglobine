@@ -1,0 +1,214 @@
+namespace stage_character
+
+// RIG-1, shares of the body height. The leg gives the height: L = 0.522 H.
+priv const LEG_SHARE: f32 = 0.522
+priv const HEEL_BACK: f32 = 0.026
+priv const BALL_AHEAD: f32 = 0.091
+priv const TIP_AHEAD: f32 = 0.144
+// FEET-7
+priv const SOFT_FROM: f32 = 0.9937
+priv const SOFT_RANGE: f32 = 0.0061
+// FEET-12 d
+priv const MOST_DROP: f32 = 0.4
+
+const RADIANS: f32 = 0.017_453_293
+
+struct Leg {
+    pelvis: u64, hip: u64, knee: u64, ankle: u64, toe: Option<u64>
+    length: f32
+    // Heel, ball and tip of the toes on the sole. The tip hangs on the toe bone where there is one.
+    points: [math.Vec3; 3]
+    // Where each point lies on the flat sole, forward of the heel.
+    along: [f32; 3]
+    bend: math.Vec3
+}
+
+// Where the character stands: metres, a turn about Y and a uniform scale.
+@derive(Copy) pub struct Root { pub position: math.Vec3, pub rotation: math.Quat, pub size: f32 }
+pub const Root.UNIT: Root = Root { position: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rotation: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, size: 1.0 }
+
+// From the space of the model into the world.
+pub fn Root.point(root: Root, p: math.Vec3) -> math.Vec3 { root.position.add(root.rotation.mul_vec3(p.scale(root.size))) }
+pub fn Root.inverse_point(root: Root, p: math.Vec3) -> math.Vec3 { root.rotation.conjugate().mul_vec3(p.sub(root.position)).scale(1.0 / root.size) }
+
+// One foot in the world.
+@derive(Copy) struct Sole { ankle: math.Vec3, points: [math.Vec3; 3] }
+
+// FEET-1. The flat footprint in the world. It stays until the foot leaves the ground.
+@derive(Copy) struct Print { heel: math.Vec3, ahead: math.Vec3, yaw: f32 }
+
+// What the hold adds to the foot of the clip.
+@derive(Copy) struct Shift { move_by: math.Vec3 = math.Vec3.ZERO, turn: f32 = 0.0 }
+
+fn globals(rig: skeleton.Rig, local: [skeleton.BoneTransform]) -> Vec<skeleton.BoneTransform> {
+    let out: Vec<skeleton.BoneTransform> = Vec.with_capacity(local.len())
+    for i in 0..local.len() {
+        let parent = rig.parents[i]
+        out.push(if parent < 0 { local[i] } else { out[parent.to_u64()].compose(local[i]) })
+    }
+    out
+}
+
+priv fn hangs_on(rig: skeleton.Rig, bone: u64, above: u64) -> bool {
+    let up = rig.parents[bone]
+    while up >= 0 && up.to_u64() != above { up = rig.parents[up.to_u64()] }
+    up >= 0
+}
+
+// An animal may carry the bone names of a person. Its head lies ahead of the hips and not above them.
+priv fn stands_upright(rig: skeleton.Rig, pelvis: u64) -> bool {
+    let .Some(head) = retarget.imported_bone(rig, "head") else { return true }
+    let way = rig.model_rest_pose[head].position.sub(rig.model_rest_pose[pelvis].position)
+    way.y > std.f32.hypot(way.x, way.z)
+}
+
+// Left, then right. Empty when the rig has no two human legs.
+fn find_legs(rig: skeleton.Rig, floor: f32) -> Vec<Leg> {
+    let rest: view Vec<skeleton.BoneTransform> = rig.model_rest_pose
+    let joints: Vec<(u64, u64, u64)> = []
+    let out: Vec<Leg> = []
+    for side in ["l", "r"] {
+        let (Some(hip), Some(knee), Some(ankle)) = (retarget.imported_bone(rig, "thigh_$side"), retarget.imported_bone(rig, "calf_$side"), retarget.imported_bone(rig, "foot_$side")) else { return out }
+        if rig.parents[hip] < 0 || !hangs_on(rig, knee, hip) || !hangs_on(rig, ankle, knee) || !stands_upright(rig, rig.parents[hip].to_u64()) { return out }
+        joints.push((hip, knee, ankle))
+    }
+    let across = rest[joints[1].0].position.sub(rest[joints[0].0].position)
+    let front = math.Vec3.Y.cross(across)
+    let front = math.Vec3.new(front.x, 0.0, front.z).normalize_or_zero()
+    if front.length_sq() == 0.0 { return out }
+    for f in 0..2 {
+        let (hip, knee, ankle) = joints[f]
+        let a = rest[ankle].position
+        let length = rest[hip].position.distance(rest[knee].position) + rest[knee].position.distance(a)
+        let height = (length + a.y - floor) / LEG_SHARE
+        let toe = retarget.imported_bone(rig, if f == 0 { "ball_l" } else { "ball_r" })
+        if toe is .Some(i) && rig.parents[i] != ankle.to_i64() { toe = .None }
+        let ahead = front
+        let ball_long = BALL_AHEAD * height
+        if toe is .Some(i) {
+            let way = rest[i].position.sub(a)
+            let flat = math.Vec3.new(way.x, 0.0, way.z)
+            if flat.length() > 1.0e-4 {
+                ahead = flat.normalize_or_zero()
+                ball_long = HEEL_BACK * height + flat.length()
+            }
+        }
+        let heel = math.Vec3.new(a.x, floor, a.z).sub(ahead.scale(HEEL_BACK * height))
+        let tip_long = ball_long + (TIP_AHEAD - BALL_AHEAD) * height
+        let holder = toe ?? ankle
+        out.push(Leg {
+            pelvis: rig.parents[hip].to_u64(), hip, knee, ankle, toe, length
+            points: [local_point(rest[ankle], heel), local_point(rest[ankle], heel.add(ahead.scale(ball_long))), local_point(rest[holder], heel.add(ahead.scale(tip_long)))]
+            along: [0.0, ball_long, tip_long]
+            // FEET-9. The knee points where pelvis and foot point. The thigh carries this direction, so it turns with the body.
+            bend: rest[hip].rotation.conjugate().mul_vec3(front.add(ahead).normalize_or_zero())
+        })
+    }
+    out
+}
+
+priv fn local_point(bone: skeleton.BoneTransform, p: math.Vec3) -> math.Vec3 { bone.rotation.conjugate().mul_vec3(p.sub(bone.position)) }
+priv fn model_point(bone: skeleton.BoneTransform, p: math.Vec3) -> math.Vec3 { bone.position.add(bone.rotation.mul_vec3(p)) }
+
+fn Leg.sole(leg: Leg, pose: [skeleton.BoneTransform], root: Root) -> Sole { leg.sole_of(pose[leg.ankle], pose[leg.toe ?? leg.ankle], root) }
+
+fn Leg.sole_of(leg: Leg, foot: skeleton.BoneTransform, toe: skeleton.BoneTransform, root: Root) -> Sole {
+    Sole { ankle: root.point(foot.position), points: [root.point(model_point(foot, leg.points[0])), root.point(model_point(foot, leg.points[1])), root.point(model_point(toe, leg.points[2]))] }
+}
+
+fn Sole.lowest(sole: Sole) -> u64 {
+    let best: u64 = 0
+    for i in 1..3 { if sole.points[i].y < sole.points[best].y { best = i } }
+    best
+}
+
+fn Sole.yaw(sole: Sole) -> f32 {
+    let way = sole.points[1].sub(sole.points[0])
+    std.f32.atan2(way.x, way.z)
+}
+
+fn Leg.print_of(leg: Leg, sole: Sole, size: f32, ground: f32) -> Print {
+    let yaw = sole.yaw()
+    let (s, c) = std.f32.sin_cos(yaw)
+    let ahead = math.Vec3.new(s, 0.0, c).scale(size)
+    let i = sole.lowest()
+    let p = sole.points[i]
+    Print { heel: math.Vec3.new(p.x, ground, p.z).sub(ahead.scale(leg.along[i])), ahead, yaw }
+}
+
+// The print of the same foot when the body above it has turned about a vertical line.
+fn Print.turned(print: Print, about: math.Vec3, yaw: f32) -> Print {
+    let q = math.Quat.from_rotation_y(yaw)
+    Print { heel: about.add(q.mul_vec3(print.heel.sub(about))), ahead: q.mul_vec3(print.ahead), yaw: print.yaw + yaw }
+}
+
+fn Leg.middle(leg: Leg, print: Print) -> math.Vec3 { print.heel.add(print.ahead.scale(leg.along[1] * 0.5)) }
+
+// The larger way of heel or ball from one print to the other, on the ground.
+fn Leg.way(leg: Leg, a: Print, b: Print) -> f32 {
+    let far = 0.0f32
+    for i in 0..2 {
+        let d = a.heel.add(a.ahead.scale(leg.along[i])).sub(b.heel.add(b.ahead.scale(leg.along[i])))
+        far = std.f32.max(far, std.f32.hypot(d.x, d.z))
+    }
+    far
+}
+
+// FEET-6. The foot keeps the pitch of the clip and turns about the point of the sole that carries it: heel, ball or tip.
+// Two points are equally low only when the sole between them is flat, so the change of the point moves nothing.
+fn Leg.hold(leg: Leg, print: Print, sole: Sole) -> Shift {
+    let turn = skeleton.wrap_angle(print.yaw - sole.yaw())
+    let q = math.Quat.from_rotation_y(turn)
+    let i = sole.lowest()
+    let ankle = print.heel.add(print.ahead.scale(leg.along[i])).sub(q.mul_vec3(sole.points[i].sub(sole.ankle)))
+    Shift { move_by: ankle.sub(sole.ankle), turn }
+}
+
+// FEET-7. How far the hip goes down so that the leg reaches the ankle, softly before it is straight.
+priv fn reach_drop(hip: math.Vec3, ankle: math.Vec3, full: f32) -> f32 {
+    let x = hip.distance(ankle) / full
+    if x <= SOFT_FROM { return 0.0 }
+    let r = full * (SOFT_FROM + SOFT_RANGE * (1.0 - std.f32.exp(-(x - SOFT_FROM) / SOFT_RANGE)))
+    let flat = std.f32.hypot(hip.x - ankle.x, hip.z - ankle.z)
+    std.f32.max(hip.y - ankle.y - std.f32.sqrt(std.f32.max(r * r - flat * flat, 0.0)), 0.0)
+}
+
+// FEET-2. The pelvis first, then both legs. The result is the pose in the space of the model.
+fn place_feet(rig: skeleton.Rig, legs: [Leg], mut local: Vec<skeleton.BoneTransform>, root: Root, shifts: [Shift; 2]) -> Vec<skeleton.BoneTransform> {
+    let pose = globals(rig, local)
+    let goals = [math.Vec3.ZERO, math.Vec3.ZERO]
+    let drop = 0.0f32
+    for f in 0..2 {
+        let leg: view Leg = legs[f]
+        goals[f] = root.inverse_point(root.point(pose[leg.ankle].position).add(shifts[f].move_by))
+        let full = pose[leg.hip].position.distance(pose[leg.knee].position) + pose[leg.knee].position.distance(pose[leg.ankle].position)
+        drop = std.f32.max(drop, reach_drop(pose[leg.hip].position, goals[f], full))
+    }
+    drop = std.f32.min(drop, MOST_DROP)
+    for i in 0..local.len() { if rig.parents[i] < 0 { local[i].position.y -= drop } }
+    for f in 0..2 {
+        let leg: view Leg = legs[f]
+        let hip = pose[leg.hip].position.sub(math.Vec3.Y.scale(drop))
+        let thigh = pose[leg.knee].position.sub(pose[leg.hip].position)
+        let shank = pose[leg.ankle].position.sub(pose[leg.knee].position)
+        // FEET-9. A foot that the hold turns takes the knee half of the way with it.
+        let pole = hip.add(math.Quat.from_rotation_y(shifts[f].turn * 0.5).mul_vec3(pose[leg.hip].rotation.mul_vec3(leg.bend)))
+        // FEET-8. Both bones keep the length that the clip gives them.
+        let (knee, ankle) = skeleton.solve_two_bone_ik(hip, thigh.length(), shank.length(), goals[f], pole)
+        let upper = arc(thigh, knee.sub(hip))
+        let lower = arc(upper.mul_vec3(shank), ankle.sub(knee)).mul(upper)
+        let foot = math.Quat.from_rotation_y(shifts[f].turn).mul(pose[leg.ankle].rotation)
+        local[leg.hip].rotation = under(rig, pose, leg.hip, math.Quat.IDENTITY, upper.mul(pose[leg.hip].rotation))
+        local[leg.knee].rotation = under(rig, pose, leg.knee, upper, lower.mul(pose[leg.knee].rotation))
+        local[leg.ankle].rotation = under(rig, pose, leg.ankle, lower, foot)
+    }
+    globals(rig, local)
+}
+
+priv fn arc(from: math.Vec3, to: math.Vec3) -> math.Quat { math.Quat.from_rotation_arc(from.normalize_or_zero(), to.normalize_or_zero()) }
+
+// The local rotation of a joint whose parent has been turned by `turned`.
+priv fn under(rig: skeleton.Rig, pose: [skeleton.BoneTransform], joint: u64, turned: math.Quat, wanted: math.Quat) -> math.Quat {
+    let parent = turned.mul(pose[rig.parents[joint].to_u64()].rotation)
+    parent.conjugate().mul(wanted).normalize_or_identity()
+}

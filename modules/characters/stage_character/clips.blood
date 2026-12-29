@@ -1,0 +1,194 @@
+namespace stage_character
+
+// GATE-05. A sole point this close to the ground touches it.
+priv const TOUCH: f32 = 0.005
+// FEET-3. A shorter contact, or a shorter gap in one, is noise of the recording.
+priv const SHORTEST: f32 = 0.1
+// CHECK-2 asks for 60 pictures per second. Contacts are planned at twice that rate.
+const STEP: f32 = 0.008333333
+// TIME-8. A clip that does not close spreads the difference over this time.
+priv const SEAM: f32 = 0.33
+
+// A share of the loop. `to` passes 1 when the contact runs over the seam.
+@derive(Copy) struct Span { from: f32, to: f32 }
+
+// What the clip does by itself, measured once.
+struct ClipFacts {
+    // None holds the rest pose.
+    clip: Option<skeleton.Clip>
+    duration: f32
+    travel: math.Vec3 = math.Vec3.ZERO
+    seam: Vec<skeleton.BoneTransform> = []
+    contacts: Vec<Vec<Span>> = []
+    stands: bool = false
+    stride: f32 = 0.0
+}
+
+pub fn find_clip(rig: skeleton.Rig, name: str) -> Option<skeleton.Clip> {
+    let names = rig.clip_names()
+    if character_mesh.find_clip_name(names, name) is .Some(i) { rig.find_clip(names[i]) } else { .None }
+}
+
+pub fn clip_problem(rig: skeleton.Rig, name: str) -> Option<str> {
+    if find_clip(rig, name).is_some() { return .None }
+    let names = rig.clip_names()
+    if names.is_empty() { return .Some("The character has no clip \"$name\". It has no clips at all.") }
+    let list = std.text.join(names, ", ")
+    .Some("The character has no clip \"$name\". Its clips: $list.")
+}
+
+const ClipFacts.WHOLE_LOOP: Span = Span { from: 0.0, to: 1.0 }
+
+// The rest pose stands.
+fn ClipFacts.rest() -> ClipFacts { ClipFacts { clip: .None, duration: 0.0, contacts: [[ClipFacts.WHOLE_LOOP], [ClipFacts.WHOLE_LOOP]], stands: true } }
+
+// The bone that carries the body: the pelvis, or the first bone from which more than one bone goes out.
+priv fn trunk_of(rig: skeleton.Rig, legs: [Leg]) -> u64 {
+    if legs.len() == 2 { return legs[0].pelvis }
+    let below = Vec.filled(rig.parents.len(), 0u64)
+    for up in rig.parents { if up >= 0 { below[up.to_u64()] += 1 } }
+    for i in 0..below.len() { if below[i] > 1 { return i } }
+    0
+}
+
+fn ClipFacts.measure(rig: skeleton.Rig, clip: skeleton.Clip, legs: [Leg]) -> ClipFacts {
+    let facts = ClipFacts { clip: .Some(clip), duration: rig.duration(clip) }
+    let first = rig.sample_time(clip, 0.0)
+    let last = rig.sample_time(clip, facts.duration * 0.999999)
+    if facts.duration > 0.0 {
+        // The timeline moves the character. Take the travel out of the clip.
+        let trunk = trunk_of(rig, legs)
+        let moved = clip_globals(rig, last)[trunk].position.sub(clip_globals(rig, first)[trunk].position)
+        facts.travel = math.Vec3.new(moved.x, 0.0, moved.z)
+    }
+    for i in 0..rig.parents.len() {
+        let a = rig.sample_at(first, i)
+        let b = rig.sample_at(last, i)
+        let gap = b.position.sub(a.position)
+        if rig.parents[i] < 0 { gap = gap.sub(facts.travel) }
+        facts.seam.push(skeleton.BoneTransform { position: gap, rotation: b.rotation.mul(a.rotation.conjugate()).normalize_or_identity() })
+    }
+    if legs.len() == 2 { facts.find_contacts(rig, legs) }
+    facts
+}
+
+priv fn clip_globals(rig: skeleton.Rig, moment: skeleton.SampleTime) -> Vec<skeleton.BoneTransform> {
+    let local = [rig.sample_at(moment, i) for i in 0..rig.parents.len()]
+    globals(rig, local)
+}
+
+// The local pose of one bone at a phase counted in loops.
+fn ClipFacts.bone(facts: ClipFacts, rig: skeleton.Rig, phase: f32, moment: Option<skeleton.SampleTime>, bone: u64) -> skeleton.BoneTransform {
+    let .Some(moment) = moment else { return rig.rest_pose[bone] }
+    let out = rig.sample_at(moment, bone)
+    if facts.duration <= 0.0 { return out }
+    let share = phase - std.f32.floor(phase)
+    if rig.parents[bone] < 0 { out.position = out.position.sub(facts.travel.scale(share)) }
+    let blend = std.f32.min(SEAM, facts.duration * 0.5)
+    let since = share * facts.duration
+    if phase < 1.0 || since >= blend { return out }
+    // TIME-6. Spread a loop that does not close over its seam.
+    let left = 1.0 - skeleton.smoothstep(0.0, 1.0, since / blend)
+    let gap = facts.seam[bone]
+    out.position = out.position.add(gap.position.scale(left))
+    out.rotation = math.Quat.IDENTITY.slerp(gap.rotation, left).mul(out.rotation).normalize_or_identity()
+    out
+}
+
+fn ClipFacts.moment(facts: ClipFacts, rig: skeleton.Rig, phase: f32) -> Option<skeleton.SampleTime> {
+    if facts.clip is .Some(clip) { .Some(rig.sample_time(clip, (phase - std.f32.floor(phase)) * facts.duration)) } else { .None }
+}
+
+// One bone in the space of the model, from the bones above it alone.
+fn ClipFacts.model_bone(facts: ClipFacts, rig: skeleton.Rig, phase: f32, moment: Option<skeleton.SampleTime>, bone: u64) -> skeleton.BoneTransform {
+    let out = facts.bone(rig, phase, moment, bone)
+    let up = rig.parents[bone]
+    while up >= 0 {
+        out = facts.bone(rig, phase, moment, up.to_u64()).compose(out)
+        up = rig.parents[up.to_u64()]
+    }
+    out
+}
+
+fn ClipFacts.touches(facts: ClipFacts, foot: u64, phase: f32) -> bool {
+    let x = phase - std.f32.floor(phase)
+    for span in facts.contacts[foot] { if x >= span.from && x < span.to || x + 1.0 < span.to { return true } }
+    false
+}
+
+fn ClipFacts.sole(facts: ClipFacts, rig: skeleton.Rig, leg: Leg, phase: f32, moment: Option<skeleton.SampleTime>, root: Root) -> Sole {
+    let foot = facts.model_bone(rig, phase, moment, leg.ankle)
+    leg.sole_of(foot, if leg.toe is .Some(toe) { facts.model_bone(rig, phase, moment, toe) } else { foot }, root)
+}
+
+// FEET-3. Recorded clips: a foot stands while its lowest sole point is on the ground of the clip.
+priv fn ClipFacts.find_contacts(mut facts: ClipFacts, rig: skeleton.Rig, legs: [Leg]) {
+    let n = std.num.max(std.f32.ceil(facts.duration / STEP).to_u64(), 1)
+    let low: Vec<Vec<f32>> = [Vec.with_capacity(n), Vec.with_capacity(n)]
+    let heels: Vec<Vec<math.Vec3>> = [Vec.with_capacity(n), Vec.with_capacity(n)]
+    let ground = std.f32.INFINITY
+    for i in 0..n {
+        let phase = i.to_f32() / n.to_f32()
+        let moment = facts.moment(rig, phase)
+        for f in 0..2 {
+            let sole = facts.sole(rig, legs[f], phase, moment, Root.UNIT)
+            let height = sole.points[sole.lowest()].y
+            low[f].push(height)
+            heels[f].push(sole.points[0])
+            ground = std.f32.min(ground, height)
+        }
+    }
+    let shortest = std.f32.ceil(SHORTEST / facts.duration * n.to_f32()).to_u64()
+    let strides = 0.0f32
+    let counted = 0.0f32
+    facts.stands = true
+    for f in 0..2 {
+        let down = [height <= ground + TOUCH for height in low[f]]
+        flip_short(mut down, false, shortest)
+        flip_short(mut down, true, shortest)
+        let spans: Vec<Span> = []
+        for run in runs_of(down, true) {
+            spans.push(Span { from: run.0.to_f32() / n.to_f32(), to: (run.0 + run.1).to_f32() / n.to_f32() })
+            if run.1 < n && run.1 > 1 {
+                // FEET-15. A standing foot goes back under the body exactly as fast as the body goes forward.
+                let from = heels[f][run.0]
+                let to = heels[f][(run.0 + run.1 - 1) % n]
+                strides += std.f32.hypot(to.x - from.x, to.z - from.z) / (run.1 - 1).to_f32() * n.to_f32()
+                counted += 1.0
+            }
+        }
+        if spans.len() != 1 || spans[0].to - spans[0].from < 1.0 { facts.stands = false }
+        facts.contacts.push(move spans)
+    }
+    if counted > 0.0 { facts.stride = strides / counted }
+}
+
+// First index and length of each run in a loop.
+priv fn runs_of(flags: [bool], value: bool) -> Vec<(u64, u64)> {
+    let n = flags.len()
+    let out: Vec<(u64, u64)> = []
+    let edge = n
+    for i in 0..n { if edge == n && flags[i] != value { edge = i } }
+    if edge == n {
+        out.push((0, n))
+        return out
+    }
+    let long: u64 = 0
+    for k in 1..=n {
+        let i = (edge + k) % n
+        if k < n && flags[i] == value {
+            long += 1
+            continue
+        }
+        if long > 0 { out.push(((edge + k - long) % n, long)) }
+        long = 0
+    }
+    out
+}
+
+priv fn flip_short(mut flags: Vec<bool>, value: bool, most: u64) {
+    for run in runs_of(flags, value) {
+        if run.1 >= most || run.1 == flags.len() { continue }
+        for k in 0..run.1 { flags[(run.0 + k) % flags.len()] = !value }
+    }
+}
