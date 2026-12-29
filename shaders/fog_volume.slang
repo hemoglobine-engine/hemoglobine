@@ -56,12 +56,25 @@
     float density = fog_grid.medium.x * exp(-max(point.y - fog_grid.medium.y, 0) / fog_grid.medium.z);
     float4 medium = float4(fog_grid.albedo_phase.rgb, 1) * density;
     for (uint i = 0; i < fog_grid.regions; i++) {
-        float3 margin = min(point - fog_regions.low[i].xyz, fog_regions.high[i].xyz - point);
+        float4 center = fog_regions.center_density[i];
+        float4 size = fog_regions.radii_feather[i];
+        float3 offset = point - center.xyz;
+        // Reject distant cells with the bounding sphere before rotating.
+        if (dot(offset, offset) > dot(size.xyz, size.xyz)) continue;
+        float4 q = fog_regions.inverse_turn[i];
+        // Vector part of q * (offset, 0) * conjugate(q), for a unit quaternion.
+        float3 local = offset + 2 * cross(q.xyz, cross(q.xyz, offset) + q.w * offset);
+        float3 margin = size.xyz - abs(local);
         float edge = min(min(margin.x, margin.y), margin.z);
         if (edge < 0) continue;
-        float fade = fog_regions.high[i].w;
-        float share = fade > 0 ? smoothstep(0, fade, edge) : 1;
-        medium += float4(fog_regions.color[i].rgb, 1) * (fog_regions.low[i].w * share);
+        float4 color = fog_regions.color_shape[i];
+        if (color.w > 0) {
+            // Similar inner ellipsoids, with feather measured on the shortest axis.
+            edge = (1 - length(local / size.xyz)) * min(min(size.x, size.y), size.z);
+            if (edge < 0) continue;
+        }
+        float share = size.w > 0 ? smoothstep(0, size.w, edge) : 1;
+        medium += float4(color.rgb, 1) * (center.w * share);
     }
     return medium;
 }
