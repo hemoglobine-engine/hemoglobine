@@ -46,6 +46,9 @@ priv struct Field {
 
 pub struct Diffuse {
     priv enabled: bool = true
+    priv choice: Option<u64> = .None
+    priv level_revision: Option<(u64, u64)> = .None
+    priv build_problem: str = ""
     priv pipeline: platform.ComputePipeline
     priv ray_pipeline: Option<platform.ComputePipeline> = .None
     priv ray_problem: str = ""
@@ -88,6 +91,9 @@ pub fn Diffuse.reloaded(mut light: Diffuse, gpu: platform.Gpu, shaders: shader_l
 }
 
 pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
+    light.level_revision = .None
+    light.build_problem = ""
+    light.choice = .None
     if light.field.take() is .Some(field) {
         let Field { scene, acceleration, moving_nodes, moving_faces, lamps, colors, depths, .. } = move field
         if move acceleration is .Some(rays) { rays.free() }
@@ -133,13 +139,39 @@ pub fn Diffuse.set_enabled(mut light: Diffuse, enabled: bool) {
     }
 }
 
+// Only automatic fields follow level revisions. Explicit builds remain
+// transactional and use the game's own dimensions and rebuild policy.
+pub fn Diffuse.select(mut light: Diffuse, choice: Option<u64>, revision: (u64, u64)) -> bool needs { platform.Rt } {
+    if choice.is_none() && light.level_revision.is_some() { light.clear() }
+    if light.choice != choice {
+        light.choice = choice
+        light.data = [0.0; 24]
+        if light.field.take() is .Some(field) {
+            field.fresh = true
+            light.field = .Some(move field)
+        }
+    }
+    if !light.active() || choice.is_none() || light.level_revision == .Some(revision) { return false }
+    light.level_revision.is_some() || light.field.is_none()
+}
+
+pub fn Diffuse.level_built(mut light: Diffuse, revision: (u64, u64), choice: Option<u64>, problem: str) needs { platform.Rt } {
+    // Never show the old scene if the replacement is empty or invalid.
+    if problem != "" { light.clear() }
+    light.level_revision = .Some(revision)
+    light.choice = choice
+    light.build_problem = problem.clone()
+}
+
+priv fn Diffuse.active(light: Diffuse) -> bool { light.enabled && light.choice != .Some(0) }
+
 pub fn Diffuse.images(light: Diffuse) -> Option<[platform.TextureRef; 2]> {
-    if !light.enabled { return .None }
+    if !light.active() { return .None }
     let .Some(field) = light.field else { return .None }
     .Some([field.colors.as_ref(), field.depths.as_ref()])
 }
 
-pub fn Diffuse.updated_layers(light: Diffuse) -> u64 { if light.enabled && light.field is .Some(field) { field.count } else { 0 } }
+pub fn Diffuse.updated_layers(light: Diffuse) -> u64 { if light.active() && light.field is .Some(field) { field.count } else { 0 } }
 
 pub fn Diffuse.needs_update(light: Diffuse) -> bool { light.updated_layers() > 0 }
 
@@ -158,15 +190,15 @@ pub fn Diffuse.needs_update(light: Diffuse) -> bool { light.updated_layers() > 0
 }
 
 pub fn Diffuse.update_stats(light: Diffuse) -> UpdateStats {
-    if !light.enabled { return UpdateStats {} }
-    let .Some(field) = light.field else { return UpdateStats {} }
+    if !light.active() { return UpdateStats {} }
+    let .Some(field) = light.field else { return UpdateStats { fallback_reason: light.build_problem.clone() } }
     let reason = if !field.ray_requested || field.ray_active { "" }
         else if light.ray_problem != "" { light.ray_problem.clone() }
         else { "Metal could not build the probe scene. Using the software tree for this geometry." }
     UpdateStats {
         path: if field.ray_active { "metal" } else { "software" }, fallback_reason: reason
         hardware_requested: field.ray_requested, hardware_available: light.ray_pipeline.is_some()
-        bounces: field.grid.bounces, following: field.grid.follow_focus
+        bounces: light.choice ?? field.grid.bounces, following: field.grid.follow_focus
         origin_x: field.grid.origin.x, origin_y: field.grid.origin.y, origin_z: field.grid.origin.z, spacing: field.grid.spacing
         columns: field.grid.columns, rows: field.grid.rows, layers: field.grid.layers
         traced_points: field.traced, scrolls: field.scrolls, reused_on_scroll: field.reused
@@ -210,7 +242,7 @@ priv fn Field.follow(mut field: Field, focus: math.Vec3) {
 // Call after Lights.update. Never restart the slice cursor on motion. Each
 // layer is replaced within one grid cycle, even while an object keeps moving.
 priv fn Diffuse.gather(mut light: Diffuse, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights, keep_rays: bool, focus: math.Vec3 = math.Vec3.ZERO) -> Option<Field> needs { platform.Rt, std.tasks.Tasks } {
-    if !light.enabled { return .None }
+    if !light.active() { return .None }
     let .Some(field) = light.field.take() else { return .None }
     field.follow(focus)
     let grid = field.grid
@@ -293,7 +325,7 @@ priv fn Diffuse.publish(mut light: Diffuse, move field: Field, sky: skylight.Sky
 // A new sky affects the entire field at once. Keep the rolling slice
 // budget for changes to geometry and lamps under the same sky.
 pub fn Diffuse.prepare(mut light: Diffuse, sky: skylight.Sky, continuous: bool) {
-    if !light.enabled { return }
+    if !light.active() { return }
     let .Some(field) = light.field.take() else { return }
     let g = field.grid
     let d = sky.sun_direction
@@ -305,7 +337,7 @@ pub fn Diffuse.prepare(mut light: Diffuse, sky: skylight.Sky, continuous: bool) 
         d.x, d.y, d.z, g.reach,
         c.x, c.y, c.z, field.scene.count.to_f32(),
         z.x, z.y, z.z, 0.0,
-        field.wrap.x, field.wrap.y, field.wrap.z, g.bounces.to_f32()
+        field.wrap.x, field.wrap.y, field.wrap.z, (light.choice ?? g.bounces).to_f32()
     ]
     for i in 8..19 { if light.data[i] != data[i] { field.fresh = true } }
     let plane = g.columns * g.rows
