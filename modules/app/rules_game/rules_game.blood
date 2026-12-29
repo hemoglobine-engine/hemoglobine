@@ -87,35 +87,41 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     app.offer_commands(level_commands.commands_for(.Workbench, true))
     app.offer_commands([play_world_info(), terrain_preview_info(), save_slots_info()])
     let runner = app.start(app_config)
+    let pages = PageWorker.new(editing || game.files.painted.is_some())
     scope {
         let save_task = fork { save_worker.run(save_files, .Some({ text => check_round<S>(text) })) }
         // Leave the frame thread and the save receiver their own carriers.
-        if app.shaders.is_watching() && app_config.script.is_none() && std.tasks.Tasks.width() > 2 {
+        let page_task = fork { pages.run() }
+        if app.shaders.is_watching() && app_config.script.is_none() && std.tasks.Tasks.width() > 2 + pages.carriers {
             let worker = app.shaders.reload_worker()
             scope {
                 let compile_task = fork { worker.run() }
-                play(mut app, mut runner, mut game, config, rules, mut splash, save_worker) { mut current =>
+                play(mut app, mut runner, mut game, config, rules, mut splash, save_worker, pages) { mut current =>
                     current.poll_reloads(worker)
                 }
-                // Either join may service queued work. Wake both receivers first.
+                // A join may service queued work. Wake all receivers first.
                 worker.stop()
+                pages.stop()
                 save_worker.stop()
                 let _ = std.tasks.Task.join(move compile_task)
             }
             app.shaders.finish_reloads(move worker)
         } else {
-            play(mut app, mut runner, mut game, config, rules, mut splash, save_worker) { mut _current => }
+            play(mut app, mut runner, mut game, config, rules, mut splash, save_worker, pages) { mut _current => }
             save_worker.stop()
+            pages.stop()
         }
         let _ = std.tasks.Task.join(move save_task)
+        let _ = std.tasks.Task.join(move page_task)
     }
+    PageWorker.release(move pages)
     save.Worker.release(move save_worker)
     release_ground(game.land.take())
     app.stop(move runner)?
     0
 }
 
-priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, mut runner: application.Runner, mut game: Game<S>, config: GameConfig, rules: game_rules.Rules<S>, mut splash: brand.SplashScreen, save_worker: save.Worker<save.EncodedState>, poll_reloads: |mut application.App|)
+priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, mut runner: application.Runner, mut game: Game<S>, config: GameConfig, rules: game_rules.Rules<S>, mut splash: brand.SplashScreen, save_worker: save.Worker<save.EncodedState>, pages: PageWorker, poll_reloads: |mut application.App|)
         needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let validate: Option<fn(str) -> Option<str>> = .Some({ text => check_round<S>(text) })
     app.update_saves(save_worker, validate)
@@ -127,7 +133,7 @@ priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, m
         app.update_saves(save_worker, validate)
         splash.take_input(mut app.input)
         splash.update(context.dt)
-        let scene_pass = game.update(mut app, config, rules, context.frame)
+        let scene_pass = game.update(mut app, config, rules, context.frame, pages)
         splash.draw(mut app.canvas)
         app.present_scene(mut runner, move context, move scene_pass)
     }
@@ -140,6 +146,7 @@ struct Game<S: std.Storable> {
     files: GameFiles
     round: Round<S>
     picture: Picture
+    travel: Travel = Travel {}
     land: Option<TerrainPicture>
     watched: Vec<OptionalWatch>
     retry_watched: Vec<OptionalWatch> = []
@@ -188,7 +195,7 @@ priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.Ap
     game
 }
 
-priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, frame: platform.Frame) -> application.ScenePass
+priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, frame: platform.Frame, pages: PageWorker) -> application.ScenePass
         needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = app.frame_time.total_seconds
     for event in app.take_save_events() { game.handle_save_event(mut app, rules, event, now) }
@@ -238,6 +245,7 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
     app.set_listener(.Some(listener))
     game.round.weather.show(mut app, eye.eye)
     let _ = app.begin_scene(eye)
+    game.follow_ground(mut app, config.folder, pages)
     game.rooms.follow(mut app, game.editor, game.round.shown.hidden)
     game.sounds.sources.follow(mut app, config.folder, game.editor, game.round.shown.hidden, listener, game.files.timeline)
     game.publish(mut app, focus_point)
@@ -275,6 +283,11 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
 // The middle of the player, or the middle of the level without one.
 priv fn Game.focus_point<S: std.Storable>(game: Game<S>, fraction: f32) -> math.Vec3 {
     if game.round.shown.actors.find_index({ actor => actor.name == PLAYER }) is .Some(index) { return game.round.actor_position(index, fraction).add(math.Vec3.new(0.0, game.round.shown.actors[index].size.y * 0.5, 0.0)) }
+    if game.files.painted is .Some(world) {
+        let middle = world_center(game.files.world)
+        let height = if game.files.window_at == .Some(world.near(middle)) { game.files.world.ground_at(middle.x, middle.y) } else { world.pages.height }
+        return math.Vec3.new(middle.x, height, middle.y)
+    }
     if game.land is .Some(surface) {
         let middle = surface.terrain.origin.lerp(surface.terrain.max_corner(), 0.5)
         return math.Vec3.new(middle.x, surface.terrain.height(middle.x, middle.y), middle.y)
@@ -318,7 +331,9 @@ priv fn Game.draw_texts<S: std.Storable>(game: Game<S>, mut app: application.App
         line += 26.0
     }
     if game.round.shown.words != "" { let _ = app.canvas.draw_text(24.0, line, game.round.shown.words, game_ui.semibold(18.0), color, .Left) }
-    let notice = if game.file_notice != "" { game.file_notice.clone() } else { game.save_notice.clone() }
+    let notice = if game.file_notice != "" { game.file_notice.clone() }
+        else if game.travel.stats.problem != "" { game.travel.stats.problem.clone() }
+        else { game.save_notice.clone() }
     if notice != "" { let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, notice, game_ui.semibold(14.0), app.canvas.draw_list.theme.error, .Left) }
 }
 
@@ -427,6 +442,10 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
     game.waits_for_level = false
     try {
         let level_path = "${config.folder}/$LEVEL_FILE"
+        // A page save leaves models, shader pipelines and GPU allocations intact.
+        if !check_prefabs && game.files.painted.is_some() && !app.changed_files.is_empty() &&
+            app.changed_files.all({ path => path == "${config.folder}/${landscape.TERRAIN_FILE}" }) &&
+            game.travel.request_reload(config.folder)? { return }
         let conflict = changed_source(game.editor.level, check_prefabs)?
         let is_foreign = conflict.is_some()
         // Our own save is already on screen. Keep the undo history.
@@ -468,13 +487,20 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
             app.renderer.renew_shadows()
         }
         // Unrelated asset reloads keep the live grid beside the same renderer.
-        if !rebuild_land && game.land is .Some(surface) && surface.edited {
+        if !rebuild_land && game.files.painted.is_some() {
+            files.window_at = game.files.window_at
+            files.page_reads = game.files.page_reads
+            files.scatter = std.mem.take(mut game.files.scatter)
+            files.terrain = game.files.terrain.take()
+            files.world.terrain = game.files.world.terrain.take()
+        } else if !rebuild_land && game.land is .Some(surface) && surface.edited {
             files.world.terrain = game.files.world.terrain.take()
         }
         game.picture.clear(mut app)
         game.picture = Picture.new(mut app, files, move models)
         game.watched = move watched
         game.retry_watched.clear()
+        game.travel.invalidate()
         game.files = move files
         game.show_edits(rules)
         game.file_notice = if game.waits_for_level { "Somebody else has changed ${conflict ?? level_path}. The game keeps its own changes, and reads the file when none of them is unsaved." } else { "" }

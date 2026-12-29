@@ -2,6 +2,9 @@ namespace game_editor
 
 const TERRAIN: str = "terrain"
 struct TerrainPanel {
+    destination: Option<math.Vec2> = .None
+    saving: bool = false
+    frame_area: bool = false
     project: str = ""
     document: Option<TerrainDocument> = .None
     parked: Vec<(str, TerrainDocument)> = []
@@ -22,6 +25,10 @@ struct TerrainPanel {
 }
 
 enum TerrainMsg {
+    NewWorld
+    Destination(math.Vec2)
+    Visit
+    AtCamera
     Picture
     Mountains
     MountainSeed(str)
@@ -74,6 +81,9 @@ priv fn TerrainPanel.open(mut panel: TerrainPanel, project: str) {
         if doc.changed() { panel.parked.push((panel.project.clone(), move doc)) }
     }
     panel.project = project.clone()
+    panel.destination = .None
+    panel.brush = TerrainBrush {}
+    panel.planting = false
     panel.plants = PlantBrush {}
     panel.mountain_seed = .None
     panel.sediment = .None
@@ -95,6 +105,16 @@ priv fn TerrainPanel.open(mut panel: TerrainPanel, project: str) {
 fn Editor.update_terrain(mut editor: Editor, worker: TerrainWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { ui.WindowHost } {
     if worker.responses.try_recv().ok() is .Some(done) {
         let TerrainResult { document, rgba, problem } = move done
+        if editor.panels.terrain.saving {
+            editor.panels.terrain.saving = false
+            if problem == "" { editor.say("Saved the painted area") }
+        }
+        if editor.panels.terrain.frame_area {
+            editor.panels.terrain.frame_area = false
+            if problem == "" && document is .Some(doc) && editor.project is .Some(i) && editor.projects[i].folder == editor.panels.terrain.project {
+                editor.frame_area(doc)
+            }
+        }
         let old = editor.panels.terrain.picture.take()
         let next: Option<ui.ImageId> = .None
         runner.with_window(.Main) { mut window =>
@@ -166,6 +186,13 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
         editor.panels.terrain.sediment = .None
     }
     match msg {
+        .NewWorld => {
+            editor.panels.terrain.brush = TerrainBrush {}
+            editor.panels.terrain.planting = false
+            editor.panels.terrain.action = .Some(.NewWorld)
+        }
+        .Destination(point) => { editor.panels.terrain.destination = .Some(point) }
+        .Visit | .AtCamera => editor.travel_to_area(msg is .Visit)
         .Mountains => {
             editor.panels.terrain.planting = false
             editor.panels.terrain.brush.biome = false
@@ -222,7 +249,12 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
         .ScatterErase(value) => { editor.panels.terrain.brush.erase = value }
         .ScatterDensity(value) => { editor.panels.terrain.brush.density = value }
         .Plants(command) => editor.panels.terrain.plants.receive(command)
-        .Tool(tool) => { editor.panels.terrain.brush.tool = tool }
+        .Tool(tool) => {
+            editor.panels.terrain.brush.tool = tool
+            if editor.panels.terrain.document is .Some(doc) && doc.area.is_some() {
+                editor.panels.terrain.select_edit(if tool == .Paint { 1 } else { 0 })
+            }
+        }
         .Radius(value) => { editor.panels.terrain.brush.radius = value }
         .Strength(value) => { editor.panels.terrain.brush.strength = value }
         .Height(value) => { editor.panels.terrain.brush.height = value }
@@ -261,6 +293,13 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
         }
         .Save => {
             if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
+            if editor.panels.terrain.document is .Some(doc) && doc.area.is_some() {
+                let .Some(target) = bench.terrain_destination(editor.projects[i]) else { return editor.refuse("This project is outside the workspace.") }
+                editor.stop_painting()
+                editor.panels.terrain.saving = true
+                editor.panels.terrain.action = .Some(.SaveArea(move target))
+                return
+            }
             let .Some(taken) = editor.panels.terrain.document.take() else { return }
             let doc = move taken
             let problem = doc.file.problem()
@@ -298,6 +337,11 @@ priv fn Editor.draw_terrain(editor: Editor, mut v: ui.View<Msg>) {
     let brush = panel.brush
     let field: view landscape.TerrainFile = doc.file
     let scale = width / (std.num.max(field.cols, field.rows) - 1).to_f32()
+    let paged = doc.area.is_some()
+    if doc.area is .Some(area) { panel.draw_area(mut v, doc, area, width, editor.stage.frame.is_some()) }
+    else if doc.original.is_none() && !doc.changed() {
+        text_button(mut v, "large", "New 4 × 4 km world", .Plain, .Terrain(.NewWorld), .Fill)
+    }
     if panel.stage.roads {
         if doc.water_mode { doc.draw_water(mut v) } else { doc.draw_roads(mut v) }
         return doc.draw_terrain_files(mut v)
@@ -311,8 +355,10 @@ priv fn Editor.draw_terrain(editor: Editor, mut v: ui.View<Msg>) {
                 note(mut v, "save-palette", "Save the material palette before painting in 3D.")
             } else if doc.original.is_some() {
                 text_button(mut v, "picture", "Paint in 3D", .Strong, .Terrain(.Picture), .Fill)
-                text_button(mut v, "water", "Rivers and lakes", .Plain, .Terrain(.Waters), .Fill)
-                text_button(mut v, "roads", "Roads and paths", .Plain, .Terrain(.Roads), .Fill)
+                if !paged {
+                    text_button(mut v, "water", "Rivers and lakes", .Plain, .Terrain(.Waters), .Fill)
+                    text_button(mut v, "roads", "Roads and paths", .Plain, .Terrain(.Roads), .Fill)
+                }
             }
             else { note(mut v, "create", "Create terrain to paint in 3D.") }
         }
@@ -324,21 +370,21 @@ priv fn Editor.draw_terrain(editor: Editor, mut v: ui.View<Msg>) {
         }
         note(mut v, "guide", "Drag on the map. North is up. ${field.cols} × ${field.rows} samples every ${format.decimal(field.spacing, 2)} m.")
     }
-    text_button(mut v, "mountains", "Generate and erode", if brush.mountains { .Strong } else { .Plain }, .Terrain(.Mountains), .Fill)
+    if !paged { text_button(mut v, "mountains", "Generate and erode", if brush.mountains { .Strong } else { .Plain }, .Terrain(.Mountains), .Fill) }
     v.row("mode", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
         text_button(mut v, "ground", "Ground", if !brush.mountains && !panel.planting && !brush.scatter && !brush.biome { .Strong } else { .Plain }, .Terrain(.Planting(false)), .Fill)
-        text_button(mut v, "biome", "Biome", if brush.biome { .Strong } else { .Plain }, .Terrain(.Biome), .Fill)
-        if panel.stage.active {
+        if !paged { text_button(mut v, "biome", "Biome", if brush.biome { .Strong } else { .Plain }, .Terrain(.Biome), .Fill) }
+        if panel.stage.active || paged {
             text_button(mut v, "scatter", "Scatter", if brush.scatter { .Strong } else { .Plain }, .Terrain(.Scatter), .Fill)
         }
     }
-    if !panel.stage.active {
+    if !panel.stage.active && !paged {
         v.row("plant-tools", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
             text_button(mut v, "scatter", "Scatter", if brush.scatter { .Strong } else { .Plain }, .Terrain(.Scatter), .Fill)
             text_button(mut v, "plants", "Trees", if panel.planting { .Strong } else { .Plain }, .Terrain(.Planting(true)), .Fill)
         }
     }
-    if !brush.mountains && !panel.planting && !brush.scatter && !brush.biome { panel.draw_layers(mut v, doc, width) }
+    if !paged && !brush.mountains && !panel.planting && !brush.scatter && !brush.biome { panel.draw_layers(mut v, doc, width) }
     let radius = std.f32.max(brush.radius, field.spacing)
     let reach = std.f32.max(radius, std.f32.max(12.0, 32.0 * field.spacing))
     terrain_slider(mut v, "radius", "Radius", "${format.decimal(radius, 2)} m", radius, ui.kit.SliderSpec { min: field.spacing, max: reach, step: 0.1, width }) { value => .Terrain(.Radius(value)) }

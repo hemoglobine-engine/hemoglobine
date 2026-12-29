@@ -51,7 +51,8 @@ void place_scatter(uint3 id : SV_DispatchThreadID) {
     float2 cell = area.start + float2(id.xy);
     if (any(cell < 0)) return;
     uint k = id.z;
-    uint key = scatter_hash(uint(cell.x) ^ scatter_hash(uint(cell.y) * 3 + k));
+    uint2 seed_cell = uint2(cell + area.seed_offset);
+    uint key = scatter_hash(seed_cell.x ^ scatter_hash(seed_cell.y * 3 + k));
     float2 local = (cell + float2(unit_sample(key),unit_sample(key+1))) * area.pitch;
     float2 p = local / area.spacing;
     if (any(p > float2(area.cols-1,area.rows-1))) return;
