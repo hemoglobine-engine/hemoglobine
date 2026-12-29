@@ -1,0 +1,211 @@
+namespace outpost
+
+// The yard around the settlement, which `--surfaces MODE` builds when the program starts:
+// `batch` collects all of it in one model. `check` does the same twice, writes the bytes of both models into `out` and tries shapes that must add nothing.
+// `boxes` shows the kerb stones alone as one model. `separate` gives each stone a model of its own, and `ready` an instance of the ready box.
+
+// No source for the sizes, places and colours of the yard. Nothing in it is higher than the storehouse.
+priv const HALF_SIDE: f32 = 32.0
+priv const SLAB_SIDE: f32 = 2.0
+priv const SLABS_PER_SIDE: u64 = 32
+// Each kind of flat surface has a height of its own, so that none flickers through another.
+priv const SLAB_HEIGHT: f32 = 0.01
+priv const ROAD_HEIGHT: f32 = 0.015
+priv const PAINT_HEIGHT: f32 = 0.02
+priv const PUDDLE_HEIGHT: f32 = 0.025
+priv const ROAD_Z: f32 = 8.0
+priv const ROAD_WIDTH: f32 = 4.0
+priv const POSTS_PER_SIDE: u64 = 16
+priv const POST_SPACING: f32 = 4.0
+priv const POST_HEIGHT: f32 = 1.1
+priv const PUDDLE_COUNT: u64 = 40
+priv const YARD_SEED: u32 = 7
+priv const YARD_MODES: str = "--surfaces needs batch, check, boxes, separate or ready"
+
+@derive(Copy) struct KerbStone { position: math.Vec3, size: math.Vec3 }
+
+// The word after `name` on the command line.
+priv fn word_after(name: str) -> Option<str> needs { std.sys.Env } {
+    let arguments = std.os.args()
+    for i in 1..arguments.len() { if arguments[i - 1] == name { return .Some(arguments[i].clone()) } }
+    .None
+}
+
+// The numbers after `name`, such as `--camera "0 8 0 60 90"`. Without as many of them as `usual` has, it gives those.
+priv fn numbers_after(name: str, usual: [f32]) -> Vec<f32> needs { std.sys.Env } {
+    let text = word_after(name) ?? ""
+    let numbers: Vec<f32> = []
+    for word in text.split(" ") { if (try { std.num.parse_f64(word)? }).ok() is .Some(number) { numbers.push(number.to_f32()) } }
+    if numbers.len() == usual.len() { numbers } else { [number for number in usual] }
+}
+
+fn yard_mode() -> Option<str> needs { std.sys.Env } { word_after("--surfaces") }
+
+// `--camera "X Z HEADING PITCH DISTANCE"` looks at another place than the settlement, in metres and degrees.
+fn overview_camera() -> camera.Camera needs { std.sys.Env } {
+    let place = numbers_after("--camera", [0.0, 0.0, 0.0, 52.0, 34.0])
+    camera.Camera.orbit(math.Vec3.new(place[0], 0.0, place[1]), place[2], place[3], place[4], 40.0)
+}
+
+fn show_yard(mut renderer: flat_renderer.Renderer, mode: str) needs { platform.Rt, std.sys.Fs, std.sys.Stdio } fails { platform.GpuError, std.sys.IoError } {
+    if mode == "ready" {
+        let shapes = renderer.shapes
+        for stone in kerb_stones() { let _ = renderer.instances.add(model_renderer.ModelInstance { model: shapes.box, position: stone.position, axis_scale: stone.size, tint: model_renderer.Tint.from_hex(0xa8a49a) }) }
+        return
+    }
+    if mode == "check" { check_yard()? }
+    let batches: Vec<models.SurfaceBatch> = []
+    match mode {
+        "batch" | "check" => batches.push(build_yard())
+        "boxes" => batches.push(build_kerb(kerb_stones()))
+        "separate" => { for stone in kerb_stones() { batches.push(build_kerb([stone])) } }
+        _ => fail platform.GpuError { message: YARD_MODES }
+    }
+    let corner_count: u64 = 0
+    let triangle_count: u64 = 0
+    let finished: Vec<models.Model> = []
+    for i in 0..batches.len() {
+        corner_count += batches[i].corner_count()
+        triangle_count += batches[i].triangle_count()
+        if batches[i].to_model("yard $i") is .Some(model) { finished.push(move model) }
+    }
+    std.sys.Stdio.eprintln("yard: ${finished.len()} models, $corner_count corners, $triangle_count triangles")
+    let handles = renderer.load_models("yard", move finished)?
+    for handle in handles { let _ = renderer.instances.add(model_renderer.ModelInstance { model: handle, position: math.Vec3.ZERO }) }
+}
+
+priv fn kerb_stones() -> Vec<KerbStone> {
+    let stones: Vec<KerbStone> = []
+    for i in 0..(HALF_SIDE * 2.0).to_u64() {
+        for side in [-1.0f32, 1.0] {
+            stones.push(KerbStone { position: math.Vec3.new(i.to_f32() + 0.5 - HALF_SIDE, 0.06, ROAD_Z + side * (ROAD_WIDTH * 0.5 + 0.1)), size: math.Vec3.new(0.98, 0.12, 0.2) })
+        }
+    }
+    stones
+}
+
+priv fn add_kerb(mut batch: models.SurfaceBatch, stones: [KerbStone]) {
+    let kerb = batch.add_material("kerb", math.Vec3.new(0.39, 0.37, 0.32), 0.85)
+    for stone in stones { batch.add_box(kerb, stone.position, stone.size) }
+}
+
+priv fn build_kerb(stones: [KerbStone]) -> models.SurfaceBatch {
+    let batch = models.SurfaceBatch.new()
+    add_kerb(mut batch, stones)
+    batch
+}
+
+// The posts of the fence follow each other around the yard.
+priv fn fence_place(post: u64) -> math.Vec3 {
+    let along = (post % POSTS_PER_SIDE).to_f32() * POST_SPACING - HALF_SIDE
+    match post / POSTS_PER_SIDE % 4 {
+        0 => math.Vec3.new(along, 0.0, -HALF_SIDE)
+        1 => math.Vec3.new(HALF_SIDE, 0.0, along)
+        2 => math.Vec3.new(-along, 0.0, HALF_SIDE)
+        _ => math.Vec3.new(-HALF_SIDE, 0.0, -along)
+    }
+}
+
+fn build_yard() -> models.SurfaceBatch {
+    let batch = models.SurfaceBatch.new()
+    let pale = batch.add_material("pale slab", math.Vec3.new(0.44, 0.40, 0.33), 0.9)
+    let gray = batch.add_material("gray slab", math.Vec3.new(0.34, 0.33, 0.30), 0.9)
+    let dark = batch.add_material("dark slab", math.Vec3.new(0.26, 0.25, 0.23), 0.9)
+    let slabs = [pale, gray, dark]
+    for row in 0..SLABS_PER_SIDE { for column in 0..SLABS_PER_SIDE {
+        let chance = rand.CellRandom.new(YARD_SEED, column.to_u32(), row.to_u32(), 0)
+        let tone = std.num.min((chance.next() * 3.0).to_u64(), 2)
+        let place = math.Vec3.new((column.to_f32() + 0.5) * SLAB_SIDE - HALF_SIDE, SLAB_HEIGHT, (row.to_f32() + 0.5) * SLAB_SIDE - HALF_SIDE)
+        batch.add_rectangle(slabs[tone], place, math.Vec2.new(SLAB_SIDE, SLAB_SIDE))
+    } }
+    let asphalt = batch.add_material("asphalt", math.Vec3.new(0.05, 0.05, 0.055), 0.85)
+    batch.add_rectangle(asphalt, math.Vec3.new(0.0, ROAD_HEIGHT, ROAD_Z), math.Vec2.new(HALF_SIDE * 2.0, ROAD_WIDTH))
+    let paint = batch.add_material("road paint", math.Vec3.new(0.72, 0.70, 0.62), 0.7)
+    batch.add_dashes(paint, math.Vec3.new(-HALF_SIDE, PAINT_HEIGHT, ROAD_Z), math.Vec3.new(HALF_SIDE, PAINT_HEIGHT, ROAD_Z), 0.15, 2.0, 1.5, 0.8, YARD_SEED)
+    add_kerb(mut batch, kerb_stones())
+    let steel = batch.add_material("steel", math.Vec3.new(0.56, 0.57, 0.58), 0.35, 1.0)
+    let glow = batch.add_material("lamp", math.Vec3.new(1.0, 0.8, 0.5), 1.0, 0.0, math.Vec3.new(1.0, 0.72, 0.35))
+    for post in 0..POSTS_PER_SIDE * 4 {
+        let foot = fence_place(post)
+        let next = fence_place(post + 1)
+        batch.add_cylinder(steel, foot.add(math.Vec3.new(0.0, POST_HEIGHT * 0.5, 0.0)), 0.06, POST_HEIGHT)
+        for height in [0.5f32, 1.0] { batch.add_beam(steel, foot.add(math.Vec3.new(0.0, height, 0.0)), next.add(math.Vec3.new(0.0, height, 0.0)), 0.05) }
+        if post % 4 == 0 { batch.add_box(glow, foot.add(math.Vec3.new(0.0, POST_HEIGHT + 0.1, 0.0)), math.Vec3.new(0.2, 0.2, 0.2)) }
+    }
+    for x in [-12.0f32, 12.0] {
+        batch.add_cylinder(steel, math.Vec3.new(x, 0.9, -9.0), 1.2, 1.8)
+        batch.add_ring(paint, math.Vec3.new(x, PAINT_HEIGHT, -9.0), 1.6, 1.8)
+        batch.add_disc(steel, math.Vec3.new(x, PAINT_HEIGHT, ROAD_Z + 1.0), 0.35)
+    }
+    let puddle = batch.add_material("puddle", math.Vec3.new(0.03, 0.035, 0.04), 0.05)
+    for i in 0..PUDDLE_COUNT {
+        let chance = rand.CellRandom.new(YARD_SEED, i.to_u32(), 0, 1)
+        let x = chance.range(-HALF_SIDE + 2.0, HALF_SIDE - 2.0)
+        let z = chance.range(-HALF_SIDE + 2.0, HALF_SIDE - 2.0)
+        let radius = chance.range(0.5, 1.6)
+        batch.add_patch(puddle, math.Vec3.new(x, PUDDLE_HEIGHT, z), math.Vec2.new(radius, radius * chance.range(0.5, 1.0)), YARD_SEED + i.to_u32())
+    }
+    batch
+}
+
+// What a game can get wrong: each shape once with a material that nobody has added, and once without an area.
+priv fn add_nothing(mut batch: models.SurfaceBatch) {
+    let place = math.Vec3.new(0.0, 1.0, 0.0)
+    let end = math.Vec3.new(4.0, 1.0, 0.0)
+    for (material, size) in [(99u64, 1.0f32), (0, 0.0), (0, -1.0), (0, std.f32.NAN)] {
+        batch.add_rectangle(material, place, math.Vec2.new(size, 1.0))
+        batch.add_box(material, place, math.Vec3.new(1.0, size, 1.0))
+        batch.add_beam(material, place, end, size)
+        batch.add_disc(material, place, size)
+        batch.add_ring(material, place, 1.0, 1.0 + size)
+        batch.add_cylinder(material, place, 1.0, size)
+        batch.add_patch(material, place, math.Vec2.new(1.0, size), YARD_SEED)
+        batch.add_dashes(material, place, end, size, 1.0, 1.0)
+    }
+    batch.add_beam(0, place, place, 1.0)
+    batch.add_dashes(0, place, place, 1.0, 1.0, 1.0)
+    batch.add_disc(0, place, 1.0, 2)
+}
+
+priv fn check_yard() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("out")?
+    for number in 1..3 { if build_yard().to_model("yard") is .Some(model) { std.sys.Fs.write("out/yard_$number.model", model_bytes(model))? } }
+    let batch = build_yard()
+    let (corner_count, triangle_count) = (batch.corner_count(), batch.triangle_count())
+    add_nothing(mut batch)
+    std.sys.Stdio.eprintln("empty shapes: ${batch.corner_count() - corner_count} corners, ${batch.triangle_count() - triangle_count} triangles")
+}
+
+priv fn push_text(mut bytes: std.bytes.Bytes, text: str) {
+    bytes.push_u32_le(text.len().to_u32())
+    bytes.push_str(text)
+}
+
+priv fn push_words(mut bytes: std.bytes.Bytes, words: [u32]) {
+    bytes.push_u32_le(words.len().to_u32())
+    for word in words { bytes.push_u32_le(word) }
+}
+
+priv fn push_floats(mut bytes: std.bytes.Bytes, values: [f32]) { for value in values { bytes.push_u32_le(value.to_bits()) } }
+
+// Everything that a batch puts into its model. A count stands before each list.
+priv fn model_bytes(model: models.Model) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    push_text(mut bytes, model.name)
+    for corner in [model.bounds_min, model.bounds_max, model.center] { push_floats(mut bytes, [corner.x, corner.y, corner.z]) }
+    push_words(mut bytes, model.vertices)
+    push_words(mut bytes, model.tints)
+    push_words(mut bytes, model.tangent_frames)
+    push_words(mut bytes, model.indices)
+    push_words(mut bytes, [model.lods[0].first_index.to_u32(), model.lods[0].index_count.to_u32()])
+    bytes.push_u32_le(model.materials.len().to_u32())
+    for i in 0..model.materials.len() {
+        let material: view models.Material = model.materials[i]
+        let range = model.material_range(0, i)
+        push_text(mut bytes, material.name)
+        push_floats(mut bytes, material.base_color)
+        push_floats(mut bytes, [material.metallic, material.roughness, material.emission.x, material.emission.y, material.emission.z])
+        push_words(mut bytes, [range.material.to_u32(), range.first_index.to_u32(), range.index_count.to_u32()])
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
