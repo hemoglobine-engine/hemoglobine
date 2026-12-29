@@ -57,7 +57,10 @@ float4 reflection_fs(Full in) : SV_Target {
     if (depth <= 0) return lit;
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
-    surface = weathered(edged(surface, pixel), sky.all);
+    float pool;
+    surface = weathered(edged(surface, pixel), sky.all, ground_at(uint2(pixel)), pool);
+    float strength = reflection.puddles_only != 0 ? pool : 1;
+    if (strength <= 0) return lit;
     float3 to_eye = direction_to_eye(surface.position);
     float3 way = reflect(-to_eye, surface.normal);
     float4 hit = screen_reflection(surface.position, surface.normal, way, surface.roughness);
@@ -79,5 +82,5 @@ float4 reflection_fs(Full in) : SV_Target {
         difference = replacement * (0.04 * smoothness + 0.6 * edge) - weight * mirrored_sky(surface, to_eye, sky);
     }
     float3 delta = fogged(float4(misted(surface.position, float4(difference, 0)), 0), surface.position).rgb;
-    return float4(max(lit.rgb + delta, 0), lit.a);
+    return float4(max(lit.rgb + strength * delta, 0), lit.a);
 }

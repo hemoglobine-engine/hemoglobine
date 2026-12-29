@@ -732,6 +732,24 @@ For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Appl
 
 Wind is in metres per second, rain in millimetres per hour and fog density in inverse metres. The renderer uses shares for cloud cover, precipitation and wetness. The preview uses an artistic full rain rate of 25 mm/h and a storm fog distance of 100 metres. These and the window split have no source. At full rain the ground takes 12 seconds to go from dry to wet and 40 seconds to dry without rain, following Forest's accelerated climate. The fog uses the sky's horizon colour unless the game supplies a mist colour. Physical cloud volumes follow the wind. Painted skies and Low retain their own cloud motion. One wetness value tracks the storm. The surface shader masks its effect under roofs.
 
+### Puddles and wet materials
+
+Aim low across exposed, gently sloping landscape. Start **Storm** and choose **Hidden** under **Rain preview** to see the surface through the downpour. Watch **Cracks filled** rise first. Low parts of the material height map turn glossy. As **Puddle level** rises, pools spread out from hollows and ripple in the rain. Choose **Clear**. When the rain stops, the rings stop and the reflections remain until the water recedes. **Hold** pauses both the rings and the filling.
+
+The percentages show how full each stage is. Ground shape, material relief, shelter and paint determine the area you see. A rough stone also darkens as it absorbs water. Metal keeps its colour. Models get this thin film response. Standing water belongs to landscape ground.
+
+To change where water collects, open a terrain material with a `height_map` in **Material**.
+
+1. Choose **Auto** for the terrain's own hollows, **Collect** to favour a pool or **Drain** to keep pools away. The **Puddle bias** field accepts intermediate values from −1 to 1. Existing materials default to zero.
+2. Save the material. For a local correction that preserves the dry picture, keep the maps, tint and tile size, change the path and choose **Save copy**.
+3. In **Terrain**, add the material to the palette, select **Paint**, brush the correction and save. Reopen the level and check it in **Weather**. Use the level for this check. The material sphere shows the model maps.
+
+The renderer estimates hollows from the difference between the smoothed and interpolated terrain heights. World-space detail breaks up the shoreline. The brush blends the signed corrections of the strongest four layers before the surface floods. Even **Collect** respects steep slopes and [shelter](#rain-and-shelter). **Drain** still allows wet stone and filled cracks. Plain landscape without a height map can form pools but has no mapped cracks. Water changes the shading only. It does not move between cells or displace geometry.
+
+`GroundCover.crack_fill()` and `puddle_fill()` derive both levels from saved wetness. The first third fills cracks and the rest raises pools. This split, the height and grade thresholds and the fine relief have no source. The two stages, soft blend and water reflectance follow [Lagarde, Water drop 2b](https://seblagarde.wordpress.com/2013/01/03/water-drop-2b-dynamic-rain-and-its-effects/). Roughness estimates porosity following [Water drop 3b](https://seblagarde.wordpress.com/2013/04/14/water-drop-3b-physically-based-wet-surfaces/).
+
+`App.set_weather` uses the weather clock for the lake-style rings. Custom loops using `weather_view.render_settings_in` get the view clock unless they set `ripple_seconds`. Pass the game's base settings each frame. With `custom_materials` enabled, pools request screen reflections if the game hasn't supplied its own. Low, Medium and orthographic views skip screen traces. The sky supplies reflections where a trace is unavailable. Landscape fragments marked `SURFACE_GROUND` store height, flatness, curvature and paint in the optics target. Lighting and reflections read the same water normal.
+
 ### Rain and shelter
 
 In **Weather**, start **Storm**, then **Hold** the game. Under **Rain preview**, choose **Streaks** to see the nearby drops, **Sheets** for the distant grey curtains or **Splashes** for incoming drops and the spray at contact. Compare **All** with **Hidden** to check an interior. The sky, wind, fog and surface wetness stay the same when you switch views. Counts show submitted streaks, sheet planes and burst sites before clipping. **Return to game weather** clears the selection. The level never stores this view.

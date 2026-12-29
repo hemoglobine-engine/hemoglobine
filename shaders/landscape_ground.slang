@@ -18,11 +18,23 @@ LandscapeGroundFragment landscape_ground_indirect_vs(uint vertex_id : SV_VulkanV
     return { to_clip(corner.position), corner.ground_position };
 }
 
+// Use the slope before normal mapping. Fine grooves can hold water even
+// when their own normals tilt sideways. # no source for grade cutoffs and
+// curvature scale. Encode signed values around exact byte 128.
+[ForceInline] SurfaceOutput draining_ground(SurfaceOutput surface, GroundSample land, float height, float bias) {
+    float flat = land.is_cliff ? 0 : 1 - smoothstep(0.04, 0.18, length(land.shading_slope));
+    float hollow = clamp(land.hollow / (0.01 * land_data.spacing), -1, 1);
+    surface.optics = float4(height, flat, (128 + 127 * float2(hollow, bias)) / 255);
+    surface.material.a = (uint(round(surface.material.a * 255)) | SURFACE_GROUND) / 255.0;
+    return surface;
+}
+
 [shader("fragment")]
 SurfaceOutput landscape_ground_fs(LandscapeGroundFragment in) {
-    float2 slope = sample_landscape(view.eye.xz, in.ground_position, true).shading_slope;
+    GroundSample land = sample_landscape(view.eye.xz, in.ground_position, true);
+    float2 slope = land.shading_slope;
     float3 color = sample_linear(colors, (in.ground_position - land_data.origin) / land_data.extent).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
-    return surface_output(normalize(float3(-slope.x, 1, -slope.y)), color, 1);
+    return draining_ground(surface_output(normalize(float3(-slope.x, 1, -slope.y)), color, 1), land, 1, 0);
 }
 
 #include "ground_materials.slang"
@@ -34,7 +46,9 @@ SurfaceOutput landscape_material_fs(LandscapeGroundFragment in) {
     float3 world = float3(in.ground_position.x, land.height, in.ground_position.y);
     float2 uv = (in.ground_position - land_data.origin) / land_data.extent;
     float3 color = sample_linear(colors, uv).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
-    SurfaceOutput surface = painted_ground(world, normal, color, uv);
+    float height, bias;
+    SurfaceOutput surface = painted_ground(world, normal, color, uv, height, bias);
+    surface = draining_ground(surface, land, height, bias);
     // Only visible terrain fragments carry the cursor. Measure the radius in
     // metres and feather the rim in pixels, even at a grazing angle.
     if (ground_layers.brush.z > 0) {

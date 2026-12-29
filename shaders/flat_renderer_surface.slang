@@ -10,6 +10,9 @@ struct SurfaceOutput { float4 normal : SV_Target0; float4 tint : SV_Target1; flo
 
 // `SURFACE_TAKES_EDGE_BANDS` says that the instance of a model takes the worn band along hard edges and the grime band in joints, see flat_renderer_edges.slang.
 static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STANDS_STILL = 4, SURFACE_TAKES_EDGE_BANDS = 8;
+// Landscape has fixed dielectric optics, so its optics target can carry
+// height, slope eligibility, local curvature and signed brush correction.
+static const uint SURFACE_GROUND = 16;
 
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
@@ -51,12 +54,13 @@ struct SurfacePoint { float3 position, normal, color; float occlusion, roughness
     uint2 place = uint2(pixel);
     SurfacePoint surface = read_plain_surface(pixel, depth);
     float4 material = surface_material[place];
-    if ((uint(round(material.a * 255)) & SURFACE_HAS_MATERIAL) == 0) return surface;
+    uint flags = uint(round(material.a * 255));
+    if ((flags & SURFACE_HAS_MATERIAL) == 0) return surface;
     surface.occlusion = material.r;
     surface.roughness = material.g;
     surface.metallic = material.b;
     float4 optics = surface_optics[place];
-    surface.optics = float4(optics.rgb * optics.rgb, optics.a);
+    surface.optics = (flags & SURFACE_GROUND) != 0 ? DEFAULT_OPTICS : float4(optics.rgb * optics.rgb, optics.a);
     surface.has_material = true;
     return surface;
 }

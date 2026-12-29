@@ -141,6 +141,8 @@ Send `preview_weather` to the game with `{"target":"storm"}` to start a transiti
 
 The reply reports elapsed simulation seconds, transition progress, cloud cover, horizontal wind in XZ, rainfall in mm/h, streak count and XYZ velocity, fog contribution and total mist density per metre, wetness, and the magnitude of the direct light colour. Speeds are in m/s. Use `hold` and `step` for repeatable observations. A look consumes no step.
 
+`crack_fill` and `puddle_fill` are shares from zero to one derived from saved wetness. They correspond to **Cracks filled** and **Puddle level** in **Weather**. A full level can still leave dry areas on screen. Use [puddle placement](guide/picture.md#puddles-and-wet-materials) to check a particular surface.
+
 During a weather preview, send `inspect_rain` with `{"component":"Sheets"}`. The choices are `All`, `Hidden`, `Streaks`, `Sheets` and `Splashes`. The corresponding editor action is `weather` with name `rain` and the choice in `text`. The game rejects unknown choices and requests outside preview. Reset restores `All`.
 
 Read `rain_view`, `drops`, `sheets` and `splashes` in `weather`. The counts cover submitted streaks, sheet planes and burst sites before depth and shelter rejection. A hidden layer reports zero. The override leaves the weather clock and wetness alone.

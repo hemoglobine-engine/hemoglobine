@@ -72,7 +72,9 @@ struct GroundProjection { float3 p, dx, dy, axes; };
     return empty;
 }
 
-[ForceInline] SurfaceOutput painted_ground(float3 world, float3 normal, float3 far_color, float2 uv) {
+[ForceInline] SurfaceOutput painted_ground(float3 world, float3 normal, float3 far_color, float2 uv, out float height, out float bias) {
+    height = 1;
+    bias = 0;
     float3 dx = ddx(world) * exp2(view.texture_bias), dy = ddy(world) * exp2(view.texture_bias);
     float4 paint = sample_linear(ground_weights_0, uv);
     uint4 slots = uint4(0, 1, 2, 3);
@@ -96,8 +98,12 @@ struct GroundProjection { float3 p, dx, dy, axes; };
     }
     // No source. Fade fine detail to the landscape's macro color over the near LOD.
     float detail = saturate(total) * (1 - smoothstep(0.4 * LAND_NEAR, LAND_NEAR, view.ortho_span > 0 ? 1 : distance(view.eye.xyz, world)));
-    if (detail <= 0) return surface_output(normal, far_color, 1);
+    if (total <= 0) return surface_output(normal, far_color, 1);
     paint /= dot(paint, float4(1));
+    // Use the unmodified stroke for drainage. A bumpy texture must not
+    // displace the painted boundary or make it vanish at the detail cutoff.
+    for (uint j = 0; j < 4; ++j) bias += paint[j] * ground_layers.puddle_bias[slots[j]];
+    if (detail <= 0) return surface_output(normal, far_color, 1);
     // Avoid sampling the two vertical planes on level ground.
     float3 axes = max(abs(normal) - 0.2, 0);
     axes *= axes;
@@ -107,10 +113,12 @@ struct GroundProjection { float3 p, dx, dy, axes; };
     [loop] for (uint i = 0; i < 4; ++i) layers[i] = ground_at_slot(slots[i], place, paint[i]);
     GroundLayerSample a = layers[0], b = layers[1], c = layers[2], d = layers[3];
     // No source. Raised features stay visible longer at a brush transition.
-    float4 level = paint + float4(a.color_height.w, b.color_height.w, c.color_height.w, d.color_height.w);
+    float4 heights = float4(a.color_height.w, b.color_height.w, c.color_height.w, d.color_height.w);
+    float4 level = paint + heights;
     float highest = max(max(level.x, level.y), max(level.z, level.w));
     float4 weights = paint * max(level - highest + 0.25, 0);
     weights /= dot(weights, float4(1));
+    height = lerp(1.0, dot(weights, heights), detail);
     float3 color = a.color_height.rgb * weights.x + b.color_height.rgb * weights.y + c.color_height.rgb * weights.z + d.color_height.rgb * weights.w;
     float roughness = dot(weights, float4(a.roughness, b.roughness, c.roughness, d.roughness));
     float3 slope = a.slope * weights.x + b.slope * weights.y + c.slope * weights.z + d.slope * weights.w;
