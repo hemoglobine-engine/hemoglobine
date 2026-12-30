@@ -263,7 +263,7 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
 
   For a rigid part that extends beyond the stick, set `HeldProp.attachment` to a second `grip.Stick` in the weapon’s local coordinates. The Animation sample transforms the seated magazine from the trigger hand into rifle space. The two sticks move together and the reported overlap covers both.
 
-  The smallest turn upward that clears the wall raises it, up to 83 degrees. When no turn is enough, or the arms cannot make it, the weapon is pulled back. Both hands keep their grips. `body.output.weapon_wall` tells the `choice` (`Free`, `Raised` or `PulledBack`), the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. Without `find_walls` or without a `stick` the weapon keeps its pose. `body.keeps_out_of_walls = false` turns this off as well.
+  The smallest turn upward that clears the wall raises it, up to 83 degrees. When no turn is enough, or the arms cannot make it, the weapon is pulled back. Both hands keep their grips. `body.output.weapon_wall` tells the `choice` (`Free`, `Raised` or `PulledBack`), the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. The choice is the target. During the raise, `push` includes the temporary clearance for the barrel and any movement along the wall that keeps the grips seated. Without `find_walls` or without a `stick` the weapon keeps its pose. `body.keeps_out_of_walls = false` turns this off as well.
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
