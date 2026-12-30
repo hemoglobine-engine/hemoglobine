@@ -1,0 +1,120 @@
+namespace compendium_run
+
+@derive(std.Json) pub struct CrawlPlan {
+    pub kind: str, pub period: f64, pub overlap: f64, pub draw: f64, pub brace: f64, pub knee: f32, pub clearance: f64
+}
+
+@derive(std.Json) pub struct LowPassage { pub kind: str, pub action: str, pub speed: f64, pub eye: f64, pub facing: str }
+
+priv fn Body.contact_cycle(body: Body, name: str, period: f64, spans: u64, duty: f64) -> animation.Clip {
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: body.rig.name.clone(), loops: true, step: (period / spans.to_f64()).to_f32()
+        width: body.rig.dofs.len(), count: spans + 1, angles: [], roots: [], held: [], events: [], contacts: []
+    }
+    for (foot, shift) in [(0u32, 0.0f64), (1u32, 0.5f64)] {
+        let end = shift + duty
+        if end > 1.0 { clip.contacts.push(animation.Contact { foot, from: 0.0, to: ((end - 1.0) * period).to_f32() }) }
+        clip.contacts.push(animation.Contact { foot, from: (shift * period).to_f32(), to: (std.f64.min(1.0, end) * period).to_f32() })
+    }
+    move clip
+}
+
+pub fn Body.plan_crawl(body: Body, gait: WalkGait, rest: animation.Clip, plan: CrawlPlan, rate: f32) -> animation.Clip fails { data_tables.DataError } {
+    let half = plan.period / 2.0
+    if rate <= 0.0 || half <= 0.0 || plan.period > 10.0 || plan.overlap < 0.0 || plan.overlap >= half || plan.draw <= 0.0 || plan.draw >= half || plan.brace <= plan.draw || plan.brace > half || plan.clearance <= 0.0 || plan.knee <= 0.0 {
+        fail data_tables.make_error("Check crawl speed, support overlap, knee width, clearance and the order of draw and brace within one half cycle")
+    }
+    let cycle = gait.clone()
+    cycle.set_speed(1.0 / rate.to_f64())?
+    cycle.period = plan.period
+    cycle.stride = cycle.speed * plan.period
+    cycle.duty = 0.5 + plan.overlap / plan.period
+    let rig: view armature.Skeleton = body.rig
+    let base = rig.rest_pose()
+    rest.pose_at(rig, 0.0, mut base)
+    base.root.x = 0.0
+    rig.globals(mut base)
+    let legs = [body.crawl_leg(mut base, 0), body.crawl_leg(mut base, 1)]
+    let (first, push) = crawl_range(legs)?
+    let duty = std.f64.min(cycle.duty, push.to_f64() / cycle.stride)
+    let stroke = (cycle.stride * cycle.duty).to_f32()
+    let spans = 2 * std.f64.ceil(72.0 * plan.period).to_u64()
+    let clip = body.contact_cycle("crawl", plan.period, spans, duty)
+    clip.events = [
+        animation.Event { time: 0.0, name: "hand_r" }, animation.Event { time: plan.overlap.to_f32(), name: "palm_off_l" }
+        animation.Event { time: half.to_f32(), name: "hand_l" }, animation.Event { time: (half + plan.overlap).to_f32(), name: "palm_off_r" }
+    ]
+    body.crawl_palms(mut base, stroke)?
+    let prone = base.clone()
+    prone.local[0] = math.Quat.from_rotation_x(-std.f32.HALF_PI)
+    rig.globals(mut prone)
+    for joint in body.spine {
+        let index = joint.to_u64()
+        let above = prone.global[rig.bones[index].parent.to_u64()].q
+        body.turn_bone(mut prone, joint, rig.bone_range(index).limited(above, base.global[index].q))
+    }
+    for k in 0..=spans {
+        let phase = k.to_f64() / spans.to_f64()
+        let pose = prone.clone()
+        for i in 0..2 {
+            let leg = body.crawl_leg(mut pose, i, .None, .Some(legs[i].pitch))
+            leg.at_width(base.global[body.sides[i].hand.to_u64()].p.x)
+            let (z, up) = cycle.crawl_print(phase, i, duty, plan.clearance)
+            let _ = body.crawl_foot(mut pose, i, leg, first + z, up)
+            let p = std.f64.rem_euclid(phase + SIDES[i].1, 1.0)
+            let t = ((p - 0.5) * plan.period).to_f32()
+            let draw = plan.draw.to_f32()
+            let weight = std.f32.smoothstep(0.0, draw, t) * (1.0 - std.f32.smoothstep(draw, half.to_f32(), t))
+            body.draw_crawl_knee(mut pose, i, plan.knee, weight)
+            let side = body.sides[1 - i]
+            let wrist = base.global[side.hand.to_u64()]
+            let elbow = side.lower_arm.to_u64()
+            let (travel, lift) = cycle.hand_print(phase, i)
+            let target = math.Vec3.new(pose.global[side.upper_arm.to_u64()].p.x, wrist.p.y + lift, wrist.p.z + travel - stroke)
+            let rise = lift * (1.0 - std.f32.smoothstep(draw, plan.brace.to_f32(), t))
+            let _ = body.crawl_arm(mut pose, 1 - i, target, base.global[elbow].p.y - prone.global[elbow].p.y + rise)
+            body.crawl_wrist(mut pose, 1 - i, wrist.q)
+        }
+        let angles = rig.angles_of(pose)
+        rig.clamp(mut angles)
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root { z: -(phase * cycle.stride).to_f32() })
+    }
+    move clip
+}
+
+pub fn Body.plan_low(body: Body, gait: WalkGait, plan: LowPassage, name: str) -> animation.Clip fails { data_tables.DataError } {
+    let stance = LowStance.fit(body, gait, plan.eye)?
+    let direction = match plan.facing {
+        "ahead" => 0.0f64
+        "back" => std.f64.PI
+        "left" => std.f64.PI / 2.0
+        "right" => -std.f64.PI / 2.0
+        _ => fail data_tables.make_error("Unknown crouch direction")
+    }
+    if plan.speed <= 0.0 || plan.action != "walk" { fail data_tables.make_error("Moving crouch needs a walking speed") }
+    let step = LowStep.of(gait, direction)
+    stance.elbow = std.f64.acos(0.0) / DEGREE
+    if std.f64.abs(step.velocity.x) > std.f64.abs(step.velocity.z) {
+        step.heading = 0.0
+        step.period /= 2.0
+        step.width = 2.0 * LOW_HALF + step.period * std.f64.abs(step.velocity.x) / 2.0
+    }
+    let spans = stride_steps(step.period)
+    let frames = [step.at(gait, j.to_f64() / spans.to_f64(), true) for j in 0..=spans]
+    for j in 0..frames.len() { stance.roll(body, mut frames[j]) }
+    stance.plan_tilt(body, mut frames, true)
+    stance.clear_arms(body, frames)?
+    let clip = body.contact_cycle(name, step.period, spans, step.duty)
+    clip.events = [animation.Event { time: 0.0, name: "step_l" }, animation.Event { time: (step.period / 2.0).to_f32(), name: "step_r" }]
+    for frame in frames {
+        let pose = stance.moving(body, frame)
+        let angles = body.rig.angles_of(pose)
+        let root = animation.Root { x: -frame.root.x.to_f32(), z: -frame.root.z.to_f32(), yaw: frame.yaw.to_f32() }
+        root.inverse().place(body.rig, mut angles)
+        body.rig.clamp(mut angles)
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(root)
+    }
+    move clip
+}

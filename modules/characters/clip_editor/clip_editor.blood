@@ -27,6 +27,11 @@ pub struct ClipEntry {
     pub path: str
     // Its motion comes from the measured tables of the compendium, and `path` is the request for it.
     pub is_measured: bool = false
+    pub previewing: bool = false
+    pub goals_changed: bool = false
+    pub goals: Vec<MotionGoal> = []
+    priv preview_text: str = ""
+    priv preview_record: str = ""
     // Only a clip from keyframes has it. A clip without a source and without a motion is there to look at.
     pub source: Option<authoring.ClipSource> = .None
     pub clip: Option<animation.Clip> = .None
@@ -61,6 +66,8 @@ pub struct ClipEditor {
     pub selected_clip: u64 = 0
     pub selected_key: Option<u64> = .None
     pub is_playing: bool = true
+    pub reversed: bool = false
+    pub root_scale: f32 = 1.0
     pub playback_speed: f32 = 1.0
     pub pose: armature.Pose
     pub drag: Drag = Drag {}
@@ -125,6 +132,19 @@ priv fn names_in(folder: str, extension: str) -> Vec<str> needs { std.sys.Fs } f
     names
 }
 
+pub fn ClipEditor.use_rig(mut editor: ClipEditor, rig: armature.Skeleton) fails { data_tables.DataError } {
+    let source: view armature.Skeleton = editor.kit.rig
+    if rig.name != source.name || rig.dofs.len() != source.dofs.len() || rig.bones.len() != source.bones.len() { fail data_tables.make_error("The project rig does not match this animation library") }
+    for i in 0..rig.bones.len() {
+        if source.bones[i].name != rig.bones[i].name || source.bones[i].parent != rig.bones[i].parent { fail data_tables.make_error("Incompatible project joint ${rig.bones[i].name}") }
+    }
+    editor.root_scale = rig.bones[0].rest.y / source.bones[0].rest.y
+    editor.kit.rig = rig.clone()
+    editor.pose = rig.rest_pose()
+    editor.jobs.clear()
+    editor.request_all()
+}
+
 pub fn ClipEditor.entry(editor: ClipEditor) -> view ClipEntry { editor.clips[editor.selected_clip] }
 
 priv fn ClipEditor.add_clip(mut editor: ClipEditor, path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
@@ -138,7 +158,9 @@ priv fn ClipEditor.add_clip(mut editor: ClipEditor, path: str, name: str) needs 
 priv fn ClipEditor.add_built(mut editor: ClipEditor, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let folder = animation_folder(editor.assets, HUMAN)
     let is_measured = is_compendium_clip(editor.assets, HUMAN, name)?
-    editor.clips.push(ClipEntry { name: "$name", path: if is_measured { "$folder/compendium/$name.json" } else { "$folder/built/$name.clip" }, is_measured })
+    let path = if is_measured { "$folder/compendium/$name.json" } else { "$folder/built/$name.clip" }
+    let goals: Vec<MotionGoal> = if is_measured && can_plan(name) { read_goals(path) catch { data_tables.DataError { .. } => [], _ => ? } } else { [] }
+    editor.clips.push(ClipEntry { name: "$name", path: move path, is_measured, goals: move goals })
 }
 
 priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
@@ -227,10 +249,29 @@ priv fn ClipEditor.request(mut editor: ClipEditor, i: u64, kind: JobKind) {
     editor.revision += 1
     editor.clips[i].requested_revision = editor.revision
     if !(kind is JobKind.Draft) { editor.clips[i].needs_solve = false }
-    editor.jobs.push(Job { name: editor.clips[i].name.clone(), revision: editor.revision, batch: editor.batch, is_chosen: i == editor.selected_clip, motion: move motion, kind: kind.clone(), kit: editor.kit_for_clip(i), assets: editor.assets.clone() })
+    editor.jobs.push(Job { goals: editor.clips[i].goals.clone(), name: editor.clips[i].name.clone(), revision: editor.revision, batch: editor.batch, is_chosen: i == editor.selected_clip, motion: move motion, kind: kind.clone(), kit: editor.kit_for_clip(i), assets: editor.assets.clone() })
 }
 
-priv fn ClipEditor.request_built(mut editor: ClipEditor, i: u64) { editor.request(i, .LoadBuilt("${animation_folder(editor.assets, HUMAN)}/built/${editor.clips[i].name}.clip")) }
+priv fn ClipEditor.request_built(mut editor: ClipEditor, i: u64) {
+    editor.clips[i].previewing = false
+    editor.request(i, .LoadBuilt("${animation_folder(editor.assets, HUMAN)}/built/${editor.clips[i].name}.clip"))
+}
+
+pub fn ClipEditor.preview_plan(mut editor: ClipEditor, discard: bool) needs { std.sys.Fs } {
+    let i = editor.selected_clip
+    if i >= editor.clips.len() || !editor.clips[i].is_measured || editor.clips[i].is_checking() { return }
+    editor.clips[i].waiting_file.clear()
+    editor.clips[i].error = ""
+    editor.go_to_time(0.0)
+    if discard || !editor.clips[i].previewing && !editor.clips[i].goals_changed {
+        editor.clips[i].goals = read_goals(editor.clips[i].path) catch { _ => { editor.message = "Cannot reload motion goals"; return } }
+    }
+    editor.clips[i].goals_changed = false
+    if discard { editor.request_built(i); return }
+    if !can_plan(editor.clips[i].name) { return }
+    editor.clips[i].previewing = true
+    editor.request(i, .Solve)
+}
 
 // The clip that the person sees comes first.
 priv fn ClipEditor.request_all(mut editor: ClipEditor) {
@@ -242,7 +283,7 @@ priv fn ClipEditor.request_all(mut editor: ClipEditor) {
 pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs { std.sys.Fs } {
     let .Some(i) = editor.clips.find_index({ entry => entry.name == result.name }) else { return }
     if result.batch != editor.batch || result.revision <= editor.clips[i].shown_revision { return }
-    let JobResult { revision, is_draft, plan, clip, solved_file, issues, error, .. } = move result
+    let JobResult { revision, is_draft, plan, clip, solved_file, issues, error, preview_text, preview_record, .. } = move result
     editor.clips[i].shown_revision = revision
     if plan.is_some() { editor.clips[i].plan = move plan }
     if clip.is_some() { editor.clips[i].clip = move clip }
@@ -250,6 +291,8 @@ pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs 
     editor.clips[i].checked_revision = revision
     editor.clips[i].issues = move issues
     editor.clips[i].error = move error
+    editor.clips[i].preview_text = move preview_text
+    editor.clips[i].preview_record = move preview_record
     editor.clips[i].waiting_file = move solved_file
     if editor.clips[i].is_edited && !editor.clips[i].is_checking() { editor.give_to_game(i) }
     editor.finish_approval(i)
@@ -257,15 +300,23 @@ pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs 
 
 // The game plays the built clip. The record beside it says from which sources it came.
 pub fn ClipEditor.give_to_game(mut editor: ClipEditor, i: u64) needs { std.sys.Fs } {
-    if !editor.clips[i].waits_for_game() { return }
+    if !editor.clips[i].waits_for_game() || editor.clips[i].is_checking() || editor.clips[i].goals_changed { return }
     let file = std.mem.take(mut editor.clips[i].waiting_file)
     let name = editor.clips[i].name.clone()
     let path = "${animation_folder(editor.assets, HUMAN)}/built/$name"
     try {
+        if editor.clips[i].previewing {
+            if source_record(editor.assets, HUMAN, name, [], false)? != editor.clips[i].preview_record { fail data_tables.make_error("The source changed during preview. Rebuild before saving.") }
+            let source = editor.clips[i].path.clone()
+            if read_text(source)? != editor.clips[i].preview_text {
+                saved_files.save(source, std.bytes.of_str(editor.clips[i].preview_text))?
+            }
+        }
         let record = source_record(editor.assets, HUMAN, name, file, true)?
         saved_files.save("$path.clip", file)?
         saved_files.save("$path.sources", std.bytes.of_str(record))?
         editor.clips[i].is_edited = false
+        editor.clips[i].previewing = false
         editor.message = "$name is solved, and the game has it"
     } catch {
         data_tables.DataError { message } => { editor.message = message.clone() }
@@ -331,15 +382,24 @@ pub fn ClipEditor.select_clip(mut editor: ClipEditor, i: u64) {
     if i == editor.selected_clip || i >= editor.clips.len() { return }
     editor.end_drag()
     editor.selected_clip = i
+    editor.reversed = false
     editor.selected_key = .None
     editor.time = 0.0
     editor.finished_loops = 0.0
     if editor.clips[i].source.is_some() && editor.clips[i].plan.is_none() { editor.request_built(i) }
 }
 
+pub fn ClipEditor.reverse_playback(mut editor: ClipEditor) {
+    if editor.clips.is_empty() { return }
+    editor.reversed = !editor.reversed
+    editor.time = editor.visible_time()
+    if editor.reversed && editor.time == 0.0 { editor.time = editor.entry().duration() }
+    else if !editor.reversed && editor.time == editor.entry().duration() { editor.time = 0.0 }
+}
+
 pub fn ClipEditor.toggle_playback(mut editor: ClipEditor) {
     let is_at_end = editor.time >= editor.entry().duration() - 1.0e-3
-    editor.time = if !editor.is_playing && is_at_end { 0.0 } else { editor.visible_time() }
+    editor.time = if !editor.is_playing && editor.reversed && editor.time <= 0.0 { editor.entry().duration() } else if !editor.is_playing && !editor.reversed && is_at_end { 0.0 } else { editor.visible_time() }
     editor.is_playing = !editor.is_playing
 }
 
@@ -350,6 +410,13 @@ pub fn ClipEditor.advance(mut editor: ClipEditor, now: f64) {
     if !editor.is_playing || editor.clips.is_empty() { return }
     let .Some(loops) = (if editor.entry().clip is .Some(clip) { Option.Some(clip.loops) } else { Option<bool>.None }) else { return }
     let duration = editor.entry().duration()
+    if editor.reversed {
+        editor.time -= dt * editor.playback_speed
+        if loops {
+            while editor.time < 0.0 { editor.time += duration; editor.finished_loops -= 1.0 }
+        } else if editor.time < -PAUSE_BEFORE_REPEAT * editor.playback_speed { editor.time = duration }
+        return
+    }
     editor.time += dt * editor.playback_speed
     if loops {
         while editor.time >= duration {
@@ -384,6 +451,10 @@ pub fn ClipEditor.update_pose(mut editor: ClipEditor) -> math.Vec3 {
     }
     let pose = editor.kit.rig.rest_pose()
     clip.pose_with_root(editor.kit.rig, time, root, mut pose)
+    if editor.root_scale != 1.0 {
+        pose.root = pose.root.scale(editor.root_scale)
+        editor.kit.rig.globals(mut pose)
+    }
     editor.pose = move pose
     math.Vec3.new(root.x, HIP_HEIGHT, root.z)
 }
