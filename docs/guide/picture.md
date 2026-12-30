@@ -962,7 +962,7 @@ A debug view shows one ingredient of the picture alone, so that a surface with a
 | Surface direction | The direction in the world as red, green and blue for x, y and z. A byte of 0 is −1 and 255 is 1. |
 | Base colour | The colour of the surface before any light, with its decals. |
 | Depth | The distance from the camera. Near is dark. White is the end of the last shadow cascade, the `far_distance` of the fourth entry in `cascades` that `describe` answers under `lighting`: a camera with a perspective has no far end. No source for that choice. |
-| Isometric depth | The way from the near to the far end of an isometric camera. With another camera it shows the stored depth, which is nearly white from a few metres on. |
+| Isometric depth | Distance along the view, with white at the far plane of the isometric camera. A perspective camera uses the minimum isometric range (63.95 m with the default near plane). |
 | Glow | The light that materials, instances and vertices give themselves, at a quarter of its strength and without the air before them. |
 | Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
 | Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
