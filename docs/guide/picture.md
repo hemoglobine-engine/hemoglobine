@@ -291,7 +291,8 @@ let render_settings = flat_renderer.RenderSettings {
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
 - `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
-- `color_levels` gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
+- `dither` adds fixed triangular noise to hide bands in smooth skies on SDR and HDR screens. It starts on at one display step. `film.set_dither_strength(value)` accepts 0 to 4 and returns false without changing the strength otherwise. Switch `film.dither` off to keep the strength for later. Try `set_picture` with `{"dither":true,"dither_strength":1}` in a running game. Each call replaces the session overrides, and `{}` restores the game settings.
+- `color_levels` replaces that noise with the ordered pattern. It gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
 
 A person can also grade the colours in another program, on a picture of the game, and save a table. `load_color_table` reads a .cube file with a 3D table:
 
@@ -456,6 +457,33 @@ app.renderer.request_soft_depth()
 Upload and draw as for sprites, with `app.renderer.soft_depth()`. Between two points the width in metres and the opacity change evenly. The band faces the camera and has a brighter core and soft edges. It takes `.Add` or `.Cover`, fades over `soft_distance` metres in front of a surface, and lies behind solid things in front of it. A band thinner than two pixels keeps two pixels and loses opacity.
 
 One frame takes 4096 points for each blend mode. A trail with fewer than two points, an invalid number or more points than the mode has left is refused whole. `particles.ribbons.counts.refused` counts the refusals. Publish it to see it in the editor, as Room does with `ribbon_trails_refused`. In Room, try `--shot trails.png --at -0.6,1.9 --yaw 0 --pitch -50 --trails`.
+
+### Marked areas on the ground
+
+`effects_view.GroundAreas` shows where and when an attack will land. An area is a disc, a ring, a cone, a line or a burn mark that fills up.
+
+```blood
+let config = application.AppConfig { title, shader_dirs, font, shader_files: ["ground_areas"], shader_headers: [effects_view.area_shader_header()] }
+let areas = effects_view.GroundAreas.new(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT)?
+```
+
+In each frame, after `begin_scene_pass`:
+
+```blood
+areas.clear()
+let area = effects.GroundArea { shape: .Cone, center, half_size: math.Vec2.new(2.0, 1.2), turn, color: math.Vec3.new(1.0, 0.2, 0.04), opacity: 0.7, fill, slope: ground.slope(at) }
+let accepted = areas.add([area], .Cover)
+areas.upload()
+areas.draw(scene_pass.pass, app.renderer.view, app.renderer.normal_texture())
+```
+
+- `half_size` is half the length and half the width. The length runs along +X, and `turn` is in radians around +Y. The tip of a cone and the start of a line are at the low end of the length.
+- `fill` goes from 0 to 1. A disc and a burn mark fill from the centre, a ring fills around, and a cone and a line fill from their start.
+- `slope` is how far the ground rises for each metre along world X and world Z, as `interfaces.Terrain.slope` gives it. For a normal `n` it is `math.Vec2.new(-n.x / n.y, -n.z / n.y)`.
+- An area is one flat piece, and it lies 0.2 percent of the distance to the camera in front of the ground. On uneven ground, place `center` a few centimetres higher.
+- Solid things in front hide an area. Set `shows_hidden` of the `GroundAreas` to show each area with `see_through` at half strength through fixed scenery, but not through a character. For a figure made of models, set `ModelInstance.is_character`.
+- One frame takes 1024 areas in each blend mode. A larger batch or an invalid area refuses the whole batch. `areas.counts.refused` counts these batches across frames.
+- `samples/tactics/run.sh --telegraphs` shows the five shapes on a board, and `samples/hills/run.sh --areas` shows them on a slope.
 
 ### Volumetric fog
 
