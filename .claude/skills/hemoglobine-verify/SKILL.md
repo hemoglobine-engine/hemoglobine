@@ -44,7 +44,7 @@ Repair the cause. Nobody can mark a fault as accepted. Do not make a tolerance i
 }
 ```
 
-`reach`: a walker of this size gets from a `from` to each `to`. `count`: there are `at_least` and `at_most` so many objects of this kind. There are no other rules yet.
+`reach`: a walker of this size gets from a `from` to each `to`. `count`: there are `at_least` and `at_most` so many objects of this kind. `budget`: the most `triangles` of placed models and the most `lamps` of a level. Without it the standard budget counts: 1,048,576 triangles and 1,024 lamps. There are no other rules yet.
 
 ## Turning a wish into checks
 
