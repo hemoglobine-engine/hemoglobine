@@ -533,6 +533,26 @@ let ground_type = terrain.kinds.at(x, z)
 - `road_weights` has one value for each point of the height grid, from 0 beside a road to 1 on it. Use it to mix the colour of the ground.
 - `holes` are the outlines of the tunnel mouths. The ground has no surface there. Give them to `landscape_view`.
 
+## Streets in a block map
+
+```blood
+let blocks = street_grid.BlockMap.new(interfaces.Grid { cols: 40, rows: 24, cell_size: 6.0, origin: math.Vec2.new(-120.0, -72.0) })
+for point in street_points { blocks.open_at(point) }
+
+let sides = blocks.built_sides(col, row)
+if blocks.is_open(col, row) && sides.north { place_front(col, row) }
+let is_street = blocks.open_run(col, row).along_x >= SHORTEST_STREET
+let variants = blocks.variants(5, seed)
+```
+
+- Each cell starts as built. `open_at` opens the cell at a point. A point outside the grid opens nothing, and a cell outside the grid counts as built.
+- North is toward smaller z, and east is toward larger x.
+- `open_run` counts the open cells in a straight line along x and along z, with the cell itself. Multiply it by `cell_size` for metres. A built cell has 0.
+- `variants` has one number below the count for each cell, row by row. The same map size, count and seed give the same numbers. With five or more variants, cells that touch at a side or a corner never share one.
+- `street_grid` does not plan the streets. The game chooses which cells it opens.
+- Save the points and open them again after a load. `BlockMap` has no save of its own.
+- `samples/town_simulation` prints such a map with `--map`.
+
 ## Traffic
 
 ```blood
