@@ -12,7 +12,7 @@ pub const LAMP_COMMAND: str = "level_lamp"
 pub const WEATHER_COMMAND: str = "level_weather"
 pub const WATER_COMMAND: str = "level_water"
 pub const GROUND_COMMAND: str = "level_ground"
-priv const NAMES: [str; 23] = [WATER_COMMAND, LAMP_COMMAND, WEATHER_COMMAND, GROUND_COMMAND, REPAIR_COMMAND, "level_light", "level_structure", "level", "level_item", "level_text", "level_copy", "level_place", "level_add", "level_change", "level_transform", "level_align", "level_paste", "level_mark", "level_select", "level_delete", "level_undo", "level_redo", "level_save"]
+priv const NAMES: [str; 24] = [WATER_COMMAND, LAMP_COMMAND, WEATHER_COMMAND, GROUND_COMMAND, REPAIR_COMMAND, EDIT_COMMAND, "level_light", "level_structure", "level", "level_item", "level_text", "level_copy", "level_place", "level_add", "level_change", "level_transform", "level_align", "level_paste", "level_mark", "level_select", "level_delete", "level_undo", "level_redo", "level_save"]
 priv const BUSY: str = "a person drags an item right now. Try again"
 priv const AXES: [(str, level_editor.Axis); 3] = [("x", .X), ("y", .Y), ("z", .Z)]
 priv const SIDES: [(str, level_editor.Side); 3] = [("low", .Low), ("middle", .Middle), ("high", .High)]
@@ -160,6 +160,9 @@ pub fn command_infos() -> Vec<harness.CommandInfo> {
         info(REPAIR_COMMAND, "Makes the changes that the check of the level has planned for its faults, as one step of undo. It refuses all of them when one of the things is no longer as it was then.", [
             parameter("changes", .Any, "Rows of `object`, `id`, `what`, `from` and `to`.", true), parameter("is_dry", .Boolean, "Changes nothing. The answer is that of the real call, or its refusal.")
         ])
+        info(EDIT_COMMAND, "Runs several operations in numbers in their order, as one step of undo. When one fails, none of them stays.", [
+            parameter("operations", .Any, "Rows of action, id or thing, item, name, numbers, value and values.", true), parameter("is_dry", .Boolean, "Takes all of it back at the end, and answers what the same call would change.")
+        ])
         info("level_add", "Adds an item to the level.", [
             parameter("item", .Text, "A name from `can_add` in the answer of `level`.", true), parameter("at", .Any, "[x, z] in meters. The item stands on the ground there.", true)
             parameter("values", .Any, "Properties to set at once, such as {\"Rotation Y\": 45}.")
@@ -229,6 +232,12 @@ pub fn unsaved_changes<K, D>(editor: level_editor.Editor<K, D>) -> str { if edit
 
 // Runs one command on the editor. The answer is JSON, and a failure is a sentence for the one who asked.
 pub fn run<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, command: harness.Command, land: T) -> Result<str, str> needs { std.sys.Fs } {
+    run_validating(mut editor, command, land, { _ => .None })
+}
+
+// A game may require more than the file format, such as a particular start
+// point. Check the proposed level before a batch edit can commit or save it.
+pub fn run_validating<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, command: harness.Command, land: T, validate_edit: levels.Level<K, D> -> Option<str>) -> Result<str, str> needs { std.sys.Fs } {
     if editor.is_dragging() && !["level", "level_item", "level_text", "level_copy"].any({ name => name == command.name }) {
         // The window that drags goes on with it, and saves when it closes in the middle.
         let ongoing = if editor.lamp_drag().is_some() { LAMP_COMMAND } else { TRANSFORM_COMMAND }
@@ -262,6 +271,7 @@ pub fn run<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone 
             .Ok(arguments) => repair_items(mut editor, arguments)
             .Err(reason) => .Err(reason)
         }
+        "level_edit" => edit_items(mut editor, command, land, validate_edit)
         "level_add" => match command.decode<AddArguments>() {
             .Ok(arguments) => add_item(mut editor, arguments, land)
             .Err(reason) => .Err(reason)
@@ -627,6 +637,11 @@ priv fn set_values<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clo
         let properties = editor.properties()
         let wanted = std.text.lower(key)
         let .Some(index) = properties.find_index({ property => std.text.lower(property.name) == wanted }) else {
+            // The row of an object can leave out data that its kind has.
+            if editor.missing_data(key) is .Some(missing) {
+                if editor.set_missing_data(missing, text) is .Some(problem) { return .Some("$key: $problem") }
+                continue
+            }
             let names: Vec<str> = [property.name.clone() for property in properties]
             return .Some("the item has no property $key. It has: ${std.text.join(names, ", ")}")
         }
@@ -701,6 +716,7 @@ priv fn change_items<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + 
     let start = editor.begin_edit()
     editor.snapping.is_enabled = false
     editor.select(ids, .Replace)
+    let copies: Vec<levels.ItemId> = []
     if arguments.copy {
         if !editor.duplicate(copy_offset) {
             editor.snapping = snapping
@@ -708,6 +724,7 @@ priv fn change_items<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + 
             return .Err("Cannot duplicate that selection. Load all its layers first.")
         }
         ids = editor.selection.clone()
+        copies = ids.clone()
     }
     ids.retain({ id => !editor.is_locked(id) })
     if move_by is .Some(offset) {
@@ -727,7 +744,8 @@ priv fn change_items<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + 
     editor.end_edit(move start, problem.is_none(), ids)
     if problem is .Some(reason) { return .Err(reason) }
     editor.select(selection, .Replace)
-    .Ok(std.json.encode(ChangeAnswer { ids: [id.number for id in ids], undo_steps: editor.undo_count() - count }))
+    // A copy in a locked layer is locked too, and the answer names it all the same.
+    .Ok(std.json.encode(ChangeAnswer { ids: [id.number for id in if arguments.copy { copies } else { ids }], undo_steps: editor.undo_count() - count }))
 }
 
 // The first preview begins a drag, and the next ones go on with it. The last call without `is_preview` makes it one step of `undo`.
