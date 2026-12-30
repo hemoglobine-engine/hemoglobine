@@ -41,6 +41,7 @@ def check_game(root, target):
                     problems.append("loop mismatch")
                 events = {x["name"] for x in clip["events"]}
                 needed = {x.get("event") for x in row.get("points", [])}
+                needed.add(row.get("impact"))
                 needed.update(x.get(k) for x in row.get("contacts", []) for k in ("from", "to"))
                 windows = {x["name"] for x in clip.get("warp_windows", [])}
                 warps = {x["window"] for x in row.get("warps", [])}
