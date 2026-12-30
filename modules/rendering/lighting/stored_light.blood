@@ -1,0 +1,289 @@
+namespace lighting
+
+// The light of point lamps that stand still, stored once in the cells of a box. A stored lamp costs nothing in a frame, whatever their number is.
+// The sizes follow SANG, sang/gpu_lighting.blood at 5d13ed9b: `VOLUME_SIDE`, `VOLUME_LAYERS`, `VOLUME_LIGHTS` and `VOLUME_BOXES`.
+pub const STORED_SIDE: u64 = 128
+pub const STORED_LAYERS: u64 = 12
+pub const MAX_STORED_LAMPS: u64 = 256
+pub const MAX_LIGHT_BLOCKERS: u64 = 512
+// Each cell keeps the light on its six faces.
+const STORED_FACES: u64 = 6
+// The channels of a texel. All lamps of a group share one colour.
+pub const LAMP_GROUPS: u64 = 4
+
+// shaders/stored_light.slang names both textures as the first ones.
+priv const FACES_OUT_SLOT: u64 = 0
+priv const TOWARD_OUT_SLOT: u64 = 1
+priv const STORING_SLOT: u64 = 0
+priv const BLOCKER_SLOT: u64 = 1
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct StoringData { low: simd<f32, 4>, cell: simd<f32, 4>, layer: u32, lamps: u32, blockers: u32, reserved: u32 = 0 }
+
+// `axis` is the direction of its width on the ground.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct LightBlocker { center: simd<f32, 4>, half_size: simd<f32, 4>, axis: simd<f32, 4> }
+
+pub fn storing_shader_header() -> platform.ShaderHeader {
+    let slots = "${platform.slang_constants("StoringData", "storing", STORING_SLOT)}\n${platform.slang_buffer("LightBlocker", "light_blockers", BLOCKER_SLOT)}"
+    let turn = "[ForceInline] float3 turned_into(LightBlocker box, float3 way) { return float3(dot(way.xz, box.axis.xy), way.y, dot(way.xz, float2(-box.axis.y, box.axis.x))); }"
+    platform.ShaderHeader { shader: "stored_light", slang: "${platform.shader_struct<StoringData>()}\n${platform.shader_struct<LightBlocker>()}\n$slots\n$turn\n" }
+}
+
+// What the last storing did. `milliseconds` is the time on the graphics card. `is_shown` is false while all lamps are live.
+@derive(Copy, Eq, std.Json) pub struct StoredReport {
+    pub is_shown: bool = false
+    pub lamps: u64 = 0
+    pub blockers: u64 = 0
+    pub milliseconds: f64 = 0.0
+    pub left_out_lamps: u64 = 0
+    pub left_out_blockers: u64 = 0
+}
+
+// The colour has 1 as its largest channel when it comes from the lamps.
+@derive(Copy, Eq) pub struct LampGroup { pub color: math.Vec3, pub brightness: f32 = 1.0 }
+
+// The faces lie side by side along x: what each group throws on them. `toward` holds the mean direction to the lamps, and how much a cell counts beside its neighbours.
+priv struct StoredTextures { faces: platform.Texture, toward: platform.Texture }
+
+priv fn StoredTextures.new(gpu: platform.Gpu, side: u64, layers: u64) -> StoredTextures needs { platform.Rt } {
+    let cells = platform.TextureDescriptor { format: .Rgba16F, w: side, h: side, shape: .Volume(layers), shader_write: true }
+    StoredTextures { faces: gpu.create_texture_with(platform.TextureDescriptor { w: side * STORED_FACES, ..cells }), toward: gpu.create_texture_with(cells) }
+}
+
+priv fn StoredTextures.free(move textures: StoredTextures) needs { platform.Rt } {
+    let StoredTextures { faces, toward } = move textures
+    faces.free()
+    toward.free()
+}
+
+struct StoredLight {
+    priv textures: StoredTextures
+    area: Option<math.Aabb> = .None
+    // The lamps as they were when they were stored.
+    lamps: Vec<Light> = []
+    // The colour of a group from its lamps, and what the game has made of it.
+    priv own_colors: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    priv chosen_colors: [Option<math.Vec3>; 4] = [.None; 4]
+    priv brightness: [f32; 4] = [1.0; 4]
+    // Whether the picture asks for the box, or for live lamps to compare it with.
+    is_wanted: bool = true
+    // Which lamps of `Lights` the box holds in this frame, and whether it holds all that were stored.
+    is_held: Vec<bool> = []
+    is_current: bool = false
+    report: StoredReport = StoredReport {}
+}
+
+fn StoredLight.new(gpu: platform.Gpu) -> StoredLight needs { platform.Rt } { StoredLight { textures: StoredTextures.new(gpu, 1, 1) } }
+
+fn StoredLight.group(stored: StoredLight, group: u64) -> LampGroup { LampGroup { color: stored.chosen_colors[group] ?? stored.own_colors[group], brightness: stored.brightness[group] } }
+
+fn StoredLight.bind(stored: StoredLight, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_texture(STORED_FACES_SLOT, stored.textures.faces)
+    pass.set_fragment_texture(STORED_TOWARD_SLOT, stored.textures.toward)
+}
+
+priv fn Light.brightest_channel(light: Light) -> f32 { std.f32.max(light.color.x, std.f32.max(light.color.y, light.color.z)) }
+
+// Only a point lamp for all things can be stored. Any other lamp with a group stays live.
+pub fn Light.can_be_stored(light: Light) -> bool {
+    light.stored_group is .Some(group) && group < LAMP_GROUPS && light.area.is_none() && light.cone_angle <= 0.0 && light.tube == math.Vec3.ZERO && !light.characters_only && light.range > 0.0 && light.brightest_channel() > 0.0
+}
+
+// The colour of the group and the brightness of the lamp.
+fn StoredLight.tinted(stored: StoredLight, light: Light) -> Light {
+    if stored.area.is_none() || !light.can_be_stored() { return light }
+    let group = stored.group(light.stored_group ?? 0)
+    Light { color: group.color.scale(group.brightness * light.brightest_channel()), ..light }
+}
+
+priv fn StoredLight.holds(stored: StoredLight, i: u64, light: Light) -> bool {
+    let kept = stored.lamps[i]
+    kept.position == light.position && kept.range == light.range && kept.falloff == light.falloff && kept.stored_group == light.stored_group && kept.color == light.color
+}
+
+// The lamps come in the same order in each frame, so one pass over both lists finds all of them. If one is missing, moved or changed, the box is wrong and all lamps are live.
+fn Lights.find_stored(mut lights: Lights) {
+    let stored = std.mem.take(mut lights.stored.is_held)
+    stored.clear()
+    let next: u64 = 0
+    if lights.stored.area.is_some() && lights.stored.is_wanted {
+        for number in 0..lights.static_lights.len() + lights.seen_dynamic.len() {
+            let is_on = number >= lights.static_enabled.len() || lights.static_enabled[number]
+            let is_next = is_on && next < lights.stored.lamps.len() && lights.stored.holds(next, lights.own_lamp(number))
+            if is_next { next += 1 }
+            stored.push(is_next)
+        }
+    }
+    lights.stored.is_current = next > 0 && next == lights.stored.lamps.len()
+    if !lights.stored.is_current { stored.clear() }
+    lights.stored.is_held = move stored
+}
+
+fn Lights.is_held(lights: Lights, number: u64) -> bool { lights.stored.is_current && lights.stored.is_held[number] }
+
+// What the shaders need of the box in this frame.
+fn Lights.stored_grid(lights: Lights, grid: LightGrid) -> LightGrid {
+    let without = LightGrid { count: grid.count, night: grid.night, slice_scale: grid.slice_scale, slice_offset: grid.slice_offset }
+    let .Some(area) = lights.stored.area else { return without }
+    if !lights.stored.is_current || !lights.enabled || grid.night <= 0.001 { return without }
+    let size = area.max.sub(area.min)
+    let colors: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    for i in 0..LAMP_GROUPS {
+        let group = lights.stored.group(i)
+        colors[i] = platform.float4_from(group.color.scale(group.brightness), 0.0)
+    }
+    LightGrid { box_low: platform.float4_from(area.min, 1.0), box_scale: platform.float4(1.0 / size.x, 1.0 / size.y, 1.0 / size.z, 0.0), group_colors: colors, ..without }
+}
+
+// True while the box lights the picture. After a stored lamp was moved, switched or changed it is false until the next `store_lamps`, and all lamps are live.
+pub fn Lights.shows_stored(lights: Lights) -> bool { lights.stored.is_current && lights.enabled }
+
+pub fn Lights.stored_report(lights: Lights) -> Option<StoredReport> { if lights.stored.area.is_some() { .Some(StoredReport { is_shown: lights.shows_stored(), ..lights.stored.report }) } else { .None } }
+
+// `RenderSettings.stored_lamps` of the renderer. It counts from the next `update` on.
+pub fn Lights.want_stored(mut lights: Lights, on: bool) { lights.stored.is_wanted = on }
+
+pub fn Lights.stored_area(lights: Lights) -> Option<math.Aabb> { lights.stored.area }
+
+pub fn Lights.lamp_group(lights: Lights, group: u64) -> LampGroup { lights.stored.group(group) }
+
+// Changes all lamps of a group at once without storing again, stored or live. Without `color` they have the colour of their own.
+pub fn Lights.set_lamp_group(mut lights: Lights, group: u64, color: Option<math.Vec3>, brightness: f32 = 1.0) {
+    lights.stored.chosen_colors[group] = color
+    lights.stored.brightness[group] = brightness
+}
+
+// For a level that has no marked lamp any more. The groups keep the look that the game has given them.
+pub fn Lights.drop_stored(mut lights: Lights) {
+    lights.stored.area = .None
+    lights.stored.lamps.clear()
+    lights.stored.is_current = false
+    lights.stored.report = StoredReport {}
+}
+
+// For a change to another level. Its groups begin with the colours of their own lamps.
+pub fn Lights.clear_stored(mut lights: Lights) {
+    lights.drop_stored()
+    lights.stored.chosen_colors = [.None; 4]
+    lights.stored.brightness = [1.0; 4]
+}
+
+// The lamps that a game has marked with `stored_group`: the static ones, and those that it has added for the next frame. Those of the last frame do not count, because they may be gone.
+priv fn Lights.marked_lamps(lights: Lights) -> Vec<Light> {
+    let found: Vec<Light> = []
+    for i in 0..lights.static_lights.len() { if lights.static_enabled[i] && lights.static_lights[i].can_be_stored() { found.push(lights.static_lights[i]) } }
+    for light in lights.dynamic_lights { if light.can_be_stored() { found.push(light) } }
+    found
+}
+
+// The box around all that the marked lamps light, or nothing without such a lamp.
+pub fn Lights.marked_area(lights: Lights) -> Option<math.Aabb> {
+    let area: Option<math.Aabb> = .None
+    for light in lights.marked_lamps() {
+        let reach = math.Vec3.splat(light.range)
+        let (low, high) = (light.position.sub(reach), light.position.add(reach))
+        area = .Some(if area is .Some(so_far) { math.Aabb { min: so_far.min.min(low), max: so_far.max.max(high) } } else { math.Aabb { min: low, max: high } })
+    }
+    area
+}
+
+// The height of the highest marked lamp. A box up to there holds all who stand below the lamps.
+pub fn Lights.highest_marked(lights: Lights) -> Option<f32> {
+    let highest: Option<f32> = .None
+    for light in lights.marked_lamps() { highest = .Some(std.f32.max(highest ?? light.position.y, light.position.y)) }
+    highest
+}
+
+priv fn touches(area: math.Aabb, blocker: interfaces.TurnedBox) -> bool {
+    let along = blocker.axis.abs()
+    let half = math.Vec3.new(along.x * blocker.half_size.x + along.y * blocker.half_size.z, blocker.half_size.y, along.y * blocker.half_size.x + along.x * blocker.half_size.z)
+    let (low, high) = (blocker.center.sub(half), blocker.center.add(half))
+    low.x <= area.max.x && high.x >= area.min.x && low.y <= area.max.y && high.y >= area.min.y && low.z <= area.max.z && high.z >= area.min.z
+}
+
+priv fn widest_face(blocker: interfaces.TurnedBox) -> f32 {
+    let half = blocker.half_size
+    std.f32.max(half.x * half.y, std.f32.max(half.y * half.z, half.x * half.z))
+}
+
+// Stores the light of all marked lamps in the box of space `area`, and waits for it. Add the dynamic lamps of the next frame before it. One call when a level is loaded is enough. A place outside the box gets no light from them, and a wall must be thicker than half a cell to keep its two sides apart. A cell is a 128th of the box on the ground, and a 12th of its height.
+// Nothing is stored without a marked lamp that reaches into the box. A lamp beyond `MAX_STORED_LAMPS` stays live.
+pub fn Lights.store_lamps(mut lights: Lights, gpu: platform.Gpu, area: math.Aabb, blockers: [interfaces.TurnedBox]) -> StoredReport needs { platform.Rt } fails { platform.GpuError } {
+    let size = area.max.sub(area.min)
+    if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0 && size.x.is_finite() && size.y.is_finite() && size.z.is_finite()) { fail platform.GpuError { message: "The box for the light of lamps needs a positive size along each axis." } }
+    lights.drop_stored()
+    let report = StoredReport {}
+    // A way from a cell to a lamp stays in the box around both.
+    let reached = area
+    for light in lights.marked_lamps() {
+        if light.position.clamp(area.min, area.max).sub(light.position).length_sq() >= light.range * light.range { continue }
+        if lights.stored.lamps.len() == MAX_STORED_LAMPS { report.left_out_lamps += 1; continue }
+        lights.stored.lamps.push(light)
+        reached = math.Aabb { min: reached.min.min(light.position), max: reached.max.max(light.position) }
+    }
+    report.lamps = lights.stored.lamps.len()
+    lights.stored.report = report
+    if report.lamps == 0 { return report }
+    // The widest ones come first, because they hide the most.
+    let order: Vec<u64> = []
+    for i in 0..blockers.len() { if touches(reached, blockers[i]) { order.push((0xffff_ffff - widest_face(blockers[i]).to_bits().to_u64()) << 32 | i) } }
+    order.sort_u64()
+    if order.len() > MAX_LIGHT_BLOCKERS {
+        report.left_out_blockers = order.len() - MAX_LIGHT_BLOCKERS
+        order.truncate(MAX_LIGHT_BLOCKERS)
+    }
+    let boxes: Vec<LightBlocker> = []
+    for key in order {
+        let blocker = blockers[key & 0xffff_ffff]
+        boxes.push(LightBlocker { center: platform.float4_from(blocker.center, 0.0), half_size: platform.float4_from(blocker.half_size, 0.0), axis: platform.float4(blocker.axis.x, blocker.axis.y, 0.0, 0.0) })
+    }
+    report.blockers = boxes.len()
+    let rows: Vec<LightData> = []
+    let sums: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    for light in lights.stored.lamps {
+        let group = light.stored_group ?? 0
+        sums[group] = sums[group].add(light.color)
+        let data = light.shader_data()
+        data.color = platform.float4(light.brightest_channel(), 0.0, 0.0, light.falloff.softening())
+        data.first_tile = group.to_f32()
+        rows.push(data)
+    }
+    // The mean of the colours of the lamps, each as much as it shines.
+    for i in 0..LAMP_GROUPS {
+        let brightest = std.f32.max(sums[i].x, std.f32.max(sums[i].y, sums[i].z))
+        lights.stored.own_colors[i] = if brightest > 0.0 { sums[i].scale(1.0 / brightest) } else { math.Vec3.ZERO }
+    }
+    if lights.stored.textures.toward.w != STORED_SIDE { std.mem.replace(mut lights.stored.textures, StoredTextures.new(gpu, STORED_SIDE, STORED_LAYERS)).free() }
+    let lamp_buffer = gpu.create_buffer_of(rows)
+    // An empty buffer has no address.
+    if boxes.is_empty() { boxes.push(LightBlocker { center: ZERO, half_size: ZERO, axis: ZERO }) }
+    let box_buffer = gpu.create_buffer_of(boxes)
+    let cell = math.Vec3.new(size.x / STORED_SIDE.to_f32(), size.y / STORED_LAYERS.to_f32(), size.z / STORED_SIDE.to_f32())
+    let failure: Option<str> = .None
+    // One submission for each layer, so that no single one is long enough for the system to stop it.
+    for layer in 0..STORED_LAYERS {
+        let frame = gpu.begin_frame()
+        let pass = frame.begin_compute_pass("store lamps")
+        pass.set_pipeline(lights.storing_pipeline)
+        pass.set_value(STORING_SLOT, StoringData { low: platform.float4_from(area.min, 0.0), cell: platform.float4_from(cell, 0.0), layer: layer.to_u32(), lamps: report.lamps.to_u32(), blockers: report.blockers.to_u32() })
+        pass.set_buffer(BLOCKER_SLOT, box_buffer, 0)
+        pass.set_buffer(LAMP_SLOT, lamp_buffer, 0)
+        pass.set_texture(FACES_OUT_SLOT, lights.stored.textures.faces)
+        pass.set_texture(TOWARD_OUT_SLOT, lights.stored.textures.toward)
+        pass.dispatch_threads(platform.Extent { w: STORED_SIDE, h: STORED_SIDE }, platform.Extent { w: 8, h: 8 })
+        pass.end()
+        let done = frame.commit_async().wait()
+        report.milliseconds += done.gpu_time * 1000.0
+        if failure.is_none() { failure = done.error }
+    }
+    lamp_buffer.free()
+    box_buffer.free()
+    if failure is .Some(message) {
+        lights.stored.lamps.clear()
+        fail platform.GpuError { message: "The light of the lamps could not be stored: $message" }
+    }
+    lights.stored.area = .Some(area)
+    lights.stored.report = report
+    report
+}

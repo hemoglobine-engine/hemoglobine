@@ -68,6 +68,8 @@ The editor sends `level_lamp` with a group `id` and one edit. For dimensions and
 
 For the light channel, send `level_lamp` with `{"id":3,"characters_only":true}` to light just characters. Replace `3` with the lamp group ID and use `false` to light everything again. Change this field alone on an unlocked lamp outside a drag. A change takes one undo step. Saving keeps the restriction in `lamp.characters_only`. Missing means false.
 
+To store the light of a point lamp when the level loads, send `{"id":3,"stored_group":0}` with a group from 0 to 3. `{"id":3,"is_live":true}` takes it out of its group. Both are one undo step. The lamp row returns `stored_group`, and `set_rendering` with `{"stored_lamps":false}` shows the marked lamps live.
+
 Send `level_lamp` with `{"id":3,"shape":{"kind":"Rectangle","width":1.28,"height":0.44}}` or `{"id":4,"shape":{"kind":"Disc","diameter":0.9}}` (example sizes in local metres, no source). Use `"Point"` or `"Spot"` with no face dimensions to switch back. The reply to `level` gives the active dimensions in `lamp.shape`. Omitted sizes keep their previous values or the [defaults](guide/world.md#edit-lamps-in-light). A shape edit is a separate undo step on an unlocked lamp, outside a drag. Sizes must be positive, finite and appropriate for the kind. A face determines its own shadow softness. Convert lumens to axial candela by dividing by π for either face.
 
 For soft shadows, set `radius` on a point or spot lamp. The radius in the command, level and reply is local to the group. The renderer multiplies it by `scale`. Missing or zero selects the fixed filter. Changing radius leaves output and the shadow switch intact.

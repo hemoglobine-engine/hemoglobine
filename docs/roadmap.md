@@ -179,7 +179,7 @@ Fragment buffers:
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
 | 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `flat_renderer_film`, `lake`, `falling_weather` |
-| 13 | The clusters of the lamps | `lighting` | `flat_renderer` |
+| 13 | The clusters of the lamps, the box of the stored light and the colours of its groups | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 | 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
@@ -220,6 +220,7 @@ Fragment textures:
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 | 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
+| 38, 39 | Stored light of the lamp groups on the six faces of a cell, and the mean direction to the lamps | `lighting` | `flat_renderer_stored_light`, for `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
 | 21, 22, 31 | Specular colour, thickness and specular strength | `model_renderer` | `materials` |
 | 23 | Full-resolution opaque light behind refractive glass | `flat_renderer` | `flat_renderer_materials` |
@@ -244,6 +245,7 @@ Compute buffers:
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
 | 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
+| 0, 1, 20 | The layer that is stored, the boxes that block, the lamps | `lighting` | `stored_light` |
 
 Compute textures:
 
@@ -255,6 +257,7 @@ Compute textures:
 | 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
+| 0, 1 | Stored light of the lamp groups on six faces, and the mean direction, written | `lighting` | `stored_light` |
 
 Targets that a Metal fragment shader reads during its pass. The number is that of the target. Vulkan uses fixed blending instead. See "What works on one target only".
 
@@ -300,7 +303,7 @@ These ranges reserve the same numbers for vertex, fragment and compute. The ligh
 |---|---|---|---|
 | Materials | 16, 17 | 21 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
-| Clustered lamps, beside the slots above | | 37 to 39 | 3 |
+| Clustered lamps, beside the slots above | | 37. 38 and 39 hold the stored light | 3 |
 | Probes | 23, 24, diffuse grid 30 | 40, 41, diffuse colour 42, distance moments 43, reserved 44 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
