@@ -240,7 +240,7 @@ let refused = app.renderer.set_material_glow(gate, "rune", models.MaterialGlow {
 - `phase` shifts the rhythm by an angle in radians, so two materials with one mode need not move together. The clock is that of the view.
 - The answer is `.None`, or the reason of a refusal. An unknown material, a negative colour and a number that is not finite are refused and change nothing. `models.GlowMode.from_name` gives `.None` for an unknown name.
 - Call it when the glow changes, not in each frame.
-- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The Material panel sets both beside the emission, and its sphere shows the movement.
+- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The Material panel sets both beside the emission, and its sphere shows the movement. To preview a saved material through the editor session, use `do` with action `show`, name `material` and the project-relative path in `text`. Opening the preview preserves unsaved edits and never writes the file.
 - Diffuse probes take the full colour without the movement when they are built.
 - `samples/flooded_ruin/run.sh --measure --glow` shows each mode on its flame model.
 
