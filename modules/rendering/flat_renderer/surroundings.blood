@@ -8,34 +8,56 @@ struct Surroundings {
     light: environment_light.EnvironmentLight
     priv sky_pipeline: platform.Pipeline
     priv lights_pipeline: platform.Pipeline
-    // The last valid band. A wrong one of the game does not take its place.
+    priv layer_pipeline: platform.Pipeline
+    // The last valid band and city. A wrong one of the game does not take their place.
     band: Option<HorizonBand> = .None
+    city: Option<City> = .None
     refusal: Option<str> = .None
     // Rises when something changes that lies over the sky.
     priv lights_revision: u64 = 0
+    // What lies over the sky. It is there only while there is something, and it stays the same while clouds and camera move.
+    priv layer: Option<platform.Texture> = .None
+    // What the picture in `layer` depends on. It keeps its memory.
+    priv layer_inputs: Vec<f32> = []
+    priv draws_layer: bool = false
+    priv city_count: u64 = 0
 }
 
 const SURROUNDING_LIGHTS_SLOT: u64 = 27
+const SURROUNDING_LAYER_SLOT: u64 = 65
 
 // What lies over the sky in the light of the surroundings. shaders/flat_renderer_surrounding_lights.slang draws it.
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
 struct SurroundingLightsData {
-    band_color: simd<f32, 4>
+    band_color: simd<f32, 4> = std.simd.f32x4.splat(0.0)
     // The way to the band on the map with the length 1, and its sharpness. The last number is free.
-    band_way: simd<f32, 4>
+    band_way: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    window_color: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    rare_window_color: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    // The height of the skyline in radians and the brightness of the windows.
+    city: simd<f32, 2> = std.simd.f32x2.splat(0.0)
+    seed: u32 = 0
+    card_count: u32 = 0
+    // For each card its direction and half width, then its colour and half height.
+    cards: [simd<f32, 4>; 48] = [std.simd.f32x4.splat(0.0); 48]
 }
 
-fn surrounding_lights_header() -> platform.ShaderHeader { platform.ShaderHeader { shader: "flat_renderer_surrounding_lights", slang: "${platform.shader_struct<SurroundingLightsData>()}\n${platform.slang_constants("SurroundingLightsData", "surrounding_lights", SURROUNDING_LIGHTS_SLOT)}\n" } }
+fn surrounding_lights_header() -> platform.ShaderHeader {
+    let layer = platform.slang_texture("TextureCube<float4>", "surrounding_lights_layer", SURROUNDING_LAYER_SLOT)
+    platform.ShaderHeader { shader: "flat_renderer_surrounding_lights", slang: "${platform.shader_struct<SurroundingLightsData>()}\n${platform.slang_constants("SurroundingLightsData", "surrounding_lights", SURROUNDING_LIGHTS_SLOT)}\n$layer\n" }
+}
 
 fn surroundings_shader_header() -> platform.ShaderHeader { platform.ShaderHeader { shader: "flat_renderer_surroundings", slang: "${platform.slang_constants("float4", "drawn_face", DRAWN_FACE_SLOT)}\n" } }
 
 fn Surroundings.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Surroundings needs { platform.Rt } fails { platform.GpuError } {
-    let sky_pipeline = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "surroundings_fs", color_formats: [.Rgba16F] })?
-    let lights_pipeline = gpu.create_pipeline(shaders.library("flat_renderer")?, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "surrounding_lights_fs", color_formats: [.Rgba16F], blend: .PremultipliedAlpha })?
-    Surroundings { light: environment_light.EnvironmentLight.new(gpu, shaders)?, sky_pipeline, lights_pipeline }
+    let library = shaders.library("flat_renderer")?
+    let sky_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "surroundings_fs", color_formats: [.Rgba16F] })?
+    let lights_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "surrounding_lights_fs", color_formats: [.Rgba16F] })?
+    let layer_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "lay_surrounding_lights_fs", color_formats: [.Rgba16F], blend: .PremultipliedAlpha })?
+    Surroundings { light: environment_light.EnvironmentLight.new(gpu, shaders)?, sky_pipeline, lights_pipeline, layer_pipeline }
 }
 
-// Takes what the game asks for in this frame. The last valid band stays when a new one is wrong, and `refusal` says why.
+// Takes what the game asks for in this frame. The last valid band or city stays when a new one is wrong, and `refusal` says why.
 priv fn Surroundings.take(mut surroundings: Surroundings, settings: RenderSettings) {
     surroundings.refusal = .None
     let band = settings.horizon_band
@@ -43,33 +65,84 @@ priv fn Surroundings.take(mut surroundings: Surroundings, settings: RenderSettin
         surroundings.refusal = .Some(reason)
         band = surroundings.band
     }
-    if band == surroundings.band { return }
+    let city = settings.city
+    if city is .Some(wanted) && wanted.problem() is .Some(reason) {
+        surroundings.refusal = .Some(reason)
+        city = surroundings.city
+    }
+    if band == surroundings.band && city == surroundings.city { return }
     surroundings.band = band
+    surroundings.city = city
     surroundings.lights_revision += 1
+    surroundings.light.ceiling_share = if city is .Some(shown) { 1.0 / shown.reflection_height } else { 0.0 }
 }
 
-priv fn Surroundings.has_lights(surroundings: Surroundings) -> bool { surroundings.band.is_some() }
+priv fn Surroundings.has_lights(surroundings: Surroundings) -> bool { surroundings.band.is_some() || surroundings.city.is_some() }
+
+// Decides if this frame draws the layer again. `inputs` holds what the colours of the sky depend on, without the clouds, the wind and the camera.
+priv fn Surroundings.plan_layer(mut surroundings: Surroundings, gpu: platform.Gpu, inputs: [f32]) needs { platform.Rt } {
+    surroundings.draws_layer = false
+    if !surroundings.has_lights() {
+        if surroundings.layer.take() is .Some(old) { old.free() }
+        surroundings.layer_inputs.clear()
+        return
+    }
+    if !surroundings.light.needs_sky() { return }
+    if surroundings.layer.is_none() {
+        surroundings.layer = .Some(gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: environment_light.SIDE, h: environment_light.SIDE, shape: .Cube, target: true }))
+        surroundings.layer_inputs.clear()
+    }
+    let is_same = surroundings.layer_inputs.len() == inputs.len() + 1 && surroundings.layer_inputs[inputs.len()] == surroundings.lights_revision.to_f32()
+    if is_same { for i in 0..inputs.len() { if surroundings.layer_inputs[i] != inputs[i] { is_same = false; break } } }
+    if is_same { return }
+    surroundings.layer_inputs.clear()
+    for input in inputs { surroundings.layer_inputs.push(input) }
+    surroundings.layer_inputs.push(surroundings.lights_revision.to_f32())
+    surroundings.draws_layer = true
+    if surroundings.city.is_some() { surroundings.city_count += 1 }
+}
 
 priv fn Surroundings.lights_data(surroundings: Surroundings) -> SurroundingLightsData {
-    let data = SurroundingLightsData { band_color: std.simd.f32x4.splat(0.0), band_way: std.simd.f32x4.splat(0.0) }
+    let data = SurroundingLightsData {}
     if surroundings.band is .Some(band) {
         let way = band.direction.scale(1.0 / band.direction.length())
         data.band_color = platform.float4_from(band.color.scale(band.strength), 0.0)
         // `env_neon_radiance` of SANG takes no sharpness below this one.
         data.band_way = platform.float4(way.x, way.y, std.f32.max(band.sharpness, 0.01), 0.0)
     }
+    if surroundings.city is .Some(city) {
+        data.window_color = platform.float4_from(city.window_color, 0.0)
+        data.rare_window_color = platform.float4_from(city.rare_window_color, 0.0)
+        data.city = platform.float2(city.skyline, city.windows)
+        data.seed = city.seed
+        data.card_count = city.cards.len().to_u32()
+        for i in 0..city.cards.len() {
+            let card = city.cards.get(i)
+            data.cards[2 * i] = platform.float4_from(card.direction.normalize_or_zero(), card.half_width)
+            data.cards[2 * i + 1] = platform.float4_from(card.color, card.half_height)
+        }
+    }
     data
 }
 
-// Why the renderer keeps the last valid band and not the one of the game, or nothing.
+// Why the renderer keeps the last valid band or city and not that of the game, or nothing.
 pub fn Renderer.surroundings_refusal(renderer: Renderer) -> Option<str> { renderer.surroundings.refusal.clone() }
+
+// How often the engine has computed the city, how many light cards it has, and what `surroundings_refusal` says.
+@derive(std.Json) pub struct SurroundingsStatus { pub city_count: u64, pub cards: u64, @std.Json(omit_empty) pub refusal: Option<str> = .None }
+
+pub fn Renderer.surroundings_status(renderer: Renderer) -> SurroundingsStatus {
+    let cards = if renderer.surroundings.city is .Some(city) { city.cards.len() } else { 0u64 }
+    SurroundingsStatus { city_count: renderer.surroundings.city_count, cards, refusal: renderer.surroundings_refusal() }
+}
 
 // Fog samples sky irradiance, and GPU particles and painted terrain shade
 // real materials independently of the loaded model groups.
-fn Renderer.plan_surroundings(mut renderer: Renderer, sky: skylight.Sky, settings: RenderSettings, has_particles: bool) {
+fn Renderer.plan_surroundings(mut renderer: Renderer, sky: skylight.Sky, settings: RenderSettings, has_particles: bool) needs { platform.Rt } {
     renderer.surroundings.take(settings)
     if !has_particles && !settings.custom_materials && settings.volume_fog.is_none() && !renderer.model_draws.has_materials() {
         renderer.surroundings.light.rest()
+        renderer.surroundings.plan_layer(renderer.gpu, [])
         return
     }
     // Four sky colours, eight vectors of air, sun direction, cover, detail, high clouds, cloud field revision, what lies over the sky, eye and time.
@@ -77,6 +150,8 @@ fn Renderer.plan_surroundings(mut renderer: Renderer, sky: skylight.Sky, setting
     let cover = std.f32.clamp(std.f32.max(sky.cloud_cover, settings.cloud_cover), 0.0, 1.0)
     let count = sky.shader_data().write_floats(0, mut inputs)
     if sky.air_data(cover) is .Some(air) { count = air.write_floats(count, mut inputs) }
+    // Up to the cover, these are the colours of the sky.
+    let sky_count = count + 4
     for number in [sky.sun_direction.x, sky.sun_direction.y, sky.sun_direction.z, cover, settings.cloud_detail, settings.high_clouds, renderer.atmosphere.cloud_revision().to_f32()] {
         inputs[count] = number
         count += 1
@@ -92,6 +167,7 @@ fn Renderer.plan_surroundings(mut renderer: Renderer, sky: skylight.Sky, setting
         count += 1
     } }
     renderer.surroundings.light.plan(inputs, daylight)
+    renderer.surroundings.plan_layer(renderer.gpu, inputs[0..sky_count])
 }
 
 // They come before the light pass, which reads what they write.
@@ -101,7 +177,12 @@ fn Renderer.add_surroundings_passes(renderer: Renderer, mut graph: render_graph.
     let sky = light.sky.as_ref().resource_id()
     if light.needs_sky() {
         let air = renderer.atmosphere.resources()
-        graph.add_commands(.SurroundingSky, "surrounding sky", [air[0], air[2], air[3], renderer.atmosphere.cloud_view().resource_id(), renderer.atmosphere.cloud_shape().resource_id()], [sky], render_graph.PassSize { draws: CUBE_FACES })
+        let read = [air[0], air[2], air[3], renderer.atmosphere.cloud_view().resource_id(), renderer.atmosphere.cloud_shape().resource_id()]
+        if renderer.surroundings.layer is .Some(layer) {
+            let lights = layer.as_ref().resource_id()
+            if renderer.surroundings.draws_layer { graph.add_commands(.SurroundingLights, "surrounding lights", [air[3]], [lights], render_graph.PassSize { draws: CUBE_FACES }) }
+            graph.add_commands(.SurroundingSky, "surrounding sky", [read[0], read[1], read[2], read[3], read[4], lights], [sky], render_graph.PassSize { draws: 2 * CUBE_FACES })
+        } else { graph.add_commands(.SurroundingSky, "surrounding sky", read, [sky], render_graph.PassSize { draws: CUBE_FACES }) }
     }
     graph.add_compute_pass(.Surroundings, "surroundings", [sky], light.written())
 }
@@ -116,12 +197,25 @@ fn Renderer.draw_surrounding_sky(renderer: Renderer, frame: platform.Frame, data
         renderer.atmosphere.bind(pass)
         pass.set_fragment_value(SETTINGS_SLOT, data.settings.shader_data())
         pass.set_fragment_data(DRAWN_FACE_SLOT, [face.to_f32(), sky.w.to_f32(), 0.0, 0.0])
-        if renderer.surroundings.has_lights() {
+        if renderer.surroundings.layer is .Some(layer) {
             pass.draw(.Triangles, 0, 3, 1, 0)
-            pass.set_pipeline(renderer.surroundings.lights_pipeline)
-            pass.set_fragment_value(SURROUNDING_LIGHTS_SLOT, renderer.surroundings.lights_data())
+            pass.set_pipeline(renderer.surroundings.layer_pipeline)
+            pass.set_fragment_texture(SURROUNDING_LAYER_SLOT, layer)
         }
         shader_library.draw_fullscreen(move pass)
     }
     frame.generate_mipmaps(sky)
+}
+
+fn Renderer.draw_surrounding_lights(renderer: Renderer, frame: platform.Frame, data: FrameData) needs { platform.Rt } {
+    let .Some(layer) = renderer.surroundings.layer else { return }
+    let lights = renderer.surroundings.lights_data()
+    for face in 0..CUBE_FACES {
+        let pass = frame.begin_pass([platform.ColorTarget { texture: layer.as_ref(), clear_color: .Some(platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }), place: platform.TexturePlace { slice: face } }], .None, .None, "surrounding lights")
+        pass.set_pipeline(renderer.surroundings.lights_pipeline)
+        skylight.bind_sky(pass, data.sky, renderer.measured_sky())
+        pass.set_fragment_data(DRAWN_FACE_SLOT, [face.to_f32(), layer.w.to_f32(), 0.0, 0.0])
+        pass.set_fragment_value(SURROUNDING_LIGHTS_SLOT, lights)
+        shader_library.draw_fullscreen(move pass)
+    }
 }
