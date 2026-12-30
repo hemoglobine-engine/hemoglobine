@@ -186,7 +186,14 @@ static const float MIRROR_FADE = 0.3;
     float3 beyond = sky_to(way);
     if (optics.mirror_distance <= 0) return beyond;
     ScreenHit hit = trace_screen(bed_depth, position, way, optics.mirror_distance, MIRROR_STEPS, MIRROR_THICKNESS);
-    float3 shown = hit.share > 0 ? sample_linear(bed_color, hit.pixel * view.size.zw).rgb : float3(0);
+    // The bilinear tap can straddle a model's edge. Reject it if any of
+    // its four pixels is excluded, then use the same fallback as a miss.
+    float2 uv = hit.pixel * view.size.zw;
+    if (optics.filter_mirror > 0 && hit.share > 0) {
+        uint4 flags = uint4(round(gather_alphas(bed_flags, uv) * 255));
+        if (any((flags & SURFACE_NO_WATER_MIRROR) != 0)) hit.share = 0;
+    }
+    float3 shown = hit.share > 0 ? sample_linear(bed_color, uv).rgb : float3(0);
     if (hit.share >= 1) return shown;
     beyond = lerp(HIDDEN_LIGHT * lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6), beyond, sky_seen(sky_depths, position, way));
     if (has_mirror) {
