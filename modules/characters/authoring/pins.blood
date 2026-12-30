@@ -1,0 +1,174 @@
+namespace authoring
+
+// An axis of a joint that `Key.joints` keeps at an angle in radians, inside of its range. The solver never moves it.
+@derive(Copy) pub struct Pin { pub dof: u32, pub angle: f32 }
+
+fn pin_on(pins: [Pin], dof: u64) -> Option<f32> {
+    for pin in pins { if pin.dof.to_u64() == dof { return .Some(pin.angle) } }
+    .None
+}
+
+fn Plan.has_pins(plan: Plan) -> bool { plan.keys.any({ key => key.pins.len() > 0 }) }
+
+// The collarbone of an arm. No goal of the hand holds it.
+priv fn is_collarbone(rig: armature.Skeleton, hand: u64, bone: u32) -> bool {
+    for limb in rig.limbs { if limb.end == rig.hands[hand].bone { return !rig.under(bone, limb.root) } }
+    false
+}
+
+// True where a field of the key other than `joints` says how this axis stands. It then takes the axis back from the joints of the keys before.
+// Only `joints` holds the tilt of the neck and the head and the collarbone of an arm that holds something, so these stay until a key names them.
+fn Key.takes(key: Key, kit: Kit, parts: [u64], dof: u64) -> bool {
+    let rig: view armature.Skeleton = kit.rig
+    let bone = rig.dofs[dof].bone
+    let part = parts[dof]
+    if part == HEAD_PART { return key.look.is_some() && rig.dofs[dof].axis != .Side }
+    if part == HIPS_PART { return if key.body is .Some(body) { body.pitch.is_some() || body.roll.is_some() || body.turn.is_some() } else { false } }
+    if part == SPINE_PART { return if key.body is .Some(body) { body.names_spine() } else { false } }
+    if part < LIMB_PARTS + rig.hands.len() {
+        let hand = part - LIMB_PARTS
+        let is_finger = bone != rig.hands[hand].bone && rig.under(bone, rig.hands[hand].bone)
+        for own in key.hands {
+            if own.hand != kit.hand_side(hand) { continue }
+            if gesture_only(own) { if is_finger { return true } } else if !own.is_bound() || !is_collarbone(rig, hand, bone) { return true }
+        }
+        return false
+    }
+    // The legs follow the hips, as in `Key.names`.
+    if key.body is .Some(body) { if body.names_hips() { return true } }
+    key.feet.any({ foot => foot.foot == kit.foot_side(part - LIMB_PARTS - rig.hands.len()) })
+}
+
+fn Key.joint(key: Key, name: str) -> Option<u64> { key.joints.find_index({ own => own.dof == name }) }
+
+// The axes that this key keeps: its own, and those of the keys before that no field of it takes back.
+fn Key.pins_after(key: Key, kit: Kit, parts: [u64], before: [Pin], where: str) -> Vec<Pin> fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let out: Vec<Pin> = [pin for pin in before if !key.takes(kit, parts, pin.dof.to_u64())]
+    if key.joints.is_empty() { return out }
+    for own in key.joints {
+        let dof = rig.dof(own.dof) catch { data_tables.DataError { .. } => fail data_tables.make_error("$where: the joints name ${own.dof}, but ${rig.name} has no such joint axis") }
+        let angle = own.degrees * DEGREE
+        if out.find_index({ pin => pin.dof == dof }) is .Some(i) { out[i].angle = angle } else { out.push(Pin { dof, angle }) }
+    }
+    // A file can hold an angle outside of the rig. The body shows the nearest legal one, and `range_faults` names it.
+    let legal: Vec<f32> = Vec.filled(rig.dofs.len(), 0.0)
+    for pin in out { legal[pin.dof.to_u64()] = pin.angle }
+    for pin in out { rig.clamp_bone(mut legal, rig.dofs[pin.dof.to_u64()].bone.to_u64()) }
+    for pin in mut out { pin.angle = legal[pin.dof.to_u64()] }
+    out
+}
+
+fn KeyState.is_pinned(state: KeyState, dof: u32) -> bool { dof != armature.NONE && state.pins.any({ pin => pin.dof == dof }) }
+
+// `ik.Solver.gather` bends a joint back into its cone with both axes of the swing, so it cannot leave out the side axis alone.
+fn KeyState.is_fixed(state: KeyState, rig: armature.Skeleton, dof: u32) -> bool {
+    if !state.is_pinned(dof) { return false }
+    let own = rig.dofs[dof.to_u64()]
+    let flex = rig.bones[own.bone.to_u64()].dofs[0]
+    own.axis != .Side || flex == armature.NONE || state.is_pinned(flex)
+}
+
+// Holds a kept axis that the solver cannot leave out. The key gets the exact angle after the solve. No source.
+priv const PIN_PRIOR: f32 = 1.0e5
+
+fn KeyState.keep_pins(state: KeyState, rig: armature.Skeleton, mut problem: ik.Problem) {
+    for pin in state.pins {
+        problem.reference[pin.dof.to_u64()] = pin.angle
+        if !state.is_fixed(rig, pin.dof) { problem.prior[pin.dof.to_u64()] = PIN_PRIOR }
+    }
+}
+
+// RIG-5. Where a key keeps one axis of a swing, the other axis takes what the cone leaves.
+fn keep_in_cones(rig: armature.Skeleton, pins: [Pin], mut angles: [f32]) {
+    for pin in pins {
+        let dof = rig.dofs[pin.dof.to_u64()]
+        let bone: view armature.Bone = rig.bones[dof.bone.to_u64()]
+        let other = match dof.axis { .Flex => bone.dofs[1], .Side => bone.dofs[0], _ => armature.NONE }
+        if other == armature.NONE || pin_on(pins, other.to_u64()).is_some() { continue }
+        let most = if pin.angle >= 0.0 { dof.hi } else { -dof.lo }
+        let share = if most > 0.0 { pin.angle / most } else { 0.0 }
+        let open = std.f32.sqrt(std.f32.max(1.0 - share * share, 0.0))
+        let limit = rig.dofs[other.to_u64()]
+        angles[other.to_u64()] = std.f32.clamp(angles[other.to_u64()], limit.lo * open, limit.hi * open)
+    }
+}
+
+// The turn of the hips that the numbers of the body ask for, or the one that the joints of the key keep.
+fn KeyState.hip_turn(state: KeyState, rig: armature.Skeleton) -> math.Quat {
+    let turn = turn_of(rig, state.body, 0.0, 0.0, 0.0)
+    if !state.pins.any({ pin => rig.dofs[pin.dof.to_u64()].bone == 0 }) { return turn }
+    let angles: Vec<f32> = Vec.filled(rig.dofs.len(), 0.0)
+    rig.bones[0].angles(turn, mut angles)
+    for pin in state.pins { angles[pin.dof.to_u64()] = pin.angle }
+    rig.bones[0].turn(angles)
+}
+
+// The angles on a line of frames at any time.
+priv struct PinTrack { values: Vec<f32>, step: f32 }
+
+priv fn PinTrack.at(track: PinTrack, t: f32) -> f32 {
+    let last = track.values.len() - 1
+    let x = std.f32.clamp(t / track.step, 0.0, last.to_f32())
+    let f = std.num.min(x.to_u64(), last)
+    std.f32.lerp(track.values[f], track.values[std.num.min(f + 1, last)], x - f.to_f32())
+}
+
+priv fn PinTrack.speed(track: PinTrack, t: f32) -> f32 { (track.at(t + track.step) - track.at(t - track.step)) / (2.0 * track.step) }
+
+// The whole curve bends towards the kept angles, so that it reaches each at its key without a corner. A key that holds takes the speed out too.
+priv fn Plan.pinned_value(plan: Plan, dof: u64, t: f32, track: PinTrack) -> f32 {
+    let k = plan.key_at(t)
+    let key: view KeyState = plan.keys[k]
+    let own = pin_on(key.pins, dof)
+    if t <= key.leaves + 1.0e-4 || k + 1 == plan.keys.len() { return own ?? track.at(t) }
+    let next: view KeyState = plan.keys[k + 1]
+    let u = (t - key.leaves) / std.f32.max(next.time - key.leaves, 1.0e-3)
+    let out = track.at(t)
+    if own is .Some(angle) {
+        out += (angle - track.at(key.leaves)) * (1.0 - minimum_jerk(u))
+        if key.leaves > key.time { out -= track.speed(key.leaves) * (t - key.leaves) * (1.0 - u) * (1.0 - u) * (1.0 - u) }
+    }
+    if pin_on(next.pins, dof) is .Some(angle) {
+        out += (angle - track.at(next.time)) * minimum_jerk(u)
+        if next.leaves > next.time { out += track.speed(next.time) * (next.time - t) * u * u * u }
+    }
+    out
+}
+
+fn Plan.follow_pins(plan: Plan, step: f32, mut frames: Vec<Vec<f32>>) {
+    if !plan.has_pins() { return }
+    for d in 0..plan.parts.len() {
+        if !plan.keys.any({ key => key.is_pinned(d.to_u32()) }) { continue }
+        let track = PinTrack { values: [frame[d] for frame in frames], step }
+        for f in 0..frames.len() { frames[f][d] = plan.pinned_value(d, f.to_f32() * step, track) }
+    }
+}
+
+// How firmly the keys keep this axis at a time: 1 at a key that names it and between two such keys, 0 where the solver has it.
+fn Plan.pin_share(plan: Plan, dof: u32, t: f32) -> f32 {
+    if dof == armature.NONE { return 0.0 }
+    let k = plan.key_at(t)
+    let key: view KeyState = plan.keys[k]
+    let own = key.is_pinned(dof)
+    if t <= key.leaves + 1.0e-4 || k + 1 == plan.keys.len() { return if own { 1.0 } else { 0.0 } }
+    let next: view KeyState = plan.keys[k + 1]
+    let then = next.is_pinned(dof)
+    if own == then { return if own { 1.0 } else { 0.0 } }
+    let u = minimum_jerk((t - key.leaves) / std.f32.max(next.time - key.leaves, 1.0e-3))
+    if then { u } else { 1.0 - u }
+}
+
+// A key can lie between two frames, so the frames on both sides of it keep the angle too.
+priv fn Plan.locks_pin(plan: Plan, dof: u32, t: f32, step: f32) -> bool {
+    if plan.pin_share(dof, t) >= 1.0 { return true }
+    plan.keys.any({ key => t > key.time - step && t < key.leaves + step && key.is_pinned(dof) })
+}
+
+fn Plan.lock_pins(plan: Plan, t: f32, step: f32, mut locked: [bool]) { for d in 0..locked.len() { if plan.locks_pin(d.to_u32(), t, step) { locked[d] = true } } }
+
+fn Plan.keep_cones(plan: Plan, rig: armature.Skeleton, t: f32, step: f32, mut angles: [f32]) {
+    let pins: Vec<Pin> = []
+    for d in 3..plan.parts.len() { if plan.locks_pin(d.to_u32(), t, step) { pins.push(Pin { dof: d.to_u32(), angle: angles[d] }) } }
+    keep_in_cones(rig, pins, mut angles)
+}
