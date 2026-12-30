@@ -938,7 +938,7 @@ A debug view shows one ingredient of the picture alone, so that a surface with a
 | Isometric depth | The way from the near to the far end of an isometric camera. With another camera it shows the stored depth, which is nearly white from a few metres on. |
 | Glow | The light that materials, instances and vertices give themselves, at a quarter of its strength and without the air before them. |
 | Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
-| Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. |
+| Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
 | Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
 
 Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
