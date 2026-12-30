@@ -68,3 +68,38 @@ fragment float4 character_lit_fs(CharacterV in [[stage_in]], constant View& v [[
     color = saturate(color * (light.x + (1 - light.x) * saturate(dot(normalize(in.n), v.sun.xyz)) + glow));
     return float4(light.y > 0 ? color * light.y : to_srgb(color), 1);
 }
+
+struct CharacterScanV { float4 at [[position]]; float distance; float3 p; float3 n; uint scan [[flat]]; };
+
+vertex CharacterScanV character_scan_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], CHARACTER_ARGS) {
+    CharacterPoint c = character_point(verts + i * CHARACTER_VERTEX, rows[shown[k]].x, bones);
+    CharacterScanV o;
+    o.at = to_clip(v, c.p);
+    o.distance = view_depth(v, c.p);
+    o.p = c.p;
+    o.n = c.n;
+    o.scan = shown[k];
+    return o;
+}
+
+// The scan of flat_renderer_scan.slang for the characters. It says why the farthest texel decides, and flat_renderer_outlines.slang has `covering_depth`: change both.
+static inline bool scan_is_covered(constant View& v, float4 output_size, depth2d<float> scene_depth, float2 pixel, float distance) {
+    float slope = (abs(dfdx(distance)) + abs(dfdy(distance))) * max(output_size.y * v.size.w, 1.0);
+    float margin = min(1.5 * slope, 0.01 * distance) + 0.002 * distance;
+    float covering = v.ortho_span > 0 ? 1 - (distance - margin - v.near_distance) / v.ortho_span : v.near_distance / (distance - margin);
+    int2 texel = int2(max(pixel * output_size.zw * v.size.xy + v.jitter, 0.0)), last = int2(v.size.xy) - 1;
+    float farthest = 1;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) farthest = min(farthest, scene_depth.read(uint2(clamp(texel + int2(x, y), 0, last))));
+    return farthest > covering;
+}
+
+fragment uint character_scan_front_fs(CharacterScanV in [[stage_in]], constant View& v [[buffer(0)]], CHARACTER_SCAN_ARGS, depth2d<float> scene_depth [[texture(0)]]) {
+    return scan_is_covered(v, output_size, scene_depth, in.at.xy, in.distance) ? 0 : scans[in.scan].owner;
+}
+
+fragment float4 character_scan_shape_fs(CharacterScanV in [[stage_in]], constant View& v [[buffer(0)]], CHARACTER_SCAN_ARGS, depth2d<float> scene_depth [[texture(0)]], texture2d<uint> fronts [[texture(1)]]) {
+    ScanData scan = scans[in.scan];
+    if (!scan_is_covered(v, output_size, scene_depth, in.at.xy, in.distance) || fronts.read(uint2(in.at.xy)).r == scan.owner) discard_fragment();
+    float3 to_eye = v.ortho_span > 0 ? v.back.xyz : normalize(v.eye.xyz - in.p);
+    return float4(abs(dot(normalize(in.n), to_eye)), scan.opacity, scan.density, 0);
+}
