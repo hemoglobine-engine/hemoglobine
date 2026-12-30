@@ -1,0 +1,392 @@
+namespace game_editor
+
+@derive(std.Json) struct AnimationValue { key: str, value: f32, min: f32, max: f32 }
+
+fn writes_animation(wanted: DoArguments) -> bool {
+    match wanted.action {
+        "animation_add" | "animation_value" | "animation_gait" | "animation_undo" | "animation_redo" | "animation_publish" | "animation_apply_correction" => true
+        "animation_joint" => wanted.text.contains("=")
+        "animation_correction" => !wanted.text.starts_with("select=")
+        "animation_key" => wanted.text == "insert" || wanted.text == "delete" || wanted.text == "pass" || wanted.text == "extend"
+        _ => false
+    }
+}
+
+priv fn key_field(number: authoring.Number) -> str {
+    match number {
+        .Time => "time", .Hold => "hold", .Bend => "bend", .Crouch => "crouch", .Turn => "turn", .Twist => "twist", .Side => "side", .Weight => "weight"
+    }
+}
+
+priv fn key_limits(source: authoring.ClipSource, key: u64, number: authoring.Number, low: f32, high: f32) -> AnimationValue {
+    let value = source.number(key, number)
+    let field = AnimationValue { key: key_field(number), value, min: low, max: std.f32.max(high, value) }
+    if number == .Time || number == .Hold {
+        let draft = source.clone()
+        draft.set_number(key, number, field.min)
+        field.min = draft.number(key, number)
+        draft.set_number(key, number, field.max)
+        field.max = draft.number(key, number)
+    }
+    field
+}
+
+priv fn axis_value(rig: armature.Skeleton, source: rig_clips.JointSource, axis: u64, frame: u64) -> AnimationValue {
+    let value = source.sample(frame.to_f32())[axis]
+    let key = rig.dof_name(axis)
+    if axis < 3 {
+        let rest = rig.rest_angles()[axis]
+        return AnimationValue { key, value, min: rest - rig.height, max: rest + rig.height }
+    }
+    let dof = rig.dofs[axis]
+    AnimationValue { key, value: value * DEGREES, min: std.f32.max(-180.0, dof.lo * DEGREES), max: std.f32.min(180.0, dof.hi * DEGREES) }
+}
+
+priv fn AnimationState.history(mut state: AnimationState, counts: (u64, u64)) {
+    state.undo_steps = counts.0
+    state.redo_steps = counts.1
+}
+
+priv fn AnimationPanel.describe_rig(panel: AnimationPanel, mut state: AnimationState) {
+    let library: view rig_clips.Library = panel.rigs[0]
+    state.clip_names = library.names.clone()
+    state.can_bind = library.bind_pose.is_some()
+    state.speed = library.speed
+    state.frame_rate = library.rate()
+    state.message = library.message.clone()
+    state.can_play = library.problem == "" && state.duration > 0.0
+    if library.source is .Some(source) {
+        state.kind = "joints"
+        state.axes = source.channels.clone()
+        state.key_times = [key.frame.to_f32() / source.rate for key in source.joint_keys]
+        if panel.axis < source.channels.len() { state.values.push(axis_value(library.rig, source, panel.axis, library.frame())) }
+        state.history(library.history_counts())
+        state.can_publish = library.problem == "" && library.waits_for_game()
+    } else if state.gait is .Some(gait) {
+        state.kind = "gait"
+        state.history(panel.gait[0].history_counts())
+        if panel.gait[0].message != "" { state.message = panel.gait[0].message.clone() }
+        if gait.is_solving || !gait.is_saved || gait.error != "" {
+            state.can_play = false
+            state.preview_ready = false
+        }
+        state.can_publish = panel.desk.correction.is_none() && gait.is_saved && !gait.is_solving && gait.record != "" && gait.error == "" && gait.issues.is_empty() && !gait.game_has_it
+    } else if library.measured {
+        state.kind = "measured"
+    }
+}
+
+priv fn AnimationPanel.describe_human(panel: AnimationPanel, mut state: AnimationState) {
+    let clips: view clip_editor.ClipEditor = panel.clips[0]
+    state.clip_names = [entry.name.clone() for entry in clips.clips]
+    state.speed = clips.playback_speed
+    state.frame_rate = clip_editor.FRAMES_PER_SECOND
+    state.message = clips.message.clone()
+    if clips.clips.is_empty() { return }
+    let entry: view clip_editor.ClipEntry = clips.entry()
+    state.can_bind = clips.bind_pose.is_some()
+    state.shows_partner = state.shows_partner && !clips.shows_bind
+    state.shows_controls = !panel.hides_controls && !clips.shows_bind && !clips.shows_game && entry.source.is_some() && entry.clip.is_some()
+    state.can_play = entry.clip.is_some() && !entry.is_checking() && !entry.goals_changed && entry.error == ""
+    state.can_publish = entry.waits_for_game() && !entry.goals_changed && (entry.status() == .Solved || entry.status() == .Approved)
+    state.can_rebuild = state.can_rebuild && !entry.is_checking() && panel.desk.name == entry.name
+    if entry.source is .Some(source) {
+        state.kind = "keys"
+        state.history(entry.history_counts())
+        state.key_times = [key.time for key in source.keys]
+        if clips.selected_key is .Some(key) && key < source.keys.len() {
+            state.pass_through = source.keys[key].pass
+            state.values.push(key_limits(source, key, .Time, 0.0, entry.duration()))
+            for slider in KEY_VALUES { state.values.push(key_limits(source, key, slider.number, slider.min, slider.max)) }
+        }
+    } else if entry.is_measured {
+        state.kind = "measured"
+    }
+}
+
+fn Editor.animation_report(editor: Editor) -> Option<AnimationState> {
+    let .Some(state) = editor.animation_state() else { return .None }
+    let panel: view AnimationPanel = editor.panels.animation
+    if panel.rigs.is_empty() && panel.clips.is_empty() {
+        state.kind = if panel.problem != "" { "error" } else { "reading" }
+        if panel.problem != "" { state.status = "Error" }
+        return .Some(move state)
+    }
+    state.kind = "playback"
+    state.can_add = panel.project != "" && !panel.uses_engine_library && panel.pending == "" && panel.assets == "${panel.project}/assets"
+    state.views = [name.clone() for (view, name, _) in BODY_VIEWS if view.available(panel.body)]
+    for (view, name, _) in BODY_VIEWS { if panel.view.view == view { state.view = name.clone() } }
+    state.shows_clothes = panel.body == clip_editor.HUMAN && !panel.is_bare
+    if !panel.rigs.is_empty() { panel.describe_rig(mut state) } else { panel.describe_human(mut state) }
+    if state.clip == "" {
+        state.kind = "empty"
+        state.shows_bind = if panel.rigs.is_empty() { panel.clips[0].bind_pose.is_some() } else { panel.rigs[0].bind_pose.is_some() }
+        state.can_bind = false
+        state.status = if state.shows_bind { "Bind pose" } else { "Rest pose" }
+    } else if panel.desk.name == state.clip && panel.desk.body == panel.body {
+        let desk: view clip_corrections.Desk = panel.desk
+        let rig: view armature.Skeleton = panel.lane_rig()
+        if desk.message != "" { state.message = desk.message.clone() }
+        if desk.correction.is_some() || desk.has_changes() {
+            state.can_rebuild = false
+            state.can_publish = false
+        }
+        state.can_correct = desk.can_correct() && !state.previewing && !state.goals_changed && state.can_add
+        state.can_apply_correction = state.can_correct && desk.state() == .Waiting
+        if state.gait is .Some(gait) && !gait.game_has_it { state.can_apply_correction = false }
+        if desk.correction is .Some(current) { state.correction_values = current.edits.clone() }
+        if desk.selected_edit is .Some(index) { state.chosen_edit = index + 1 }
+        if state.can_correct {
+            state.axes = [rig.dof_name(i) for i in 0..rig.dofs.len() if rig.dofs[i].bone != 0]
+            state.last_frame = desk.last_frame()
+        }
+    }
+    if !state.can_add { state.can_publish = false }
+    if panel.desk.state() == .Waiting || !panel.gait.is_empty() && !panel.gait[0].game_has_it { state.can_show_game = false }
+    if !panel.gait.is_empty() && panel.gait_clip != state.clip {
+        state.can_publish = false
+        state.undo_steps = 0
+        state.redo_steps = 0
+    }
+    if !state.can_play {
+        state.can_show_game = false
+        state.is_playing = false
+    }
+    state.preview_ready = state.preview_ready && !state.goals_changed && panel.still_frames > 1 && panel.pending == "" && state.problem == "" && state.error == ""
+    .Some(move state)
+}
+
+priv fn animation_number(text: str) -> Option<f64> {
+    let .Some(value) = (try { std.num.parse_f64(text)? }).ok() else { return .None }
+    if std.f64.is_finite(value) && std.f32.is_finite(value.to_f32()) { .Some(value) } else { .None }
+}
+
+priv fn animation_index(text: str, count: u64) -> Option<u64> {
+    let .Some(index) = (try { std.num.parse_u64(text)? }).ok() else { return .None }
+    if index > 0 && index <= count { .Some(index - 1) } else { .None }
+}
+
+priv fn AnimationPanel.key_action(panel: AnimationPanel, state: AnimationState, text: str) -> Result<Msg, str> {
+    let joints = state.kind == "joints"
+    if !joints && state.kind != "keys" { return .Err("This clip has no editable keyframes") }
+    if animation_index(text, state.key_times.len()) is .Some(index) {
+        if joints { return .Ok(.Animation(.Time(state.key_times[index]))) }
+        return .Ok(.Animation(.Key(index)))
+    }
+    if text == "extend" && joints { return .Ok(.Animation(.Joint(.Extend))) }
+    if text == "insert" {
+        if joints {
+            if state.chosen_keyframe != 0 { return .Err("The current frame already has a key") }
+        } else {
+            let clips: view clip_editor.ClipEditor = panel.clips[0]
+            let .Some(source) = clips.entry().source.clone() else { return .Err("Choose a keyframed source") }
+            let _ = source.add_key(clips.kit, state.seconds, clips.pose) catch { data_tables.DataError { message } => return .Err(message.clone()) }
+        }
+        return .Ok(.Animation(.InsertKey))
+    }
+    if state.chosen_keyframe == 0 { return .Err("Choose a keyframe numbered from 1 to ${state.keyframes}") }
+    if text == "pass" && !joints { return .Ok(.Animation(.PassThrough)) }
+    if text == "clear" && !joints { return .Ok(.Animation(.ClearKey)) }
+    if text != "delete" { return .Err("Choose a keyframe number, insert or delete. Joint keys also take extend. Human source keys also take pass or clear.") }
+    if state.chosen_keyframe == 1 { return .Err("The first key stays") }
+    if joints && state.keyframes <= 2 { return .Err("Keep at least two joint keys") }
+    if !joints && state.chosen_keyframe == state.keyframes {
+        if panel.clips[0].entry().source is .Some(source) && source.loops { return .Err("The final key of a loop stays") }
+    }
+    .Ok(.Animation(.DeleteKey))
+}
+
+priv fn AnimationPanel.correction_action(panel: AnimationPanel, state: AnimationState, text: str) -> Result<Msg, str> {
+    if !state.can_correct { return .Err("This clip is not available for joint corrections") }
+    if text == "delete" {
+        if state.chosen_edit == 0 { return .Err("Choose a correction edit first") }
+        return .Ok(.Animation(.DeleteEdit))
+    }
+    let parts = text.split("=")
+    if parts.len() != 2 { return .Err("Use add=axis, select=index, degrees=value, a frame field=value or delete") }
+    if parts[0] == "add" {
+        if !state.axes.contains(parts[1]) { return .Err("Choose a joint from axes") }
+        return .Ok(.Animation(.AddNamedEdit(parts[1].clone())))
+    }
+    if parts[0] == "select" {
+        let .Some(index) = animation_index(parts[1], state.correction_values.len()) else { return .Err("Choose an edit number starting at 1") }
+        return .Ok(.Animation(.ChooseEdit(index)))
+    }
+    if state.chosen_edit == 0 { return .Err("Choose a correction edit first") }
+    if parts[0] == "degrees" {
+        let .Some(value) = animation_number(parts[1]) else { return .Err("Use finite degrees") }
+        let span = panel.desk.edit_range(panel.lane_rig())
+        if std.f32.abs(value.to_f32()) > span { return .Err("Expected ${-span} to $span degrees") }
+        return .Ok(.Animation(.EditDegrees(value.to_f32())))
+    }
+    let which: clip_corrections.EditFrame = match parts[0] {
+        "from_frame" => .From
+        "full_from_frame" => .FullFrom
+        "full_to_frame" => .FullTo
+        "to_frame" => .To
+        _ => return .Err("Use degrees or a frame field from correction_values")
+    }
+    let .Some(frame) = (try { std.num.parse_u64(parts[1])? }).ok() else { return .Err("Use a whole frame number") }
+    if frame > state.last_frame { return .Err("The last frame is ${state.last_frame}") }
+    .Ok(.Animation(.EditFrame { which, value: frame.to_f32() }))
+}
+
+priv fn AnimationPanel.axis_action(panel: AnimationPanel, state: AnimationState, text: str) -> Result<Msg, str> {
+    if state.kind != "joints" { return .Err("Choose a joint-key clip first") }
+    let parts = text.split("=")
+    if parts.is_empty() || parts.len() > 2 { return .Err("Use an axis name or axis=value") }
+    let .Some(i) = state.axes.find_index({ axis => axis == parts[0] }) else { return .Err("Choose a channel from axes") }
+    if parts.len() == 1 { return .Ok(.Animation(.Axis(i))) }
+    let library: view rig_clips.Library = panel.rigs[0]
+    let .Some(source) = library.source else { return .Err("This clip has no joint keys") }
+    let .Some(value) = animation_number(parts[1]) else { return .Err("Expected a finite axis value") }
+    let field = axis_value(library.rig, source, i, library.frame())
+    if field.max <= field.min || value.to_f32() < field.min || value.to_f32() > field.max { return .Err("Expected ${field.min} to ${field.max} for ${field.key}") }
+    .Ok(.Animation(.Joint(.Set(i, if i < 3 { value.to_f32() } else { value.to_f32() / DEGREES }))))
+}
+
+priv fn set_animation_value(state: AnimationState, text: str, goal: bool) -> Result<Msg, str> {
+    let parts = text.split("=")
+    if parts.len() != 2 { return .Err("Use key=value") }
+    let .Some(value) = animation_number(parts[1]) else { return .Err("Expected a finite value") }
+    if goal {
+        if !state.can_rebuild { return .Err("This clip is not available for motion planning") }
+        let .Some(index) = state.motion_goals.find_index({ item => item.key == parts[0] }) else { return .Err("Choose a field from motion_goals") }
+        let field = state.motion_goals[index]
+        if value < field.min || value > field.max { return .Err("Expected ${field.min} to ${field.max}") }
+        return .Ok(.Animation(.MotionGoal { index, value }))
+    }
+    if state.kind != "keys" || state.chosen_keyframe == 0 { return .Err("Select a human source keyframe first") }
+    for field in state.values {
+        if field.key != parts[0] { continue }
+        if field.max <= field.min || value.to_f32() < field.min || value.to_f32() > field.max { return .Err("Expected ${field.min} to ${field.max} for ${field.key}") }
+        if field.key == "time" { return .Ok(.Animation(.Value { number: .Time, value: value.to_f32() })) }
+        for slider in KEY_VALUES {
+            if key_field(slider.number) == field.key { return .Ok(.Animation(.Value { number: slider.number, value: value.to_f32() })) }
+        }
+    }
+    .Err("Choose a field from values")
+}
+
+priv fn AnimationPanel.edit_action(panel: AnimationPanel, state: AnimationState, wanted: DoArguments) -> Result<Msg, str> {
+    if wanted.name != state.clip { return .Err("Use the selected clip ${state.clip} as name") }
+    let text = wanted.text.clone()
+    match wanted.action {
+        "animation_key" => panel.key_action(state, text)
+        "animation_joint" => panel.axis_action(state, text)
+        "animation_correction" => panel.correction_action(state, text)
+        "animation_apply_correction" => if state.can_apply_correction { .Ok(.Animation(.ApplyCorrection)) } else { .Err("No matching correction ready to apply") }
+        "animation_value" | "animation_goal" => set_animation_value(state, text, wanted.action == "animation_goal")
+        "animation_gait" => {
+            let .Some(gait) = state.gait else { return .Err("Choose a gait first") }
+            let .Some(value) = animation_number(text) else { return .Err("Use a finite gait speed in metres per second") }
+            if value < gait.least || value > gait.most { return .Err("Expected ${gait.least} to ${gait.most} m/s") }
+            .Ok(.Animation(.GaitSpeed(value.to_f32())))
+        }
+        "animation_undo" => if state.undo_steps > 0 { .Ok(.Animation(.Undo)) } else { .Err("No animation edit to undo") }
+        "animation_redo" => if state.redo_steps > 0 { .Ok(.Animation(.Redo)) } else { .Err("No animation edit to redo") }
+        "animation_publish" => if state.can_publish { .Ok(.Animation(.GiveToGame)) } else { .Err("No publishable version of ${state.clip}") }
+        "animation_rebuild" => if state.can_rebuild { .Ok(.Animation(.RebuildPlan)) } else { .Err("No motion plan available for ${state.clip}") }
+        "animation_discard" => if state.can_rebuild && (state.previewing || state.goals_changed) { .Ok(.Animation(.DiscardPlan)) } else { .Err("No preview or changed goals to discard") }
+        _ => .Err("Unknown animation action ${wanted.action}")
+    }
+}
+
+priv fn play_action(state: AnimationState, wanted: DoArguments) -> Result<Msg, str> {
+    if !state.can_play { return .Err("No playable motion for ${state.clip}") }
+    if wanted.name != "" && wanted.name != state.clip { return .Err("The selected clip is ${state.clip}") }
+    if wanted.action == "animation_play" { return .Ok(.Animation(.Play)) }
+    if wanted.action == "animation_reverse" { return .Ok(.Animation(.Reverse)) }
+    let .Some(value) = animation_number(wanted.text) else { return .Err("Use a finite number as text") }
+    let number = value.to_f32()
+    match wanted.action {
+        "animation_speed" => {
+            if number != 1.0 && number != 0.25 && number != 0.1 { return .Err("Use playback speed 0.1, 0.25 or 1") }
+            .Ok(.Animation(.Speed(number)))
+        }
+        "animation_frame" => {
+            if number != 1.0 && number != -1.0 { return .Err("Use -1 or 1 to step one frame") }
+            if number < 0.0 && state.seconds == 0.0 || number > 0.0 && state.seconds >= state.duration { return .Err("Already at the end in that direction") }
+            .Ok(.Animation(.Frames(number)))
+        }
+        _ => {
+            if value < 0.0 || number > state.duration { return .Err("Choose a time from 0 to ${state.duration} seconds") }
+            .Ok(.Animation(.Time(number)))
+        }
+    }
+}
+
+fn Editor.animation_action(editor: Editor, wanted: DoArguments) -> Result<Msg, str> {
+    let .Some(state) = editor.animation_report() else { return .Err("Open the Animation panel with show and name animation") }
+    let panel: view AnimationPanel = editor.panels.animation
+    let name = wanted.name.clone()
+    if panel.pending != "" { return .Err("Wait for the new animation library to load") }
+    if editor.project is .Some(index) && panel.project != editor.projects[index].folder { return .Err("Wait for this project's animations to load") }
+    if wanted.action == "animation" && name == "library/engine" && panel.offers_engine_library { return .Ok(.Animation(.OpenEngineLibrary)) }
+    if wanted.action == "animation" && name.starts_with("body/") {
+        let body = "${name[5..]}"
+        if !panel.bodies.contains(body) { return .Err("Choose a skeleton from bodies") }
+        return .Ok(.Animation(.Body(move body)))
+    }
+    if wanted.action == "animation_creature" {
+        if !panel.creatures.contains(name) || !panel.bodies.contains(name) { return .Err("Choose a name from creatures") }
+        return .Ok(.Animation(.Body(move name)))
+    }
+    if state.kind == "reading" { return .Err("Wait for the animation library to load") }
+    if state.kind == "error" { return .Err(state.problem.clone()) }
+    if wanted.action == "animation" {
+        if panel.find(name) is .Some(i) { return .Ok(.Animation(.Choose(i))) }
+        return .Err(if state.clips == 0 { "This body has no clips yet" } else { "No animation called $name for ${panel.body}" })
+    }
+    if writes_animation(wanted) && !state.can_add { return .Err("Select an editable project library first") }
+    if wanted.action == "animation_add" {
+        if name == "" || name != workbench.package_name(name) { return .Err("Use lowercase letters, digits and underscores, starting with a letter") }
+        if panel.find(name).is_some() { return .Err("This body already has a clip called $name") }
+        return .Ok(.Animation(.AddNamedClip(move name)))
+    }
+    if wanted.action == "animation_view" {
+        for (view, known, _) in BODY_VIEWS { if known == name && view.available(panel.body) { return .Ok(.Animation(.View(view))) } }
+        return .Err("The available views are ${std.text.join(state.views, ", ")}")
+    }
+    if wanted.action == "animation_clothes" {
+        if panel.body != clip_editor.HUMAN { return .Err("This body has no clothing control") }
+        return .Ok(.Animation(.Clothes))
+    }
+    if wanted.action == "animation_fall_marks" || wanted.action == "animation_wall_shapes" {
+        if panel.clips.is_empty() { return .Err("These overlays need the human pose editor") }
+        return .Ok(.Animation(if wanted.action == "animation_fall_marks" { .FallMarks } else { .WallShapes }))
+    }
+    if state.clip == "" { return .Err("Select or add a clip first") }
+    match wanted.action {
+        "animation_game" => {
+            if !state.can_show_game { return .Err("This clip has no matching game preview") }
+            if name != "" && !state.routes.contains(name) { return .Err("No project route $name for this clip") }
+            .Ok(.Animation(.GamePose(move name)))
+        }
+        "animation_bind" => if state.can_bind { .Ok(.Animation(.Bind)) } else { .Err("This body has no bind pose") }
+        "animation_partner" => if state.partner != "" && !state.shows_bind { .Ok(.Animation(.Partner)) } else { .Err("This pose has no partner") }
+        "animation_controls" => if state.kind == "keys" && !state.shows_game && !state.shows_bind && state.can_play { .Ok(.Animation(.Controls)) } else { .Err("Choose a human source pose with handles") }
+        "animation_play" | "animation_time" | "animation_frame" | "animation_speed" | "animation_reverse" => play_action(state, wanted)
+        _ => panel.edit_action(state, wanted)
+    }
+}
+
+fn Editor.animation_failure(editor: Editor, wanted: DoArguments) -> str {
+    let panel: view AnimationPanel = editor.panels.animation
+    let failed = match wanted.action {
+        "animation_add" => panel.find(wanted.name).is_none()
+        "animation" if !wanted.name.contains("/") => if panel.rigs.is_empty() { panel.clips[0].entry().name != wanted.name } else { panel.rigs[0].name() != wanted.name }
+        "animation_apply_correction" => panel.desk.state() != .Current
+        "animation_publish" => if !panel.gait.is_empty() { !panel.gait[0].game_has_it }
+            else if !panel.rigs.is_empty() { panel.rigs[0].waits_for_game() }
+            else { panel.clips[0].entry().waits_for_game() }
+        "animation_rebuild" | "animation_discard" => !panel.clips[0].entry().is_checking()
+        _ => false
+    }
+    if !failed { return "" }
+    if panel.desk.message != "" { return panel.desk.message.clone() }
+    if !panel.gait.is_empty() && panel.gait[0].message != "" { return panel.gait[0].message.clone() }
+    if !panel.rigs.is_empty() && panel.rigs[0].message != "" { return panel.rigs[0].message.clone() }
+    if !panel.clips.is_empty() && panel.clips[0].message != "" { return panel.clips[0].message.clone() }
+    "The editor could not complete ${wanted.action} for ${wanted.name}"
+}

@@ -50,8 +50,6 @@ pub struct ClipEntry {
     priv lesson: Option<authoring.Lesson> = .None
     priv is_approval_pending: bool = false
     priv has_unsaved_changes: bool = false
-    // A person has changed the clip here, so its solved file belongs to the game.
-    priv is_edited: bool = false
     // The solved clip that the game does not have yet.
     priv waiting_file: Vec<u8> = []
     priv changed_at: f64 = 0.0
@@ -141,11 +139,7 @@ priv fn names_in(folder: str, extension: str) -> Vec<str> needs { std.sys.Fs } f
 
 pub fn ClipEditor.use_rig(mut editor: ClipEditor, rig: armature.Skeleton) fails { data_tables.DataError } {
     let source: view armature.Skeleton = editor.kit.rig
-    if rig.name != source.name || rig.dofs.len() != source.dofs.len() || rig.bones.len() != source.bones.len() { fail data_tables.make_error("The project rig does not match this animation library") }
-    for i in 0..rig.bones.len() {
-        if source.bones[i].name != rig.bones[i].name || source.bones[i].parent != rig.bones[i].parent { fail data_tables.make_error("Incompatible project joint ${rig.bones[i].name}") }
-    }
-    editor.root_scale = rig.bones[0].rest.y / source.bones[0].rest.y
+    editor.root_scale = animation.armature_scale(source, rig)?
     editor.kit.rig = rig.clone()
     editor.pose = rig.rest_pose()
     editor.jobs.clear()
@@ -159,6 +153,7 @@ pub fn ClipEditor.game_routes(editor: ClipEditor) -> Vec<str> {
 }
 
 pub fn ClipEditor.playback_duration(editor: ClipEditor) -> f32 {
+    if editor.clips.is_empty() { return 0.0 }
     let duration = editor.entry().duration()
     if editor.shows_game {
         for (clip, seconds) in editor.tails { if clip == editor.entry().name { return duration + seconds } }
@@ -271,7 +266,8 @@ pub fn Job.run_with_balance(job: Job) -> JobResult needs { std.sys.Fs } {
 
 priv fn ClipEditor.request(mut editor: ClipEditor, i: u64, kind: JobKind) {
     // A source with an error has nothing to solve. Its error stays.
-    if editor.clips[i].error != "" && editor.clips[i].source.is_none() { return }
+    if editor.clips[i].error != "" && editor.clips[i].source.is_none() && !editor.clips[i].is_measured { return }
+    editor.clips[i].waiting_file.clear()
     let motion: Option<MotionSource> = if editor.clips[i].source is .Some(source) { .Some(.Keyframes(source.clone())) } else { editor.clips[i].motion.clone() }
     editor.revision += 1
     editor.clips[i].requested_revision = editor.revision
@@ -323,17 +319,18 @@ pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs 
     editor.clips[i].preview_text = move preview_text
     editor.clips[i].preview_record = move preview_record
     editor.clips[i].waiting_file = move solved_file
-    if editor.clips[i].is_edited && !editor.clips[i].is_checking() { editor.give_to_game(i) }
+
     editor.finish_approval(i)
 }
 
 // The game plays the built clip. The record beside it says from which sources it came.
 pub fn ClipEditor.give_to_game(mut editor: ClipEditor, i: u64) needs { std.sys.Fs } {
-    if !editor.clips[i].waits_for_game() || editor.clips[i].is_checking() || editor.clips[i].goals_changed { return }
-    let file = std.mem.take(mut editor.clips[i].waiting_file)
+    if i >= editor.clips.len() || !editor.clips[i].waits_for_game() || editor.clips[i].is_checking() || editor.clips[i].goals_changed || editor.clips[i].has_unsaved_changes { return }
+    let file = editor.clips[i].waiting_file.clone()
     let name = editor.clips[i].name.clone()
     let path = "${animation_folder(editor.assets, HUMAN)}/built/$name"
     try {
+        if editor.clips[i].source.is_some() && read_text(editor.clips[i].path)? != editor.clips[i].file_text { fail data_tables.make_error("The keyframes changed during preview. Reopen the clip first.") }
         if editor.clips[i].previewing {
             if source_record(editor.assets, HUMAN, name, [], false)? != editor.clips[i].preview_record { fail data_tables.make_error("The source changed during preview. Rebuild before saving.") }
             let source = editor.clips[i].path.clone()
@@ -344,9 +341,9 @@ pub fn ClipEditor.give_to_game(mut editor: ClipEditor, i: u64) needs { std.sys.F
         let record = source_record(editor.assets, HUMAN, name, file, true)?
         saved_files.save("$path.clip", file)?
         saved_files.save("$path.sources", std.bytes.of_str(record))?
-        editor.clips[i].is_edited = false
+        editor.clips[i].waiting_file.clear()
         editor.clips[i].previewing = false
-        editor.message = "$name is solved, and the game has it"
+        editor.message = "Saved $name for playback. Restart the game to load saved clips."
     } catch {
         data_tables.DataError { message } => { editor.message = message.clone() }
         std.sys.IoError { path, .. } => { editor.message = "Could not write $path" }
@@ -359,7 +356,14 @@ pub fn ClipEditor.reload_file(mut editor: ClipEditor, path: str) needs { std.sys
     try {
         if is_clip { return editor.reload_clip(path)? }
         if path.ends_with(".clip") { return editor.reload_built(path)? }
-        if path.ends_with("/gaits.json") || path.ends_with("/steps.json") { editor.read_gaits()? } else { editor.kit = authoring.Kit.load(editor.assets, HUMAN)? }
+        if path.ends_with("/gaits.json") || path.ends_with("/steps.json") { editor.read_gaits()? } else {
+            let kit = authoring.Kit.load(editor.assets, HUMAN)?
+            if editor.bind_pose.is_some() {
+                editor.root_scale = animation.armature_scale(kit.rig, editor.kit.rig)?
+                kit.rig = editor.kit.rig.clone()
+            }
+            editor.kit = move kit
+        }
         editor.message = "Reloaded ${path[editor.assets.len() + 1..path.len()]}"
         editor.request_all()
     } catch {
@@ -471,15 +475,22 @@ pub fn ClipEditor.step_frames(mut editor: ClipEditor, count: f32) { editor.go_to
 
 // Puts the body into the pose of the present time, and gives the place between the hips and the ground that a camera looks at.
 pub fn ClipEditor.update_pose(mut editor: ClipEditor) -> math.Vec3 {
-    if editor.shows_bind && editor.bind_pose is .Some(bind) {
+    if (editor.clips.is_empty() || editor.shows_bind) && editor.bind_pose is .Some(bind) {
         editor.pose = bind.clone()
         return math.Vec3.new(0.0, HIP_HEIGHT, 0.0)
     }
+    if editor.clips.is_empty() { return editor.pose.root }
     let .Some(clip) = editor.entry().clip else {
-        editor.pose = editor.kit.rig.rest_pose()
+        editor.pose = editor.bind_pose.clone() ?? editor.kit.rig.rest_pose()
         return math.Vec3.new(0.0, HIP_HEIGHT, 0.0)
     }
     let time = editor.visible_time()
+    if editor.shows_game {
+        let local = editor.kit.rig.rest_pose()
+        clip.local_pose(editor.kit.rig, time, editor.root_scale, mut local)
+        editor.pose = move local
+        return math.Vec3.new(0.0, HIP_HEIGHT, 0.0)
+    }
     let loop_travel = clip.roots[clip.count - 1]
     let travels = clip.loops && (loop_travel.x != 0.0 || loop_travel.z != 0.0)
     let root = clip.root_at(if travels { std.f32.min(time, clip.duration() * 0.99999) } else { time })
@@ -505,19 +516,16 @@ pub fn ClipEditor.update_pose(mut editor: ClipEditor) -> math.Vec3 {
 
 // The place of the eye and the direction of the walk, for a camera in the first person.
 pub fn ClipEditor.eye_transform(editor: ClipEditor) -> armature.Transform {
+    if editor.clips.is_empty() || editor.shows_bind || editor.shows_game { return editor.kit.rig.site_at(editor.pose, editor.kit.rig.eye) }
     let yaw = if editor.entry().clip is .Some(clip) { clip.root_at(editor.visible_time()).yaw } else { 0.0 }
     armature.Transform { p: editor.kit.rig.site_at(editor.pose, editor.kit.rig.eye).p, q: math.Quat.from_rotation_y(yaw) }
 }
 
 // The props in the hands at the present time, with their places in the world.
 pub fn ClipEditor.held_props(editor: ClipEditor) -> Vec<(str, armature.Transform)> {
-    let props: Vec<(str, armature.Transform)> = []
-    let time = editor.visible_time()
-    if editor.entry().clip is .Some(clip) { for held in clip.held {
-        if time < held.from - 1.0e-4 || time > held.to + 1.0e-4 { continue }
-        props.push((held.prop.clone(), editor.pose.global[editor.kit.rig.hands[held.hand.to_u64()].bone.to_u64()].mul(held.transform())))
-    } }
-    props
+    if editor.clips.is_empty() || editor.shows_bind { return [] }
+    if editor.entry().clip is .Some(clip) { return clip.props_at(editor.kit.rig, editor.visible_time(), editor.pose) }
+    []
 }
 
 pub fn ClipEditor.begin_control_drag(mut editor: ClipEditor, control: BodyControl) {
@@ -616,7 +624,6 @@ priv fn ClipEditor.update_source(mut editor: ClipEditor, source: authoring.ClipS
     let i = editor.selected_clip
     editor.clips[i].source = .Some(source.clone())
     editor.clips[i].has_unsaved_changes = true
-    editor.clips[i].is_edited = true
     editor.clips[i].changed_at = editor.now
     editor.clips[i].needs_solve = true
     editor.request(i, .Draft)
@@ -736,7 +743,7 @@ priv fn ClipEditor.finish_approval(mut editor: ClipEditor, i: u64) needs { std.s
     let first = if editor.clips[i].lesson is .Some(lesson) { lesson.first.clone() } else { source.clone() }
     if !editor.write_lesson(i, authoring.Lesson { first: move first, corrected: move source, style: editor.kit.style.clone(), approved: true }) { return }
     editor.message = "$name is approved"
-    // The lesson is one of the sources, so the record of the built clip needs a new line.
+    if editor.clips[i].waits_for_game() { return }
     let path = "${animation_folder(editor.assets, HUMAN)}/built/$name"
     try {
         let record = source_record(editor.assets, HUMAN, name, std.sys.Fs.read("$path.clip")?, true)?
@@ -797,11 +804,9 @@ priv fn ClipEntry.write_source(mut entry: ClipEntry) needs { std.sys.Fs } fails 
     let .Some(source) = entry.source else { return }
     let text = authoring.with_keys(entry.file_text, source.keys)?
     if text == entry.file_text { return }
-    let text_on_disk = std.sys.Fs.read_text(entry.path) catch {
-        std.sys.IoError { .. } => entry.file_text.clone()
-        std.Malformed { .. } => entry.file_text.clone()
-    }
-    if text_on_disk != entry.file_text { fail data_tables.make_error("Not saved: another program changed ${entry.name}.json at the same time") }
-    saved_files.save(entry.path, std.bytes.of_str(text))?
+    if !saved_files.save_if_current(entry.path, std.bytes.of_str(text), entry.file_text)? { fail data_tables.make_error("Another program changed ${entry.name}.json") }
     entry.file_text = move text
 }
+
+
+pub fn ClipEditor.has_changes(editor: ClipEditor) -> bool { editor.clips.any({ entry => entry.has_unsaved_changes }) }

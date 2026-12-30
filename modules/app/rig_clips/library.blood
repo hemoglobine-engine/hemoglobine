@@ -18,6 +18,15 @@ pub struct Library {
     pub assets: str
     pub rig: armature.Skeleton
     pub pose: armature.Pose
+    pub bind_pose: Option<armature.Pose> = .None
+    pub game_clips: Vec<str> = []
+    pub shows_bind: bool = false
+    pub shows_game: bool = false
+    pub reversed: bool = false
+    priv installed: bool = false
+    priv undo_stack: Vec<JointSource> = []
+    priv redo_stack: Vec<JointSource> = []
+    priv last_change: Option<(u64, u64)> = .None
     pub names: Vec<str> = []
     pub selected: u64 = 0
     pub measured: bool = false
@@ -57,6 +66,57 @@ pub fn Library.load(assets: str, body: str) -> Library needs { std.sys.Fs } fail
     library
 }
 
+pub fn Library.use_rig(mut library: Library, rig: armature.Skeleton, bind: armature.Pose, game_clips: [str]) needs { std.sys.Fs } fails { data_tables.DataError } {
+    let _ = animation.armature_scale(library.rig, rig)?
+    library.rig = rig.clone()
+    library.bind_pose = .Some(bind.clone())
+    library.game_clips = [name.clone() for name in game_clips]
+    library.pose = bind.clone()
+    if !library.names.is_empty() { library.choose(library.selected) }
+}
+
+pub fn Library.refresh_playback(mut library: Library) needs { std.sys.Fs } {
+    if library.measured {
+        library.installed = clip_editor.built_status(library.assets, library.rig, library.name()) == .Solved
+    } else if library.source.is_some() && !library.dirty {
+        let path = "${library.folder()}/built/${library.name()}"
+        let .Some(source) = library.source else { return }
+        library.installed = false
+        try {
+            let bytes = std.sys.Fs.read("$path.clip")?
+            if std.sys.Fs.read_text("$path.sources")? == source.record(library.assets, library.rig, bytes)? {
+                let clip = clip_editor.load_built_clip("$path.clip")?
+                if clip.skeleton == library.rig.name && clip.width == library.rig.dofs.len() && clip.name == library.name() {
+                    library.clip = .Some(move clip)
+                    library.installed = true
+                }
+            }
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } | data_tables.DataError { .. } => () }
+    }
+    if !library.installed { library.shows_game = false }
+}
+
+pub fn Library.waits_for_game(library: Library) -> bool { library.source.is_some() && (!library.installed || library.dirty) }
+
+pub fn Library.can_show_game(library: Library) -> bool {
+    library.installed && !library.dirty && library.problem == "" && library.game_clips.contains(library.name())
+}
+
+pub fn Library.history_counts(library: Library) -> (u64, u64) { (library.undo_stack.len(), library.redo_stack.len()) }
+
+pub fn Library.history(mut library: Library, forward: bool) {
+    let .Some(previous) = library.source.clone() else { return }
+    let next = if forward { library.redo_stack.pop() catch { std.NotFound { .. } => return } } else { library.undo_stack.pop() catch { std.NotFound { .. } => return } }
+    if forward { library.undo_stack.push(move previous) } else { library.redo_stack.push(move previous) }
+    library.source = .Some(move next)
+    library.seek(library.time)
+    library.changed = library.now
+    library.dirty = true
+    library.installed = false
+    library.shows_game = false
+    library.last_change = .None
+}
+
 pub fn Library.name(library: Library) -> str { if library.names.is_empty() { "" } else { library.names[library.selected].clone() } }
 pub fn Library.folder(library: Library) -> str { clip_editor.animation_folder(library.assets, library.rig.name) }
 pub fn Library.rate(library: Library) -> f32 {
@@ -76,21 +136,34 @@ priv fn Library.read(mut library: Library) needs { std.sys.Fs } fails { std.sys.
     let folder = library.folder()
     let path = "$folder/clips/$name.json"
     library.measured = clip_editor.is_compendium_clip(library.assets, library.rig.name, name)?
-    if library.measured { return }
+    if library.measured {
+        library.installed = clip_editor.built_status(library.assets, library.rig, name) == .Solved
+        return
+    }
     if std.sys.Fs.exists(path)? && data_tables.open_table(path)?.contains("joint_keys") {
         library.text = std.sys.Fs.read_text(path) catch { _ => fail data_tables.make_error("Cannot read $path") }
-        library.source = .Some(JointSource.read(library.text, library.rig, name)?)
+        let source = JointSource.read(library.text, library.rig, name)?
+        library.source = .Some(move source)
+        library.refresh_playback()
         library.playing = false
         return
     }
     let clip = clip_editor.load_built_clip("$folder/built/$name.clip")?
     if clip.skeleton != library.rig.name || clip.width != library.rig.dofs.len() || clip.name != name { fail data_tables.make_error("$name does not match ${library.rig.name}") }
     library.clip = .Some(move clip)
+    library.installed = true
 }
 
 pub fn Library.choose(mut library: Library, index: u64) needs { std.sys.Fs } {
     if index >= library.names.len() || !library.save(true) { return }
     library.selected = index
+    library.installed = false
+    library.shows_game = false
+    library.shows_bind = false
+    library.reversed = false
+    library.undo_stack.clear()
+    library.redo_stack.clear()
+    library.last_change = .None
     library.time = 0.0
     library.playing = true
     library.clip = .None
@@ -128,12 +201,11 @@ pub fn Library.save(mut library: Library, force: bool) -> bool needs { std.sys.F
     let path = "${library.folder()}/clips/${source.name}.json"
     let text = "${std.json.encode(source)}\n"
     try {
-        if std.sys.Fs.read_text(path)? != library.text {
+        if !saved_files.save_if_current(path, std.bytes.of_str(text), library.text)? {
             library.message = "Cannot save ${source.name}. The source changed on disk."
             return false
         }
-        saved_files.save(path, std.bytes.of_str(text))?
-    } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+    } catch { std.sys.IoError { .. } => {
         library.message = "Cannot write $path"
         return false
     } }
@@ -154,6 +226,8 @@ pub fn Library.publish(mut library: Library) needs { std.sys.Fs } {
             return
         }
         source.publish(library.assets, library.rig, "$folder/built")?
+        library.clip = .Some(clip_editor.load_built_clip("$folder/built/$name.clip")?)
+        library.installed = true
         library.message = "Saved $name for playback. Its motion still needs review."
     } catch {
         data_tables.DataError { message } => { library.message = message.clone() }
@@ -163,6 +237,7 @@ pub fn Library.publish(mut library: Library) needs { std.sys.Fs } {
 
 pub fn Library.seek(mut library: Library, time: f32) {
     library.playing = false
+    library.shows_bind = false
     library.time = std.f32.clamp(time, 0.0, library.duration())
 }
 
@@ -170,11 +245,15 @@ pub fn Library.advance(mut library: Library, now: f64) {
     let delta = if library.now == 0.0 { 0.0 } else { (now - library.now).to_f32() }
     library.now = now
     let duration = library.duration()
-    if library.playing && duration > 0.0 { library.time = std.f32.rem_euclid(library.time + delta * library.speed, duration) }
+    if library.playing && duration > 0.0 { library.time = std.f32.rem_euclid(library.time + delta * (if library.reversed { -library.speed } else { library.speed }), duration) }
 }
 
 pub fn Library.update_pose(mut library: Library) {
-    if library.source is .Some(source) {
+    if library.shows_bind || library.clip.is_none() && library.source.is_none() {
+        library.pose = library.bind_pose.clone() ?? library.rig.rest_pose()
+    } else if library.shows_game && library.can_show_game() && library.clip is .Some(clip) {
+        clip.local_pose(library.rig, library.time, 1.0, mut library.pose)
+    } else if library.source is .Some(source) {
         let values = source.sample(library.time * source.rate)
         library.rig.clamp(mut values)
         library.rig.apply(values, mut library.pose)
@@ -201,11 +280,22 @@ pub fn Library.change(mut library: Library, change: Change) {
         }
         .Insert => { let _ = source.key_at(frame) }
         .Set(index, value) => {
+            if index >= library.rig.dofs.len() || !std.f32.is_finite(value) { return }
             let key = source.key_at(frame)
             source.joint_keys[key].values[index] = value
             library.rig.clamp(mut source.joint_keys[key].values)
         }
     }
+    let channel = if change is .Set(index, _) { Option.Some((frame, index)) } else { Option<(u64, u64)>.None }
+    if channel.is_none() || library.last_change != channel || library.now - library.changed > 1.0 {
+        if library.source is .Some(before) { library.undo_stack.push(before.clone()) }
+        if library.undo_stack.len() > 200 { let _ = library.undo_stack.remove(0) catch { std.NotFound { .. } => return } }
+    }
+    library.redo_stack.clear()
+    library.last_change = channel
+    library.installed = false
+    library.shows_game = false
+    library.shows_bind = false
     library.playing = false
     library.time = frame.to_f32() / source.rate
     library.source = .Some(move source)
