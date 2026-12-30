@@ -1,0 +1,243 @@
+namespace rigid_bodies
+
+// The nearest place of one body to a point, for `interfaces.WorldQueries.find_nearest`. From outside it is the nearest place of all parts.
+// From inside it is the shortest way out of all parts together, because the shortest way out of one part of a compound can end in another part.
+
+// Nearer than this a point touches the surface. `touch_solid` takes the same number.
+priv const TOUCHING: f32 = 1.0e-5
+
+// The search below takes each part as this much thicker, so that a way out does not end in the seam between two parts that touch.
+priv const SEAM_SKIN: f32 = interfaces.TOUCH_TOLERANCE
+
+// No source for these three: how many sides a way out can pass at once, how many places one search looks at, and how often a round side looks for its nearest plane.
+priv const MAX_WAY_SIDES: u64 = 8
+priv const MAX_WAY_PLACES: u64 = 512
+priv const ROUND_PASSES: u64 = 16
+
+// Two sides count as parallel below this square of the sine between them. No source.
+priv const PARALLEL_SIDES_SQ: f32 = 1.0e-6
+
+// How far a point is from a convex part and the way from the part to it. Zero or less means that the point touches the part or lies in it, and then the way says nothing.
+priv fn ShapeStore.point_gap(shapes: ShapeStore, part: BodyPart, at: math.Vec3) -> collision.Gap {
+    if part.shape is .Hull(id) {
+        let inverse = part.rotation.conjugate()
+        let place = inverse.mul_vec3(at.sub(part.position))
+        let gap = shapes.hulls[id].hull.gap_to_line(place, place, math.Vec3.ZERO).gap
+        return collision.Gap { distance: gap.distance, normal: part.rotation.mul_vec3(gap.normal) }
+    }
+    let convex = part.shape.convex(part.position, part.rotation)
+    let way = at.sub(convex.closest_point(at, false))
+    let radius = if convex.kind == .Round { convex.radius } else { 0.0 }
+    collision.Gap { distance: way.length() - radius, normal: way.normalize_or_zero() }
+}
+
+// A side through which a point can leave a convex part: its normal, and how deep the point lies below it. A round side counts as the plane that touches it nearest to the point.
+@derive(Copy) struct Exit { normal: math.Vec3, depth: f32, is_round: bool = false }
+
+priv fn Convex.exit_count(convex: Convex) -> u64 {
+    match convex.kind {
+        .Round => 1
+        .Box => 6
+        .Cylinder => 3
+    }
+}
+
+priv fn Convex.round_exit(convex: Convex, way: math.Vec3) -> Exit {
+    let length = way.length()
+    // In the very middle all directions are equal, so it takes a fixed one.
+    let normal = if length > TOUCHING { way.scale(1.0 / length) } else { tangents_of(convex.axis_y).0 }
+    Exit { normal, depth: convex.radius - length, is_round: true }
+}
+
+priv fn Convex.exit(convex: Convex, side: u64, at: math.Vec3) -> Exit {
+    if convex.kind == .Round { return convex.round_exit(at.sub(convex.closest_point(at, false))) }
+    let offset = at.sub(convex.center)
+    if convex.kind == .Cylinder && side == 2 { return convex.round_exit(convex.radial(offset)) }
+    let (axis, half) = if side < 2 { (convex.axis_y, convex.half_size.y) } else if side < 4 { (convex.axis_x, convex.half_size.x) } else { (convex.axis_z, convex.half_size.z) }
+    let normal = if side % 2 == 0 { axis } else { axis.neg() }
+    Exit { normal, depth: half - normal.dot(offset) }
+}
+
+priv fn ShapeStore.exit_count(shapes: ShapeStore, part: BodyPart) -> u64 {
+    if part.shape is .Hull(id) { shapes.hulls[id].hull.side_count } else { part.shape.convex(part.position, part.rotation).exit_count() }
+}
+
+priv fn ShapeStore.exit(shapes: ShapeStore, part: BodyPart, side: u64, at: math.Vec3) -> Exit {
+    if part.shape is .Hull(id) {
+        let normal = part.rotation.mul_vec3(shapes.hulls[id].hull.normals[side])
+        return Exit { normal, depth: shapes.hulls[id].hull.offsets[side] - normal.dot(at.sub(part.position)) }
+    }
+    part.shape.convex(part.position, part.rotation).exit(side, at)
+}
+
+// The first part that a place lies in.
+priv fn ShapeStore.part_around(shapes: ShapeStore, body: BodyPart, at: math.Vec3) -> Option<u64> {
+    for i in 0..shapes.part_count(body.shape) {
+        let part = shapes.part(body, i)
+        let is_inside = true
+        for side in 0..shapes.exit_count(part) {
+            if shapes.exit(part, side, at).depth > -0.5 * SEAM_SKIN { continue }
+            is_inside = false
+            break
+        }
+        if is_inside { return .Some(i) }
+    }
+    .None
+}
+
+// One side that the way out has to pass. The depth counts from the asked point.
+@derive(Copy) priv struct WaySide { part: u64, side: u64, exit: Exit }
+
+// A place that is free of all parts passes one side of each. So the search takes a part around the last place, tries each of its sides together with the ones before,
+// and goes on from the nearest place behind them. What is already longer than the best way gives up.
+priv struct WayOut { from: math.Vec3, sides: [WaySide; 8], count: u64 = 0, best: Exit, best_length: f32, places_left: u64 = MAX_WAY_PLACES }
+
+priv fn ShapeStore.way_side(shapes: ShapeStore, body: BodyPart, part: u64, side: u64, from: math.Vec3, way: math.Vec3) -> WaySide {
+    let exit = shapes.exit(shapes.part(body, part), side, from.add(way))
+    WaySide { part, side, exit: Exit { depth: exit.depth + exit.normal.dot(way), ..exit } }
+}
+
+priv fn WayOut.shorter(search: WayOut, best: Option<math.Vec3>, way: math.Vec3, skin: f32) -> Option<math.Vec3> {
+    if best is .Some(other) { if way.length_sq() >= other.length_sq() { return best } }
+    for i in 0..search.count {
+        let exit = search.sides[i].exit
+        if exit.normal.dot(way) < exit.depth + skin - 0.1 * SEAM_SKIN { return best }
+    }
+    .Some(way)
+}
+
+// The shortest way that passes all sides. It stands upright on one of them, or leads to the edge of two or to the corner of three.
+priv fn WayOut.shortest(search: WayOut, skin: f32) -> Option<math.Vec3> {
+    let best: Option<math.Vec3> = .None
+    for i in 0..search.count {
+        let (a, reach_a) = (search.sides[i].exit.normal, search.sides[i].exit.depth + skin)
+        best = search.shorter(best, a.scale(reach_a), skin)
+        for j in 0..i {
+            let (b, reach_b) = (search.sides[j].exit.normal, search.sides[j].exit.depth + skin)
+            let along = a.dot(b)
+            let spread = 1.0 - along * along
+            if spread < PARALLEL_SIDES_SQ { continue }
+            let to_edge = a.scale((reach_a - along * reach_b) / spread).add(b.scale((reach_b - along * reach_a) / spread))
+            best = search.shorter(best, to_edge, skin)
+            for k in 0..j {
+                let (c, reach_c) = (search.sides[k].exit.normal, search.sides[k].exit.depth + skin)
+                let size = a.dot(b.cross(c))
+                if size * size < PARALLEL_SIDES_SQ { continue }
+                let to_corner = b.cross(c).scale(reach_a).add(c.cross(a).scale(reach_b)).add(a.cross(b).scale(reach_c))
+                best = search.shorter(best, to_corner.scale(1.0 / size), skin)
+            }
+        }
+    }
+    best
+}
+
+// For two balls the nearest way can end on either exposed cap or on their circle of intersection.
+// A search with tangent planes alone can stay on the line of centres and miss the circle completely.
+priv fn WayOut.ball_pair(search: WayOut, shapes: ShapeStore, body: BodyPart, skin: f32) -> Option<math.Vec3> {
+    if search.count != 2 || !search.sides[0].exit.is_round || !search.sides[1].exit.is_round { return .None }
+    let a = shapes.part(body, search.sides[0].part)
+    let b = shapes.part(body, search.sides[1].part)
+    let .Sphere(first) = a.shape else { return .None }
+    let .Sphere(second) = b.shape else { return .None }
+    let (ra, rb) = (first + skin, second + skin)
+    let (pa, pb) = (search.from.sub(a.position), search.from.sub(b.position))
+    for (offset, radius, other, other_radius) in [(pa, ra, pb, rb), (pb, rb, pa, ra)] {
+        if offset.length() > radius { continue }
+        let normal = offset.try_normalize() ?? math.Vec3.Y
+        let way = normal.scale(radius).sub(offset)
+        if other.add(way).length_sq() >= other_radius * other_radius { return .Some(way) }
+    }
+    // Subtract the equations of the two spheres to find the plane of their shared circle.
+    let between = b.position.sub(a.position)
+    let distance = between.length()
+    if distance <= (ra - rb).abs() || distance >= ra + rb { return .None }
+    let axis = between.scale(1.0 / distance)
+    let along = 0.5 * (distance + (ra - rb) * (ra + rb) / distance)
+    let radius = std.f32.sqrt(std.f32.max(0.0, (ra - along) * (ra + along)))
+    let radial = axis.cross(pa).cross(axis).try_normalize() ?? tangents_of(axis).0
+    .Some(axis.scale(along).add(radial.scale(radius)).sub(pa))
+}
+
+// A round side has another nearest plane at each place, so its plane follows the way until both fit.
+priv fn WayOut.settle(mut search: WayOut, shapes: ShapeStore, body: BodyPart) -> Option<math.Vec3> {
+    if search.ball_pair(shapes, body, SEAM_SKIN) is .Some(way) {
+        // A third part may cover this place. Carry both planes forward from the actual solution.
+        for i in 0..2 {
+            let held = search.sides[i]
+            search.sides[i] = shapes.way_side(body, held.part, held.side, search.from, way)
+        }
+        return .Some(way)
+    }
+    let way = search.shortest(SEAM_SKIN)?
+    for _ in 0..ROUND_PASSES {
+        let has_round = false
+        for i in 0..search.count {
+            let WaySide { part, side, exit } = search.sides[i]
+            if !exit.is_round { continue }
+            search.sides[i] = shapes.way_side(body, part, side, search.from, way)
+            has_round = true
+        }
+        if !has_round { break }
+        let next = search.shortest(SEAM_SKIN)?
+        let moved = next.distance(way)
+        way = next
+        if moved < TOUCHING { break }
+    }
+    .Some(way)
+}
+
+priv fn WayOut.look_from(mut search: WayOut, shapes: ShapeStore, body: BodyPart, way: math.Vec3) {
+    if way.length() >= search.best_length || search.places_left == 0 { return }
+    search.places_left -= 1
+    let .Some(part) = shapes.part_around(body, search.from.add(way)) else {
+        if search.count == 0 { return }
+        let exact = search.ball_pair(shapes, body, 0.0) ?? (search.shortest(0.0) ?? way)
+        let direction = (if exact.length() > SEAM_SKIN { exact } else { way }).normalize_or_zero()
+        search.best_length = way.length()
+        search.best = Exit { normal: direction, depth: exact.dot(direction) }
+        return
+    }
+    if search.count == MAX_WAY_SIDES { return }
+    for side in 0..shapes.exit_count(shapes.part(body, part)) {
+        let next_side = shapes.way_side(body, part, side, search.from, way)
+        if !next_side.exit.is_round && next_side.exit.depth + SEAM_SKIN >= search.best_length { continue }
+        let kept = search.sides
+        search.sides[search.count] = next_side
+        search.count += 1
+        if search.settle(shapes, body) is .Some(next) { search.look_from(shapes, body, next) }
+        search.count -= 1
+        search.sides = kept
+    }
+}
+
+// The shortest way out of a body for a point that touches it or lies in it. Of two ways of one length the first side of the first part counts.
+priv fn ShapeStore.way_out(shapes: ShapeStore, body: BodyPart, from: math.Vec3) -> Exit {
+    // Around a hull or a compound this is a box, and whoever leaves the box has left the body.
+    let around = shapes.convex(body.shape, body.position, body.rotation)
+    let best = around.exit(0, from)
+    for side in 1..around.exit_count() {
+        let other = around.exit(side, from)
+        if other.depth < best.depth { best = other }
+    }
+    if body.shape.is_simple() { return best }
+    let search = WayOut { from, sides: [WaySide { part: 0, side: 0, exit: best }; 8], best, best_length: best.depth + SEAM_SKIN }
+    search.look_from(shapes, body, math.Vec3.ZERO)
+    search.best
+}
+
+fn RigidBodies.nearest_on(bodies: RigidBodies, slot: u64, at: math.Vec3) -> interfaces.NearestPoint {
+    let body = bodies.slots[slot].body
+    let id: Option<u64> = .Some(bodies.handle_at(slot).id())
+    let least = collision.Gap { distance: std.f32.INFINITY, normal: math.Vec3.Y }
+    let material: u64 = 0
+    for i in 0..bodies.shapes.part_count(body.shape) {
+        let part = bodies.shapes.part(body.as_part(), i)
+        let gap = bodies.shapes.point_gap(part, at)
+        if gap.distance >= least.distance { continue }
+        least = gap
+        material = part.material.kind
+    }
+    if least.distance > TOUCHING { return interfaces.nearest_point(at, least.distance, least.normal, id, material) }
+    let exit = bodies.shapes.way_out(body.as_part(), at)
+    interfaces.nearest_point(at, -std.f32.max(exit.depth, 0.0), exit.normal, id, material)
+}

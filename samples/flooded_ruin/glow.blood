@@ -1,0 +1,158 @@
+namespace flooded_ruin
+
+priv const GLOW_WIDTH: u64 = 640 // no source
+priv const GLOW_HEIGHT: u64 = 416 // no source
+// The part of `FIRE_EYE_OFFSETS` between the flame and the eye, so that the smallest part of the flame covers more than ten pixels.
+priv const GLOW_EYE_SHARE: f32 = 0.4 // no source
+// The model flame is 0.63 m high at the most, samples/flooded_ruin/ruin_models.py:269.
+priv const GLOW_LOOK_OFFSET: math.Vec3 = math.Vec3 { x: 0.0, y: 0.315, z: 0.0 }
+// 1.32 times the strongest colour of the flame stays below 0.76, where the neutral tone curve begins to press bright light together.
+priv const GLOW_STRENGTH: f32 = 0.5
+// Six seconds hold two turns of breathe and three of flow.
+priv const GLOW_FRAMES: u64 = 120 // no source
+priv const GLOW_STEP: f32 = 0.05 // no source
+// A quarter of 2.6 seconds, so four stills show one turn of breathe.
+priv const GLOW_STILL_EVERY: u64 = 13
+priv const GLOW_STILLS: u64 = 4
+// The strengths of a steady glow that turn the brightness of a pixel back into a percentage: 0 to 1.4 in steps of 0.1.
+priv const GLOW_LADDER: u64 = 15
+// Around a measured pixel as many show the same part of the flame, so no edge mixes into it.
+priv const GLOW_MARGIN: u64 = 2 // no source
+
+priv struct GlowPart { name: str, color: math.Vec3, pixel: u64 = 0 }
+
+// The red byte of the pixel of each part, for each of `seconds`.
+@derive(std.Json) priv struct GlowSeries { name: str, modes: Vec<str>, phases: Vec<f32>, seconds: Vec<f32>, red: Vec<Vec<u32>> }
+
+@derive(std.Json) priv struct GlowMeasurement { parts: Vec<str>, pixels: Vec<u64>, width: u64, height: u64, shares: Vec<f32>, ladder: Vec<Vec<u32>>, series: Vec<GlowSeries>, refusals: Vec<str>, is_same_after_refusals: bool }
+
+priv fn GlowPart.steady(part: GlowPart, share: f32) -> models.MaterialGlow { models.MaterialGlow { color: part.color.scale(share) } }
+
+// `--measure --glow` shows the model flame of Torch 1, which `Ruin.show` hides, without the fire of fire_view. It gives the glow of the middle material each mode in turn and writes the brightness of all three into out/glow/glow.json.
+fn measure_glow(mut app: application.App, ruin: Ruin) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.make_dir_all("out/glow")?
+    let .Some(k) = ruin.nearest_flame(FIRE_TARGETS[0]) else {
+        std.sys.Stdio.eprintln("No flame to measure.")
+        return
+    }
+    let flame = ruin.flames[k]
+    let model = app.renderer.instances.get(flame.handle).model
+    app.renderer.instances.update(flame.handle) { mut instance => instance.is_visible = true }
+    let parts: Vec<GlowPart> = []
+    for material in app.renderer.model_draws.mesh(model).materials { parts.push(GlowPart { name: material.name.clone(), color: material.emission }) }
+    let eye = flame.position.add(FIRE_EYE_OFFSETS[0].scale(GLOW_EYE_SHARE))
+    let back = eye.sub(flame.position.add(GLOW_LOOK_OFFSET)).normalize_or_zero()
+    let right = math.Vec3.Y.cross(back).normalize_or_zero()
+    let view = camera.Camera { eye, right, up: back.cross(right), back, tan_half_fov: std.f32.tan(FLIGHT_FIELD_OF_VIEW * std.f32.PI / 360.0), near: NEAR_DISTANCE }
+    let target = app.renderer.gpu.create_texture(.Bgra8, GLOW_WIDTH, GLOW_HEIGHT, true, false)
+    for part in parts { set_glow(mut app, model, part.name, part.steady(0.0)) }
+    let dark = shoot_flame(mut app, view, target, 0.0)
+    for i in 0..parts.len() {
+        set_glow(mut app, model, parts[i].name, parts[i].steady(1.0))
+        let lit = shoot_flame(mut app, view, target, 0.0)
+        parts[i].pixel = middle_pixel(lit, dark)
+        set_glow(mut app, model, parts[i].name, parts[i].steady(0.0))
+    }
+    let record = GlowMeasurement {
+        parts: [part.name.clone() for part in parts], pixels: [part.pixel for part in parts], width: GLOW_WIDTH, height: GLOW_HEIGHT
+        shares: [], ladder: [], series: [], refusals: [], is_same_after_refusals: false
+    }
+    for step in 0..GLOW_LADDER {
+        let share = step.to_f32() * 0.1
+        for part in parts { set_glow(mut app, model, part.name, part.steady(share)) }
+        record.shares.push(share)
+        let pixels = shoot_flame(mut app, view, target, 0.0)
+        record.ladder.push(red_of(pixels, parts))
+    }
+    for part in parts { set_glow(mut app, model, part.name, part.steady(1.0)) }
+    let middle = std.num.min(parts.len() - 1, 1)
+    for mode in models.GLOW_MODES {
+        set_glow(mut app, model, parts[middle].name, models.MaterialGlow { color: parts[middle].color, mode })
+        let modes = [if i == middle { mode.name() } else { models.GlowMode.Steady.name() } for i in 0..parts.len()]
+        record.series.push(film_glow(mut app, view, target, parts, mode.name(), modes, Vec.filled(parts.len(), 0.0f32))?)
+    }
+    // The same mode twice, half a turn apart.
+    set_glow(mut app, model, parts[0].name, models.MaterialGlow { color: parts[0].color, mode: .Breathe })
+    set_glow(mut app, model, parts[middle].name, models.MaterialGlow { color: parts[middle].color, mode: .Breathe, phase: std.f32.PI })
+    let modes = [if i <= middle { models.GlowMode.Breathe.name() } else { models.GlowMode.Steady.name() } for i in 0..parts.len()]
+    let phases = [if i == middle { std.f32.PI } else { 0.0f32 } for i in 0..parts.len()]
+    record.series.push(film_glow(mut app, view, target, parts, "phases", modes, phases)?)
+    let before = shoot_flame(mut app, view, target, 1.0)
+    record.refusals.push(app.renderer.set_material_glow(model, "no such material", parts[0].steady(1.0)) ?? "accepted")
+    record.refusals.push(app.renderer.set_material_glow(model, parts[0].name, models.MaterialGlow { color: math.Vec3.new(-0.1, 0.5, 0.5) }) ?? "accepted")
+    record.refusals.push(app.renderer.set_material_glow(model, parts[0].name, models.MaterialGlow { color: parts[0].color, phase: std.f32.INFINITY }) ?? "accepted")
+    record.refusals.push(if models.GlowMode.from_name("sparkle").is_some() { "accepted" } else { "There is no mode sparkle." })
+    record.refusals.push(material_refusal("{\"glow_mode\": \"sparkle\"}"))
+    let after = shoot_flame(mut app, view, target, 1.0)
+    record.is_same_after_refusals = after == before
+    std.sys.Fs.write("out/glow/glow.json", std.bytes.of_str(std.json.encode(record)))?
+    for part in parts { set_glow(mut app, model, part.name, part.steady(1.0)) }
+    app.renderer.instances.update(flame.handle) { mut instance => instance.is_visible = false }
+    target.free()
+}
+
+priv fn set_glow(mut app: application.App, model: model_renderer.ModelHandle, name: str, glow: models.MaterialGlow) needs { platform.Rt, std.sys.Stdio } {
+    if app.renderer.set_material_glow(model, name, glow) is .Some(reason) { std.sys.Stdio.eprintln(reason) }
+}
+
+// What a material file with an unknown mode gets as an answer.
+priv fn material_refusal(text: str) -> str {
+    let _ = levels.SharedMaterial.read(std.bytes.of_str(text), "sparkle.material") catch { data_tables.DataError { message } => return message.clone() }
+    "accepted"
+}
+
+// One picture without the frames before it, so nothing of an earlier brightness stays in it. No halo and no bloom carries light from one part to another.
+priv fn shoot_flame(mut app: application.App, view: camera.Camera, target: platform.Texture, seconds: f32) -> Vec<u8> needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
+    let frame = app.renderer.gpu.begin_frame()
+    app.begin_frame(GLOW_WIDTH, GLOW_HEIGHT, 1.0, seconds)
+    let _ = app.begin_scene(view)
+    let settings = flat_renderer.RenderSettings { glow_strength: GLOW_STRENGTH, halo_strength: 0.0 }
+    let surfaces = app.begin_surface_pass(frame, application.Scene { focus_point: FOCUS, sky: sky(), render_settings: settings })
+    let pass = app.light_surfaces(frame, move surfaces)
+    app.finish_scene(frame, target.as_ref(), move pass)
+    let _ = frame.commit_and_measure()
+    target.read_rgba()
+}
+
+priv fn film_glow(mut app: application.App, view: camera.Camera, target: platform.Texture, parts: [GlowPart], name: str, move modes: Vec<str>, move phases: Vec<f32>) -> GlowSeries needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, image.Error } {
+    let series = GlowSeries { name: name.clone(), modes: move modes, phases: move phases, seconds: [], red: [] }
+    for i in 0..GLOW_FRAMES {
+        let seconds = i.to_f32() * GLOW_STEP
+        let pixels = shoot_flame(mut app, view, target, seconds)
+        series.red.push(red_of(pixels, parts))
+        series.seconds.push(seconds)
+        if i % GLOW_STILL_EVERY == 0 && i / GLOW_STILL_EVERY < GLOW_STILLS { application.save_picture(target, "out/glow/${name}_${i / GLOW_STILL_EVERY}.png")? }
+    }
+    series
+}
+
+priv fn red_of(pixels: [u8], parts: [GlowPart]) -> Vec<u32> { [pixels[part.pixel * 4].to_u32() for part in parts] }
+
+// The pixel in the middle of what `lit` shows and `dark` does not.
+priv fn middle_pixel(lit: [u8], dark: [u8]) -> u64 {
+    let gains: Vec<u32> = [lit[i * 4].to_u32() - std.num.min(lit[i * 4], dark[i * 4]).to_u32() for i in 0..GLOW_WIDTH * GLOW_HEIGHT]
+    let most: u32 = 0
+    for gain in gains { most = std.num.max(most, gain) }
+    let inside: Vec<(u64, u64)> = []
+    let (sum_x, sum_y) = (0u64, 0u64)
+    for y in GLOW_MARGIN..GLOW_HEIGHT - GLOW_MARGIN { for x in GLOW_MARGIN..GLOW_WIDTH - GLOW_MARGIN {
+        let is_inside = true
+        for row in y - GLOW_MARGIN..y + GLOW_MARGIN + 1 { for column in x - GLOW_MARGIN..x + GLOW_MARGIN + 1 { if gains[row * GLOW_WIDTH + column] * 10 < most * 9 { is_inside = false } } }
+        if !is_inside || most == 0 { continue }
+        inside.push((x, y))
+        sum_x += x
+        sum_y += y
+    } }
+    if inside.is_empty() { return 0 }
+    let middle = math.Vec2.new(sum_x.to_f32(), sum_y.to_f32()).scale(1.0 / inside.len().to_f32())
+    let best = inside[0]
+    let least = std.f32.INFINITY
+    for (x, y) in inside {
+        let distance = math.Vec2.new(x.to_f32(), y.to_f32()).sub(middle).length()
+        if distance < least {
+            least = distance
+            best = (x, y)
+        }
+    }
+    best.1 * GLOW_WIDTH + best.0
+}
