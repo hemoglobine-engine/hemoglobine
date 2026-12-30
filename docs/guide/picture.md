@@ -698,7 +698,7 @@ let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
 - Two seeds start at different places of the same movement.
 - Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
 - `effects.ground_ring` and `effects.ground_line` each return an `effects.GroundArea`. Call `area.emit(mut budget, mut areas)` to draw from the same budget, then submit the areas to `effects_view.GroundAreas`. Its own batch limit still applies.
-- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. With `--aura ring,line,orbit --aura-budget 1`, only the ring gets a place. The sample publishes the requested and granted counts for every part as `aura_sprites`.
+- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. With `--aura ring,line,orbit --aura-budget 1`, only the ring gets a place. The sample publishes the requested and granted counts for every part as `aura_sprites`. Fixed picture views pull back to show the wing tips and the ground line. Use `--aura-budget 0` for the same framing with no effects.
 
 ### Fire
 
