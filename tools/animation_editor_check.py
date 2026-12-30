@@ -102,10 +102,8 @@ def run_group(options, rows):
         bench.open()
         if group not in ("dwar_after", "clips", "compiler", "app"):
             editor.start()
-            if group in ("pictures", "motion"):
-                editor.warm("humanoid")
-            else:
-                editor.open_animation("humanoid", seconds=options.ready)
+            editor.open_animation("humanoid", seconds=options.ready)
+            editor.warm("humanoid")
         for name in rows:
             if editor.child is not None and editor.child.poll() is not None:
                 editor.quit()

@@ -3,8 +3,8 @@ import hashlib
 import json
 
 from . import plant
-from .bench import GATE, INDEPENDENT, Wrong, brief, near, python, row
-from .collision import names_layer
+from .bench import GATE, INDEPENDENT, Wrong, brief, fault_named, near, python, row
+from .collision import is_crossing_of
 from .rig import length, sub
 from .session import ROOT, Broken
 
@@ -93,8 +93,8 @@ def every_gate_sees_its_fault(bench):
             continue
         state = bench.judge(copy, f"p3x{number}")
         when = at if kind in ("limit", "flip", "crossing", "knee") else None
-        hits = [f for f in state["faults"] if f["kind"] == kind and (when is None or f["from"] - 0.02 <= when <= f["to"] + 0.02)
-                and all(name in f"{f['what']} {f['with']} {f['text']} {f['unit']}" or kind == "crossing" and names_layer(f"{f['what']} {f['with']} {f['text']}", name) for name in names)]
+        own = [f for f in state["faults"] if when is None or f["from"] - 0.02 <= when <= f["to"] + 0.02]
+        hits = [f for f in own if is_crossing_of(f, names)] if kind == "crossing" else [f for f in own if fault_named([f], kind, names)]
         if hits:
             told.append(f"{case} {hits[0]['value']:.3g} {hits[0]['unit']}")
         else:

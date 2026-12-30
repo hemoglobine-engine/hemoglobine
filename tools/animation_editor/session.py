@@ -25,6 +25,12 @@ PAIR = ("carry", "carried")
 STAGE_MARK = ".plan28_stage"
 
 
+def is_drawn(state):
+    """Whether the body on the stage has the pose of the chosen key and time. A pull and a turn begin from that pose, and on a busy machine the
+    editor answers before it has it. A clip with an error or with goals that wait for a solve never gets there."""
+    return bool(state.get("preview_ready") or state.get("error") or state.get("goals_changed") or state.get("problem") or not state.get("clip"))
+
+
 class Refused(Exception):
     """The editor answered with a sentence and did nothing."""
 

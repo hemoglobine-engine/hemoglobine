@@ -11,7 +11,7 @@ import traceback
 from . import plant, shapes
 from .replay import Replay
 from .rig import Clip, Skeleton
-from .session import Broken, FIXTURE, Refused, Stage
+from .session import Broken, FIXTURE, Refused, Stage, is_drawn
 
 HUMAN = "humanoid"
 INDEPENDENT, GATE, MIXED, EDITOR = "independent", "engine gate", "independent and engine gate", "state and files"
@@ -103,7 +103,7 @@ class Bench:
         while True:
             state = self.editor.animation()
             gait = state.get("gait") or {}
-            busy = state.get("status") in ("Checking", "Reading") or state.get("kind") in ("reading", "") or bool(gait.get("is_solving")) or bool(state.get("unsaved"))
+            busy = state.get("status") in ("Checking", "Reading") or state.get("kind") in ("reading", "") or bool(gait.get("is_solving")) or bool(state.get("unsaved")) or not is_drawn(state)
             keys = ["clip", "status", "undo_steps", "redo_steps", "faults", "issues", "error"] + ([] if state.get("is_playing") else ["seconds", "chosen_keyframe", "joint"])
             now = json.dumps([state.get(key) for key in keys])
             same = same + 1 if not busy and now == before else 0
@@ -230,9 +230,9 @@ def value_of(state, axis):
 
 
 def fault_named(faults, kind, names, time_at=None, slack=0.02):
-    """The first fault of a kind that names everything wanted, on both sides of the pair in any order."""
+    """The first fault of exactly this kind that names everything wanted. Its sentence does not count: a limit of `hand_l.twist` speaks of a twist too."""
     for own in faults:
-        said = " ".join(str(own.get(key, "")) for key in ("what", "with", "text", "unit"))
+        said = " ".join(str(own.get(key, "")) for key in ("what", "with", "unit"))
         if own["kind"] == kind and all(name in said for name in names) and (time_at is None or own["from"] - slack <= time_at <= own["to"] + slack):
             return own
     return None

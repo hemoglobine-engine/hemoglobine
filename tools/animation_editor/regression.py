@@ -3,10 +3,10 @@ import json
 from pathlib import Path
 import time
 
-from .session import Broken, Refused
+from .session import Broken, Refused, is_drawn
 
-# What follows the clock or the load of the machine and says nothing about a clip.
-VOLATILE = {"message", "preview_ready", "to_check", "list_offset", "list_area", "is_playing", "partner_seconds", "body", "bodies_drawn", "wall_shapes", "problem"}
+# What follows the clock, the load of the machine or the scripts beside this one, and says nothing about a clip.
+VOLATILE = {"message", "preview_ready", "to_check", "list_offset", "list_area", "is_playing", "clip_names", "clips", "partner_seconds", "body", "bodies_drawn", "wall_shapes", "problem"}
 SETTLED_SECONDS = 0.35  # clip_editor.SAVE_DELAY is 0.3 s
 UNDO_SECONDS = 1.1  # clip_editor.SAME_CHANGE_SECONDS is 1 s: a later change of the same value is a step of its own
 
@@ -56,7 +56,7 @@ def settled(editor, seconds=300.0):
     while True:
         state = editor.animation()
         gait = state.get("gait") or {}
-        busy = state.get("status") in ("Checking", "Reading") or state.get("kind") in ("reading", "") or gait.get("is_solving") or gait and not gait.get("is_saved") or state.get("correction") == "saving"
+        busy = state.get("status") in ("Checking", "Reading") or state.get("kind") in ("reading", "") or gait.get("is_solving") or gait and not gait.get("is_saved") or state.get("correction") == "saving" or not is_drawn(state)
         # The clip of an animal plays as soon as it is chosen.
         kept = {key: value for key, value in state.items() if key not in VOLATILE and not (state.get("is_playing") and key in ("seconds", "chosen_keyframe"))}
         if not busy and kept == before:
@@ -102,7 +102,8 @@ def play(editor, assets, steps, name, told=lambda row: None):
                 time.sleep(UNDO_SECONDS)
         state = settled(editor)
         row["state"] = state
-        own = {key: value for key, value in sources(assets).items() if name in key or Path(key).stem == wanted}
+        # The deer has its own walk, and the script with the hooves changes it.
+        own = {key: value for key, value in sources(assets).items() if name in key or Path(key).stem == wanted and ("/deer/" in key) == name.endswith("hooves")}
         row["sources"] = own
         rows.append(row)
         told(row)
@@ -164,7 +165,7 @@ DRAGS = {f"drags{i}": CONTROLS[i * 2:i * 2 + 2] for i in range(4)}
 
 def record(editor, assets, script, told=lambda row: None):
     name = f"plan28_{script}"
-    editor.open_animation()
+    editor.warm()
     if script in DRAGS:
         return drags(editor, assets, name, DRAGS[script], told)
     return play(editor, assets, SCRIPTS[script], name, told)

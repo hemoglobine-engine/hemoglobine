@@ -3,7 +3,7 @@ import json
 import math
 
 from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, degrees_between, near, row, value_of
-from .rig import about, dot, length, sub, times, turned
+from .rig import about, add, dot, length, scale, sub, times, turned, unit
 from .session import Refused
 
 WORLD = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
@@ -11,6 +11,7 @@ STEP = 0.05  # metres, no source: far more than the resolution of a field and sm
 FIELD = 0.001  # metres, authoring/edit.blood `listed` and `rounded` keep three digits of a place
 ANGLE_FIELD = 0.1  # degrees, authoring/edit.blood keeps one digit of an angle
 LOOK_LEVER = 0.25  # metres, authoring/edit.blood
+FREE_LOOK = (0.0, 1.62, -12.0)  # metres, authoring/edit.blood: where the eyes go while no key names a target
 # An arm that touches nothing keeps angles. Each of its seven big joint axes is written to 0.1 degrees, so the place of the palm is known to
 # half of that at 0.6 m, and the axes add up like independent errors.
 ARM_SLACK = math.radians(ANGLE_FIELD / 2) * 0.6 * math.sqrt(7)
@@ -40,7 +41,9 @@ def key_goal(source, kind, at=1):
 def limb_place(bench, name, kind, moment):
     """Where a control is in the clip that the game would get."""
     rig, clip = bench.rig(), bench.solved(name)
-    places, turns = rig.pose(*clip.at(moment))
+    pose = places, turns = rig.pose(*clip.at(moment))
+    if kind == "look":
+        return eye_place(rig, pose)
     i = rig.index[{"hand": "hand_l", "elbow": "lowerarm_l", "foot": "foot_r", "hips": "pelvis"}[kind]]
     return places[i], turns[i]
 
@@ -85,10 +88,11 @@ def move_grid(bench, local):
             bench.select(name, joint, "move", "local" if local else "world")
             before = bench.source(name)
             old = key_goal(before, kind)
-            place = limb_place(bench, name, kind, moment) if kind != "look" else None
+            place = limb_place(bench, name, kind, moment)
+            old = old or (dict(zip("xyz", FREE_LOOK)) if kind == "look" else old)
             bench.key(name, 2)
             bench.select(name, joint, "move", "local" if local else "world")
-            way = turned(place[1], WORLD[axis]) if local and place else WORLD[axis]
+            way = turned(place[1], WORLD[axis]) if local else WORLD[axis]
             # A foot on the ground can only go up.
             amount = STEP
             try:
@@ -105,8 +109,8 @@ def move_grid(bench, local):
             if blocked:
                 miss = f"blocked by {blocked}: {reply['blocked_reason']}"
             elif kind == "look":
-                miss = look_miss(old, goal, wanted, local)
-            elif not local or kind != "look":
+                miss = look_miss(place[0], old, goal, wanted)
+            else:
                 if max(abs(a - b) for a, b in zip(told, wanted)) > FIELD:
                     miss = f"applied {[round(x, 4) for x in told]} and not {[round(x, 4) for x in wanted]}"
                 elif kind == "foot":
@@ -132,16 +136,24 @@ def hips_slack():
     return 0.002
 
 
-def look_miss(old, goal, wanted, local):
-    """The look target keeps its distance: the control turns the direction of the eyes, `LOOK_LEVER` in front of them."""
-    if old == goal:
-        return "the look target did not change"
-    if local:
-        return ""
-    moved = [goal[c] - old[c] for c in "xyz"]
-    along = sum(a * b for a, b in zip(moved, wanted))
-    # A target in front of the eyes cannot come nearer by a pull along its own direction, so only the sign of the way is judged.
-    return "" if along > 0 or abs(wanted[2]) > 0 else f"the target moved by {[round(x, 3) for x in moved]}, against the pull"
+def eye_place(rig, pose):
+    """The eye of the rig, and the turn of the head that it sits on."""
+    site = next(own for own in rig.data["sites"] if own["name"] == rig.data.get("eye", "eye"))
+    i = rig.index[site["bone"]]
+    return add(pose[0][i], turned(pose[1][i], sub(site["at"], rig.bones[i].rest))), pose[1][i]
+
+
+def look_miss(eye, old, goal, wanted):
+    """The look target keeps its distance. The pull turns the way of the eyes, as if it held a stick of `LOOK_LEVER` in front of them, so what counts
+    is how far the end of that stick goes along the axis and beside it."""
+    if not old or not goal:
+        return "the key names no look target"
+    before, after = (scale(unit(sub([own[c] for c in "xyz"], eye)), LOOK_LEVER) for own in (old, goal))
+    reached = scale(unit(add(before, wanted)), LOOK_LEVER)
+    miss = length(sub(after, reached))
+    # The target is written to 1 cm at some metres, and the head follows the eyes while the clip is solved, which moves the eye by a few millimetres.
+    slack = 0.003  # no source
+    return "" if miss <= slack else f"the end of the look lies {miss * 1000:.1f} mm beside its place, for a pull of {length(wanted) * 100:.0f} cm"
 
 
 @row("A3", "axes", INDEPENDENT)
@@ -198,7 +210,8 @@ def expected_turn(bench, joint, state, axis, by):
 def turn_every_axis(bench):
     name = bench.add("a6")
     joints = bench.mine(bench.rig().handles())
-    bad, done, at_contact = [], 0, 0
+    from .limits import is_touching  # that file takes the turns of this one
+    bad, done, at_contact, unmeasured = [], 0, 0, 0
     for joint in joints:
         axes = bench.rig().handle_axes(joint)
         state = bench.select(name, joint, "turn", "local")
@@ -222,6 +235,10 @@ def turn_every_axis(bench):
                 got = {own: value_of(after, own) for own in axes}
                 if after["blocked_by"] == "contact":
                     at_contact += 1
+                    touching = is_touching(bench, name)
+                    unmeasured += touching is None
+                    if touching is False:
+                        bad.append(f"{joint}.{axis} {by:+.0f} says contact, and no shapes touch")
                     bench.note(f"{joint}.{axis} {by:+.0f} stops at a contact: {after['blocked_reason']}")
                 elif not near(got[axis], wanted, TURN_SLACK) or any(not near(got[own], before[own], TURN_SLACK) for own in axes if own != axis):
                     bad.append(f"{joint}.{axis} {by:+.0f}: {got[axis]:.2f}, wanted {wanted:.2f}, others {[round(got[o] - before[o], 2) for o in axes if o != axis]}")
@@ -230,7 +247,7 @@ def turn_every_axis(bench):
                 state = bench.select(name, joint, "turn", "local")
     if bad:
         raise Wrong(f"{len(bad)} of {done} turns are wrong. " + " | ".join(bad[:12]))
-    return f"{len(joints)} joints, {done} turns of 5 degrees within {TURN_SLACK}, {at_contact} of them stopped at a contact", "that axis by 5 +- 0.1 (or to its range), the others by at most 0.1"
+    return f"{len(joints)} joints, {done} turns of 5 degrees within {TURN_SLACK}, {at_contact} of them stopped at a contact ({unmeasured} only by the word of the engine)", "that axis by 5 +- 0.1 (or to its range), the others by at most 0.1"
 
 
 def bone_turn(bench, name, joint, moment):

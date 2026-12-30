@@ -1,6 +1,7 @@
 """Rows C: the pairs, the drags that must stop at a contact, the crossings between two frames, slides, twists and frozen limbs."""
 import json
 import math
+import re
 import time
 
 from . import plant, shapes
@@ -12,8 +13,8 @@ from .session import ROOT, Broken, Refused
 THROUGH = 0.10  # metres, plan 28 row C2
 BOOK_BODY = 0.01  # of the height, GATE-14: what the book accepts between body parts of a clip that no solver made
 PROP_GROUND = 0.005  # metres, animation_check/motion.blood prop_ground
-WORDS = {"torso": ("chest", "torso", "belly", "trunk", "hips", "spine", "back"), "neck": ("neck",), "head": ("head",), "upperarm": ("upper arm", "upperarm"), "lowerarm": ("forearm", "lowerarm", "lower arm"),
-         "hand": ("hand", "palm"), "fingers": ("finger", "hand"), "thumb": ("thumb",), "thigh": ("thigh",), "calf": ("shin", "calf", "lower leg", "knee"), "foot": ("foot", "toes")}
+# animation_check/fault_words.blood WORDS: what the editor calls a layer in a sentence for a person.
+WORDS = {"torso": "trunk", "neck": "neck", "head": "head", "upperarm": "upper arm", "lowerarm": "forearm", "hand": "hand", "fingers": "fingers", "thumb": "thumb", "thigh": "thigh", "calf": "shin", "foot": "foot"}
 
 
 def kind_of(layer):
@@ -21,10 +22,14 @@ def kind_of(layer):
 
 
 def names_layer(text, layer):
-    """The sentence for the person names a layer in words, with its side when it has one."""
-    text = text.lower()
-    side = {"_l": "left", "_r": "right"}.get(layer[-2:], "")
-    return layer in text or any(word in text for word in WORDS[kind_of(layer)]) and (not side or side in text)
+    """Whether a sentence names a layer, with its side. `left` alone is not enough: "The left hand touches the right thigh" does not name the right hand."""
+    side = {"_l": "left ", "_r": "right "}.get(layer[-2:], "")
+    return re.search(rf"\b{side}{WORDS[kind_of(layer)]}\b", text.lower()) is not None
+
+
+def is_crossing_of(fault, pair):
+    """A fault names its two layers as the skeleton file does, so nothing but these names counts."""
+    return fault["kind"] == "crossing" and {fault["what"], fault["with"]} == set(pair)
 
 
 @row("C1", "pairs", INDEPENDENT)
@@ -210,7 +215,8 @@ def every_pair(bench):
             elif not state["issues"] and not state["faults"]:
                 problem = f"the clip is {state['status']} and names nothing"
             else:
-                bench.note(f"{label}: open after the drag, {(state['issues'] or [f['text'] for f in state['faults']])[0]}")
+                # The pull stopped and named the pair, but nobody has measured how deep the shapes lie, so the row does not hold yet.
+                problem = f"depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']])[0]}"
         now = bench.settle()["undo_steps"]
         if now > base:
             bench.undo(name, now - base)
@@ -221,7 +227,7 @@ def every_pair(bench):
         else:
             state = bench.judge(copy, f"c2x{number}")
             own = [f for f in state["faults"] if f["kind"] == "crossing"]
-            if not any(all(layer in (f["what"], f["with"]) or names_layer(f"{f['what']} {f['with']} {f['text']}", layer) for layer in pair) and f["from"] - 0.02 <= at <= f["to"] + 0.02 for f in own):
+            if not any(is_crossing_of(f, pair) and f["from"] - 0.02 <= at <= f["to"] + 0.02 for f in own):
                 problem += f" Planted {depth * 1000:.0f} mm at {at:.2f} s, the gate says {brief(own)}"
         good += not problem
         bench.note(f"{label}: {'FAIL ' + problem if problem else 'out of reach' if reach <= SOLVED else 'PASS ' + how}")
@@ -384,9 +390,7 @@ def push(bench, name, prop_or_thing, layers, props, extra_pairs, solids=None):
                 told.append(f"{label} {reply['blocked_by'] or 'held by the solver'} after {length(reply['applied']) * 100:.0f} of {far * 100:.0f} cm")
         else:
             state = bench.settle()
-            if not state["issues"] and not state["faults"]:
-                bad.append(f"{label}: {state['status']} without a word")
-            told.append(f"{label} open: {(state['issues'] or [f['text'] for f in state['faults']] or [''])[0]}")
+            bad.append(f"{label}: depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}")
         now = bench.settle()["undo_steps"]
         if now > base:
             bench.undo(name, now - base)
@@ -415,7 +419,7 @@ def held_things(bench):
             copy = plant.copy_of(clip)
             placed = plant_prop(rig, copy, own, prop)
             state = bench.judge(copy, f"c5{prop}x")
-            if not any(f["kind"] == "crossing" and prop in f"{f['what']} {f['with']} {f['text']}" for f in state["faults"]):
+            if not any(f["kind"] == "crossing" and prop in (f["what"], f["with"]) for f in state["faults"]):
                 bad.append(f"{prop} planted {placed}: the gate says {brief(state['faults'])}")
     if bad:
         raise Wrong(" | ".join(bad))
@@ -464,7 +468,7 @@ def things_of_the_scene(bench):
             told.append(f"{thing} trunk {reply['blocked_by'] or 'free'}")
         else:
             state = bench.settle()
-            told.append(f"{thing} trunk open: {(state['issues'] or [''])[0]}")
+            bad.append(f"{thing} with the trunk: depth not measured, the clip is open: {(state['issues'] or ['without a word'])[0]}")
         now = bench.settle()["undo_steps"]
         if now > base:
             bench.undo(name, now - base)

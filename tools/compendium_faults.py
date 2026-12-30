@@ -8,7 +8,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -115,15 +117,22 @@ def four(source):
     return 1 if missed else 0
 
 
-def answers(studio, path, kind, names):
-    """What `run.sh gates` says about one file, and whether it is the planted fault. None names a clean file."""
-    from animation_editor.collision import names_layer
-    done = subprocess.run([studio, "gates", path.resolve()], cwd=ROOT / "samples/studio", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    said = done.stdout.strip()
-    if kind is None:
-        return done.returncode == 0, said
-    hits = [line for line in said.splitlines() if kind in line and all(name in line or kind == "crossing" and names_layer(line, name) for name in names)]
-    return done.returncode == 1 and bool(hits), (hits or said.splitlines() or [f"exit {done.returncode}"])[0].strip()
+def judged(studio, paths):
+    """What `run.sh gates` says about many files: the faults of each clip, as kind, what, with, the time from and to, and the whole line."""
+    done = subprocess.run([studio, "gates", *(path.resolve() for path in paths)], cwd=ROOT / "samples/studio", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, STUDIO=str(studio.parent.parent)))
+    found, own = {}, None
+    for line in done.stdout.splitlines():
+        head = re.match(r"(\S+): (\d+) faults, ", line)
+        if head:
+            own = found.setdefault(head[1], [])
+        elif own is not None and line.startswith("  ") and line.count("|") >= 4:
+            kind, what, other, when, *rest = (part.strip() for part in line.split("|"))
+            start, end = map(float, re.match(r"(\S+) to (\S+) s", when).groups())
+            own.append((kind, what, other, start, end, " | ".join([kind, what, other, when, *rest])))
+    missing = [path.stem for path in paths if path.stem not in found]
+    if missing:
+        raise ValueError(f"{studio} gates judged no {', '.join(missing[:4])}: {done.stdout.strip()[-300:]}")
+    return found
 
 
 def plant_clip(source, skeleton, out, capsules, studio):
@@ -139,23 +148,31 @@ def plant_clip(source, skeleton, out, capsules, studio):
     cases = {case: (lambda clip, own=own: own(rig, clip)) for case, own in plant.PLANTS.items()}
     for pair in plant.pair_classes(rig):
         cases["cross_" + "_".join(pair)] = lambda clip, pair=pair: plant.crossing(rig, clip, pair)
-    missed = 0
-    if studio:
-        right, said = answers(studio, source, None, [])
-        if not right:
-            raise ValueError(f"{source} is no clean control: {said[:300]}")
+    planted, weak = {}, 0
+    control = plant.write(plant.copy_of(clean), out, "plan28_control")
     for case, fault in cases.items():
         copy = plant.copy_of(clean)
         kind, names, at, value = fault(copy)
         path = plant.write(copy, out, f"plan28_{case}")
-        weak = kind == "crossing" and value <= 0.01 * rig.height
-        missed += weak
-        if studio:
-            right, said = answers(studio, path, kind, names)
-            missed += not right
-            print(f"{'CAUGHT' if right else 'MISSED'} {case}: wanted {kind} {' '.join(names)} at {at:.3f} s, the gate says {said[:200]}", flush=True)
-            continue
-        print(f"{path} the gate must say {kind} {' '.join(names)} at {at:.3f} s, planted {value:.4g}{', LESS THAN THE LIMIT OF GATE-14' if weak else ''}", flush=True)
+        planted[path] = (case, kind, names, at)
+        # GATE-14 lets the body parts of a clip without a source overlap by 0.01 of the height, so a shallower crossing cannot be a fault of it.
+        shallow = kind == "crossing" and value <= 0.01 * rig.height
+        weak += shallow
+        if not studio:
+            print(f"{path} the gate must say {kind} {' '.join(names)} at {at:.3f} s, planted {value:.4g}{', LESS THAN THE LIMIT OF GATE-14' if shallow else ''}", flush=True)
+    if not studio:
+        return 1 if weak else 0
+    found, missed = judged(studio, [control, *planted]), 0
+    if found[control.stem]:
+        raise ValueError(f"{source} is no clean control: {found[control.stem][0][-1]}")
+    for path, (case, kind, names, at) in planted.items():
+        timed = kind in ("limit", "knee", "crossing", "flip")
+        hits = [own for own in found[path.stem] if own[0] == kind and (not timed or own[3] - 0.02 <= at <= own[4] + 0.02)
+                and ({own[1], own[2]} == set(names) if kind == "crossing" else all(name in f"{own[1]} {own[2]} {own[-1].split(' | ')[4]}" for name in names))]
+        missed += not hits
+        said = hits[0][-1] if hits else "; ".join(own[-1] for own in found[path.stem][:3]) or "nothing"
+        print(f"{'CAUGHT' if hits else 'MISSED'} {case}: wanted {kind} {' '.join(names)}, the gate says {said[:260]}", flush=True)
+    print(f"{len(planted) - missed} of {len(planted)} planted faults are caught, the control is clean")
     return 1 if missed else 0
 
 

@@ -9,7 +9,7 @@ from .axes import TURN_SLACK, expected_turn
 from .bench import EDITOR, INDEPENDENT, MIXED, Wrong, brief, fault_named, near, row, value_of
 from .replay import KNEE_OUT, Replay
 from .rig import AXES
-from .session import ROOT, Refused
+from .session import ROOT, Broken, Refused
 
 # The lines of `80438a32` that typed a range of a joint a second time (plan 28, "Current state", Typed duplicates).
 TYPED = {
@@ -50,7 +50,7 @@ def clear_arm(bench, name, joint):
 @row("L3", "ends", MIXED, parts=3)
 def stop_at_every_end(bench):
     name = bench.add("l3")
-    bad, reached, contacts, told = [], 0, [], []
+    bad, reached, contacts, told, unmeasured = [], 0, [], [], 0
     for joint in bench.mine(bench.rig().handles()):
         if joint == "pelvis":
             bench.note("pelvis: its range is no limit of a joint, 170 degrees and more")
@@ -71,7 +71,9 @@ def stop_at_every_end(bench):
                 got = value_of(after, axis)
                 if after["blocked_by"] == "contact":
                     contacts.append(f"{joint}.{axis} at {got:.1f}: {after['blocked_reason']}")
-                    if not edge[0] - TURN_SLACK <= got <= edge[1] + TURN_SLACK or not is_touching(bench, name):
+                    touching = is_touching(bench, name)
+                    unmeasured += touching is None
+                    if not edge[0] - TURN_SLACK <= got <= edge[1] + TURN_SLACK or touching is False:
                         bad.append(f"{joint}.{axis} says contact at {got:.1f}, and no shapes touch")
                 elif not near(got, wanted, TURN_SLACK) or after["blocked_by"] != "limit":
                     bad.append(f"{joint}.{axis}: {got:.2f} and not {wanted:.2f}, blocked by '{after['blocked_by']}'")
@@ -88,24 +90,23 @@ def stop_at_every_end(bench):
         bench.note("stopped by a contact first: " + own)
     if bad:
         raise Wrong(f"{len(bad)} ends are wrong, {reached} right. " + " | ".join(bad[:12]))
-    return f"{reached} ends reached, {len(contacts)} stopped at a contact first. {', '.join(told)}", "the end of the range +- 0.1, blocked_by limit"
+    return f"{reached} ends reached, {len(contacts)} stopped at a contact first ({unmeasured} of them only by the word of the engine). {', '.join(told)}", "the end of the range +- 0.1, blocked_by limit"
 
 
 def is_touching(bench, name, slack=0.006):
-    """Two capsules of the present key nearer than the distance that the solver keeps (4 mm, `margin` of ik.Problem) and 2 mm for the write resolution."""
+    """Whether two capsules of the present key lie nearer than the distance that the solver keeps (4 mm, `margin` of ik.Problem) and 2 mm for the
+    write resolution. None when nobody but the engine can say it: a body without a table of its shapes, or a clip that has no solved file."""
     if not bench.has_shapes():
-        bench.note("no capsules for this body, so the contact rests on the engine")
-        return True
+        return None
     state = bench.settle()
     try:
         clip = bench.solved(name)
-    except Exception as problem:  # an open clip has no file, and its fault is said by the row that needs it
-        bench.note(f"contact not measured: {problem}")
-        return True
-    replay = Replay(bench.rig(), clip)
-    pose = bench.rig().pose(*clip.at(state["seconds"]))
-    ends = [(c.layer, c, shapes.ends(replay.rig, c, pose)) for c in replay.rig.capsules]
-    pairs = {frozenset(pair) for pair in replay.rig.collide}
+    except (Broken, Refused):
+        return None
+    rig = bench.rig()
+    pose = rig.pose(*clip.at(state["seconds"]))
+    ends = [(c.layer, c, shapes.ends(rig, c, pose)) for c in rig.capsules]
+    pairs = {frozenset(pair) for pair in rig.collide}
     return any(shapes.depth(a[1], a[2], b[1], b[2]) > -slack for i, a in enumerate(ends) for b in ends[:i] if a[0] != b[0] and frozenset((a[0], b[0])) in pairs)
 
 
@@ -279,4 +280,3 @@ def stance(bench, name):
         d = rig.dof[f"calf_{'lr'[contact['foot']]}.flex"]
         own = [math.degrees(a[d]) for t, (a, _) in zip(replay.times, replay.angles) if contact["from"] <= t <= contact["to"]]
         yield f"foot_{'lr'[contact['foot']]} {contact['from']:.2f}..{contact['to']:.2f} s {min(own):.1f}..{max(own):.1f} degrees, book {walk}"
-
