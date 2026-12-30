@@ -117,6 +117,103 @@ priv fn StaticWorld.ground_ray_hit<G: interfaces.Terrain + interfaces.SurfaceKin
     .Some(world.ground_hit(ray.shape, ray.from.add(ray.direction.scale(distance)), touch.normal, distance))
 }
 
+// Use the two faces of each collision cell, split between its x and z neighbours as in rigid body contacts.
+// A renderer can smooth heights between the vertices. Collision queries must still agree on the same surface.
+priv fn cell_at(origin: math.Vec2, size: f32, at: math.Vec2) -> math.Vec2 {
+    math.Vec2.new(((at.x - origin.x) / size).floor(), ((at.y - origin.y) / size).floor())
+}
+
+priv fn ground_level<G: interfaces.Terrain>(ground: G, at: math.Vec2) -> f32 {
+    let .Grid { cell_size, origin } = ground.collision_sampling() else { return ground.height(at) }
+    if !(cell_size > 0.0 && cell_size.is_finite()) { return ground.height(at) }
+    let index = cell_at(origin, cell_size, at)
+    let low = origin.add(index.scale(cell_size))
+    let high = origin.add(index.add(math.Vec2.splat(1.0)).scale(cell_size))
+    if !(high.x > low.x && high.y > low.y) { return ground.height(at) }
+    let (u, v) = ((at.x - low.x) / (high.x - low.x), (at.y - low.y) / (high.y - low.y))
+    let east = ground.height(math.Vec2.new(high.x, low.y))
+    let south = ground.height(math.Vec2.new(low.x, high.y))
+    if u + v <= 1.0 { ground.height(low) * (1.0 - u - v) + east * u + south * v }
+    else { ground.height(high) * (u + v - 1.0) + east * (1.0 - v) + south * (1.0 - u) }
+}
+
+// The search starts with a finite upper bound from a known point of the ground. A closer result shrinks the search without storing a mesh.
+priv struct GroundTriangles {
+    at: math.Vec3, half: math.Vec3, origin: math.Vec2, first: math.Vec2, size: f32
+    col: u64 = 0, row: u64 = 0, cols: u64 = 0, rows: u64 = 0
+    second: Option<collision.SurfaceTriangle> = .None
+}
+
+priv fn GroundTriangles.new(sampling: interfaces.TerrainSampling, at: math.Vec3, half: math.Vec3, reach: f32) -> GroundTriangles {
+    let empty = GroundTriangles { at, half, origin: math.Vec2.ZERO, first: math.Vec2.ZERO, size: 0.0 }
+    let .Grid { cell_size, origin } = sampling else { return empty }
+    if !(cell_size > 0.0 && cell_size.is_finite() && reach >= 0.0 && reach.is_finite()) { return empty }
+    let extent = to_2d(half).add(math.Vec2.splat(reach + interfaces.TOUCH_TOLERANCE))
+    let first = cell_at(origin, cell_size, to_2d(at).sub(extent))
+    let last = cell_at(origin, cell_size, to_2d(at).add(extent))
+    let span = last.sub(first)
+    if !(span.x >= 0.0 && span.x < std.u64.MAX.to_f32() && span.y >= 0.0 && span.y < std.u64.MAX.to_f32()) { return empty }
+    GroundTriangles { at, half, origin, first, size: cell_size, cols: span.x.to_u64() + 1, rows: span.y.to_u64() + 1 }
+}
+
+priv fn ground_face(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> collision.SurfaceTriangle {
+    let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    collision.SurfaceTriangle { corners: [a, b, c], normal, beside: [math.Vec3.ZERO; 3] }
+}
+
+priv fn GroundTriangles.next<G: interfaces.Terrain>(mut walk: GroundTriangles, ground: G, reach: f32) -> Option<collision.SurfaceTriangle> {
+    if walk.second.take() is .Some(face) { return .Some(face) }
+    let room = reach + interfaces.TOUCH_TOLERANCE
+    while walk.row < walk.rows {
+        let index = walk.first.add(math.Vec2.new(walk.col.to_f32(), walk.row.to_f32()))
+        walk.col += 1
+        if walk.col == walk.cols { walk.col = 0; walk.row += 1 }
+        let low = walk.origin.add(index.scale(walk.size))
+        let high = walk.origin.add(index.add(math.Vec2.splat(1.0)).scale(walk.size))
+        if !(high.x > low.x && high.y > low.y) { continue }
+        let flat = to_2d(walk.at)
+        let gap = low.sub(flat).max(flat.sub(high)).sub(to_2d(walk.half)).max(math.Vec2.ZERO)
+        if gap.length_sq() > room * room { continue }
+        let a = math.Vec3.new(low.x, ground.height(low), low.y)
+        let b = math.Vec3.new(low.x, ground.height(math.Vec2.new(low.x, high.y)), high.y)
+        let c = math.Vec3.new(high.x, ground.height(math.Vec2.new(high.x, low.y)), low.y)
+        let d = math.Vec3.new(high.x, ground.height(high), high.y)
+        let top = std.f32.max(std.f32.max(a.y, b.y), std.f32.max(c.y, d.y))
+        let bottom = std.f32.min(std.f32.min(a.y, b.y), std.f32.min(c.y, d.y))
+        let vertical = std.f32.max(0.0, std.f32.max(bottom - walk.at.y, walk.at.y - top) - walk.half.y)
+        if gap.length_sq() + vertical * vertical > room * room { continue }
+        walk.second = .Some(ground_face(d, c, b))
+        return .Some(ground_face(a, b, c))
+    }
+    .None
+}
+
+priv fn StaticWorld.nearest_on_grid<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, at: math.Vec3, max_distance: f32) -> interfaces.NearestPoint {
+    let height = ground_level(world.ground, to_2d(at))
+    let inside = at.y <= height
+    let nearest = math.Vec3.new(at.x, height, at.z)
+    let distance = (at.y - height).abs()
+    // A point inside always qualifies, even at zero reach. It still needs the complete way out.
+    let reach = if inside { distance } else { std.f32.min(max_distance, distance) }
+    let walk = GroundTriangles.new(world.ground.collision_sampling(), at, math.Vec3.ZERO, reach)
+    let hull = collision.ConvexHull.empty()
+    let up = math.Vec3.Y
+    while walk.next(world.ground, reach) is .Some(face) {
+        let a = face.corners[0]
+        hull.set_triangle(face.corners[1].sub(a), face.corners[2].sub(a), face.normal)
+        let point = a.add(hull.nearest_on_triangle(at.sub(a)))
+        let apart = at.distance(point)
+        if apart > reach { continue }
+        nearest = point
+        distance = apart
+        reach = apart
+        up = face.normal
+    }
+    let way = if inside { nearest.sub(at) } else { at.sub(nearest) }
+    let direction = way.try_normalize() ?? up
+    interfaces.nearest_point(at, if inside { -distance } else { distance }, direction, .None, world.ground.kind(to_2d(nearest)))
+}
+
 // No source: how often the search for the nearest place of the ground looks at the plane that touches the ground at its last place. Flat ground needs one look.
 priv const GROUND_PASSES: u64 = 8
 
@@ -124,8 +221,9 @@ priv const GROUND_PASSES: u64 = 8
 priv const TOUCHING_GROUND: f32 = 1.0e-5
 
 // The ground is known by its height and its slope. So the search starts below the point and goes on where the point stands upright over the plane that touches the ground there.
-// It is exact on even ground. On uneven ground it answers a place that lies on the ground, but behind a hill another one can be nearer.
-priv fn StaticWorld.nearest_on_ground<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, at: math.Vec3) -> interfaces.NearestPoint {
+// A native grid instead searches every face in range. Only a procedural height function without a grid can hide a nearer place behind a hill.
+priv fn StaticWorld.nearest_on_ground<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, at: math.Vec3, max_distance: f32 = std.f32.INFINITY) -> interfaces.NearestPoint {
+    if world.ground.collision_sampling() is .Grid { .. } { return world.nearest_on_grid(at, max_distance) }
     let is_inside = at.y <= world.ground.height(to_2d(at))
     let (nearest, up, distance) = (at, math.Vec3.Y, std.f32.INFINITY)
     let place = to_2d(at)
@@ -195,7 +293,7 @@ impl<G: interfaces.Terrain + interfaces.SurfaceKinds> interfaces.WorldQueries fo
         // The boxes of the tree round in their own way. The tolerance keeps a solid in the search that is exactly as near.
         let search = world.tree.approach(math.Aabb { min: at, max: at }, max_distance + interfaces.TOUCH_TOLERANCE, mask)
         if (mask & interfaces.GROUND_LAYER) != 0 {
-            let ground = world.nearest_on_ground(at)
+            let ground = world.nearest_on_ground(at, max_distance)
             if ground.distance <= max_distance {
                 best = .Some(ground)
                 search.reach = ground.distance + interfaces.TOUCH_TOLERANCE
