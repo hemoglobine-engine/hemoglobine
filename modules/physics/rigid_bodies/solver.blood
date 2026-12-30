@@ -26,19 +26,21 @@ fn Convex.world_inverse_inertia(convex: Convex, inverse_inertia: math.Vec3) -> S
     velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     angular_velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     inverse_mass: f32 = 0.0
+    // Without the locked turns.
     inverse_inertia: SymmetricMatrix = SymmetricMatrix {}
+    held: u32 = 0
 }
 
 @inline fn Motion.velocity_at(motion: Motion, offset: math.Vec3) -> math.Vec3 { motion.velocity.add(motion.angular_velocity.cross(offset)) }
 
 @inline fn Motion.apply_impulse(mut motion: Motion, impulse: math.Vec3, offset: math.Vec3) {
-    motion.velocity = motion.velocity.add(impulse.scale(motion.inverse_mass))
+    motion.velocity = motion.velocity.add(free_along(motion.held, impulse).scale(motion.inverse_mass))
     motion.angular_velocity = motion.angular_velocity.add(motion.inverse_inertia.apply(offset.cross(impulse)))
 }
 
 fn Motion.mobility(motion: Motion, offset: math.Vec3, direction: math.Vec3) -> f32 {
     let turn = offset.cross(direction)
-    motion.inverse_mass + turn.dot(motion.inverse_inertia.apply(turn))
+    motion.move_mobility(direction) + turn.dot(motion.inverse_inertia.apply(turn))
 }
 
 @derive(Copy) struct Contact {
@@ -65,6 +67,8 @@ fn Motion.mobility(motion: Motion, offset: math.Vec3, direction: math.Vec3) -> f
     friction: f32
     bounciness: f32
     rolling_resistance: f32
+    // If one of the two cannot give way along the normal.
+    is_rigid: bool = false
     next: u32
 }
 
@@ -75,12 +79,14 @@ fn Motion.mobility(motion: Motion, offset: math.Vec3, direction: math.Vec3) -> f
 
 @derive(Copy) struct Softness { bias_rate: f32, mass_scale: f32, impulse_scale: f32 }
 
+@derive(Copy) struct Acceleration { gravity_scale: f32 = 1.0, damping: f32 = 0.0, angular_damping: f32 = 0.0 }
+
 struct Solver {
     motions: Vec<Motion>
     poses: Vec<Pose>
     arcs: Vec<MotionArc> = []
     paths: Vec<MotionPath> = []
-    dampings: Vec<(f32, f32)>
+    accelerations: Vec<Acceleration>
     awake: Vec<u64> = []
     contacts: Vec<Contact> = []
     contact_colors: ConstraintColors = ConstraintColors {}
@@ -98,7 +104,7 @@ struct Solver {
 }
 
 fn Solver.new() -> Solver {
-    let solver = Solver { motions: [], poses: [], dampings: [] }
+    let solver = Solver { motions: [], poses: [], accelerations: [] }
     solver.add_slot()
     solver
 }
@@ -106,7 +112,7 @@ fn Solver.new() -> Solver {
 fn Solver.add_slot(mut solver: Solver) {
     solver.motions.push(Motion {})
     solver.poses.push(Pose { position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY })
-    solver.dampings.push((0.0, 0.0))
+    solver.accelerations.push(Acceleration {})
 }
 
 fn Solver.begin(mut solver: Solver) {
@@ -143,7 +149,9 @@ fn Solver.add_contact(mut solver: Solver, first: u64, second: u64, target: HitTa
         bitangent_mass: effective_mass(first_motion, second_motion, first_offset, second_offset, bitangent)
         start_speed: second_motion.velocity_at(second_offset).sub(first_motion.velocity_at(first_offset)).dot(point.normal)
         friction: surface.friction, bounciness: surface.bounciness, rolling_resistance: surface.rolling_resistance, next: solver.heads[second]
+        is_rigid: first_motion.is_fixed_along(point.normal) || second_motion.is_fixed_along(point.normal)
     }
+    if has_move_locks(first_motion, second_motion) { contact.fit_to_locks(first_motion, second_motion) }
     if solver.take_previous(contact) is .Some(old) {
         let friction_impulse = old.tangent.scale(old.tangent_impulse).add(old.bitangent.scale(old.bitangent_impulse))
         contact.normal_impulse = old.normal_impulse
@@ -265,10 +273,10 @@ priv fn Solver.accelerate(mut solver: Solver, config: Config, substep: f32) {
     for i in 0..solver.awake.len() {
         let body = solver.awake[i]
         let motion = solver.motions[body]
-        let (damping, angular_damping) = solver.dampings[body]
-        motion.velocity.y -= config.gravity * substep
-        motion.velocity = limit_length(motion.velocity.scale(1.0 / (1.0 + damping * substep)), config.max_speed)
-        motion.angular_velocity = limit_length(motion.angular_velocity.scale(1.0 / (1.0 + angular_damping * substep)), config.max_angular_speed)
+        let rates = solver.accelerations[body]
+        if (motion.held & HELD_Y) == 0 { motion.velocity.y -= config.gravity * rates.gravity_scale * substep }
+        motion.velocity = limit_length(motion.velocity.scale(1.0 / (1.0 + rates.damping * substep)), config.max_speed)
+        motion.angular_velocity = limit_length(motion.angular_velocity.scale(1.0 / (1.0 + rates.angular_damping * substep)), config.max_angular_speed)
         solver.motions[body] = motion
     }
 }
@@ -319,7 +327,7 @@ priv fn Solver.move_bodies(mut solver: Solver, substep: f32, record: bool) {
 }
 
 priv fn Contact.solve_pair(mut contact: Contact, mut first: Motion, mut second: Motion, sweep: Sweep) {
-    let softness = if first.inverse_mass == 0.0 { sweep.world_softness } else { sweep.body_softness }
+    let softness = if contact.is_rigid { sweep.world_softness } else { sweep.body_softness }
     contact.solve_normal(mut first, mut second, sweep.config, softness, sweep.substep, sweep.pushes_out)
     contact.solve_friction(mut first, mut second)
     if sweep.pushes_out && contact.rolling_resistance > 0.0 { contact.resist_rolling(mut first, mut second) }
