@@ -31,6 +31,7 @@ if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
 - A body that falls or jumps against an edge grabs it when `ledge_config` is set and the player steers at it. The jump key or the direction takes it up, and the opposite direction lets go. `is_hanging` and `ledge_climb_progress` are for the animation.
 - A body slides on a solid that is steeper than `static_world.Config.max_slope`. With `lies_down: false` it stays on its feet, can jump, and takes its speed along.
 - `CharacterBody.step` does all of this but the ledges. `advance` moves only along the ground.
+- `body.fingerprint()` and `hero.fingerprint()` give the whole state as one number. See [Comparing a character between two runs](#comparing-a-character-between-two-runs).
 
 The walking body sweeps each horizontal move to the first blocking side, then sweeps the remaining distance along that side. This also applies to pushes, paths, slides, currents and rule walkers. A rise within step height is checked at the foot radius. A high step blocks at the body radius. Custom `Environment` implementations with obstacles should supply `sweep` for continuous collision detection and keep `push_out` for overlap recovery. The sweep takes a unit direction and a distance in metres. In an empty environment its default returns `.None`.
 
@@ -94,6 +95,31 @@ for event in events {
 - A volume that is off or has moved away sends `Left`. `set_position` takes the middle of its lower side.
 - `TriggerTracker.reset(who)` forgets where a body was and sends no events. Use it after a jump to a checkpoint.
 - For wind, add the values of all volumes for which `tracker.is_inside(who, volume)` is true, and give the sum to `Input.acceleration`.
+
+### Comparing a character between two runs
+
+`CharacterBody.fingerprint` turns a character into one number of 64 bits. The same state always gives the same number, and a change in the last bit of any one covered value gives another one. Taking it changes nothing.
+
+| Covered | Values |
+| --- | --- |
+| Place and speed | Position, foot height, facing, all speeds, the speed of the floor, pushes, distance walked |
+| Ground | If the body is in the air, and for this floor and the one before: height, tilt and the solid that it belongs to |
+| Jump | Vertical speed, highest point, air jumps used, both time windows for a late or an early jump |
+| Slide | State, times, speed, start height and the lock |
+| Path | All points, the next one, waiting, the time without progress, the corner that the body rounds |
+
+It leaves out what only the picture reads: the place and foot height before the last step, and the phase and weight of the stride. It also leaves out `contacts`, the list of what the last step touched, because each step empties it first. `Controller.fingerprint` adds the jump, climb or ledge that the body is in, and the settings of the controller. `CharacterBody.step` takes its settings from the game, so a game that changes them during a run must compare them itself.
+
+Both numbers come from `visit_state` in `modules/physics/character_controller/visit_state.blood`. When you add a value that a later step reads, add it there.
+
+Room and Crates print the number after each fixed step of a script. Two runs with the same script on the same build and Mac give the same lines:
+
+```sh
+cd samples/room
+./out/room --script "keys W 2; keys D 1 run; wait 1" --character-fingerprint 2>first.log
+./out/room --script "keys W 2; keys D 1 run; wait 1" --character-fingerprint 2>second.log
+diff <(grep '^character ' first.log) <(grep '^character ' second.log)
+```
 
 ## A character with clothes
 
@@ -270,7 +296,8 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - After impact on a supplied grid, the engine checks a continuing ground contact again if a point on the body can move farther than `contact_distance`, even when the body has slowed below the fast-body threshold.
 - A landscape reports its grid automatically. Other height functions use 5 cm squares by default. Each square has four triangles meeting at a sampled center. This catches some ridges between corner samples. A ridge narrower than one square falls between the samples. The sweep course in Crates has such a ridge, 0.02 m wide. Set `Config.ground_cells` to a cell no larger than half the base of the narrowest ridge. For a known grid, return `.Grid { cell_size, origin }` from `Terrain.collision_sampling` or override it with `Config.ground_cells`. These grids keep their original two triangles per cell. A flat plane can return `.Plane`.
 - Call `step` only with fixed steps. The same calls give the same result.
-- `save_state` preserves handles, sleeping groups, moving targets and the impulses used to resume joints and contacts. Pass the same `Config`, world and fixed step when resuming. Older saves have no per-point impulses, so an awake pile can settle differently after a load.
+- `bodies.checksum()` gives one number of 64 bits for the whole world. It holds the exact bits of the place, rotation, speed and spin of each body, in the order in which the game made them. It only reads. The same calls on the same build and Mac give the same number after each step. A far body that touches nothing leaves the number as it was once it is removed.
+- `save_state` preserves handles, sleeping groups, moving targets and the impulses used to resume joints and contacts. It keeps the order in which the bodies were made. Bodies from an older save count in the order of their slots. Pass the same `Config`, world and fixed step when resuming. Older saves have no per-point impulses, so an awake pile can settle differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
 - `add_moving_solid` adds a solid that the game moves: a lift, a door, the bed of a truck. It carries and pushes bodies, and no body moves it. Call `move_solid` with its new pose before each `step`. Use `set_pose` for a jump to another place. It goes through the ground and through other moving solids. For a loose load in a truck, make one moving solid for each board of its bed.
 - In [workshop.blood](../../samples/crates/workshop.blood), a moving solid holds the gate post in place. The gate is a compound attached to the post by a spring hinge with angle limits and a breaking force.
@@ -349,11 +376,11 @@ For a scripted Crates or Driving replay, set `HEMOGLOBINE_PHYSICS_TRACE='{"first
 3. Require success and a `physics_config ` header identifying the sample, mode, task pool width and trace settings. A pool width does not establish that multiple workers ran. A malformed setting, out-of-window restore, simultaneous yard profiling or a script ending too early fails the capture.
 4. Compare the JSON records prefixed with `physics `. Verify the exact number and order of `rigid.step` values before comparing the fields, including array order. Keep the headers separate from this comparison. Compare the worker configurations and each restored run against its uninterrupted counterpart.
 
-`rigid.state` includes body and joint generations, sleep state, moving targets, impulses, current contacts and sensor occupancy. Each row also records the fixed step duration, sweep counters, ordered contact and sensor events, broken joints and only the hits added in that step. A gap in the records cannot establish matching behavior.
+`rigid.checksum` is `bodies.checksum()` after that step. Two runs can be compared by this one column. `rigid.state` includes body and joint generations, sleep state, moving targets, impulses, current contacts and sensor occupancy. Each row also records the fixed step duration, sweep counters, ordered contact and sensor events, broken joints and only the hits added in that step. A gap in the records cannot establish matching behavior.
 
 Crates adds wall cells, remaining bond strength and all net positions, velocities and pins. Driving adds chassis and axle associations, steering, occupant, vehicle save data and live motion fields. In the air the vehicle save uses its last grounded pose. Use the rigid chassis slot for the actual pose and the separate live `wheel_distance` for wheel travel. Unexercised events still need a capture that produces them.
 
-`tools/physics_parity.py` records and compares these runs for six scripted scenarios. See [Physics parity across workers](../engine-checkpoints.md#physics-parity-across-workers).
+`tools/physics_parity.py` records and compares these runs for six scripted scenarios. It writes the checksums of all runs side by side into `checksums.tsv`. See [Physics parity across workers](../engine-checkpoints.md#physics-parity-across-workers).
 
 ### Capturing the mixed Crates yard
 
