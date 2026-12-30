@@ -223,6 +223,7 @@ Fragment textures:
 | 21, 22, 31 | Specular colour, thickness and specular strength | `model_renderer` | `materials` |
 | 23 | Full-resolution opaque light behind refractive glass | `flat_renderer` | `flat_renderer_materials` |
 | 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 64 | Lost bumps of the normal map of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 | 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
 | 46, 47 | Prefiltered room cube array and opaque light | `flat_renderer` | `flat_renderer_reflections` |
