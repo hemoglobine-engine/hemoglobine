@@ -586,6 +586,29 @@ areas.draw(scene_pass.pass, app.renderer.view, app.renderer.normal_texture())
 - One frame takes 1024 areas in each blend mode. A larger batch or an invalid area refuses the whole batch. `areas.counts.refused` counts these batches across frames.
 - `samples/tactics/run.sh --telegraphs` shows the five shapes on a board, and `samples/hills/run.sh --areas` shows them on a slope.
 
+### Debris boxes
+
+`effects.Debris` holds chips, splinters and other small boxes that a hit throws. They tumble, bounce and slide on the ground and on fixed scenery, come to rest and fade. They never hit each other, a character or a physical body.
+
+```blood
+let debris = effects.Debris.new()
+let debris_models = effects_view.DebrisModels.new()
+let looks = [effects_view.DebrisLook { model: shapes.box, tint: model_renderer.Tint.from_hex(0xb2604f) }]
+
+debris.throw(effects.DebrisThrow { size: math.Vec3.new(0.1, 0.08, 0.07), position, rotation, velocity, seed: 17 })
+debris.step(world, app.steps.seconds)
+debris_models.update(debris, looks, mut app.renderer.instances, app.steps.fraction)
+```
+
+- Call `step` in each fixed step and `update` in each frame. Pass a `world` that answers `interfaces.WorldQueries` for the ground and fixed scenery only, such as `static_world.StaticWorld`. The last argument of `step` picks the layers that stop a piece. Moving bodies can share those layers, so keep them out of this query.
+- `seed` gives the first spin. The same throws and seeds before the same steps give the same motion in every run.
+- `kind` picks an entry of `looks`: a model with its material, and a tint. The model fills a cube of 1 m around its origin, and `size` stretches it.
+- A piece lives for 6 seconds, or for its `lifetime`. It fades in the last 1.5 seconds and casts no shadow then.
+- One `Debris` holds 128 pieces. When all places are taken, a new piece takes that of the oldest.
+- A piece at rest has `is_resting`. It costs no question to the world and no motion until its end.
+- The world must not lose the floor below a piece at rest: the piece would stay where it is.
+- `samples/crates/run.sh --debris` throws pieces at a wall, at the floor and through a stack of crates.
+
 ### Volumetric fog
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
