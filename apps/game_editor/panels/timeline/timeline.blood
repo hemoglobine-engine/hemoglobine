@@ -1,7 +1,9 @@
 namespace game_editor
 
 const TIMELINE: str = "timeline"
-const TRACKS: [cutscenes.Track; 5] = [.Camera, .Movement, .Sound, .Light, .Event]
+const TRACKS: [cutscenes.Track; 6] = [.Camera, .Movement, .Character, .Sound, .Light, .Event]
+
+struct CastFile { file: str, clips: Vec<str> = [], problem: str = "" }
 
 priv struct TimelineEdit {
     timeline: cutscenes.Timeline, draft: cutscenes.TimelineKey, target: str
@@ -18,6 +20,8 @@ struct TimelinePanel {
     target: str = ""
     target_warnings: Vec<str> = []
     preview_warning: bool = false
+    // The kinds of the project that are characters, with their files and clips.
+    cast: Map<str, CastFile> = Map.new()
     selected: Option<u64> = .None
     changed: bool = false
     editing: bool = false
@@ -47,6 +51,8 @@ enum TimelineMsg {
     UseSelection
     AimAtSelection
     FixedAim
+    Clip(str)
+    Gaze(cutscenes.Gaze)
 }
 
 fn timeline_panel() -> Panel {
@@ -129,20 +135,37 @@ priv fn TimelinePanel.record(mut panel: TimelinePanel) -> Option<str> {
     .None
 }
 
+// Read again before each check, because an import can replace a character while the tab is open.
+priv fn TimelinePanel.read_cast(mut panel: TimelinePanel) needs { std.sys.Fs } {
+    panel.cast.clear()
+    let .Some(table) = (try { levels.KindTable.load("${panel.project}/${levels.KINDS_FILE}")? }).ok() else { return }
+    for look in table.looks {
+        let .Character { file } = look.body else { continue }
+        let cast = CastFile { file: file.clone() }
+        try { cast.clips = character_mesh.Imported.load("${panel.project}/$file")?.rig.clip_names() } catch {
+            std.sys.IoError { kind, .. } => { cast.problem = "Cannot read $file: ${kind.message()}" }
+            data_tables.DataError { message } => { cast.problem = message.clone() }
+        }
+        panel.cast.insert(look.name.clone(), move cast)
+    }
+}
+
 priv fn TimelinePanel.from_selection(mut panel: TimelinePanel, row: LevelRow) -> Option<str> {
     match panel.draft.track {
         .Sound => if row.fixture != .Some("sound") { return .Some("Choose a sound source.") }
         .Light => if row.fixture != .Some("lamp") { return .Some("Choose a lamp.") }
         .Movement => if row.section != "object" { return .Some("Choose an object to move.") }
+        .Character => if !panel.cast.contains(row.kind ?? "") { return .Some("Choose a character.") }
         .Event => return .Some("Events need a name.")
         .Camera => {}
     }
-    if panel.draft.track == .Camera || panel.draft.track == .Movement {
+    if panel.draft.track == .Camera || panel.draft.track == .Movement || panel.draft.track == .Character {
         if row.position.len() < 3 { return .Some("This selection has no position.") }
         panel.draft.x = row.position[0]
         panel.draft.y = row.position[1]
         panel.draft.z = row.position[2]
     }
+    if panel.draft.track == .Character && row.rotation.len() == 3 { panel.draft.turn = row.rotation[1] }
     if panel.draft.track != .Camera { panel.target = "${row.id}" }
     panel.editing = true
     .None
@@ -184,6 +207,8 @@ priv fn TimelinePanel.change(mut panel: TimelinePanel, move msg: TimelineMsg) ->
             panel.editing = true
         }
         .FixedAim => { panel.draft.aim_item = 0; panel.editing = true }
+        .Clip(name) => { panel.draft.clip = name.clone(); panel.editing = true }
+        .Gaze(gaze) => { panel.draft.gaze = gaze; panel.editing = true }
         .Path(path) => { panel.draft.path = path; panel.editing = true }
         .Cut(value) => { panel.draft.cut = value; panel.editing = true }
         .Shot(name) => { panel.draft.shot = name.clone(); panel.editing = true }
@@ -205,6 +230,13 @@ priv fn TimelinePanel.change(mut panel: TimelinePanel, move msg: TimelineMsg) ->
                 "Field of view" => { panel.draft.fov = value }
                 "Shake strength" => { panel.draft.shake = value }
                 "Shake speed" => { panel.draft.shake_speed = value }
+                "Turn" => { panel.draft.turn = value }
+                "Size" => { panel.draft.size = value }
+                "Clip start" => { panel.draft.clip_start = value }
+                "Crossfade" => { panel.draft.crossfade = value }
+                "Stride length" => { panel.draft.stride = value }
+                "Look yaw" => { panel.draft.look_yaw = value }
+                "Look pitch" => { panel.draft.look_pitch = value }
                 _ => { panel.draft.amount = value }
             }
             panel.editing = true
@@ -237,23 +269,38 @@ priv fn TimelinePanel.saved_target_warnings(panel: TimelinePanel, active: str) -
     if problems.is_empty() { level.open(mut problems) }
     if !problems.is_empty() { return .Some(["Cannot check timeline targets. ${problems[0].message}"]) }
     let items: Map<u64, str> = Map.new()
-    for object in level.objects { items.insert(object.id.number, "object") }
+    let kinds: Map<u64, str> = Map.new()
+    for object in level.objects { items.insert(object.id.number, "object"); kinds.insert(object.id.number, object.kind.clone()) }
     for group in level.groups { items.insert(group.id.number, if group.fixture is .Some(fixture) { fixture.key() } else { "group" }) }
     for point in level.points { items.insert(point.id.number, "point") }
     for area in level.areas { items.insert(area.id.number, "area") }
     for path_row in level.paths { items.insert(path_row.id.number, "path") }
-    .Some(panel.target_problems(items, "saved level"))
+    .Some(panel.target_problems(items, "saved level", kinds))
 }
 
-priv fn TimelinePanel.target_problems(panel: TimelinePanel, items: Map<u64, str>, source: str) -> Vec<str> {
+// `kinds` names the kind of each object, so that a character and its clips can be told apart.
+priv fn TimelinePanel.target_problems(panel: TimelinePanel, items: Map<u64, str>, source: str, kinds: Map<u64, str> = Map.new()) -> Vec<str> {
     let warnings: Vec<str> = []
     for i in 0..panel.timeline.keys.len() {
         let key: view cutscenes.TimelineKey = panel.timeline.keys[i]
         if key.track == .Camera && key.aim_item != 0 && !items.contains(key.aim_item) {
             warnings.push("Key ${i + 1} · Camera at ${format.decimal(key.time, 2)} s aims at item ${key.aim_item}, missing or unloaded in the $source.")
         }
+        if key.track == .Character {
+            let at = "Key ${i + 1} · Character at ${format.decimal(key.time, 2)} s"
+            if key.gaze == .Item && !items.contains(key.aim_item) { warnings.push("$at looks at item ${key.aim_item}, missing or unloaded in the $source.") }
+            if panel.cast.get_view(kinds.lookup(key.target) ?? "") is .Some(cast) {
+                if cast.problem != "" { warnings.push("$at: ${cast.problem}") }
+                else if key.clip != "" && character_mesh.find_clip_name(cast.clips, key.clip).is_none() {
+                    let known = if cast.clips.is_empty() { "It has no clips." } else { "Its clips: ${std.text.join(cast.clips, ", ")}." }
+                    warnings.push("$at plays the clip ${key.clip}, which ${cast.file} does not have. $known")
+                }
+                continue
+            }
+        }
         let expected = match key.track {
             .Movement => "object"
+            .Character => "character"
             .Sound => "sound"
             .Light => "lamp"
             .Camera | .Event => continue
@@ -271,7 +318,7 @@ priv fn TimelinePanel.target_problems(panel: TimelinePanel, items: Map<u64, str>
 // prefab edit. Never diagnose a missing target from a partial or unrelated list.
 priv fn Editor.timeline_target_warnings(editor: Editor) -> Vec<str> needs { std.sys.Fs } {
     let panel: view TimelinePanel = editor.panels.timeline
-    if !panel.timeline.keys.any({ key => key.track == .Movement || key.track == .Light || key.track == .Sound || (key.track == .Camera && key.aim_item != 0) }) { return [] }
+    if !panel.timeline.keys.any({ key => key.track == .Movement || key.track == .Character || key.track == .Light || key.track == .Sound || (key.track == .Camera && key.aim_item != 0) }) { return [] }
     let active = if editor.is_running() && editor.has_command("level_open") && editor.panels.level.list is .Some(level) && level.project == panel.project { format.last_part(level.file) } else { "" }
     let saved = panel.saved_target_warnings(active)
     let live = editor.live_target_warnings()
@@ -295,8 +342,12 @@ priv fn Editor.live_target_warnings(editor: Editor) -> Option<Vec<str>> {
         return .Some(["The game returned only part of the level. Some live targets cannot be checked."])
     }
     let items: Map<u64, str> = Map.new()
-    for row in level.items { items.insert(row.id, if row.fixture is .Some(kind) { kind.clone() } else { row.section.clone() }) }
-    .Some(editor.panels.timeline.target_problems(items, "current level"))
+    let kinds: Map<u64, str> = Map.new()
+    for row in level.items {
+        items.insert(row.id, if row.fixture is .Some(kind) { kind.clone() } else { row.section.clone() })
+        if row.kind is .Some(kind) { kinds.insert(row.id, kind.clone()) }
+    }
+    .Some(editor.panels.timeline.target_problems(items, "current level", kinds))
 }
 
 fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move msg: TimelineMsg) needs { std.sys.Fs, std.sys.Clock } {
@@ -305,14 +356,17 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
     editor.watch_timeline(bench)
     let path = cutscenes.TIMELINE_FILE
     let overrides = msg is .SaveAnyway || msg is .PlayAnyway
+    if msg is .Load || msg is .Save || msg is .Play || msg is .UseSelection || msg is .Add(.Character) || overrides { editor.panels.timeline.read_cast() }
     if !overrides { editor.panels.timeline.target_warnings.clear() }
     match move msg {
         .AimAtSelection => {
             let .Some(row) = editor.chosen_row() else { return editor.refuse("Select a level item to aim at first.") }
             let before = editor.panels.timeline.snapshot()
+            let looks = editor.panels.timeline.draft.track == .Character
             editor.panels.timeline.draft.aim_item = row.id
+            if looks { editor.panels.timeline.draft.gaze = .Item }
             editor.panels.timeline.editing = true
-            editor.panels.timeline.remember(move before, "Aim at selection")
+            editor.panels.timeline.remember(move before, if looks { "Look at selection" } else { "Aim at selection" })
         }
         .UseSelection => {
             let .Some(row) = editor.chosen_row() else { return editor.refuse("Select a level item first.") }
@@ -321,7 +375,7 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
             editor.panels.timeline.remember(move before, "Use selection")
         }
         .Load => {
-            let panel = TimelinePanel { project: editor.projects[i].folder.clone() }
+            let panel = TimelinePanel { project: editor.projects[i].folder.clone(), cast: std.mem.take(mut editor.panels.timeline.cast) }
             let file = "${panel.project}/$path"
             try {
                 if std.sys.Fs.exists(file)? {
@@ -387,6 +441,8 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
                 .Cut(_) => ("Camera cut", "")
                 .Shot(_) => ("Shot name", "shot")
                 .Event(_) => ("Event name", "event")
+                .Clip(_) => ("Clip", "clip")
+                .Gaze(_) => ("Gaze", "")
                 .Target(_) => ("Target", "target")
                 _ => ("", "")
             }
