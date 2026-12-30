@@ -1,0 +1,149 @@
+namespace game_editor
+
+// The documents that lose their edits when they go. Source files ask for themselves, and the level is saved with its game.
+@derive(Copy, Eq) enum Document { Dialogue, Cutscene, Material, Particles, Terrain }
+
+priv const DOCUMENTS: [Document; 5] = [.Dialogue, .Cutscene, .Material, .Particles, .Terrain]
+
+// The question about one document. `closes_tab` is true when only its tab goes, and `next` counts then for nothing.
+// `ticks_left` is there after the answer Save, until the file is written or the time is over.
+struct Leaving { document: Document, next: AfterCode, closes_tab: bool = false, ticks_left: Option<u64> = .None }
+
+// A save that has not ended after this many ticks counts as refused, and its reason stands in the notice. No source.
+priv const SAVE_TICKS: u64 = 50
+
+fn Editor.is_unsaved(editor: Editor, document: Document) -> bool {
+    match document {
+        .Dialogue => editor.panels.dialogue.work.is_changed()
+        .Cutscene => editor.panels.timeline.changed || editor.panels.timeline.editing
+        .Material => editor.panels.material.changed
+        .Particles => editor.panels.particles.changed
+        .Terrain => editor.panels.terrain.changed()
+    }
+}
+
+// A new material or new particles in the inspector have no file yet, so saving makes it, also without an edit.
+fn Editor.shows_new(editor: Editor, document: Document) -> bool {
+    match document {
+        .Material => editor.is_open(MATERIAL) && editor.panels.material.opened == ""
+        .Particles => editor.is_open(PARTICLES) && editor.panels.particles.opened == ""
+        _ => false
+    }
+}
+
+fn Editor.document_name(editor: Editor, document: Document) -> str {
+    let path = match document {
+        .Dialogue => editor.panels.dialogue.work.opened.clone(), .Cutscene => cutscenes.TIMELINE_FILE.clone(), .Terrain => landscape.TERRAIN_FILE.clone()
+        .Material => if editor.panels.material.opened != "" { editor.panels.material.opened.clone() } else { editor.panels.material.path.clone() }
+        .Particles => if editor.panels.particles.opened != "" { editor.panels.particles.opened.clone() } else { editor.panels.particles.path.clone() }
+    }
+    last_part(path)
+}
+
+fn document_of(kind: FileKind) -> Option<Document> { match kind { .Dialogue => .Some(.Dialogue), .Cutscene => .Some(.Cutscene), _ => .None } }
+
+// These files belong to the level that the game has read, so the level is written first.
+priv fn needs_saved_level(document: Document) -> bool { document != .Dialogue }
+
+priv fn Editor.save_document(mut editor: Editor, bench: workbench.Workbench, document: Document) needs { platform.Rt, std.sys.Clock, std.sys.Fs } {
+    match document {
+        .Dialogue => editor.receive_dialogue(bench, .Save)
+        .Cutscene => {
+            // The key that stands in the inspector belongs to the cutscene.
+            if editor.panels.timeline.editing { editor.receive_timeline(bench, .Record) }
+            editor.receive_timeline(bench, .Save)
+        }
+        .Material => editor.receive_material(bench, .Save)
+        .Particles => editor.receive_particles(bench, .Save)
+        .Terrain => editor.receive_terrain(bench, .Save)
+    }
+}
+
+priv fn Editor.discard_document(mut editor: Editor, bench: workbench.Workbench, document: Document) needs { platform.Rt, std.sys.Clock, std.sys.Fs } {
+    match document {
+        .Dialogue => editor.receive_dialogue(bench, .Reload)
+        .Cutscene => editor.receive_timeline(bench, .Load)
+        .Material => editor.receive_material(bench, .Reset)
+        .Particles => editor.receive_particles(bench, .Reset)
+        .Terrain => editor.receive_terrain(bench, .Reset)
+    }
+    // The person has just asked for this, so no notice repeats it.
+    editor.notice = ""
+}
+
+// Shows what the question is about.
+priv fn Editor.show_document(mut editor: Editor, document: Document) {
+    editor.turn_to_panel(match document { .Dialogue => DIALOGUE, .Cutscene => TIMELINE, .Material => MATERIAL, .Particles => PARTICLES, .Terrain => TERRAIN })
+}
+
+// Asks about the first document with edits before the project goes. Nobody can answer in an editor without a window.
+fn Editor.ask_documents(mut editor: Editor, move next: AfterCode) -> bool {
+    if editor.is_headless { return false }
+    let found = DOCUMENTS.find_index({ document => editor.is_unsaved(document) && !editor.files.given_up.contains(document) })
+    let .Some(at) = found else { editor.files.given_up.clear(); return false }
+    let document = DOCUMENTS[at]
+    if editor.serves_agent { editor.refuse("Only the person who edits ${editor.document_name(document)} can close it."); return true }
+    editor.show_document(document)
+    editor.palette.is_open = false
+    editor.leaving = .Some(Leaving { document, next: move next })
+    true
+}
+
+fn Editor.decide_document(mut editor: Editor, mut bench: workbench.Workbench, choice: CodeChoice, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(taken) = editor.leaving.take() else { return }
+    let leaving = move taken
+    match choice {
+        .Cancel => { editor.files.given_up.clear() }
+        .Save => {
+            let document = leaving.document
+            leaving.ticks_left = .Some(SAVE_TICKS)
+            editor.leaving = .Some(move leaving)
+            editor.begin_saving(bench, [document])
+        }
+        .Discard => {
+            editor.discard_document(bench, leaving.document)
+            editor.files.given_up.push(leaving.document)
+            editor.leave(mut bench, move leaving, mut commands)
+        }
+    }
+}
+
+priv fn Editor.leave(mut editor: Editor, mut bench: workbench.Workbench, move leaving: Leaving, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let Leaving { document, next, closes_tab, .. } = move leaving
+    if !closes_tab { return editor.go_on(mut bench, move next, mut commands) }
+    editor.files.given_up.clear()
+    if editor.files.rows.find_index({ row => document_of(row.kind) == .Some(document) }) is .Some(index) { editor.drop_tab(index) }
+}
+
+// Writes documents as soon as the level is saved.
+fn Editor.begin_saving(mut editor: Editor, bench: workbench.Workbench, documents: Vec<Document>, has_sent_level: bool = false) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for document in documents { if !editor.files.saves.contains(document) { editor.files.saves.push(document) } }
+    if editor.files.saves.is_empty() { return }
+    editor.files.save_ticks = SAVE_TICKS
+    if !has_sent_level && documents.any({ document => needs_saved_level(document) }) && editor.has_unsaved(editor.game) { editor.receive_level(.Save) }
+    editor.watch_saves(bench)
+}
+
+priv fn Editor.watch_saves(mut editor: Editor, bench: workbench.Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if editor.files.saves.is_empty() { return }
+    let waits = editor.has_unsaved(editor.game)
+    for document in std.mem.take(mut editor.files.saves) {
+        if waits && needs_saved_level(document) { editor.files.saves.push(document) } else { editor.save_document(bench, document) }
+    }
+    if editor.files.saves.is_empty() { return }
+    if editor.files.save_ticks == 0 {
+        editor.files.saves.clear()
+        editor.say("The level is not saved yet, so its files wait too.")
+    } else { editor.files.save_ticks -= 1 }
+}
+
+// Called with each tick.
+fn Editor.watch_leaving(mut editor: Editor, mut bench: workbench.Workbench, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    editor.watch_saves(bench)
+    let .Some(taken) = editor.leaving.take() else { return }
+    let leaving = move taken
+    let .Some(left) = leaving.ticks_left else { editor.leaving = .Some(move leaving); return }
+    if !editor.is_unsaved(leaving.document) { return editor.leave(mut bench, move leaving, mut commands) }
+    leaving.ticks_left = if left == 0 { .None } else { .Some(left - 1) }
+    editor.leaving = .Some(move leaving)
+}

@@ -65,7 +65,7 @@ Bring a file to the front or edit a value to make that document active. Press **
 
 Hold the undo button beside the names of the open files to see the steps, with the newest at the top. The checkmark shows the current step. Choose an earlier row to go back or a later one to go forward. The menu shows up to 14 steps. The row **Open** with the name of the file goes back as far as the document still remembers. Making a new edit after going back replaces the later steps.
 
-Materials, particles and cutscenes keep the last 200 edits. Successive changes to the same field or slider within a second usually form one step. Turning a preview, playing it and moving the time cursor add no steps. **Record key** is separate from editing the key. Undoing a recording restores its draft. Save writes the current result. Undo after saving changes the draft, so save again to update the file.
+Materials, particles and cutscenes keep the last 200 edits. Successive changes to the same field or slider within a second usually form one step. Turning a preview, playing it and moving the time cursor add no steps. An **Undo** right after an edit of the level waits until the game has taken the edit. **Record key** is separate from editing the key. Undoing a recording restores its draft. Save writes the current result. Undo after saving changes the draft, so save again to update the file.
 
 Terrain, Level, Animation, Dialogue and Code use their own histories and limits. Wait for Terrain to finish updating and finish typing a dialogue field before jumping. Older games may expose only the adjacent level steps. Reopening or reloading a document starts a new history.
 
@@ -373,7 +373,7 @@ Click **Code** in the list of files to expand it, then click a file. Other text 
 
 Click in the text to type. Drag or hold Shift and use the arrows to select. Double-click a word to select it. Option and the left or right arrow move by words. Use ⌘C to copy, ⌘X to cut, ⌘V to paste, ⌘Z to undo and ⇧⌘Z to redo. Press **⌘S** to save, even halfway through editing a rule. On Windows use Ctrl for these shortcuts.
 
-Press **⌘J** to switch between code and the game without losing edits. **⌘W** closes the file in front. With only one file open that is not a source file, it closes the editor. A dot beside the name of a file marks unsaved edits. Closing such a file or the window, or changing projects, offers **Save**, **Don’t save** and **Cancel**. Cancel keeps the draft. Opening another file keeps the edits and asks nothing.
+Press **⌘J** to switch between code and the game without losing edits. **⌘W** closes the file in front. With only one file open that is not a source file, it closes the editor. A dot beside the name of a file marks unsaved edits. Closing a source file, a dialogue or a cutscene with such edits offers **Save**, **Don’t save** and **Cancel**. Closing the window or changing projects asks the same for each of them and for materials, particles and terrain. Cancel keeps the draft. Opening another file keeps the edits and asks nothing.
 
 If another program changes or removes the file, saving stops and your draft stays open. Copy any edits you want to keep before discarding the draft and reopening the file. In a recorded project review outside changes in **Problems**. To use another editor, choose **Open in external editor** from ⌘K. The view reads UTF-8 files up to 8 MB. File types unknown to the Blood syntax package use plain text.
 
