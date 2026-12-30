@@ -4,35 +4,81 @@ priv const LEVEL_FILE: str = "level.json"
 // An area whose name begins with this stops a body. The pieces of the ruin have too many corners to walk against.
 priv const SOLID_AREA: str = "Solid "
 priv const PLAYER_START: str = "PlayerStart"
-priv const BED_HEIGHT: f32 = -1.15
+// Defaults for older level files without water declarations.
+@derive(Copy, Eq) struct Land {
+    floor: f32 = -1.15, surface: f32 = 0.0, bounded: bool = false
+    corner: math.Vec2 = math.Vec2 { x: -80.0, y: -75.0 }
+    size: math.Vec2 = math.Vec2 { x: 160.0, y: 120.0 }
+}
+
+fn Land.from_level(level: levels.Level<str, std.json.Value>) -> Land fails { data_tables.DataError } {
+    for water in level.waters {
+        if water.name != "Flood" { continue }
+        let .Some(i) = level.find_basin(water.basin) else { fail data_tables.make_error("${level.file}: Flood needs basin ${water.basin}") }
+        let basin: view levels.Basin = level.basins[i]
+        return Land { bounded: true, floor: basin.floor, surface: water.height, corner: basin.corner, size: basin.size }
+    }
+    Land {}
+}
+
+fn Land.lake_area(land: Land) -> water_view.LakeArea {
+    // Keep the original canal resolution (80 by 60 cells) as the budget.
+    let spacing = std.f32.max(2.0, std.f32.max(land.size.x / 80.0, land.size.y / 60.0))
+    water_view.LakeArea { min: land.corner, max: land.corner.add(land.size), spacing }
+}
 
 // The bed of the canal lies flat under still water.
-@derive(Copy) struct Land {}
-
 impl interfaces.Terrain for Land {
-    fn height(land: Land, at: math.Vec2) -> f32 { BED_HEIGHT }
-    fn water_height(land: Land, at: math.Vec2) -> Option<f32> { .Some(0.0) }
+    fn height(land: Land, at: math.Vec2) -> f32 { land.floor }
+    fn water_height(land: Land, at: math.Vec2) -> Option<f32> {
+        if land.bounded {
+            let end = land.corner.add(land.size)
+            if at.x < land.corner.x || at.y < land.corner.y || at.x > end.x || at.y > end.y { return .None }
+        }
+        .Some(land.surface)
+    }
 }
 
 impl interfaces.SurfaceKinds for Land {}
 
-// Each kind of kinds.json with its model. The editor of the engine gets the same list as its palette.
-struct Kinds { table: levels.KindTable, models: Vec<model_renderer.ModelHandle>, bounds: Vec<math.Aabb> }
+// The skin gives the matrices, and `model` is its place on the graphics card.
+struct KindSkin { model: u64, skin: character_mesh.Imported }
+
+// Each kind of kinds.json with its model or, for a character, its skin. The editor of the engine gets the same list as its palette.
+struct Kinds { table: levels.KindTable, models: Vec<Option<model_renderer.ModelHandle>>, skins: Vec<Option<KindSkin>> = [], bounds: Vec<math.Aabb> }
 
 fn Kinds.load(mut app: application.App) -> Kinds needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError, std.sys.IoError, data_tables.DataError } {
     let table = levels.KindTable.load(levels.KINDS_FILE)?
     let names: Vec<str> = []
     for look in table.looks {
-        let .Model { file } = look.body else { fail data_tables.make_error("${table.file}: kinds: ${look.name} has no model") }
-        names.push(file.replace("$MODEL_FOLDER/", "").replace(".body", ""))
+        match look.body {
+            .Shape { .. } => fail data_tables.make_error("${table.file}: kinds: ${look.name} has no model")
+            .Model { file } => names.push(file.replace("$MODEL_FOLDER/", "").replace(".body", ""))
+            .Character { .. } => ()
+        }
     }
-    let models = app.load_models("ruin", MODEL_FOLDER, names)?
+    let loaded = app.load_models("ruin", MODEL_FOLDER, names)?
+    let models: Vec<Option<model_renderer.ModelHandle>> = []
+    let skins: Vec<Option<KindSkin>> = []
     let bounds: Vec<math.Aabb> = []
-    for model in models {
-        let (min, max) = app.renderer.model_draws.model_bounds(model)
+    let next: u64 = 0
+    for look in table.looks {
+        if look.body is .Character { file } {
+            if !app.renderer.character_draws.available() { fail data_tables.make_error("${table.file}: kinds: ${look.name} is a character, and characters need Metal") }
+            let skin = character_mesh.Imported.load(file)?
+            let model = app.renderer.character_draws.import_skin(app.renderer.gpu, skin)
+            bounds.push(skin.bounds)
+            models.push(.None)
+            skins.push(.Some(KindSkin { model, skin: move skin }))
+            continue
+        }
+        let (min, max) = app.renderer.model_draws.model_bounds(loaded[next])
         bounds.push(math.Aabb.new(min, max))
+        models.push(.Some(loaded[next]))
+        skins.push(.None)
+        next += 1
     }
-    Kinds { table, models, bounds }
+    Kinds { table, models, skins, bounds }
 }
 
 priv const MODEL_FOLDER: str = "assets/models"
@@ -45,7 +91,7 @@ fn Kinds.palette(kinds: Kinds) -> Vec<level_editor.PaletteEntry<str, std.json.Va
     let palette: Vec<level_editor.PaletteEntry<str, std.json.Value>> = []
     for i in 0..kinds.table.looks.len() {
         let look: view levels.KindLook = kinds.table.looks[i]
-        let model = if look.body is .Model { file } { file.clone() } else { "" }
+        let model = look.file()
         palette.push(level_editor.PaletteEntry { model, kind: look.name.clone(), name: look.name.clone(), bounds: kinds.bounds[i], data: look.decode_data<std.json.Value>()? })
     }
     palette
@@ -68,7 +114,7 @@ fn Place.new(level: levels.Level<str, std.json.Value>, kinds: Kinds) -> Place fa
         let size = kinds.bounds[number].max.sub(kinds.bounds[number].min).mul(object.scale)
         solids.push(static_world.Solid.cylinder(object.position, std.f32.max(size.x, size.z) * 0.5, size.y))
     }
-    Place { world: static_world.StaticWorld.new(move solids, Land {}), start: level.require_point(PLAYER_START)?.position }
+    Place { world: static_world.StaticWorld.new(move solids, Land.from_level(level)?), start: level.require_point(PLAYER_START)?.position }
 }
 
 // The start says how high the feet are. Without that a body looks for the lowest floor, and that is the bed of the canal.
