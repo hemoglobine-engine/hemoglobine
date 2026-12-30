@@ -179,6 +179,8 @@ tools/modules.py
 
 For a clean engine checkout, `tools/check_offline.py dd4ca6c3 --check-only` also checks the sample and app entry points, shaders, scenes, models and recordings. Omit `--check-only` to link every native program. See the [checkpoint record](engine-checkpoints.md) for Windows links and log locations. Neither form launches games.
 
+`tools/check_clock.sh` visits every state of the rule for holding the game clock and compares each action with `timing.FixedClock` and `timing.Pace`. It ends with 0 when both are proven, 1 when one is broken, 2 when it cannot check and 3 when `--limit STATES` stopped it. Only `apps/check_clock` lists Blood's package `verify`. Keep it out of the packages of the engine and the games, because exported games must not contain it.
+
 An agent that opens a picture must review it before it works on. [`docs/picture_review.md`](picture_review.md) explains this lock.
 
 ## Use it in a game

@@ -51,6 +51,15 @@ float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace
     return light;
 }
 
+// The light that the material and the instance give themselves, for flat_renderer_debug_views.slang.
+[shader("fragment")]
+float4 material_glow_alone_fs(MaterialLightVertex in) : SV_Target {
+    float4 color = base_color(in.uv, in.tint);
+    float3 light = in.emissive + material_light(in.uv);
+    if (is_cut_out(color.a)) discard;
+    return float4(light, 0);
+}
+
 struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint character : CHARACTER; nointerpolation float3 scale : SCALE; };
 
 [shader("vertex")]
