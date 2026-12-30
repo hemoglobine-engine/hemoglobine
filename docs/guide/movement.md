@@ -35,6 +35,26 @@ if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
 
 The walking body sweeps each horizontal move to the first blocking side, then sweeps the remaining distance along that side. This also applies to pushes, paths, slides, currents and rule walkers. A rise within step height is checked at the foot radius. A high step blocks at the body radius. Custom `Environment` implementations with obstacles should supply `sweep` for continuous collision detection and keep `push_out` for overlap recovery. The sweep takes a unit direction and a distance in metres. In an empty environment its default returns `.None`.
 
+### Contact classes
+
+`MoveEvent.contacts`, `CharacterBody.contacts` and the rule walker's `Moved.contacts` hold the first four distinct contacts of the last step. Read `items[0]` through `items[count - 1]` in encounter order. Each item gives a unit `normal` pointing away from the surface and its `id` in the world, or `.None` on terrain. The sweep records sides and steps as it reaches them. The controller also records overlap corrections deeper than 0.1 mm, head impacts and the final supporting floor.
+
+The `kind` is `.Ground` on flat support, `.Slope` up to the world's walkable limit, `.Steep` above it, `.Ceiling` from 30 degrees downward and `.Wall` on the remaining sides. Room and Hills publish `player_contacts` for the harness's `values` command. In a game, call `app.publish("player_contacts", moved.contacts.report())` while `app.has_harness()` to expose the same ordered list.
+
+`MoveEvent` and the rule walker's `Moved` also answer two questions about the step:
+
+- `hit_wall` is true while a wall, a step that is too high, ground that is too steep, the edge of a rule level or a limit from `set_walk_bounds` blocks the body. A step that the body climbs leaves it false, unless a wall stands behind the step.
+- `hit_head` is true when a jump ends under a ceiling, and when a sideways move meets a thing that hangs down in front of the upper half of the body.
+
+```blood
+let moved = state.guard.step(world, movement, input, seconds)
+if moved.hit_wall { state.bump_count += 1 }
+```
+
+### How deep a body sticks
+
+`world.for_body(move_config, body_height).penetration(feet)?` returns the deepest overlap of the standing body with a solid or with the ground, in metres. Ask it at any place, also before the next step pushes the body out. A body that stands free or touches a wall gets 0, apart from rounding. A step that the body can climb counts only as far as its top lies above the feet. The question moves nothing. A size or a place that no body can have fails with `static_world.BodyError`, whose `message` names the problem. Room and Hills publish the depth as `player_penetration`.
+
 A body with `turn_rate` gains speed on a path, rounds the corners and slows for a sharp turn and for the end. It stays on the path where the inside of a corner is not free. `corner_radius` is how far before a corner the turn starts. `MoveEvent.distance` always counts the length of the path.
 
 A person of the game with an own position and an own path takes the same motion from `PathMotion`, without a `CharacterBody`:
