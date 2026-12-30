@@ -196,6 +196,8 @@ A **Character** key moves an imported character of the level: its place on the g
 
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
 
+A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before **Play** and **Save**.
+
 Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
 
 ### Package a macOS app from the command line
