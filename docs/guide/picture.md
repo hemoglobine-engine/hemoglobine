@@ -666,7 +666,7 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | glTF input | Shared file fields | Stored data and renderer behavior |
 |---|---|---|
 | Base colour factor and texture | `color`, `opacity`, `base_color_map` | Linear factor times sRGB BC7 colour. Masked and blended maps retain alpha. Shared colours use sRGB hex |
-| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance |
+| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance. A shared file with a normal map and no `metallic_roughness_map` gets that variance [from the normal map](../model_format.md#textures) |
 | Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
 | Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
 | Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |
@@ -952,6 +952,23 @@ Low and Medium use a fixed sun shadow edge and four comparisons for zero-radius 
 Without real materials in the frame, each preset takes a light shader that leaves them out. The picture stays the same, and the renderer chooses it by itself.
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Debug views
+
+A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
+
+| View | What it shows |
+|---|---|
+| Surface direction | The direction in the world as red, green and blue for x, y and z. A byte of 0 is −1 and 255 is 1. |
+| Base colour | The colour of the surface before any light, with its decals. |
+| Depth | The distance from the camera. Near is dark. White is the end of the last shadow cascade, the `far_distance` of the fourth entry in `cascades` that `describe` answers under `lighting`: a camera with a perspective has no far end. No source for that choice. |
+| Isometric depth | Distance along the view, with white at the far plane of the isometric camera. A perspective camera uses the minimum isometric range (63.95 m with the default near plane). |
+| Glow | The light that materials, instances and vertices give themselves, at a quarter of its strength and without the air before them. |
+| Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
+| Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
+| Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+
+Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
 
 ### Bounced light
 

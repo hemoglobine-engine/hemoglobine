@@ -59,6 +59,10 @@ EmissionVertex emission_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 [shader("fragment")]
 float4 emission_fs(EmissionVertex in) : SV_Target { return fogged(instance_light(in.position, in.emissive, in.flash), in.position); }
 
+// For flat_renderer_debug_views.slang.
+[shader("fragment")]
+float4 glow_alone_fs(EmissionVertex in) : SV_Target { return float4(in.emissive, 0); }
+
 struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
@@ -210,3 +214,4 @@ float4 glass_fs(GlassV in) : SV_Target {
 #include "flat_renderer_bloom.slang"
 #include "flat_renderer_film.slang"
 #include "flat_renderer_fxaa.slang"
+#include "flat_renderer_debug_views.slang"
