@@ -1,0 +1,203 @@
+namespace flat_renderer
+
+// `Full` stores all surfaces and then lights them. `Simple` colours each surface directly while it draws it, in one pass into the picture, for a small game or a weak graphics card.
+// docs/guide/picture.md lists what `Simple` leaves out.
+@derive(Copy, Eq, std.Json) pub enum RenderPath { Full, Simple }
+
+// It is also the slot of `RenderSettings`, which the shaders of this path do not know.
+const SIMPLE_LIGHT_SLOT: u64 = character_renderer.LIGHT_SLOT
+// What the game draws into its own passes is thrown away, so their targets are as small as those of a new `Renderer`.
+priv const UNUSED_TARGET_SIDE: u64 = 16
+// Why nothing is tested against the depth of the picture.
+const SIMPLE_PATH_REASON: str = "simple path"
+// The usual `ambient_intensity` of a scene (SANG, sang/scene_runtime.blood, 5d13ed9).
+priv const BASE_LIGHT: f32 = 0.30
+
+// `base_light` is the share of the light that comes from everywhere, and the sun gives the rest. `paper` is 0 for a picture with sRGB numbers, and otherwise the light of white paper in a linear one.
+// character_renderer.metal reads the same four numbers.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct SimpleLightData { base_light: f32, paper: f32, reserved: simd<f32, 2> }
+
+// One pipeline for each kind of thing. A pipeline fits only one format of the picture.
+@derive(Copy) priv struct SimplePipelines { models: model_renderer.LitPipelines, characters: Option<platform.Pipeline> }
+
+// It leaves everything alone that the full renderer keeps from one frame to the next, such as the exposure, the shadow maps and the picture of the last frame. So the full renderer goes on after a switch as if no frame had come between.
+struct SimplePath {
+    // `set_view` decides it, so a frame never changes its path halfway.
+    is_on: bool = false
+    // In the size of the window, without a jitter.
+    view: camera.View
+    priv screen: SimplePipelines
+    priv linear: SimplePipelines
+    priv depth: Option<platform.Texture> = .None
+    priv unused: Option<RenderTargets> = .None
+    // Something still has changed that throws a shadow. The kept shadow maps do not know it yet.
+    priv has_new_shadows: bool = false
+    // The particle pools that a dropped step was to empty, by their buffer. A pool stays here until a step of it runs.
+    priv full_pools: Vec<platform.ResourceId> = []
+}
+
+priv fn SimplePipelines.new(gpu: platform.Gpu, shaders: shader_library.Shaders, characters: CharacterDraws, format: platform.PixelFormat) -> SimplePipelines needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("simple_path")?
+    let models = model_renderer.LitPipelines {
+        plain: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "simple_vs", fragment_function: "simple_fs", color_formats: [format], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+        textured: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "simple_textured_vs", fragment_function: "simple_textured_fs", color_formats: [format], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+        material: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "simple_material_vs", fragment_function: "simple_material_fs", color_formats: [format], depth_format: .Some(SCENE_DEPTH_FORMAT) })?
+    }
+    SimplePipelines { models, characters: characters.lit_pipeline(gpu, shaders, format)? }
+}
+
+fn SimplePath.new(gpu: platform.Gpu, shaders: shader_library.Shaders, characters: CharacterDraws) -> SimplePath needs { platform.Rt } fails { platform.GpuError } {
+    SimplePath { view: camera.View.new(), screen: SimplePipelines.new(gpu, shaders, characters, .Bgra8)?, linear: SimplePipelines.new(gpu, shaders, characters, .Rgba16F)? }
+}
+
+pub fn Renderer.render_path(renderer: Renderer) -> RenderPath { renderer.graphics.path }
+
+// Call it between two frames, before `set_view`. Nothing starts anew, so the full picture after `Simple` is the one from before.
+pub fn Renderer.set_render_path(mut renderer: Renderer, path: RenderPath) { renderer.graphics.path = path }
+
+// Whether the frame after the last `set_view` takes the simple path.
+pub fn Renderer.is_simple(renderer: Renderer) -> bool { renderer.simple.is_on }
+
+// The probes of a room are pictures of the full renderer on both paths.
+fn Renderer.takes_simple_path(renderer: Renderer) -> bool { renderer.simple.is_on && !renderer.capturing_room }
+
+fn Renderer.choose_path(mut renderer: Renderer, camera: camera.Camera, width: u64, height: u64, scale: f32, seconds: f32) {
+    renderer.simple.is_on = renderer.graphics.path == .Simple
+    if !renderer.simple.is_on { return }
+    renderer.simple.view.set(camera, math.Vec3.ZERO, 0.0, width, height, scale, seconds)
+    renderer.simple.view.set_jitter(math.Vec2.ZERO, renderer.graphics.texture_bias())
+}
+
+// The first full frame after simple ones. Without a change of the still things all kept maps are right.
+fn Renderer.leave_simple_path(mut renderer: Renderer) needs { platform.Rt } {
+    if renderer.simple.depth.take() is .Some(depth) { depth.free() }
+    if renderer.simple.unused.take() is .Some(targets) { targets.free() }
+    if std.mem.replace(mut renderer.simple.has_new_shadows, false) { renderer.renew_all_shadows() }
+}
+
+// The particle step of a full frame. `GpuParticles.advance` asks only once to empty its pool, and a simple frame may have dropped that step.
+fn Renderer.take_particles(mut renderer: Renderer) -> Option<effects_view.ParticleStep> {
+    let .Some(step) = renderer.particles.take() else { return .None }
+    let pool = step.states.resource_id()
+    if !renderer.simple.full_pools.contains(pool) { return .Some(step) }
+    renderer.simple.full_pools.retain({ other => other != pool })
+    .Some(step.with_empty_pool())
+}
+
+// Takes the place of `prepare`. It lists what the camera sees, and opens the two passes that a game may draw into. What the game draws there does not appear.
+fn Renderer.prepare_simple(mut renderer: Renderer, frame: platform.Frame, sky: skylight.Sky, settings: RenderSettings) -> PreparedFrame needs { platform.Rt, std.tasks.Tasks } {
+    renderer.drop_requests()
+    renderer.skip_visibility(frame)
+    renderer.simple.view.set_sun(sky.sun_direction, 0.0)
+    // The level of detail follows the view of the full renderer with its render scale. So a switch changes no model, and a low preset still draws coarser ones.
+    renderer.model_draws.begin_frame_on_workers(renderer.instances, renderer.view, mut renderer.dynamic_casters)
+    renderer.character_draws.begin_frame(renderer.characters, renderer.view, mut renderer.dynamic_casters)
+    if renderer.model_draws.has_changed_any_caster() { renderer.simple.has_new_shadows = true }
+    let views = [model_renderer.CullView { frustum: renderer.simple.view.frustum(), draw_filter: .Visible }]
+    renderer.cull_all_views(views, views.len())
+    renderer.model_draws.upload_on_workers()
+    renderer.character_draws.upload()
+    if renderer.simple.unused.is_none() { renderer.simple.unused = .Some(RenderTargets.new(renderer.gpu, UNUSED_TARGET_SIDE, UNUSED_TARGET_SIDE)) }
+    let lists = DrawLists {
+        camera: 0, cascades: CascadeLists {}, skylight: SkyLists { still: skylight.Directions {} }, lamps: LampLists { first_still: 0, first_moving: 0 }
+        emissive: .None, mirrored: .None, outlined: .None, transparent: 0, has_rough_glass: false, probed: .None
+    }
+    renderer.open_unused_passes(frame, FrameData { lists, particles: .None, sky: sky.shader_data(), lit_air: sky.lit_air, settings, is_smoothed: false, shutter: .None, background: .Some(sky.zenith_color) })
+}
+
+// What a game asks for or adds anew in each frame, and what only the full renderer draws. It must not wait for the next full frame.
+priv fn Renderer.drop_requests(mut renderer: Renderer) {
+    if renderer.particles.take() is .Some(step) && step.empties_pool() {
+        let pool = step.states.resource_id()
+        if !renderer.simple.full_pools.contains(pool) { renderer.simple.full_pools.push(pool) }
+    }
+    renderer.mirror.drop_request()
+    renderer.refraction.requested = false
+    renderer.refraction.soft_requested = false
+    renderer.set_probe(.None)
+    renderer.lights.drop_dynamic()
+    renderer.decals.drop_blob_shadows()
+    renderer.outdoor.queued = false
+}
+
+// All three count the same frames, see `prepare`.
+priv fn Renderer.skip_visibility(mut renderer: Renderer, frame: platform.Frame) needs { platform.Rt } {
+    renderer.visibility.skip(renderer.gpu, frame, SIMPLE_PATH_REASON)
+    let serial = renderer.visibility.submitted_serial()
+    if renderer.outdoor.terrain.submitted_serial() < serial { renderer.outdoor.terrain.skip(renderer.gpu, frame, SIMPLE_PATH_REASON) }
+    if renderer.outdoor.canopy.submitted_serial() < serial { renderer.outdoor.canopy.skip(renderer.gpu, frame, SIMPLE_PATH_REASON) }
+}
+
+// A game that draws things of its own gets its passes on both paths, with the same formats.
+priv fn Renderer.open_unused_passes(mut renderer: Renderer, frame: platform.Frame, data: FrameData) -> PreparedFrame needs { platform.Rt, std.tasks.Tasks } {
+    let graph = take_back(mut renderer.graph)
+    graph.begin_frame(frame)
+    if renderer.simple.unused is .Some(targets) {
+        let depth = render_graph.DepthTarget { texture: targets.depth.as_ref(), clear: .Some(0.0), store: .Discard }
+        graph.add_render_pass(
+            .Surface, "unused surface"
+            [unused_target(targets.normal), unused_target(targets.tint), unused_target(targets.material), unused_target(targets.motion), unused_target(targets.optics)], .Some(depth), [], render_graph.PassSize { draws: 0 }
+        )
+        graph.leave_open()
+        graph.add_render_pass(.Scene, "unused scene", [unused_target(targets.light)], .Some(depth), [], render_graph.PassSize { draws: 0 })
+        graph.leave_open()
+    }
+    graph.record(frame, { _, mut jobs => render_graph.run_jobs(mut jobs, { _, mut _ => }) })
+    let open_passes = graph.open_passes()
+    let prepared = PreparedFrame { data, shadow_passes: [.None; 4], rain_pass: .None, surface_pass: open_passes[0], outdoor_pass: .None, scene_pass: open_passes[1] }
+    renderer.graph = .Some(move graph)
+    prepared
+}
+
+priv fn unused_target(texture: platform.Texture) -> platform.ColorTarget { platform.ColorTarget { texture: texture.as_ref(), clear_color: .Some(NOTHING), store: .Discard } }
+
+// The one pass with all solid models and the characters, straight into the picture. The workers share its draws.
+fn Renderer.record_simple(mut renderer: Renderer, frame: platform.Frame, data: FrameData, to: platform.TextureRef) needs { platform.Rt, std.tasks.Tasks } {
+    renderer.simple.resize_depth(renderer.gpu, to.w, to.h)
+    let graph = take_back(mut renderer.graph)
+    let shared: view Renderer = renderer
+    if shared.simple.depth is .Some(depth) {
+        let target = platform.ColorTarget { texture: to, clear_color: .Some(shown_background(data, to)) }
+        graph.add_render_pass(.Simple, "simple path", [target], .Some(render_graph.DepthTarget { texture: depth.as_ref(), clear: .Some(0.0), store: .Discard }), [], shared.list_size(data.lists.camera))
+    }
+    graph.record(frame, { _, mut jobs => render_graph.run_jobs(mut jobs, { recording, mut _ =>
+        if recording.commands is .Render(pass) { shared.draw_simple(pass, recording.first_part, recording.end_part, data, to) }
+    }) })
+    renderer.graph = .Some(move graph)
+}
+
+// Nothing reads the depth later, so on most graphics cards it takes no memory.
+priv fn SimplePath.resize_depth(mut simple: SimplePath, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
+    if simple.depth is .Some(depth) && depth.w == width && depth.h == height { return }
+    if std.mem.replace(mut simple.depth, .Some(gpu.create_texture(SCENE_DEPTH_FORMAT, width, height, true, false, .Memoryless))) is .Some(old) { old.free() }
+}
+
+priv fn paper_of(data: FrameData, to: platform.TextureRef) -> f32 { if to.format == .Rgba16F { data.display.paper } else { 0.0 } }
+
+// One colour stands for the sky: that overhead at this time of day. The horizon is so pale at noon that the white text of a game cannot be read on it.
+priv fn shown_background(data: FrameData, to: platform.TextureRef) -> platform.ClearColor {
+    let color = (data.background ?? math.Vec3.ZERO).max(math.Vec3.ZERO).min(math.Vec3.ONE)
+    let paper = paper_of(data, to)
+    let shown = if paper > 0.0 { color.scale(paper) } else { math.Vec3.new(srgb_channel(color.x), srgb_channel(color.y), srgb_channel(color.z)) }
+    platform.ClearColor { r: shown.x.to_f64(), g: shown.y.to_f64(), b: shown.z.to_f64(), a: 1.0 }
+}
+
+// `to_srgb` of shaders/color_space.slang.
+priv fn srgb_channel(value: f32) -> f32 { if value < 0.0031308 { value * 12.92 } else { 1.055 * std.f32.pow(value, 1.0 / 2.4) - 0.055 } }
+
+// The parts of `list_size`.
+priv fn Renderer.draw_simple(renderer: Renderer, pass: platform.RenderPass, first_part: u64, end_part: u64, data: FrameData, to: platform.TextureRef) needs { platform.Rt } {
+    let simple: view SimplePath = renderer.simple
+    let pipelines = if to.format == .Rgba16F { simple.linear } else { simple.screen }
+    pass.set_fragment_data(camera.VIEW_SLOT, simple.view.constants)
+    pass.set_fragment_value(SIMPLE_LIGHT_SLOT, SimpleLightData { base_light: BASE_LIGHT, paper: paper_of(data, to), reserved: platform.float2(0.0, 0.0) })
+    let model_draws = renderer.model_draws.draw_count(data.lists.camera)
+    if first_part < model_draws { renderer.model_draws.draw_lit(pass, simple.view, data.lists.camera, pipelines.models, model_renderer.DrawRange { first: first_part, end: end_part }) }
+    if end_part > model_draws && pipelines.characters is .Some(pipeline) { renderer.character_draws.draw_lit(pass, simple.view, data.lists.camera, pipeline) }
+}
+
+fn simple_path_shader_header() -> platform.ShaderHeader {
+    let light = "${platform.shader_struct<SimpleLightData>()}\n"
+    platform.ShaderHeader { shader: "simple_path", slang: "$light${platform.slang_constants("SimpleLightData", "simple_light", SIMPLE_LIGHT_SLOT)}\n" }
+}

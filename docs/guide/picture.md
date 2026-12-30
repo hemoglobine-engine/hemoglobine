@@ -1048,6 +1048,36 @@ let report = renderer.lights.store_lamps(renderer.gpu, area, world.boxes_in(area
 
 Room with `--stored-lamps` stores its 110 lamps. O switches to live lamps, and K changes the colour of the garlands. The harness `rendering` response holds the report as `stored_lamps`, and `set_lamp_group` changes a group of the running game.
 
+### The simple path
+
+A small or plain game can draw its whole scene in one step, for a weak graphics card. The full renderer first stores all surfaces and then lights them. The simple path colours each surface while it draws it, straight into the picture.
+
+Call `app.renderer.set_render_path(.Simple)` between two frames, before setting the view, and `.Full` to go back. Read it with `render_path()`. It is also the field `path` of `GraphicsQuality`, so `HEMOGLOBINE_GRAPHICS_QUALITY='{"path":"Simple"}'` starts any game with it. A change of the preset with `set_quality` keeps the path. In the editor, choose **Simple path** in **Light → Quality** while the game runs.
+
+The simple path draws all solid models and the characters in one pass. It has these parts:
+
+- One light from the direction of the sun or the moon, and an even base light of 30 percent. Both are white and have the same strength at each hour.
+- The colours, tints and colour textures of the models, vertex colours, masks with holes, and poses.
+- Glowing parts, the `emissive` light of an instance and its flash. A glow does not light other things.
+- A plain highlight on metal, for a model with materials.
+- The colour of the sky overhead, at this time of day, behind everything.
+
+It leaves out:
+
+- All shadows: of the sun, of lamps, of the sky, near contacts, and round shadows below figures.
+- Lamps, area lights, bounced light and the light of the surroundings.
+- The sky with its clouds, stars, sun and moon. Mist, volume fog and fog of war.
+- The halo, bloom, the glow of lamps, reflections and mirrors.
+- The exposure, the film with its tone curve and colour table, depth of field and motion blur.
+- Antialiasing. Edges stay hard.
+- Glass and everything else that shows through, decals, outlines, worn edges and grime.
+- Normal maps, occlusion maps and light through skin or wax.
+- All that is no model: terrain, grass, trees, water, particles, rain and snow, lines, and what a game draws itself into the shadow, surface or scene pass. Such a game still runs, but nobody sees these draws.
+
+The picture always has the size of the window. The render scale changes only the level of detail: a lower scale, as from the preset Low, picks coarser models, the same ones as on the full renderer. **Textures** sets the mip bias on both paths. The other quality settings change nothing here.
+
+Text, menus and pictures of single models look the same on both paths. The full renderer keeps its history while the simple path draws. So while the clock of the game stands, the picture after a switch back is the one from before, byte for byte. If something still has moved in the meantime, the next full frame draws all shadow maps again. The check `visible` and the pixel count of a look need the full renderer.
+
 ### Bounced light
 
 In **Light → Bounced light**, choose **Off**, **One** or **Two**. One lets a lit red wall tint a nearby floor. Two also picks up light from a second surface, useful under a roof or around a corner. Preview the result, then choose **Keep in level** and save. The level's `light.bounces` is an integer from 0 to 2. Games using `rules_game` default to Two unless they own their lighting. Low and Medium suspend the field.
