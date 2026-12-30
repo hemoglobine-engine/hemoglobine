@@ -16,12 +16,22 @@ animation               one person in a small level, in a window
   --hour H              the time of the day, 0 to 24
   --body N              the body, 1 to 4: slim and tall, short and heavy, strong, average
   --bare                no clothes
+  --through-walls       leaves the hands and the rifle in the walls and only measures them, to compare
+  --track               shows the completed fixed step and publishes its joints and rest measurements for the compendium
+  --scan                shows what the scenery hides of the person and of the things in the hands
+    --scan-speed N      sweeps down the picture per second
+    --opacity O         of the scan, 0 to 1
+    --density D         of its grid, 1 for the usual one
   --picture FILE        writes one picture as PNG and opens no window
     --do NAME           idle, walk, run, back, left, right, crouch, crouch_walk, turn, jump, run_jump, smoke, walk_smoke, pistol, throw,
                         rifle, rifle_walk, rifle_run, reload, get_up, shoot, look_up, look_down, ramp, steps, ramp_down, steps_down, drop or weave
     --at SECONDS        the time after the start of the motion, 1 if you do not give it
     --view NAME         third, side, front or back, third if you do not give it
     --w W --h H         the size in pixels
+  --aura NAMES          choose orbit, fan, pulse, shards, ring and line, separated by commas. Earlier patterns draw from the budget first
+    --aura-budget N     one slot per sprite, ring or line. Each frame starts with 0 to 4096 slots, 4096 by default
+    --aura-seed N       the seed of the patterns, 1 if you do not give it
+    --aura-out FILE     with --capture walk_live, writes sprites, areas and counts for each step as JSON lines without opening a window
   --creature NAME       with --picture or --measure: another creature than the human. dog does idle, walk, trot, turn or speed_up
   --capture walk|run    writes three steady strides from the animator at 60 Hz without starting the renderer
   --capture walk_live   drives a walk from rest through five steps to a stop using the actual rig
@@ -55,6 +65,8 @@ pub const EXPOSURE: f32 = 0.85
 priv const MOUSE_SENSITIVITY: f32 = 0.0011
 priv const STICK_LOOK_SPEED: f32 = 2.6
 priv const SLOW_MOTION: f64 = 0.25
+// The person and the held things are one body for the scan.
+priv const PERSON_OWNER: u32 = 1
 const MAX_SCRIPT_SECONDS: f64 = 60.0
 
 fn option(name: str) -> Option<str> needs { std.sys.Env } {
@@ -98,11 +110,13 @@ struct Game {
     model_index: u64
     body: u64
     is_clothed: bool
+    aura: Aura
     level: Level
     stones: Stones
     instances: SceneInstances
     view_camera: ViewCamera
     sky: skylight.Sky
+    scan: Option<flat_renderer.ScanFill> = .None
 }
 
 fn sky_from_options() -> skylight.Sky needs { std.sys.Env } { skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: number_option("--hour", 15.0), latitude: 47.0 }) }
@@ -135,7 +149,15 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     let library = CharacterModels.load(assets)?
     let animations = animation.AnimationSet.load(library.reference_skeleton, "$assets/animation/built", "$assets/animation/humanoid.masks.json", "$assets/animation/humanoid.states.json")?
     let prop_names = held_prop_names(animations.library)
-    let config = application.AppConfig { title: TITLE, shader_dirs: ["$sample_folder/../../shaders"], font: "$room_assets/fonts/IBMPlexSans.ttf", bring_to_front: flag("--front"), script: application.ScriptConfig.from_arguments() }
+    let shader_files: Vec<str> = []
+    let shader_headers: Vec<platform.ShaderHeader> = []
+    if flag("--aura") {
+        shader_files.push("effects_view")
+        shader_files.push("ground_areas")
+        shader_headers.push(effects_view.shader_header())
+        shader_headers.push(effects_view.area_shader_header())
+    }
+    let config = application.AppConfig { title: TITLE, shader_dirs: ["$sample_folder/../../shaders"], shader_files: move shader_files, shader_headers: move shader_headers, font: "$room_assets/fonts/IBMPlexSans.ttf", bring_to_front: flag("--front"), script: application.ScriptConfig.from_arguments() }
     let app = application.App.new(config)?
     let _ = app.renderer.load_models(MODEL_GROUP, load_models(sample_folder, room_assets, prop_names)?)?
     let level = Level.build(mut app.renderer)?
@@ -148,17 +170,36 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     let stones = Stones.new()
     let instances = SceneInstances.new(library.reference_skeleton, mut app.renderer, prop_names, stones.list.len())?
     let actor = Actor.new(library.reference_skeleton, move animations, START_POSITION, 0.0)?
+    actor.rifle.stick = .Some(grip.Prop.load("$assets/props/rifle.json")?.stick())
+    let aim = actor.animations.set.library.index("rifle_aim")?
+    for part in actor.animations.set.library.clips[aim].held {
+        if part.hand != actor.rifle.hand || part.prop != "magazine" { continue }
+        let local = actor.rifle.place_in_hand.inverse().mul(part.transform())
+        let stick = grip.Prop.load("$assets/props/magazine.json")?.stick()
+        actor.rifle.attachment = .Some(grip.Stick { rear: local.point(stick.rear), front: local.point(stick.front), radius: stick.radius })
+    }
+    actor.body.keeps_out_of_walls = !flag("--through-walls")
     if option("--measure") is .Some(name) { actor.plan_ascent(library.models[model_index].character.skeleton, level, assets, name)? }
     else if flag("--picture") && option("--do") is .Some(name) { actor.plan_ascent(library.models[model_index].character.skeleton, level, assets, name)? }
+    let aura = Aura.from_options(library.reference_skeleton)?
     let game = Game {
+        aura: move aura
         actor: move actor, library: move library, model_index, body, is_clothed, level: move level, stones: move stones, instances: move instances
         view_camera: ViewCamera.new(START_POSITION, 0.0), sky: sky_from_options()
+    }
+    if flag("--scan") {
+        let scan = model_renderer.Scan { opacity: number_option("--opacity", 1.0).to_f32(), density: number_option("--density", 1.0).to_f32() }
+        app.renderer.characters[0].scan = .Some(scan)
+        app.renderer.characters[0].owner_id = PERSON_OWNER
+        game.instances.scan_props(mut app.renderer, scan, PERSON_OWNER)
+        game.scan = .Some(flat_renderer.ScanFill { speed: number_option("--scan-speed", 0.1).to_f32() })
     }
     if option("--measure") is .Some(name) { return measure_motion(mut app, mut game, name, number_option("--at", 4.0))? }
     if option("--stress") is .Some(_) { return measure_random_input(mut app, mut game, number_option("--stress", 60.0), flag("--tame"))? }
     if flag("--warping") { return measure_warping(mut game)? }
     if option("--states") is .Some(_) { return measure_states(game, number_option("--states", 4.0))? }
     if option("--contacts") is .Some(_) { return measure_contacts(mut game, number_option("--contacts", 20.0))? }
+    game.aura.open(app)?
     if option("--picture") is .Some(path) { render_picture(mut app, mut game, path)? } else { run_window(config, mut app, mut game)? }
 }
 
@@ -168,6 +209,7 @@ fn Game.step(mut game: Game, command: MoveCommand) fails { data_tables.DataError
     game.stones.step(game.level, STEP_SECONDS)
     let model: view CharacterModel = game.library.models[game.model_index]
     game.actor.step(model.character.skeleton, model.scale, game.level, command, mut game.stones)
+    game.aura.step()
 }
 
 fn Game.update_camera(mut game: Game, fraction: f32, width: f32, height: f32, dt: f32) -> (camera.Camera, math.Vec3) {
@@ -177,10 +219,13 @@ fn Game.update_camera(mut game: Game, fraction: f32, width: f32, height: f32, dt
 
 fn Game.begin_scene(mut game: Game, mut app: application.App, angle: ViewAngle, fraction: f32, width: f32, height: f32, dt: f32) -> application.Scene {
     let (player_camera, player_focus) = game.update_camera(fraction, width, height, dt)
-    let (scene_camera, focus_point) = if angle == .Player { (player_camera, player_focus) } else { fixed_view(angle, game.actor, game.model().scale) }
+    let (scene_camera, focus_point) = if angle == .Player { (player_camera, player_focus) } else if game.aura.is_on() {
+        // Include the tips of the wings and the line two metres behind the person.
+        fixed_view(angle, game.actor, game.model().scale, 6.7)
+    } else { fixed_view(angle, game.actor, game.model().scale) }
     game.instances.update(mut app.renderer, game.actor, game.library.models[game.model_index], game.stones, fraction)
     let _ = app.begin_scene(scene_camera)
-    application.Scene { focus_point, sky: game.sky, render_settings: flat_renderer.RenderSettings { exposure: EXPOSURE } }
+    application.Scene { focus_point, sky: game.sky, render_settings: flat_renderer.RenderSettings { exposure: EXPOSURE, scan: game.scan } }
 }
 
 fn Game.set_body(mut game: Game, mut renderer: flat_renderer.Renderer, body: u64, is_clothed: bool) needs { platform.Rt, std.tasks.Tasks } fails { data_tables.DataError } {
@@ -213,11 +258,13 @@ fn Game.apply_action(mut game: Game, mut app: application.App, action: PlayerAct
     }
 }
 
-fn run_window(config: application.AppConfig, mut app: application.App, mut game: Game) needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { application.ScriptError } {
+fn run_window(config: application.AppConfig, mut app: application.App, mut game: Game) needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { application.ScriptError, data_tables.DataError } {
     let player_input = PlayerInput.new()
     let help_panel = HelpPanel.new()
+    let track: Option<StepTrack> = if flag("--track") { .Some(StepTrack.new(game.model().character.skeleton)?) } else { .None }
     let runner = app.start(config)
     let is_slow_motion = false
+    let played_steps: u64 = 0
     while !app.input.quit_requested {
         let .Some(context) = app.next_frame(mut runner) else { continue }
         player_input.update(app.input, context.dt)
@@ -238,19 +285,40 @@ fn run_window(config: application.AppConfig, mut app: application.App, mut game:
         }
         let error_message = ""
         try {
+            let model = game.model_index
             for action in player_input.actions.pressed { game.apply_action(mut app, action)? }
+            if track.is_some() && model != game.model_index { track = .Some(StepTrack.new(game.model().character.skeleton)?) }
             for _ in 0..app.steps.count { game.step(command)? }
         } catch { data_tables.DataError { message } => { error_message = message.clone() } }
-        let scene = game.begin_scene(mut app, .Player, app.steps.fraction, context.target.w.to_f32(), context.target.h.to_f32(), context.dt)
+        // The harness can take a picture of an exact step. Its part of the motion
+        // and the points published below must refer to the same instant.
+        let fraction = if track.is_some() { 1.0f32 } else { app.steps.fraction }
+        let scene = game.begin_scene(mut app, .Player, fraction, context.target.w.to_f32(), context.target.h.to_f32(), context.dt)
+        app.publish("hand_walls", game.actor.body.output.hand_walls)
+        app.publish("weapon_wall", game.actor.body.output.weapon_wall)
+        played_steps += app.steps.count
+        if track is .Some(own) {
+            app.publish("rig_sheet", own.body.sheet)
+            app.publish("track", own.read(game, played_steps))
+        }
+        draw_hand_walls(mut app.canvas, game.actor.body.output.hand_walls)
+        if game.actor.body.output.weapon_wall is .Some(row) { draw_weapon_wall(mut app.canvas, row) }
         help_panel.draw(mut app.canvas, player_input.map, app.input.last_device, error_message, context.total_time)
-        app.present(mut runner, move context, scene)
+        if game.aura.is_on() {
+            game.update_aura(fraction)
+            app.publish("aura_sprites", game.aura.counts)
+            app.renderer.request_soft_depth()
+            let scene_pass = app.begin_scene_pass(context.frame, scene)
+            game.aura.draw(app, scene_pass.pass)
+            app.present_scene(mut runner, move context, move scene_pass)
+        } else { app.present(mut runner, move context, scene) }
     }
     app.stop(move runner)?
 }
 
 fn step_count(seconds: f64) -> u64 { std.f64.round(std.f64.max(seconds, 0.0) * STEPS_PER_SECOND.to_f64()).to_u64() }
 
-fn render_picture(mut app: application.App, mut game: Game, path: str) needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+fn render_picture(mut app: application.App, mut game: Game, path: str) needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, data_tables.DataError, image.Error } {
     let width = number_option("--w", 1280.0).to_u64()
     let height = number_option("--h", 960.0).to_u64()
     let angle = view_angle_from_name(option("--view") ?? "third")?
@@ -264,7 +332,15 @@ fn render_picture(mut app: application.App, mut game: Game, path: str) needs { p
     }
     app.begin_frame(width, height, 2.0, steps.to_f32() * STEP_SECONDS)
     let scene = game.begin_scene(mut app, angle, 1.0, width.to_f32(), height.to_f32(), STEP_SECONDS)
-    save_picture(mut app, path, width, height, scene)?
+    if !game.aura.is_on() { return save_picture(mut app, path, width, height, scene)? }
+    game.update_aura(1.0)
+    let target = app.renderer.gpu.create_texture(.Bgra8, width, height, true, false)
+    let frame = app.renderer.gpu.begin_frame()
+    game.aura.draw_picture(mut app, frame, target.as_ref(), scene)
+    frame.commit(true)
+    application.save_picture(target, path)?
+    target.free()
+    std.sys.Stdio.eprintln(game.aura.report())
 }
 
 fn save_picture(mut app: application.App, path: str, width: u64, height: u64, scene: application.Scene) needs { platform.Rt, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, image.Error } {

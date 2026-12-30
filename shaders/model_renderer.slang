@@ -1,6 +1,8 @@
 #include "camera.slang"
 #include "materials.slang"
+#include "model_cutout.slang"
 #include "model_placement.slang"
+#include "model_rebuild.slang"
 #include "model_textures.slang"
 #include "model_vertices.slang"
 #include "flat_renderer_surface.slang"
@@ -15,11 +17,19 @@ CastV solid_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
     return o;
 }
 
-[shader("fragment")]
-SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+[ForceInline] SurfaceOutput mark_water_mirror(SurfaceOutput surface, uint flags) {
+    if ((flags & INSTANCE_NO_WATER_MIRROR) != 0) surface.material.a = (uint(round(surface.material.a * 255)) | SURFACE_NO_WATER_MIRROR) / 255.0;
+    return surface;
+}
 
 [shader("fragment")]
-SurfaceOutput textured_surface_fs(TexturedVertex in) { return moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+SurfaceOutput solid_surface_fs(SolidV in) { return mark_water_mirror(moving_surface_output(normalize(in.n), float4(rebuilt_tint_at(in.color, in.at, in.flags), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags); }
+
+[shader("fragment")]
+SurfaceOutput textured_surface_fs(TexturedVertex in) {
+    float4 tint = textured_tint(in.uv, float4(in.color, in.material));
+    return mark_water_mirror(moving_surface_output(normalize(in.normal), float4(rebuilt_tint_at(tint.rgb, in.at, in.flags), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags);
+}
 
 // For a pass that has only the first two surface targets.
 struct Surface { float4 normal : SV_Target0; float4 tint : SV_Target1; };
@@ -61,9 +71,10 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 
 // The front of a model turns clockwise, and the engine counts what turns the other way as the front. So `is_behind` is `SV_IsFrontFace`.
 [ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
+    color = rebuilt_color_at(color, in.at, in.flags);
     float3 numbers = occlusion_roughness_metal(in.uv);
     // A material with a thickness gets the light through its body in `material_light_fs`, so it writes no light of a thin leaf.
-    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
+    return mark_water_mirror(material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags);
 }
 
 [shader("fragment")]
@@ -76,6 +87,39 @@ SurfaceOutput masked_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFa
     SurfaceOutput out = material_surface(in, color.rgb, is_behind);
     if (is_cut_out(color.a)) discard;
     return out;
+}
+
+[ForceInline] SurfaceOutput cut_surface(SurfaceOutput surface, float share) {
+    if (is_open(share)) discard;
+    if (share > CUTOUT_EDGE_START)
+        surface.material.a = (uint(round(surface.material.a * 255)) | SURFACE_CUT_RIM) / 255.0;
+    return surface;
+}
+
+// The same three surfaces for a model that opens around the player. `Renderer.draw_openings` draws only marked models with them, so every other surface keeps the early depth test.
+[shader("fragment")]
+SurfaceOutput cut_solid_fs(SolidV in) {
+    float share = cutout_share(in.at, in.flags);
+    SurfaceOutput out = moving_surface_output(normalize(in.n), float4(cutout_shade(rebuilt_tint_at(in.color, in.at, in.flags), share), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
+    return cut_surface(mark_water_mirror(out, in.flags), share);
+}
+
+[shader("fragment")]
+SurfaceOutput cut_textured_fs(TexturedVertex in) {
+    float share = cutout_share(in.at, in.flags);
+    float4 tint = textured_tint(in.uv, float4(in.color, in.material));
+    SurfaceOutput out = moving_surface_output(normalize(in.normal), float4(cutout_shade(rebuilt_tint_at(tint.rgb, in.at, in.flags), share), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
+    return cut_surface(mark_water_mirror(out, in.flags), share);
+}
+
+// Also for a material with a mask, because one without a mask has a limit of 0.
+[shader("fragment")]
+SurfaceOutput cut_material_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) {
+    float share = cutout_share(in.at, in.flags);
+    float4 color = base_color(in.uv, painted(in.tint, in.own_color));
+    SurfaceOutput out = material_surface(in, color.rgb * cutout_edge(share), is_behind);
+    if (is_cut_out(color.a)) discard;
+    return cut_surface(out, share);
 }
 
 struct MaskedCastVertex { float4 at : SV_Position; float2 uv : TEXCOORD; };
