@@ -35,7 +35,7 @@ if ! $makes_app && [ -f "$root/tools/editor/package.blood" ]; then
 fi
 mkdir -p "$(dirname "$program")"
 if ! "$BLOOD" build "$entry" -o "$program" >&2; then
-	if $only_build || $makes_app || [ ! -x "$program" ]; then
+	if $only_build || $makes_app || [ "$entry" = project_editor.main ] || [ ! -x "$program" ]; then
 		echo "editor.sh: error: the editor does not build" >&2
 		exit 1
 	fi

@@ -8,10 +8,11 @@ root=$(cd "${1:-.}" && pwd)
 engine=$(cd "$(dirname "$0")/.." && pwd)
 export BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 program=$engine/apps/agent_server/out/agent_server
+if [ "$engine" = "$root/out/engine" ]; then program=$root/out/agent_server; fi
 mkdir -p "$(dirname "$program")"
 cd "$engine"
 if ! "$BLOOD" build agent_server.main -o "$program" >&2; then
-	[ -x "$program" ] || { echo "agent_server.sh: error: the server does not build" >&2; exit 1; }
+	[ "$engine" != "$root/out/engine" ] && [ -x "$program" ] || { echo "agent_server.sh: error: the server does not build" >&2; exit 1; }
 	echo "agent_server.sh: the engine does not compile, so the last server runs" >&2
 fi
 exec "$program" --root "$root"

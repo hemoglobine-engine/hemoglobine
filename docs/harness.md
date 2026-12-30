@@ -111,6 +111,8 @@ Unsaved dialogue work in the current project stays in `state.drafts` even when t
 
 ### Animation through the editor
 
+The **Game actions** list comes from each project body. Choosing an existing action opens its clip. Choosing an empty action fills the clip name for creation. Other names stay available for studies. The editor reports supported names in `game_actions` and whether the selected name is used in `used_in_game`. A saved playback file takes effect when the game reloads the library.
+
 Use the `editor` tool with `{"action":"show","name":"animation"}`. Read `animation` in the reply or ask for `state`. Wait while `kind` is `reading`. An `empty` library has a body and no clips. In that case, `can_add` tells you whether you can create the first clip. For `error`, read `problem`. Check the selected `creature`, the drawn `body` and `preview_ready` before using `look`.
 
 | Action | Argument and effect |
