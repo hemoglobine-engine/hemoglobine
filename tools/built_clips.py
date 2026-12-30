@@ -43,6 +43,9 @@ def compendium_files(path, creature=HUMAN):
         files.append(table)
     files.extend(entry.get("files", []))
     files.extend(f"props/{source[key]}.json" for key in props)
+    blocking = path.parent.parent / "clips" / path.name
+    if (entry["compiler"] == "compendium_idle" or kind == "crouch" and path.stem == "crouch_idle") and blocking.exists():
+        files.append(blocking.relative_to(ASSETS).as_posix())
     skeleton = f"skeletons/{creature}.json"
     files.append(skeleton)
     if body := json.loads((ASSETS / skeleton).read_text()).get("body"):
