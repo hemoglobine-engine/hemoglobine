@@ -46,8 +46,8 @@ static const float GLOW_SHARE_SHOWN = 0.25;
     bool is_sky = depth <= 0;
     // The end of the last cascade is as far as the engine looks at anything in detail. A camera with a perspective has no far end of its own.
     if (kind == DEBUG_VIEW_DEPTH) return distance_shown(is_sky ? 1.0 : camera_distance(depth) / sun.far_distances[CASCADE_COUNT - 1]);
-    // An isometric camera has a far end, and its depth is even from the near one to there. Another camera shows its stored depth, which is only for reading the target itself.
-    if (kind == DEBUG_VIEW_ISOMETRIC_DEPTH) return distance_shown(is_sky ? 1.0 : view.ortho_span > 0 ? camera_distance(depth) / (view.near_distance + view.ortho_span) : 1 - depth);
+    // Convert either projection to metres before using the isometric range.
+    if (kind == DEBUG_VIEW_ISOMETRIC_DEPTH) return distance_shown(is_sky ? 1.0 : camera_distance(depth) / debug_view.isometric_far);
     // Glow models are in a picture of their own. Other models have a glow at their vertices.
     float3 glow = glow_picture[place].rgb;
     if (is_sky) return kind == DEBUG_VIEW_GLOW ? to_srgb(glow * GLOW_SHARE_SHOWN) : float3(kind == DEBUG_VIEW_SUN_SHADOW ? 1.0 : 0.0);
