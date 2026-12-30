@@ -35,6 +35,8 @@ fn Falloff.softening(falloff: Falloff) -> f32 { match falloff { .Soft => 0.15, .
     pub radius: f32 = 0.0
     // The way from one end of a tube to the other. `position` is its middle.
     pub tube: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    // The group, from 0 to 3, of a lamp that `store_lamps` may store.
+    pub stored_group: Option<u64> = .None
 }
 
 pub struct Lights {
@@ -75,16 +77,20 @@ pub struct Lights {
     priv light_buffers: platform.RingBuffer
     priv list_buffers: platform.RingBuffer
     priv tile_buffers: platform.RingBuffer
+    stored: StoredLight
+    storing_pipeline: platform.ComputePipeline
 }
 
 // The static lamps have the first numbers, and then come the dynamic ones. `shadow` is the slot of its tiles, and `texels` says how wide these should be.
 @derive(Copy) struct VisibleLamp { number: u64, light: Light, was_visible: bool, shadow: Option<u64> = .None, texels: f32 = 0.0, camera_distance: f32 = 0.0, has_no_room: bool = false }
 
-pub fn Lights.new(gpu: platform.Gpu) -> Lights needs { platform.Rt } {
+pub fn Lights.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Lights needs { platform.Rt } fails { platform.GpuError } {
+    let storing_pipeline = gpu.create_compute_pipeline(shaders.library("stored_light")?, "store_light_cs")?
     let map = platform.TextureDescriptor { format: .Depth32F, w: PAGE_SIZE, h: PAGE_SIZE, shape: .Array(PAGE_COUNT), target: true }
     Lights {
         still_map: gpu.create_texture_with(map), moving_map: gpu.create_texture_with(map), clusters: LampClusters.new()
         light_buffers: gpu.create_ring_buffer(platform.shader_size<LightData>()), list_buffers: gpu.create_ring_buffer(4), tile_buffers: gpu.create_ring_buffer(platform.shader_size<ShadowTile>())
+        stored: StoredLight.new(gpu), storing_pipeline
     }
 }
 
@@ -105,6 +111,7 @@ pub fn Lights.bind(lights: Lights, pass: platform.RenderPass) needs { platform.R
     pass.set_fragment_buffer(TILE_SLOT, lights.tile_buffers.current_buffer(), 0)
     pass.set_fragment_texture(STILL_MAP_SLOT, lights.still_map)
     pass.set_fragment_texture(MOVING_MAP_SLOT, lights.moving_map)
+    lights.stored.bind(pass)
 }
 
 // For a shader that draws something at each lamp in the view. Their number is the number of instances.
@@ -175,6 +182,7 @@ pub fn Lights.probe_rows(lights: Lights, center: math.Vec3, reach: f32) -> (Vec<
 // Finds the lamps that the camera sees something of, or a mirror in the picture. After it come `update_shadows`, `list_moving_tiles` and `upload`.
 pub fn Lights.update(mut lights: Lights, view: camera.View, focus: math.Vec3, night: f32, mirrored: Option<camera.Frustum> = .None) {
     lights.match_dynamic_lamps()
+    lights.find_stored()
     lights.frame_number += 1
     lights.dropped_count = 0
     lights.grid.night = night
@@ -184,7 +192,7 @@ pub fn Lights.update(mut lights: Lights, view: camera.View, focus: math.Vec3, ni
     let frustum = view.frustum()
     let is_on = lights.enabled && night > 0.001
     for number in 0..static_count + lights.seen_dynamic.len() {
-        if !is_on || number < static_count && !lights.static_enabled[number] { continue }
+        if !is_on || number < static_count && !lights.static_enabled[number] || lights.is_held(number) { continue }
         let light = lights.lamp(number)
         let (center, radius) = light.bounding_ball()
         let (low, high) = (center.sub(math.Vec3.splat(radius)), center.add(math.Vec3.splat(radius)))
@@ -247,7 +255,9 @@ priv fn Light.is_same_kind(light: Light, other: Light) -> bool {
     light.owner_id == other.owner_id && light.cone_angle == other.cone_angle && light.is_omnidirectional == other.is_omnidirectional && light.is_fire == other.is_fire
 }
 
-fn Lights.lamp(lights: Lights, number: u64) -> Light {
+fn Lights.lamp(lights: Lights, number: u64) -> Light { lights.stored.tinted(lights.own_lamp(number)) }
+
+fn Lights.own_lamp(lights: Lights, number: u64) -> Light {
     let static_count = lights.static_lights.len()
     if number < static_count { lights.static_lights[number] } else { lights.seen_dynamic[number - static_count] }
 }
@@ -279,6 +289,7 @@ fn Light.importance(light: Light, focus: math.Vec3) -> f32 {
 // Puts the lamps into the clusters on the workers and writes everything for the shaders.
 pub fn Lights.upload(mut lights: Lights, view: camera.View) needs { platform.Rt, std.tasks.Tasks } {
     lights.grid.count = lights.visible.len().to_f32()
+    lights.grid = lights.stored_grid(lights.grid)
     if lights.visible.is_empty() { return }
     lights.reaches.clear()
     lights.light_rows.clear()
@@ -306,7 +317,7 @@ fn Light.reach(light: Light, cam: camera.Camera) -> LampReach {
 
 priv fn seen_by(cam: camera.Camera, offset: math.Vec3) -> math.Vec3 { math.Vec3.new(offset.dot(cam.right), offset.dot(cam.up), -offset.dot(cam.back)) }
 
-priv fn Light.shader_data(light: Light) -> LightData {
+fn Light.shader_data(light: Light) -> LightData {
     let panel = match light.area {
         .Some(.Rectangle { right, width, height }) => platform.float4_from(right.scale(width * 0.5), height * 0.5)
         .Some(.Disc(r)) => {

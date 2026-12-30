@@ -1233,6 +1233,31 @@ Without real materials in the frame, each preset takes a light shader that leave
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
 
+### Stored lamp light
+
+A level with many still lamps can store their light once and then show it at one small, steady cost per pixel, however many lamps there are. The box holds direct lamp light with blocked paths. Bounced light comes from the probes below, which still count the stored lamps.
+
+Select a point lamp in **Light → Level lamps** and choose a group from **0** to **3** instead of **Live**. Save the level. `rules_game` stores the light of all marked lamps when the level loads and after each finished edit, and writes the count and the milliseconds into the log. **Stored light** and **Live lamps** above the list switch the picture between both, and **Keep in level** saves the choice as `light.stored_lamps`. A lamp in the level file carries `"stored_group": 0`. Spots, rectangles, discs, lamps for characters only, lamps that flicker and lamps with a **Light** track on the timeline stay live.
+
+In a game of your own, mark the lamps and make one call after the level is built. Add dynamic lamps of the next frame before the call, and call `lights.clear_stored()` when the game changes to another level, so that its groups begin with their own colours:
+
+```blood
+renderer.lights.add_static("garland", lighting.Light { position, direction, range: 4.0, cone_angle: 0.0, color, stored_group: .Some(0) })
+let area = math.Aabb { min: math.Vec3.new(-5.0, -0.2, -4.0), max: math.Vec3.new(5.0, 3.0, 4.0) }
+let report = renderer.lights.store_lamps(renderer.gpu, area, world.boxes_in(area, .Some(WALL_LAYER)))?
+```
+
+- `area` is the box of space. It has 128 by 128 cells on the ground and 12 layers in its height, so keep it as low as the rooms are. A place outside gets no light from the stored lamps.
+- The boxes block the light. `StaticWorld.boxes_in` takes them from the solids of a level. Give the walls and floors a layer of their own and pass it: the box of a table would throw the shadow of a block. `rules_game` takes plain boxes and models with a flat box, such as walls, floors and doors. A wall must be thicker than half a cell to keep its two sides apart. Furniture and people throw no shadow in the stored light, so leave a lamp live that hangs over a table. A box around a lamp counts as its shade and does not block it.
+- Up to 256 lamps and 512 boxes take part. Further lamps stay live, and the widest boxes come first. `report` holds the counts and the milliseconds on the graphics card.
+- All lamps of a group share one colour, the mean of their own. `lights.set_lamp_group(0, .Some(color), brightness)` changes it in the next frame without storing again, so a game can pulse a group. `.None` in place of the colour gives the lamps their own back.
+- People and other moving things take the light of the place where they are.
+- Metal shows one soft highlight at each point, from the direction of most of the light. Another smooth surface, such as varnish, keeps only a part of it, because one wide highlight would look like fog. The highlights of the four groups share this one direction, so a group that is dark still turns them.
+- `RenderSettings.stored_lamps = false` shows the same lamps live. When a stored lamp moves, changes or goes off alone, the box no longer fits and all lamps are live until the next `store_lamps`. To switch stored lamps, change the brightness of their group.
+- Fog, `lamp_glow` and panes of glass take only live lamps.
+
+Room with `--stored-lamps` stores its 110 lamps. O switches to live lamps, and K changes the colour of the garlands. The harness `rendering` response holds the report as `stored_lamps`, and `set_lamp_group` changes a group of the running game.
+
 ### Debug views
 
 A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
@@ -1247,8 +1272,9 @@ A debug view shows one ingredient of the picture alone, so that a surface with a
 | Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
 | Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
 | Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+| Stored lamp light | The diffuse light from the [stored lamps](#stored-lamp-light) multiplied by the surface colour. The sky and places without stored light are black. |
 
-Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
+Depth, isometric depth, shadow map, base colour, stored lamp light and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
 
 ### Bounced light
 
