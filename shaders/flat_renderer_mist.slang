@@ -20,6 +20,19 @@
     return settings.mist_color.rgb * (0.5 * sky + sun);
 }
 
+// The fog of an isometric view grows along the ground from the focus, and low ground takes half as much again.
+// `env_fog_factor` of SANG, sang/gpu_wgsl_env.blood:97 at commit 5d13ed9b, with a density per metre.
+[ForceInline] float ground_fog_kept(float3 p) {
+    float way = clamp(length(p.xz - settings.ground_fog.xy) - settings.ground_fog.z, 0, settings.ground_fog.w);
+    float low = exp(-max(p.y - settings.ground_fog_medium.y, 0) * settings.ground_fog_medium.z);
+    return exp(-settings.ground_fog_medium.x * way * (1 + 0.5 * low));
+}
+
+[ForceInline] float3 ground_fogged(float3 p, float4 light) {
+    if (settings.ground_fog_medium.x <= 0) return light.rgb;
+    return lerp(level_mist_light() * light.a, light.rgb, ground_fog_kept(p));
+}
+
 [ForceInline] float3 mist_light(float3 ray) {
     if (settings.level_mist.x > 0) return level_mist_light();
     return settings.mist_color.a > 0 ? settings.mist_color.rgb : sky_to(normalize(ray));
@@ -27,13 +40,13 @@
 
 // The same with the haze of a sky with air.
 [ForceInline] float air_kept(float3 p) {
-    if (view.ortho_span > 0) return 1;
+    if (view.ortho_span > 0) return settings.ground_fog_medium.x > 0 ? ground_fog_kept(p) : 1;
     float kept = mist_kept(length(p - view.eye.xyz)) * fog_before(p).a;
     return has_air() ? kept * haze_before(p).a : kept;
 }
 
 [ForceInline] float3 misted(float3 p, float4 light) {
-    if (view.ortho_span > 0) return light.rgb;
+    if (view.ortho_span > 0) return ground_fogged(p, light);
     float3 ray = p - view.eye.xyz;
     float dist = length(ray), lost = 1 - mist_kept(dist);
     if (has_air()) {
