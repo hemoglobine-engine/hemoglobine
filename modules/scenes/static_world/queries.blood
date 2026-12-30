@@ -71,18 +71,242 @@ priv fn StaticWorld.first_hit<G: interfaces.Terrain + interfaces.SurfaceKinds>(w
     let found = world.nearest_touch(sweep, max_distance, mask, { _ => true })
     let reach = if found is .Some(nearest) { nearest.touch.distance } else { max_distance }
     if (mask & interfaces.GROUND_LAYER) != 0 {
-        if world.ground_touch(sweep, reach) is .Some(touch) { return .Some(world.ground_hit(sweep.shape, sweep.from.add(sweep.direction.scale(touch.distance)), touch.normal, touch.distance)) }
+        let on_ground = if sweep.shape.is_point() { world.ground_on_ray(sweep, reach) } else { world.ground_touch(sweep, reach) }
+        if on_ground is .Some(touch) { return .Some(world.ground_hit(sweep.shape, sweep.from.add(sweep.direction.scale(touch.distance)), touch.normal, touch.distance)) }
     }
-    let nearest = found?
-    let at = sweep.from.add(sweep.direction.scale(nearest.touch.distance))
-    let solid = world.slots[nearest.slot].solid
-    let gap = collision.Gap { normal: nearest.touch.normal, ..solid.shape.gap_to(solid.slope, sweep.shape, at) }
-    .Some(world.solid_hit(nearest.slot, sweep.shape, at, gap, nearest.touch.distance))
+    .Some(world.swept_solid_hit(sweep, found?))
+}
+
+priv fn StaticWorld.swept_solid_hit<G: interfaces.Terrain>(world: StaticWorld<G>, sweep: Sweep, found: SolidTouch) -> interfaces.WorldHit {
+    let at = sweep.from.add(sweep.direction.scale(found.touch.distance))
+    let solid = world.slots[found.slot].solid
+    let gap = collision.Gap { normal: found.touch.normal, ..solid.shape.gap_to(solid.slope, sweep.shape, at) }
+    world.solid_hit(found.slot, sweep.shape, at, gap, found.touch.distance)
+}
+
+// No source: how often the place where a ray enters the ground is halved. It leaves less than a tenth of a millimetre of a way of one kilometre.
+priv const GROUND_HALVINGS: u64 = 24
+
+// Where a ray enters the ground. A land that walks a ray in fixed strides may stop just short of its end, so a way that ends below the ground is searched once more.
+priv fn StaticWorld.ground_on_ray<G: interfaces.Terrain>(world: StaticWorld<G>, ray: Sweep, max_distance: f32) -> Option<collision.Touch> {
+    if world.ground_touch(ray, max_distance) is .Some(touch) { return .Some(touch) }
+    if !max_distance.is_finite() || world.is_in_ground(ray.from) || !world.is_in_ground(ray.from.add(ray.direction.scale(max_distance))) { return .None }
+    let clear: f32 = 0.0
+    let distance = max_distance
+    for _ in 0..GROUND_HALVINGS {
+        let middle = (clear + distance) * 0.5
+        if world.is_in_ground(ray.from.add(ray.direction.scale(middle))) { distance = middle } else { clear = middle }
+    }
+    .Some(collision.Touch { distance, normal: interfaces.ground_normal(world.ground.slope(to_2d(ray.from.add(ray.direction.scale(distance))))) })
+}
+
+priv fn StaticWorld.is_in_ground<G: interfaces.Terrain>(world: StaticWorld<G>, at: math.Vec3) -> bool { at.y <= world.ground.height(to_2d(at)) }
+
+// The first hit of a ray with the ground. It asks for the way to the nearest solid as `first_hit` does, and only then for the way behind that solid.
+// So the ground has the same distance in the list as in the answer of the single ray.
+priv fn StaticWorld.ground_ray_hit<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, ray: Sweep, nearest: f32, max_distance: f32) -> Option<interfaces.WorldHit> {
+    if world.is_in_ground(ray.from) { return .None }
+    let passed: f32 = 0.0
+    let found = world.ground_on_ray(ray, nearest)
+    if found.is_none() && nearest < max_distance {
+        passed = nearest
+        found = world.ground_on_ray(Sweep { from: ray.from.add(ray.direction.scale(nearest)), ..ray }, max_distance - nearest)
+    }
+    let touch = found?
+    let distance = passed + touch.distance
+    .Some(world.ground_hit(ray.shape, ray.from.add(ray.direction.scale(distance)), touch.normal, distance))
+}
+
+// Use the two faces of each collision cell, split between its x and z neighbours as in rigid body contacts.
+// A renderer can smooth heights between the vertices. Collision queries must still agree on the same surface.
+priv fn cell_at(origin: math.Vec2, size: f32, at: math.Vec2) -> math.Vec2 {
+    math.Vec2.new(((at.x - origin.x) / size).floor(), ((at.y - origin.y) / size).floor())
+}
+
+priv fn ground_level<G: interfaces.Terrain>(ground: G, at: math.Vec2) -> f32 {
+    let .Grid { cell_size, origin } = ground.collision_sampling() else { return ground.height(at) }
+    if !(cell_size > 0.0 && cell_size.is_finite()) { return ground.height(at) }
+    let index = cell_at(origin, cell_size, at)
+    let low = origin.add(index.scale(cell_size))
+    let high = origin.add(index.add(math.Vec2.splat(1.0)).scale(cell_size))
+    if !(high.x > low.x && high.y > low.y) { return ground.height(at) }
+    let (u, v) = ((at.x - low.x) / (high.x - low.x), (at.y - low.y) / (high.y - low.y))
+    let east = ground.height(math.Vec2.new(high.x, low.y))
+    let south = ground.height(math.Vec2.new(low.x, high.y))
+    if u + v <= 1.0 { ground.height(low) * (1.0 - u - v) + east * u + south * v }
+    else { ground.height(high) * (u + v - 1.0) + east * (1.0 - v) + south * (1.0 - u) }
+}
+
+// The search starts with a finite upper bound from a known point of the ground. A closer result shrinks the search without storing a mesh.
+priv struct GroundTriangles {
+    at: math.Vec3, half: math.Vec3, origin: math.Vec2, first: math.Vec2, size: f32
+    col: u64 = 0, row: u64 = 0, cols: u64 = 0, rows: u64 = 0
+    second: Option<collision.SurfaceTriangle> = .None
+}
+
+priv fn GroundTriangles.new(sampling: interfaces.TerrainSampling, at: math.Vec3, half: math.Vec3, reach: f32) -> GroundTriangles {
+    let empty = GroundTriangles { at, half, origin: math.Vec2.ZERO, first: math.Vec2.ZERO, size: 0.0 }
+    let .Grid { cell_size, origin } = sampling else { return empty }
+    if !(cell_size > 0.0 && cell_size.is_finite() && reach >= 0.0 && reach.is_finite()) { return empty }
+    let extent = to_2d(half).add(math.Vec2.splat(reach + interfaces.TOUCH_TOLERANCE))
+    let first = cell_at(origin, cell_size, to_2d(at).sub(extent))
+    let last = cell_at(origin, cell_size, to_2d(at).add(extent))
+    let span = last.sub(first)
+    if !(span.x >= 0.0 && span.x < std.u64.MAX.to_f32() && span.y >= 0.0 && span.y < std.u64.MAX.to_f32()) { return empty }
+    GroundTriangles { at, half, origin, first, size: cell_size, cols: span.x.to_u64() + 1, rows: span.y.to_u64() + 1 }
+}
+
+priv fn ground_face(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> collision.SurfaceTriangle {
+    let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    collision.SurfaceTriangle { corners: [a, b, c], normal, beside: [math.Vec3.ZERO; 3] }
+}
+
+priv fn GroundTriangles.next<G: interfaces.Terrain>(mut walk: GroundTriangles, ground: G, reach: f32) -> Option<collision.SurfaceTriangle> {
+    if walk.second.take() is .Some(face) { return .Some(face) }
+    let room = reach + interfaces.TOUCH_TOLERANCE
+    while walk.row < walk.rows {
+        let index = walk.first.add(math.Vec2.new(walk.col.to_f32(), walk.row.to_f32()))
+        walk.col += 1
+        if walk.col == walk.cols { walk.col = 0; walk.row += 1 }
+        let low = walk.origin.add(index.scale(walk.size))
+        let high = walk.origin.add(index.add(math.Vec2.splat(1.0)).scale(walk.size))
+        if !(high.x > low.x && high.y > low.y) { continue }
+        let flat = to_2d(walk.at)
+        let gap = low.sub(flat).max(flat.sub(high)).sub(to_2d(walk.half)).max(math.Vec2.ZERO)
+        if gap.length_sq() > room * room { continue }
+        let a = math.Vec3.new(low.x, ground.height(low), low.y)
+        let b = math.Vec3.new(low.x, ground.height(math.Vec2.new(low.x, high.y)), high.y)
+        let c = math.Vec3.new(high.x, ground.height(math.Vec2.new(high.x, low.y)), low.y)
+        let d = math.Vec3.new(high.x, ground.height(high), high.y)
+        let top = std.f32.max(std.f32.max(a.y, b.y), std.f32.max(c.y, d.y))
+        let bottom = std.f32.min(std.f32.min(a.y, b.y), std.f32.min(c.y, d.y))
+        let vertical = std.f32.max(0.0, std.f32.max(bottom - walk.at.y, walk.at.y - top) - walk.half.y)
+        if gap.length_sq() + vertical * vertical > room * room { continue }
+        walk.second = .Some(ground_face(d, c, b))
+        return .Some(ground_face(a, b, c))
+    }
+    .None
+}
+
+priv fn StaticWorld.nearest_on_grid<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, at: math.Vec3, max_distance: f32) -> interfaces.NearestPoint {
+    let height = ground_level(world.ground, to_2d(at))
+    let inside = at.y <= height
+    let nearest = math.Vec3.new(at.x, height, at.z)
+    let distance = (at.y - height).abs()
+    // A point inside always qualifies, even at zero reach. It still needs the complete way out.
+    let reach = if inside { distance } else { std.f32.min(max_distance, distance) }
+    let walk = GroundTriangles.new(world.ground.collision_sampling(), at, math.Vec3.ZERO, reach)
+    let hull = collision.ConvexHull.empty()
+    let up = math.Vec3.Y
+    while walk.next(world.ground, reach) is .Some(face) {
+        let a = face.corners[0]
+        hull.set_triangle(face.corners[1].sub(a), face.corners[2].sub(a), face.normal)
+        let point = a.add(hull.nearest_on_triangle(at.sub(a)))
+        let apart = at.distance(point)
+        if apart > reach { continue }
+        nearest = point
+        distance = apart
+        reach = apart
+        up = face.normal
+    }
+    let way = if inside { nearest.sub(at) } else { at.sub(nearest) }
+    let direction = way.try_normalize() ?? up
+    interfaces.nearest_point(at, if inside { -distance } else { distance }, direction, .None, world.ground.kind(to_2d(nearest)))
+}
+
+// No source: how often the search for the nearest place of the ground looks at the plane that touches the ground at its last place. Flat ground needs one look.
+priv const GROUND_PASSES: u64 = 8
+
+// Nearer than this a point touches the ground, and the way to it has no direction of its own. No source.
+priv const TOUCHING_GROUND: f32 = 1.0e-5
+
+// The ground is known by its height and its slope. So the search starts below the point and goes on where the point stands upright over the plane that touches the ground there.
+// A native grid instead searches every face in range. Only a procedural height function without a grid can hide a nearer place behind a hill.
+priv fn StaticWorld.nearest_on_ground<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, at: math.Vec3, max_distance: f32 = std.f32.INFINITY) -> interfaces.NearestPoint {
+    if world.ground.collision_sampling() is .Grid { .. } { return world.nearest_on_grid(at, max_distance) }
+    let is_inside = at.y <= world.ground.height(to_2d(at))
+    let (nearest, up, distance) = (at, math.Vec3.Y, std.f32.INFINITY)
+    let place = to_2d(at)
+    for _ in 0..GROUND_PASSES {
+        let point = math.Vec3.new(place.x, world.ground.height(place), place.y)
+        let normal = interfaces.ground_normal(world.ground.slope(place))
+        let apart = at.distance(point)
+        if apart < distance {
+            nearest = point
+            up = normal
+            distance = apart
+        }
+        let next = to_2d(at.sub(normal.scale(at.sub(point).dot(normal))))
+        if next == place { break }
+        place = next
+    }
+    let way = if is_inside { nearest.sub(at) } else { at.sub(nearest) }
+    let direction = if distance > TOUCHING_GROUND { way.scale(1.0 / distance) } else { up }
+    interfaces.nearest_point(at, if is_inside { -distance } else { distance }, direction, .None, world.ground.kind(to_2d(nearest)))
+}
+
+// On a grid a crest may lie entirely between the corners. Bound the search by
+// a vertical gap to the lowest point, then check the actual collision faces.
+priv fn StaticWorld.ground_clearance<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, shape: interfaces.SolidShape, at: math.Vec3, rotation: math.Quat, max_distance: f32) -> f32 {
+    let sampling = world.ground.collision_sampling()
+    if sampling is .Grid { .. } {
+        let low = at.add(shape.core_support(rotation, math.Vec3.Y.neg()))
+        let best = low.y - ground_level(world.ground, to_2d(low)) - shape.ball_radius
+        if best <= interfaces.TOUCH_TOLERANCE { return 0.0 }
+        let reach = std.f32.min(best, max_distance) + interfaces.TOUCH_TOLERANCE
+        let walk = GroundTriangles.new(sampling, at, shape.half_extents(rotation), reach)
+        while walk.next(world.ground, reach) is .Some(triangle) {
+            let .Some(gap) = triangle.clearance_to(shape, at, rotation, reach) else { continue }
+            if gap == 0.0 { return 0.0 }
+            best = std.f32.min(best, gap)
+            reach = std.f32.min(reach, best + interfaces.TOUCH_TOLERANCE)
+        }
+        return best
+    }
+    // For a height function without a grid, refine the closest pair from
+    // the lowest support and the corners. A plane needs just the support.
+    let up = interfaces.ground_normal(world.ground.slope(to_2d(at)))
+    let nearest = world.nearest_on_ground(at.add(shape.core_support(rotation, up.neg())))
+    for corner in shape.corners {
+        let other = world.nearest_on_ground(at.add(rotation.mul_vec3(corner)))
+        if other.distance < nearest.distance { nearest = other }
+    }
+    for _ in 0..GROUND_PASSES {
+        if nearest.distance <= shape.ball_radius + interfaces.TOUCH_TOLERANCE { return 0.0 }
+        let place = nearest.point.sub(at)
+        let way = collision.shortest_way(place.neg(), std.f32.INFINITY, { direction => shape.core_support(rotation, direction) }, { _ => place }) ?? math.Vec3.ZERO
+        let other = world.nearest_on_ground(nearest.point.add(way))
+        if other.distance >= nearest.distance { break }
+        nearest = other
+    }
+    let distance = nearest.distance - shape.ball_radius
+    if distance <= interfaces.TOUCH_TOLERANCE { 0.0 } else { distance }
 }
 
 impl<G: interfaces.Terrain + interfaces.SurfaceKinds> interfaces.WorldQueries for StaticWorld<G> {
     fn find_ray_hit(world: StaticWorld<G>, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
         world.first_hit(Sweep { shape: .Sphere { radius: 0.0 }, from, direction }, max_distance, mask)
+    }
+
+    fn find_ray_hits(world: StaticWorld<G>, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32, max_count: u64, mut out: Vec<interfaces.WorldHit>) -> bool {
+        out.clear()
+        let ray = Sweep { shape: POINT, from, direction }
+        let has_more = false
+        let nearest = max_distance
+        let way = world.tree.sweep(from, direction, math.Vec3.ZERO, max_distance, mask)
+        while way.next() is .Some(slot) {
+            let .Some(touch) = world.slots[slot].solid.first_touch(ray, max_distance) else { continue }
+            // The single ray leaves out a solid that lies exactly at the end of the way.
+            if touch.distance >= max_distance { continue }
+            nearest = std.f32.min(nearest, touch.distance)
+            if interfaces.keep_nearest(mut out, world.swept_solid_hit(ray, SolidTouch { slot, touch }), max_count) { has_more = true }
+            if !has_more { continue }
+            if out.is_empty() { break }
+            way.reach = out[out.len() - 1].distance + interfaces.TOUCH_TOLERANCE
+        }
+        if (mask & interfaces.GROUND_LAYER) == 0 { return has_more }
+        let .Some(hit) = world.ground_ray_hit(ray, nearest, max_distance) else { return has_more }
+        interfaces.keep_nearest(mut out, hit, max_count) || has_more
     }
 
     fn find_shape_hit(world: StaticWorld<G>, shape: interfaces.QueryShape, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
@@ -100,6 +324,51 @@ impl<G: interfaces.Terrain + interfaces.SurfaceKinds> interfaces.WorldQueries fo
         if (mask & interfaces.GROUND_LAYER) == 0 { return }
         let gap = world.ground_gap(shape, at)
         if gap.distance <= 0.0 { out.push(world.ground_hit(shape, at, gap.normal, gap.distance)) }
+    }
+
+    fn find_nearest(world: StaticWorld<G>, at: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.NearestPoint> {
+        let best: Option<interfaces.NearestPoint> = .None
+        // The boxes of the tree round in their own way. The tolerance keeps a solid in the search that is exactly as near.
+        let search = world.tree.approach(math.Aabb { min: at, max: at }, max_distance + interfaces.TOUCH_TOLERANCE, mask)
+        if (mask & interfaces.GROUND_LAYER) != 0 {
+            let ground = world.nearest_on_ground(at, max_distance)
+            if ground.distance <= max_distance {
+                best = .Some(ground)
+                search.reach = ground.distance + interfaces.TOUCH_TOLERANCE
+            }
+        }
+        while search.next() is .Some(slot) {
+            let solid = world.slots[slot].solid
+            let gap = solid.shape.gap_to_point(solid.slope, at)
+            let found = interfaces.nearest_point(at, gap.distance, gap.normal, .Some(world.id_at(slot)), solid.shape.material.to_u64())
+            if found.distance > max_distance || !found.is_nearer(best) { continue }
+            best = .Some(found)
+            search.reach = found.distance + interfaces.TOUCH_TOLERANCE
+        }
+        best
+    }
+
+    fn find_clearance(world: StaticWorld<G>, shape: interfaces.SolidShape, at: math.Vec3, rotation: math.Quat, max_distance: f32, mask: u32) -> Option<interfaces.Clearance> {
+        let best: Option<interfaces.Clearance> = .None
+        let half = shape.half_extents(rotation)
+        // The search looks farther by the tolerance, as in `find_nearest`.
+        let search = world.tree.approach(math.Aabb { min: at.sub(half), max: at.add(half) }, max_distance + interfaces.TOUCH_TOLERANCE, mask)
+        if (mask & interfaces.GROUND_LAYER) != 0 {
+            let distance = world.ground_clearance(shape, at, rotation, max_distance)
+            if distance <= max_distance {
+                best = .Some(interfaces.Clearance { distance })
+                search.reach = distance + interfaces.TOUCH_TOLERANCE
+            }
+        }
+        while search.next() is .Some(slot) {
+            let solid = world.slots[slot].solid
+            let .Some(distance) = solid.shape.clearance_to(solid.slope, shape, at, rotation, search.reach) else { continue }
+            let found = interfaces.Clearance { distance, id: .Some(world.id_at(slot)) }
+            if distance > max_distance || !found.is_nearer(best) { continue }
+            best = .Some(found)
+            search.reach = distance + interfaces.TOUCH_TOLERANCE
+        }
+        best
     }
 
     // It takes the floors from the same place as a walking body, so a point that a foot stands on has this ground.
