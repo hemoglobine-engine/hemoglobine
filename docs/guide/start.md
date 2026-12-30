@@ -485,6 +485,15 @@ cmp samples/crates/out/first.txt samples/crates/out/second.txt
 
 A line holds the count of the step, which begins at 1, and its fingerprint in 16 hexadecimal digits. A frame that plays several steps writes a line for each of them. A fingerprint mixes the state after the step, the count of the step and the fingerprint before it. The chain begins with the start number of the random numbers. When one step differs, that line and the lines after it differ.
 
+This command names the first step at which two runs part, and it starts no game:
+
+```sh
+blood build first_divergence.main -o out/first_divergence
+out/first_divergence samples/crates/out/first.txt samples/crates/out/second.txt
+```
+
+It prints `No difference in 240 steps.` or `The runs differ first at step 100.` When one run stopped earlier and all shared steps agree, it names the first step that the shorter run lacks. The step numbers are those of the lists. The exit status is 0 without a difference, 1 with one and 2 when a list does not read.
+
 The same start number, inputs and starting state give the same list on the same build and Mac. Another build or another Mac can give another list.
 
 In a game of your own, compute one number from the state of the rules with `checksum.StateHash`. Take `CharacterBody.fingerprint` for a figure and `RigidBodies.checksum` for the bodies. A `StateHash` is also an `interfaces.StateSink`, so `RigidBodies.visit_state` can add sleep and impulses, which the checksum leaves out. Include the random numbers, and leave out what only the picture uses. Call `add` of a `replay.Fingerprints` after each fixed step, and `save` at the end:
