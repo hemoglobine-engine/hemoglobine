@@ -54,11 +54,11 @@ float4 mirror_block_fs() : SV_Target { return float4(0, 0, 0, -1e4); }
 }
 
 [shader("fragment")]
-float4 mirror_fs(TransparentV in) : SV_Target { return mirrored_light(surface_point(in.p, normalize(in.n), float4(in.color, in.material), in.character != 0), in.emissive); }
+float4 mirror_fs(TransparentV in) : SV_Target { return mirrored_light(surface_point(in.p, normalize(in.n), float4(in.color, in.material), is_character(in.flags)), in.emissive); }
 
 [shader("fragment")]
 float4 textured_mirror_fs(TexturedTransparentVertex in) : SV_Target {
-    return mirrored_light(surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), in.character != 0), in.emissive);
+    return mirrored_light(surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), is_character(in.flags)), in.emissive);
 }
 
 [shader("fragment")]
