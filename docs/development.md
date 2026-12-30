@@ -95,7 +95,7 @@ samples/room/run.sh
 samples/widget_gallery/run.sh
 ```
 
-`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision.
+`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision. `--areas` shows five marked areas on a slope from a fixed camera, with the options `--fill F`, `--heading D` and `--see-through`.
 
 ```zsh
 samples/hills/run.sh
@@ -111,7 +111,7 @@ samples/hills/run.sh
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
-`samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. The active unit and the unit under the pointer have an outline. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it.
+`samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. The active unit and the unit under the pointer have an outline. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it. `--telegraphs` adds marked areas that fill up, and `--help` lists the options for them.
 
 `samples/short_story` is a small yard with a house and a person who lost five lanterns, which give light. It opens with a cutscene, then a quest counts the lanterns, and a talk ends the quest in one of two ways. It has a tracker and a save slot (F5 and F9). It uses `cutscenes`, `quests`, `dialogue_screen` and `application`. The quest is in `quests.json` and the talk is in `talks.json`. `samples/short_story/run.sh` starts it.
 
