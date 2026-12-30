@@ -64,9 +64,9 @@ A new game needs the core modules. Take the others one by one when the game need
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
 | `checksum` | 64-bit FNV-1a for checking file contents | |
 | `save` | Versioned save slots with state checksums, in-memory upgrades, per-slot refusal reasons and protected autosaves. A worker reads and writes one game struct per slot. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | `checksum` |
-| `mixer` | A bus hierarchy for streaming and spatial sound, with virtual voices, distance and Doppler, headphone filters, delay and convolution reverb, ducking and sample-accurate scheduling | |
+| `mixer` | A bus hierarchy for streaming and spatial sound, with virtual voices, distance and Doppler, headphone filters, delay and convolution reverb, ducking, a channel for raw speech and sample-accurate scheduling | |
 | `acoustics` | Rooms and openings, sound absorption by walls and the path around a corner | `interfaces`, `mixer` |
-| `game_audio` | Loads and synthesises sounds, controls moving voices, streams, loops and layered playback, reports beat events, applies the room response and recovers the audio device | `acoustics`, `interfaces`, `mixer`, `platform`, `rand` |
+| `game_audio` | Loads and synthesises sounds, controls moving voices, streams, loops, speech in pieces and layered playback, reports beat events, applies the room response and recovers the audio device | `acoustics`, `interfaces`, `mixer`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time, and `Face.print`, which gives a text as rows of signs for the lettering of `halftone` | |
 | `body_measure` | Reads the skin of a body mesh with its bone weights, and fits a capsule to a part of that skin | `data_tables` |
 | `armature` | A skeleton as data: bones, joint limits, poses from angles, mirror, proportions, sites such as a mouth. Measures the capsules and the soles of a body from its mesh | `body_measure`, `data_tables` |
