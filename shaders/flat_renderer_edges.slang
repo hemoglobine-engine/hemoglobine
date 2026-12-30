@@ -30,8 +30,7 @@ static const float2 EDGE_RING[16] = {
 };
 
 // An instance of a model says with `SURFACE_TAKES_EDGE_BANDS` that it takes the bands. The third number of `edge_bands` gives them to every surface with a motion of its own.
-[ForceInline] bool takes_edge_bands(uint2 place) {
-    uint flags = uint(round(surface_material[place].a * 255));
+[ForceInline] bool takes_edge_bands(uint flags) {
     return (flags & SURFACE_TAKES_EDGE_BANDS) != 0 || (settings.edge_bands.z > 0 && (flags & SURFACE_HAS_MOTION) != 0);
 }
 
@@ -41,7 +40,9 @@ static const float2 EDGE_RING[16] = {
     if (strength.x <= 0 && strength.y <= 0) return surface;
     float3 position = surface.position, normal = surface.normal;
     // A normal shorter than 0.5 is none, as in tools/levels.py. What glows is a light and has no worn edge.
-    if (surface.glow > 0 || dot(normal, normal) < 0.25 || !takes_edge_bands(uint2(pixel))) return surface;
+    if (surface.glow > 0 || dot(normal, normal) < 0.25) return surface;
+    uint flags = uint(round(surface_material[uint2(pixel)].a * 255));
+    if (!takes_edge_bands(flags)) return surface;
     float per_meter = pixels_per_meter_at(view_depth(position));
     float2 widths = float2(EDGE_BAND_WIDTH, JOINT_BAND_WIDTH);
     strength *= saturate(widths * per_meter / SMALLEST_BAND_PIXELS - 1);
@@ -69,7 +70,7 @@ static const float2 EDGE_RING[16] = {
         float over = dot(there, normal), under = -dot(there, other);
         bool is_met = false;
         if (dot(other, other) > 0.25 && dot(normal, other) < HARD_EDGE_COSINE && over * under > 0) {
-            if (takes_edge_bands(place)) {
+            if (takes_edge_bands(uint(round(surface_material[place].a * 255)))) {
                 // The way from the point to the line where the two planes meet, on the plane of the point. The lower bound is that of camera.slang.
                 float away = abs(under) / max(length(cross(normal, other)), 1e-4);
                 if (over > 0) joint = min(joint, away / wide.y);
@@ -81,7 +82,7 @@ static const float2 EDGE_RING[16] = {
             }
         }
         // The face of the point ends before the neighbour, and what follows the face behind the edge is hidden. The edge lies between the two, so the middle of the band counts.
-        if (!is_met && is_inner && -over > HARD_EDGE_SINE * length(there) && edge > 0.5) {
+        if (!is_met && is_inner && (flags & SURFACE_CUT_RIM) == 0 && -over > HARD_EDGE_SINE * length(there) && edge > 0.5) {
             edge = 0.5;
             beyond = float3(0);
         }

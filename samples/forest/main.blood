@@ -21,6 +21,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     0
 }
 
+// The computed ripples of `lake.slang` have a root mean square slope of 0.108 at full wind, and this `water.wave_picture` has 9.91 for each unit of strength.
+priv const RIPPLE_STRENGTH: f32 = 0.108 / 9.91
+priv const RIPPLE_SEED: u32 = 1
+priv const RIPPLE_PICTURE_SIZE: u64 = 256
+// Halfway between two of them the fastest wave keeps 0.96 of its height.
+priv const RIPPLE_PICTURE_COUNT: u64 = 32
+
 struct Scenery { grass: plants_view.Grass, lake: water_view.Lake, falling_weather: weather_view.FallingWeather }
 
 fn run() needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, asset_cache.CacheError } {
@@ -57,13 +64,27 @@ fn run() needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sy
     let waves: Option<water_view.Waves> = if wave_lake { .Some(water_view.Waves.new(app.renderer.gpu, app.shaders)?) } else { .None }
     let pollen: Option<effects_view.GpuParticles> = if with_pollen { .Some(effects_view.GpuParticles.new(app.renderer.gpu, app.shaders, 1024)?) } else { .None }
     let births: f32 = 0.0
+    // `--ripple-picture` shows one generated wave picture on the lake, and `--ripple-loop` the loop.
+    let ripples: Option<water_view.RipplePictures> = if std.os.args().contains("--ripple-loop") {
+        .Some(water_view.RipplePictures.new(app.renderer.gpu, app.shaders, water.wave_loop(RIPPLE_PICTURE_COUNT, RIPPLE_PICTURE_SIZE, RIPPLE_SEED, RIPPLE_STRENGTH), RIPPLE_PICTURE_SIZE)?)
+    } else if std.os.args().contains("--ripple-picture") {
+        .Some(water_view.RipplePictures.new(app.renderer.gpu, app.shaders, [water.wave_picture(RIPPLE_PICTURE_SIZE, RIPPLE_SEED, RIPPLE_STRENGTH)], RIPPLE_PICTURE_SIZE)?)
+    } else { .None }
     let land = Land {}
     let trees = land.plant_trees()
     let colors = ground_view.GroundColors { low: math.Vec3.new(0.27, 0.36, 0.17), high: math.Vec3.new(0.38, 0.43, 0.22), low_height: 0.5, high_height: 9.0 }
     let woods = Woodland.new(app.renderer.gpu, app.shaders, land, trees, colors, TITLE)?
     let scenery = Scenery.new(mut app, land)?
     scenery.lake.style.shore_foam = shore_foam
-    if number_after("--foam-irregularity") is .Some(share) { scenery.lake.look = water.WaterLook { foam_irregularity: std.f32.clamp(share, 0.0, 1.0) } }
+    if number_after("--foam-irregularity") is .Some(share) { scenery.lake.look.foam_irregularity = std.f32.clamp(share, 0.0, 1.0) }
+    // `--flow-map FILE.png` lays a picture of the current over the lake once. `--flow-cycles` is its cycle speed, and `--one-flow-copy` switches the second copy of the ripples off.
+    let flow: Option<water_view.FlowMap> = if word_after("--flow-map") is .Some(path) {
+        .Some(water_view.FlowMap.load(app.renderer.gpu, app.shaders, path, LAKE_CENTER.sub(math.Vec2.splat(LAKE_REACH)), math.Vec2.splat(2.0 * LAKE_REACH))?)
+    } else { .None }
+    if flow is .Some(map) { scenery.lake.current = .Some(map.current) }
+    if number_after("--flow-cycles") is .Some(speed) { scenery.lake.look.flow_cycle_speed = speed }
+    if std.os.args().contains("--one-flow-copy") { scenery.lake.look.flow_two_copies = false }
+    if scenery.lake.look.problem() is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
     if with_fog {
         // No source for the density. A low layer of mist gathers by the lake.
         let mist = volumetric_fog.Region {
@@ -136,6 +157,8 @@ fn run() needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sy
         let scene_pass = app.light_surfaces(context.frame, move surface_pass)
         if waves is .Some(field) {
             scenery.lake.draw_waves(field, scene_pass.pass, app.renderer, wind, conditions.rain)
+        } else if ripples is .Some(pictures) {
+            scenery.lake.draw_pictures(pictures, scene_pass.pass, app.renderer.view, wind, conditions.rain)
         } else { scenery.lake.draw(scene_pass.pass, app.renderer.view, wind, conditions.rain) }
         if with_pollen { app.draw_particles(scene_pass) }
         scenery.falling_weather.draw(scene_pass.pass, app.renderer.view, app.renderer.ambient_sky)
@@ -144,6 +167,8 @@ fn run() needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sy
         app.present_scene(mut runner, move context, move scene_pass)
     }
     if move pollen is .Some(pool) { pool.free() }
+    if move ripples is .Some(pictures) { pictures.free() }
+    if move flow is .Some(map) { map.free() }
     woods.free()
     app.stop(move runner)?
     if move problem is .Some(message) { fail platform.GpuError { message } }
@@ -158,11 +183,15 @@ fn Scenery.new(mut app: application.App, land: Land) -> Scenery needs { platform
     }
 }
 
-priv fn number_after(option: str) -> Option<f32> needs { std.sys.Env } {
+priv fn word_after(option: str) -> Option<str> needs { std.sys.Env } {
     let words = std.os.args()
     let .Some(at) = words.find_index({ word => word == option }) else { return .None }
-    if at + 1 >= words.len() { return .None }
-    let value = (try { std.num.parse_f64(words[at + 1])? }).ok() ?? return .None
+    if at + 1 < words.len() { .Some(words[at + 1].clone()) } else { .None }
+}
+
+priv fn number_after(option: str) -> Option<f32> needs { std.sys.Env } {
+    let .Some(word) = word_after(option) else { return .None }
+    let value = (try { std.num.parse_f64(word)? }).ok() ?? return .None
     .Some(value.to_f32())
 }
 
