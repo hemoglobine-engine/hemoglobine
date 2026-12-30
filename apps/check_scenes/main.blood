@@ -3,25 +3,50 @@ namespace check_scenes
 priv const CLEAN: u8 = 0
 priv const HAS_FAULTS: u8 = 1
 priv const CANNOT_CHECK: u8 = 2
-priv const USAGE: str = "Usage: check_scenes [FOLDER or FILE]... [--json] [--all] [--hook]"
+priv const USAGE: str = "Usage: check_scenes [FOLDER or FILE]... [--json] [--all] [--repair [--dry-run]] [--hook]"
+priv const OPTIONS: [str; 5] = ["--json", "--all", "--hook", "--repair", "--dry-run"]
 
 // Checks the levels of folders, or those that a changed file has a part in. The exit code is 0 without a fault, 1 with one, and 2 when it could not check.
+// With --repair it also mends the simple faults, and the code counts what is left then. It is 2 when a level could not be repaired. With --dry-run it lists the changes, saves nothing, and ends with the code of the real run.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let (paths, options): (Vec<str>, Vec<str>) = ([], [])
     for argument in std.os.args() { if argument.starts_with("--") { options.push("$argument") } else { paths.push("$argument") } }
-    for option in options { if !["--json", "--all", "--hook"].any({ known => known == option }) { return refuse("there is no option $option. $USAGE") } }
-    if options.contains("--hook") { return answer_hook(paths) }
+    for option in options { if !OPTIONS.any({ known => known == option }) { return refuse("there is no option $option. $USAGE") } }
+    let (repairs, is_dry) = (options.contains("--repair"), options.contains("--dry-run"))
+    if is_dry && !repairs { return refuse("--dry-run goes with --repair. $USAGE") }
+    if options.contains("--hook") { return if repairs { refuse("--repair does not go with --hook, because a hook changes nothing. $USAGE") } else { answer_hook(paths) } }
     if paths.len() == 0 { paths.push(".") }
-    let has_faults = false
+    let (has_faults, has_failed) = (false, false)
     for path in paths {
         let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { kind, .. } => return refuse("$path: ${kind.message()}. $USAGE") }
         let is_folder = stat.kind == .Dir
         let checker = scene_checks.Checker.new(if is_folder { "$path" } else { project_of(path) })
-        let report = if is_folder { checker.check_all() } else { checker.check_file(path_in(checker.folder, path)) }
+        let report = check_path(mut checker, path, is_folder, repairs)
+        if repairs {
+            let run = provide { platform.Rt } { repair_levels(mut checker, report, is_dry) }
+            if !is_dry { run.take_report(check_path(mut checker, path, is_folder, repairs)) }
+            if options.contains("--json") { print_line(std.json.encode(run)) } else { print_run(run, is_dry, options.contains("--all")) }
+            has_faults = has_faults || run.left.len() > 0
+            has_failed = has_failed || run.problems.len() > 0
+            continue
+        }
         if options.contains("--json") { print_line(std.json.encode(report)) } else { print_report(report, options.contains("--all")) }
         has_faults = has_faults || report.fails()
     }
-    if has_faults { HAS_FAULTS } else { CLEAN }
+    if has_failed { CANNOT_CHECK } else if has_faults { HAS_FAULTS } else { CLEAN }
+}
+
+// A changed level also counts for the levels that name it. A repair changes only the level that somebody has named.
+priv fn check_path(mut checker: scene_checks.Checker, path: str, is_folder: bool, repairs: bool) -> scene_checks.Report needs { std.sys.Fs, std.sys.Clock } {
+    if is_folder { return checker.check_all() }
+    let file = path_in(checker.folder, path)
+    let report = checker.check_file(file)
+    let level = checker.path_of(file)
+    if repairs && report.levels.contains(level) {
+        report.levels = [level.clone()]
+        report.findings.retain({ finding => finding.level == level })
+    }
+    report
 }
 
 priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
@@ -30,9 +55,9 @@ priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
 }
 
 // Nobody reads on when the output is closed, and the exit code still says what was found.
-priv fn print_line(line: str) needs { std.sys.Stdio } { let _ = (try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }).ok() }
+fn print_line(line: str) needs { std.sys.Stdio } { let _ = (try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }).ok() }
 
-priv fn print_report(report: scene_checks.Report, shows_passed: bool) needs { std.sys.Stdio } {
+fn print_report(report: scene_checks.Report, shows_passed: bool) needs { std.sys.Stdio } {
     for line in report.lines(shows_passed) { print_line(line) }
     print_line("${count_of(report.levels.len(), "level")}, ${count_of(report.faults().len(), "fault")}, ${report.milliseconds} ms")
 }
@@ -50,10 +75,13 @@ fn project_of(file: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn folder_of(path: str) -> str {
+fn folder_of(path: str) -> str {
     let folder = std.path.parent(path) catch { NotFound { .. } => return "." }
     if folder == "" { "." } else { folder }
 }
 
 // The checker takes a path from its own folder, and a person gives it from the current one.
-fn path_in(folder: str, file: str) -> str { if file.starts_with("$folder/") { "${file[folder.len() + 1..]}" } else { file.clone() } }
+fn path_in(folder: str, file: str) -> str {
+    let path = std.path.normalize(file)
+    if path.starts_with("$folder/") { "${path[folder.len() + 1..]}" } else { path }
+}
