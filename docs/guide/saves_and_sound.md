@@ -74,6 +74,7 @@ The reader refuses newer versions, missing or conflicting fields, invalid JSON, 
 - The log names each music file that cannot open, with the reason. Without the app, `Player.take_file_problems` gives the same text.
 - A game that ships the engine names the copyright of the decoder. The texts are in `modules/foundation/platform/vorbis/libogg/COPYING` and `modules/foundation/platform/vorbis/libvorbis/COPYING`.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
+- `app.sound_cost()` gives the time that the last block of sound took, the longest time since the sound started, and the number of blocks that took longer to make than they play. It gives nothing without a sound output and before the first block. The tab Speed of the editor and the command `profile` show the same values.
 
 Call `setup.duck_under(music_group, speech_group)` to lower a group under dialogue. Both groups must already exist. The optional `game_audio.Ducking` settings use a threshold in dB, a positive reduction in dB and attack, hold and release times in seconds.
 
