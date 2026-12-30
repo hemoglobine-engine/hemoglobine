@@ -666,7 +666,7 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | glTF input | Shared file fields | Stored data and renderer behavior |
 |---|---|---|
 | Base colour factor and texture | `color`, `opacity`, `base_color_map` | Linear factor times sRGB BC7 colour. Masked and blended maps retain alpha. Shared colours use sRGB hex |
-| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance |
+| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance. A shared file with a normal map and no `metallic_roughness_map` gets that variance [from the normal map](../model_format.md#textures) |
 | Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
 | Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
 | Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |

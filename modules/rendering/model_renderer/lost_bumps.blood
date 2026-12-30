@@ -1,0 +1,236 @@
+namespace model_renderer
+
+// A smaller level of a normal map holds the average of its normals with the length 1 again. How much shorter that average was says how many bumps the level has lost, and those make the surface rougher (Toksvig, "Mipmapping Normal Maps", 2005).
+// `tools/textures.py` puts them into the roughness texture if both maps lie equally on the model. For each other material they stand in a picture beside the normal map, with a pixel for each of its pixels.
+
+priv const BLOCK_SIDE: u64 = 4
+priv const BLOCK_PIXELS: u64 = BLOCK_SIDE * BLOCK_SIDE
+// One channel of a BC5 block, which is a whole BC4 block (Microsoft, "Texture Block Compression in Direct3D 11").
+priv const CHANNEL_BYTES: u64 = 8
+// What a pixel of the average holds: x, y and z.
+priv const AVERAGE_STRIDE: u64 = 3
+
+// The roughness texture of the importer lies like the normal map and has the lost bumps in it. Without such a texture a roughness of 1 cannot grow.
+priv fn lacks_lost_bumps(material: models.Material) -> bool {
+    let .Some(bumps) = material.normal_map else { return false }
+    let .Some(surface) = material.metallic_roughness_map else { return material.roughness < 1.0 }
+    !lies_equally(bumps, surface)
+}
+
+// The scale of the normal map changes how much the normals differ, so each scale has a picture of its own.
+priv fn lost_bumps_name(file: str, normal_scale: f32) -> str { "$file, lost bumps at scale $normal_scale" }
+
+priv fn find_image(images: [TextureImage], file: str) -> Option<u64> { images.find_index({ image => image.file == file }) }
+
+// The normal maps among `images` for which this model still needs such a picture, each with its scale. Only a BC5 texture can have one, which is what `tools/textures.py` makes of a normal map.
+fn find_lost_bumps(mesh: models.Model, images: [TextureImage]) -> Vec<(u64, f32)> {
+    let names: Vec<str> = []
+    let work: Vec<(u64, f32)> = []
+    for material in mesh.materials {
+        if !lacks_lost_bumps(material) { continue }
+        let .Some(bumps) = material.normal_map else { continue }
+        let .Some(source) = find_image(images, mesh.pictures[bumps.picture]) else { continue }
+        let name = lost_bumps_name(images[source].file, material.normal_scale)
+        if images[source].format != .Bc5 || names.contains(name) || find_image(images, name).is_some() { continue }
+        names.push(name)
+        work.push((source, material.normal_scale))
+    }
+    work
+}
+
+// Puts the pictures that the materials of a model need beside its textures. `Renderer.load_models` finds them there by their names.
+pub fn add_lost_bumps(mut images: Vec<TextureImage>, mesh: models.Model) needs { std.tasks.Tasks } {
+    let made = std.tasks.par_map_dynamic(find_lost_bumps(mesh, images), 1, { job => lost_bumps_of(images[job.0], job.1) })
+    images.append_move(move made)
+}
+
+// Points the materials of a model at the pictures of `add_lost_bumps` that lie among its textures.
+fn use_lost_bumps(mut mesh: models.Model, images: [TextureImage]) {
+    for number in 0..mesh.materials.len() {
+        if !lacks_lost_bumps(mesh.materials[number]) { continue }
+        let .Some(bumps) = mesh.materials[number].normal_map else { continue }
+        let name = lost_bumps_name(mesh.pictures[bumps.picture], mesh.materials[number].normal_scale)
+        if find_image(images, name).is_none() { continue }
+        let picture = mesh.pictures.find_index({ file => file == name }) ?? mesh.pictures.len()
+        if picture == mesh.pictures.len() { mesh.pictures.push(name) }
+        mesh.materials[number].lost_bumps_picture = .Some(picture)
+    }
+}
+
+// The bytes that `lost_bumps_of` holds for a while for the averages.
+fn TextureImage.lost_bumps_work(bumps: TextureImage) -> u64 { std.num.max(bumps.width / 2, 1) * std.num.max(bumps.height / 2, 1) * AVERAGE_STRIDE * std.mem.size_of<f32>() }
+
+// The bytes of the picture that `lost_bumps_of` makes.
+fn TextureImage.lost_bumps_bytes(bumps: TextureImage) -> u64 {
+    let bytes: u64 = 0
+    for level in 0..bumps.level_count { bytes += platform.PixelFormat.Bc4.image_bytes(std.num.max(bumps.width >> level.to_u32(), 1), std.num.max(bumps.height >> level.to_u32(), 1)) }
+    bytes
+}
+
+// How a pixel of one side goes into the next smaller level: this share of it into the pixel `to`, and the rest into the one after it. Only an odd side divides a pixel.
+@derive(Copy) priv struct Split { to: u64, share: f32 }
+
+priv fn split_side(side: u64) -> Vec<Split> {
+    let half = std.num.max(side / 2, 1)
+    // In units where a pixel is `half` wide and one of the smaller level `side`.
+    [Split { to: i * half / side, share: std.f32.min(((i * half / side + 1) * side - i * half).to_f32() / half.to_f32(), 1.0) } for i in 0..side]
+}
+
+// The averages of the normals over the pixels of a level. They keep their own length.
+priv struct Averages { width: u64, height: u64, numbers: Vec<f32> }
+
+priv fn Averages.below(width: u64, height: u64) -> Averages {
+    let half_width = std.num.max(width / 2, 1)
+    let half_height = std.num.max(height / 2, 1)
+    Averages { width: half_width, height: half_height, numbers: Vec.filled(half_width * half_height * AVERAGE_STRIDE, 0.0) }
+}
+
+priv fn Averages.add(mut averages: Averages, across: Split, down: Split, x: f32, y: f32, z: f32) {
+    for row in 0..2u64 {
+        let down_share = if row == 0 { down.share } else { 1.0 - down.share }
+        if down_share <= 0.0 { continue }
+        for col in 0..2u64 {
+            let share = down_share * (if col == 0 { across.share } else { 1.0 - across.share })
+            if share <= 0.0 { continue }
+            let at = ((down.to + row) * averages.width + across.to + col) * AVERAGE_STRIDE
+            averages.numbers[at] += x * share
+            averages.numbers[at + 1] += y * share
+            averages.numbers[at + 2] += z * share
+        }
+    }
+}
+
+// The sums are over so many pixels of the larger level.
+priv fn Averages.divide(mut averages: Averages, width: u64, height: u64) {
+    let share = (averages.width * averages.height).to_f32() / (width * height).to_f32()
+    for i in 0..averages.numbers.len() { averages.numbers[i] *= share }
+}
+
+priv fn Averages.next(averages: Averages) -> Averages {
+    let smaller = Averages.below(averages.width, averages.height)
+    let across = split_side(averages.width)
+    let down = split_side(averages.height)
+    for y in 0..averages.height { for x in 0..averages.width {
+        let at = (y * averages.width + x) * AVERAGE_STRIDE
+        smaller.add(across[x], down[y], averages.numbers[at], averages.numbers[at + 1], averages.numbers[at + 2])
+    } }
+    smaller.divide(averages.width, averages.height)
+    smaller
+}
+
+// The eight steps between the two ends of a block, or six steps with 0 and 1.
+priv fn read_channel(bytes: [u8], at: u64) -> [f32; 16] {
+    let word = std.bytes.load_u64_le(bytes, at)
+    let first = (word & 255).to_f32() / 255.0
+    let last = (word >> 8 & 255).to_f32() / 255.0
+    let steps: [f32; 8] = [first, last, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let between: u64 = if first > last { 7 } else { 5 }
+    for i in 1..between { steps[i + 1] = first + (last - first) * i.to_f32() / between.to_f32() }
+    let out: [f32; 16] = [0.0; 16]
+    for i in 0..BLOCK_PIXELS { out[i] = steps[word >> (16 + 3 * i).to_u32() & 7] }
+    out
+}
+
+// The first smaller level. A normal is what `bumped_normal` in shaders/materials.slang makes of the texel, before the surface turns it.
+priv fn first_averages(bumps: TextureImage, normal_scale: f32) -> Averages {
+    let averages = Averages.below(bumps.width, bumps.height)
+    let across = split_side(bumps.width)
+    let down = split_side(bumps.height)
+    let at = bumps.first_byte
+    let top: u64 = 0
+    while top < bumps.height {
+        let left: u64 = 0
+        while left < bumps.width {
+            let red = read_channel(bumps.data, at)
+            let green = read_channel(bumps.data, at + CHANNEL_BYTES)
+            at += 2 * CHANNEL_BYTES
+            for i in 0..BLOCK_PIXELS {
+                let x = left + i % BLOCK_SIDE
+                let y = top + i / BLOCK_SIDE
+                if x >= bumps.width || y >= bumps.height { continue }
+                let slope_x = 2.0 * red[i] - 1.0
+                let slope_y = 2.0 * green[i] - 1.0
+                let z = std.f32.sqrt(std.f32.max(1.0 - slope_x * slope_x - slope_y * slope_y, 0.0))
+                let wide = slope_x * normal_scale
+                let high = slope_y * normal_scale
+                let length = std.f32.sqrt(wide * wide + high * high + z * z)
+                // A normal that lies flat with a scale of 0 has no direction left.
+                if length > 0.0 { averages.add(across[x], down[y], wide / length, high / length, z / length) }
+            }
+            left += BLOCK_SIDE
+        }
+        top += BLOCK_SIDE
+    }
+    averages.divide(bumps.width, bumps.height)
+    averages
+}
+
+// The roughness that the lost bumps give a mirror, in 255 steps. `rougher` in shaders/materials.slang joins it with the roughness of the material.
+// Toksvig turns the power s of a highlight into s * length / (length + s * (1 - length)). With s = 2 / alpha^2 - 2 (Walter and others, "Microfacet Models for Refraction through Rough Surfaces", 2007) the square of alpha of a mirror becomes more / (1 + more), where more = 2 * (1 - length) / length. Alpha is the square of the roughness.
+priv fn lost_roughness(length: f32, rounding: f32) -> u8 {
+    let lost = 1.0 - length - rounding
+    if lost <= 0.0 { return 0 }
+    let more = 2.0 * lost
+    (255.0 * std.f32.sqrt(std.f32.sqrt(more / (length + more))) + 0.5).to_u32().to_u8()
+}
+
+// The whole of a picture that lies beside `bumps`, in BC4. Its largest level is 0 everywhere, because nothing is lost there.
+fn lost_bumps_of(bumps: TextureImage, normal_scale: f32) -> TextureImage {
+    let image = TextureImage {
+        file: lost_bumps_name(bumps.file, normal_scale), width: bumps.width, height: bumps.height, format: .Bc4, level_count: bumps.level_count
+        data: Vec.filled(platform.PixelFormat.Bc4.image_bytes(bumps.width, bumps.height), 0)
+    }
+    if bumps.level_count == 1 { return image }
+    // Steps of 1 / 255 between 0 and 1 are steps of 2 / 255 in a slope, and rounding to a step has a variance of step * step / 12. Two slopes with that variance make the average shorter by it. So much of the loss is no bump of the picture.
+    let step = 2.0 / 255.0 * normal_scale
+    let rounding = step * step / 12.0
+    let averages = first_averages(bumps, normal_scale)
+    for level in 1..bumps.level_count {
+        if level > 1 { averages = averages.next() }
+        push_level(mut image.data, averages, rounding)
+    }
+    image
+}
+
+priv fn push_level(mut data: Vec<u8>, averages: Averages, rounding: f32) {
+    let values: Vec<u8> = Vec.with_capacity(averages.width * averages.height)
+    for i in 0..averages.width * averages.height {
+        let x = averages.numbers[i * AVERAGE_STRIDE]
+        let y = averages.numbers[i * AVERAGE_STRIDE + 1]
+        let z = averages.numbers[i * AVERAGE_STRIDE + 2]
+        values.push(lost_roughness(std.f32.sqrt(x * x + y * y + z * z), rounding))
+    }
+    let top: u64 = 0
+    while top < averages.height {
+        let left: u64 = 0
+        while left < averages.width {
+            let block: [u8; 16] = [0; 16]
+            for i in 0..BLOCK_PIXELS {
+                let x = std.num.min(left + i % BLOCK_SIDE, averages.width - 1)
+                let y = std.num.min(top + i / BLOCK_SIDE, averages.height - 1)
+                block[i] = values[y * averages.width + x]
+            }
+            push_channel(mut data, block)
+            left += BLOCK_SIDE
+        }
+        top += BLOCK_SIDE
+    }
+}
+
+// The ends of the block are its largest and its smallest number, and each pixel takes the nearest of the eight steps between them.
+priv fn push_channel(mut data: Vec<u8>, block: [u8; 16]) {
+    let largest: u8 = 0
+    let smallest: u8 = 255
+    for value in block {
+        largest = std.num.max(largest, value)
+        smallest = std.num.min(smallest, value)
+    }
+    let word = largest.to_u64() | smallest.to_u64() << 8
+    let range = (largest - smallest).to_u64()
+    if range > 0 { for i in 0..BLOCK_PIXELS {
+        let step = ((largest - block[i]).to_u64() * 14 + range) / (2 * range)
+        let code: u64 = if step == 0 { 0 } else if step == 7 { 1 } else { step + 1 }
+        word |= code << (16 + 3 * i).to_u32()
+    } }
+    for i in 0..CHANNEL_BYTES { data.push((word >> (8 * i).to_u32() & 255).to_u8()) }
+}
