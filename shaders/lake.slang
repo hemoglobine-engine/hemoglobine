@@ -3,8 +3,9 @@
 #include "flat_renderer_fog.slang"
 #include "screen_trace.slang"
 #include "sky_openness.slang"
+#include "gerstner_wave.slang"
 
-struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; float3 flow : FLOW; float4 foam : FOAM; float2 current : CURRENT; };
+struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; float3 flow : FLOW; float4 foam : FOAM; float2 current : CURRENT; float3 still : STILL; };
 
 [shader("vertex")]
 LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
@@ -14,6 +15,7 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
     out.foam = lake_foams.bodies[uint(vertices[vertex_id].flow.w)];
     out.current = vertices[vertex_id].current;
     out.depth = vertices[vertex_id].position.w;
+    out.still = gerstner_move(out.depth, out.world, out.depth);
     out.position = to_clip(out.world);
     return out;
 }
@@ -78,7 +80,7 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
         foam = smoothstep(0.62, 0.9, detail) * 0.4 * current_weight;
         slope += (detail - 0.5) * 0.16 * current_weight;
     }
-    float3 normal = normalize(float3(-slope.x, 1, -slope.y));
+    float3 normal = gerstner_tilt(normalize(float3(-slope.x, 1, -slope.y)), in.still);
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
     float3 reflected = reflect(-to_eye, normal);
     reflected.y = abs(reflected.y);
@@ -110,14 +112,17 @@ float4 flow_picture_lake_fs(LakeFragment in) : SV_Target { return rippled_lake(i
 // The same periodic field displaces vertices and gives the fragment its normal. `has_flow` is a constant for each call.
 [ForceInline] LakeFragment raised_lake(uint vertex_id, bool has_flow) {
     float4 p = vertices[vertex_id].position;
+    float3 world = p.xyz;
+    float depth = p.w;
+    float3 still = gerstner_move(p.w, world, depth);
     float height = 0;
     if (has_flow) {
-        float2 current = current_at(p.xz, vertices[vertex_id].current);
-        for (int i = 0; i < 2; i++) if (flow_cycle.shares[i] > 0) height += flow_cycle.shares[i] * sample_tile_base(wave_map, (p.xz - current * flow_cycle.meters[i]) * optics.absorption.w).z;
-    } else height = sample_tile_base(wave_map, p.xz * optics.absorption.w).z;
+        float2 current = current_at(world.xz, vertices[vertex_id].current);
+        for (int i = 0; i < 2; i++) if (flow_cycle.shares[i] > 0) height += flow_cycle.shares[i] * sample_tile_base(wave_map, (world.xz - current * flow_cycle.meters[i]) * optics.absorption.w).z;
+    } else height = sample_tile_base(wave_map, world.xz * optics.absorption.w).z;
     float displacement = height * smoothstep(0.0, 0.5, p.w);
-    float3 world = p.xyz + float3(0, displacement, 0);
-    return { to_clip(world), world, p.w + displacement, float3(0), lake_foams.bodies[uint(vertices[vertex_id].flow.w)], vertices[vertex_id].current };
+    world += float3(0, displacement, 0);
+    return { to_clip(world), world, depth + displacement, float3(0), lake_foams.bodies[uint(vertices[vertex_id].flow.w)], vertices[vertex_id].current, still };
 }
 
 [shader("vertex")]
@@ -192,7 +197,7 @@ static const float MIRROR_THICKNESS = 4.0, HIDDEN_LIGHT = 0.06;
     } else wave = sample_repeating(wave_map, uv, view.texture_bias);
     float pixel_size = 1 / (pixels_per_meter_at(distance(in.world, view.eye.xyz)) * max(abs(to_eye.y), 0.05));
     float2 slope = wave.xy * smoothstep(0.0, 0.5, in.depth) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
-    float3 normal = normalize(float3(-slope.x, 1, -slope.y));
+    float3 normal = gerstner_tilt(normalize(float3(-slope.x, 1, -slope.y)), in.still);
     // Snell refraction from air to water and Schlick's Fresnel approximation.
     float3 ray = refract(-to_eye, normal, 1.0 / 1.333);
     float path;
