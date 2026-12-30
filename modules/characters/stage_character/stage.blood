@@ -1,0 +1,629 @@
+namespace stage_character
+
+// An imported character on a timeline: its place, its clips, its feet and its gaze at any time. It draws nothing.
+
+// Metres, seconds and degrees. Y is up. `turn` is the rotation about Y as `Imported.place` takes it: at 0 the character stands
+// as its file gives it, like a placed object without a rotation. An imported character then looks along -Z.
+pub struct Key {
+    pub time: f32
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub turn: f32 = 0.0
+    pub size: f32 = 1.0
+    // Empty: the clip of the key before goes on. Before the first name the rest pose stands.
+    pub clip: str = ""
+    // Seconds in the clip. With a crossfade into a walk, 0 takes the moment that fits the feet: the phase of the walk before,
+    // or the middle of a step when the character stands. Any other value is taken as it is.
+    pub start: f32 = 0.0
+    // Seconds. 0 cuts: the body jumps into the new clip, and only the feet still step.
+    pub crossfade: f32 = 0.0
+    // One loop of the clip covers this distance on the ground. 0 plays the clip in real time.
+    pub stride: f32 = 0.0
+}
+
+pub struct StageError { pub message: str }
+
+pub struct Options {
+    // Height of the ground in the space of the model: `Imported.bounds.min.y`.
+    pub floor: f32 = 0.0
+    // The end of the timeline. The steps of the feet are planned up to here.
+    pub until: f32 = 0.0
+    pub hold_feet: bool = true
+}
+
+// One moment. `pose` is in the space of the model, as `Imported.matrices` takes it. `root` places it in the world.
+pub struct Frame { pub root: Root, pub pose: Vec<skeleton.BoneTransform> }
+
+@derive(Copy) priv struct Node {
+    time: f32, position: math.Vec3, turn: f32, size: f32, stride: f32
+    velocity: math.Vec3 = math.Vec3.ZERO, turn_rate: f32 = 0.0, size_rate: f32 = 0.0
+    // First entry of this segment in the table of the travelled way, and the count of its steps.
+    cell: u64 = 0, cells: u64 = 0
+    phase: f32 = 0.0
+}
+
+// One clip from the key that starts it to the key that starts another one.
+@derive(Copy) priv struct Take {
+    facts: u64, first: u64, start: f32, fade: f32
+    end: f32 = std.f32.INFINITY, end_node: u64 = 0, end_phase: f32 = 0.0, end_fade: f32 = 0.0, slack: f32 = 0.0
+}
+
+// The change from the clip to the held foot at one end of a contact, and its speed.
+@derive(Copy) priv struct Handover { at: Shift = Shift {}, speed: Shift = Shift {} }
+
+priv struct Contact {
+    from: f32
+    to: f32
+    print: Print
+    // The foot leaves this print by a step that the clip does not have.
+    steps: bool = false
+    lands: Handover = Handover {}
+    leaves: Handover = Handover {}
+}
+
+pub struct Stage {
+    // What this body cannot do, as sentences for the person. Empty for a body with two human legs and a head.
+    pub limits: Vec<str> = []
+    // Left foot, then right foot. Empty when the rig has no two human legs.
+    priv contacts: Vec<Vec<Contact>> = []
+    priv nodes: Vec<Node> = []
+    priv way: Vec<f32> = []
+    priv takes: Vec<Take> = []
+    priv facts: Vec<ClipFacts> = []
+    priv legs: Vec<Leg> = []
+    priv windows: Vec<Window> = []
+    // One entry, or none for a body without a gaze.
+    priv gaze: Vec<GazeBones> = []
+}
+
+// TIME-8, fixed length of older systems, and the longest cubic of FEET-14.
+priv const RELEASE: f32 = 0.33
+// Table 6-1, slowest walk: 76 steps per minute, 0.650 of the stride on the ground.
+priv const PERIOD: f32 = 1.578_947
+priv const DUTY: f32 = 0.65
+// Table 6-1 and `ball_up_mL`, slowest walk: clearance in metres, rise of the ball and stride as shares of L.
+priv const CLEARANCE: f32 = 0.0133
+priv const BALL_RISE: f32 = 0.0719
+priv const FULL_STRIDE: f32 = 1.227
+// The shortest cubic of FEET-14.
+priv const SHORTEST_STEP: f32 = 0.17
+// MOVE-3. A standing foot that is closer to its place stays.
+priv const NEAR: f32 = 0.02
+// FEET-14. A foot that is farther from the clip lets go.
+priv const FAR: f32 = 0.2
+// MOVE-4
+const MOST_TURN: f32 = 75.0
+
+// Once for each character, and again when its keys change. The rig is `Imported.rig`.
+pub fn Stage.prepare(rig: skeleton.Rig, keys: [Key], options: Options = Options {}) -> Stage fails { StageError } {
+    if keys.len() == 0 { fail StageError { message: "The character has no key." } }
+    let legs = find_legs(rig, options.floor)
+    let stage = Stage { legs: move legs }
+    for i in 0..keys.len() {
+        let key: view Key = keys[i]
+        if key_problem(rig, key) is .Some(detail) { fail StageError { message: "Key ${i + 1}. $detail" } }
+        if i > 0 && key.time <= keys[i - 1].time { fail StageError { message: "Key ${i + 1}. Put the keys in increasing time order." } }
+        let turn = key.turn
+        // TIME-5. The short way round.
+        if i > 0 { turn = stage.nodes[i - 1].turn + skeleton.wrap_angle((key.turn - stage.nodes[i - 1].turn) * RADIANS) / RADIANS }
+        stage.nodes.push(Node { time: key.time, position: key.position, turn, size: key.size, stride: key.stride })
+    }
+    stage.measure_way()
+    stage.measure_takes(rig, keys)
+    if stage.legs.len() != 2 {
+        stage.limits.push("The character does not have two human legs with names that the engine knows. It plays its clips and moves, but its feet can slide and it does not look at a target.")
+        return stage
+    }
+    if options.hold_feet {
+        stage.plan_feet(rig, options.until)
+        stage.find_windows()
+    }
+    try { stage.gaze.push(GazeBones.new(rig, options.floor)?) } catch {
+        StageError { message } => stage.limits.push("The character does not look at a target. $message")
+    }
+    stage
+}
+
+priv fn key_problem(rig: skeleton.Rig, key: Key) -> Option<str> {
+    for x in [key.time, key.position.x, key.position.y, key.position.z, key.turn, key.size, key.start, key.crossfade, key.stride] {
+        if !std.f32.is_finite(x) { return .Some("Enter finite values.") }
+    }
+    if key.size <= 0.0 { return .Some("Use a size above 0.") }
+    if key.start < 0.0 || key.crossfade < 0.0 || key.stride < 0.0 { return .Some("Use 0 or more for start time, crossfade and stride length.") }
+    if key.clip == "" { .None } else { clip_problem(rig, key.clip) }
+}
+
+// TIME-11 for a place: the mean of both slopes, 0 when the way turns back, at most 3 times the smaller one.
+priv fn key_speed(before: math.Vec3, after: math.Vec3) -> math.Vec3 {
+    if before.dot(after) < 0.0 { return math.Vec3.ZERO }
+    let mean = before.add(after).scale(0.5)
+    let most = 3.0 * std.f32.min(before.length(), after.length())
+    let long = mean.length()
+    if long > most { mean.scale(most / long) } else { mean }
+}
+
+priv fn Stage.measure_way(mut stage: Stage) {
+    let last = stage.nodes.len() - 1
+    for i in 1..std.num.max(last, 1) {
+        let (a, b, c) = (stage.nodes[i - 1], stage.nodes[i], stage.nodes[i + 1])
+        let before = 1.0 / (b.time - a.time)
+        let after = 1.0 / (c.time - b.time)
+        stage.nodes[i].velocity = key_speed(b.position.sub(a.position).scale(before), c.position.sub(b.position).scale(after))
+        let rates = key_speed(math.Vec3.new((b.turn - a.turn) * before, 0.0, 0.0), math.Vec3.new((c.turn - b.turn) * after, 0.0, 0.0))
+        stage.nodes[i].turn_rate = rates.x
+        let growth = key_speed(math.Vec3.new((b.size - a.size) * before, 0.0, 0.0), math.Vec3.new((c.size - b.size) * after, 0.0, 0.0))
+        stage.nodes[i].size_rate = growth.x
+    }
+    let total = 0.0f64
+    for i in 0..last {
+        let long = stage.nodes[i + 1].time - stage.nodes[i].time
+        let cells = std.num.max(std.f32.ceil(long / STEP).to_u64(), 1)
+        stage.nodes[i].cell = stage.way.len()
+        stage.nodes[i].cells = cells
+        let at = stage.nodes[i].position
+        for k in 0..cells {
+            stage.way.push(total.to_f32())
+            let next = stage.place_in(i, (k + 1).to_f32() / cells.to_f32()).position
+            total += next.distance(at).to_f64()
+            at = next
+        }
+    }
+    stage.nodes[last].cell = stage.way.len()
+    stage.way.push(total.to_f32())
+}
+
+priv fn hermite(a: math.Vec3, b: math.Vec3, from: math.Vec3, to: math.Vec3, long: f32, x: f32) -> math.Vec3 {
+    let x2 = x * x
+    let x3 = x2 * x
+    a.scale(2.0 * x3 - 3.0 * x2 + 1.0).add(b.scale(3.0 * x2 - 2.0 * x3)).add(from.scale((x3 - 2.0 * x2 + x) * long)).add(to.scale((x3 - x2) * long))
+}
+
+@derive(Copy) priv struct Place { position: math.Vec3, turn: f32, size: f32 }
+
+priv fn Stage.place_in(stage: Stage, i: u64, x: f32) -> Place {
+    let a = stage.nodes[i]
+    let b = stage.nodes[i + 1]
+    let long = b.time - a.time
+    let rest = hermite(math.Vec3.new(a.turn, a.size, 0.0), math.Vec3.new(b.turn, b.size, 0.0), math.Vec3.new(a.turn_rate, a.size_rate, 0.0), math.Vec3.new(b.turn_rate, b.size_rate, 0.0), long, x)
+    // Relative to the key, so that a place far from the origin keeps its digits.
+    Place { position: a.position.add(hermite(math.Vec3.ZERO, b.position.sub(a.position), a.velocity, b.velocity, long, x)), turn: rest.x, size: rest.y }
+}
+
+priv fn Stage.segment(stage: Stage, time: f32) -> u64 {
+    let i = stage.nodes.len() - 1
+    while i > 0 && stage.nodes[i].time > time { i -= 1 }
+    i
+}
+
+priv fn Stage.place(stage: Stage, time: f32) -> Place {
+    let i = stage.segment(time)
+    let a = stage.nodes[i]
+    if i + 1 == stage.nodes.len() || time <= a.time { return Place { position: a.position, turn: a.turn, size: a.size } }
+    stage.place_in(i, (time - a.time) / (stage.nodes[i + 1].time - a.time))
+}
+
+priv fn Place.root(place: Place) -> Root { Root { position: place.position, rotation: math.Quat.from_rotation_y(place.turn * RADIANS), size: place.size } }
+
+// Where the character stands and faces. The same at every call for the same time.
+pub fn Stage.root(stage: Stage, time: f32) -> Root { stage.place(time).root() }
+
+// Metres on the ground since the first key.
+pub fn Stage.travelled(stage: Stage, time: f32) -> f32 {
+    let i = stage.segment(time)
+    let node = stage.nodes[i]
+    if node.cells == 0 || time <= node.time { return stage.way[node.cell] }
+    let x = (time - node.time) / (stage.nodes[i + 1].time - node.time) * node.cells.to_f32()
+    let k = std.num.min(std.f32.floor(x).to_u64(), node.cells - 1)
+    let from = stage.place_in(i, k.to_f32() / node.cells.to_f32()).position
+    stage.way[node.cell + k] + stage.place_in(i, x / node.cells.to_f32()).position.distance(from)
+}
+
+priv fn Stage.measure_takes(mut stage: Stage, rig: skeleton.Rig, keys: [Key]) {
+    for i in 0..keys.len() {
+        let key: view Key = keys[i]
+        let first = if i > 0 { stage.takes[stage.takes.len() - 1].first } else { 0 }
+        let continues = i > 0 && (key.clip == "" || key.clip == keys[first].clip && key.start == keys[first].start)
+        if i > 0 {
+            let before = stage.nodes[i - 1]
+            let m = stage.takes.len() - 1
+            let duration = stage.facts[stage.takes[m].facts].duration
+            let phase = before.phase + stage.loops(i - 1, stage.nodes[i].time, duration)
+            if continues {
+                stage.nodes[i].phase = phase
+                continue
+            }
+            stage.takes[m].end = key.time
+            stage.takes[m].end_node = i
+            stage.takes[m].end_phase = phase
+            stage.takes[m].end_fade = key.crossfade
+            // TIME-8. The old clip moves until it is gone, also when the body has already stopped.
+            if before.stride > 0.0 { stage.takes[m].slack = 1.0 - skeleton.saturate(stage.nodes[i].velocity.length() * duration / before.stride) }
+        }
+        let facts = stage.facts.len()
+        for take in stage.takes { if keys[take.first].clip == key.clip { facts = take.facts } }
+        if facts == stage.facts.len() { stage.facts.push(if find_clip(rig, key.clip) is .Some(clip) { ClipFacts.measure(rig, clip, stage.legs) } else { ClipFacts.rest() }) }
+        let duration = stage.facts[facts].duration
+        stage.nodes[i].phase = if duration > 0.0 { key.start / duration } else { 0.0 }
+        if i > 0 && key.start == 0.0 && key.crossfade > 0.0 && stage.facts[facts].walks() { stage.nodes[i].phase = stage.fitting_phase(i, facts) }
+        stage.takes.push(Take { facts, first: i, start: key.time, fade: if i == 0 { 0.0 } else { key.crossfade } })
+    }
+}
+
+// TIME-7. Two walks change at the same phase, counted from the landing of the left foot.
+// From standing, one foot already carries the body in the middle of its step and the other one lifts: the left one for a turn to the left (MOVE-2).
+priv fn Stage.fitting_phase(stage: Stage, i: u64, facts: u64) -> f32 {
+    let before = stage.takes[stage.takes.len() - 1]
+    let old: view ClipFacts = stage.facts[before.facts]
+    let new: view ClipFacts = stage.facts[facts]
+    if old.walks() {
+        let phase = new.contacts[0][0].from + before.end_phase - old.contacts[0][0].from
+        return phase - std.f32.floor(phase)
+    }
+    let carries: u64 = if i + 1 < stage.nodes.len() && stage.nodes[i + 1].turn > stage.nodes[i].turn { 1 } else { 0 }
+    let middle = 0.5 * (new.contacts[carries][0].from + new.contacts[carries][0].to)
+    middle - std.f32.floor(middle)
+}
+
+// Loops from key `i` to a time, by the pace of that key: the way on the ground, or real time.
+priv fn Stage.loops(stage: Stage, i: u64, time: f32, duration: f32) -> f32 {
+    let node = stage.nodes[i]
+    if duration <= 0.0 { return 0.0 }
+    if node.stride > 0.0 { (stage.travelled(time) - stage.way[node.cell]) / node.stride } else { (time - node.time) / duration }
+}
+
+fn Stage.phase(stage: Stage, take: Take, time: f32) -> f32 {
+    let duration = stage.facts[take.facts].duration
+    if duration <= 0.0 { return 0.0 }
+    if time < take.end {
+        let i = std.num.max(stage.segment(time), take.first)
+        return stage.nodes[i].phase + stage.loops(i, std.f32.max(time, take.start), duration)
+    }
+    let old = stage.nodes[take.end_node - 1]
+    if old.stride <= 0.0 { return take.end_phase + (time - take.end) / duration }
+    let x = if take.end_fade > 0.0 { skeleton.saturate((time - take.end) / take.end_fade) } else { 0.0 }
+    let more = take.slack * take.end_fade / duration * (x * x * x - 0.5 * x * x * x * x)
+    take.end_phase + (stage.travelled(time) - stage.way[stage.nodes[take.end_node].cell]) / old.stride + more
+}
+
+priv fn Stage.newest(stage: Stage, time: f32) -> u64 {
+    let m = stage.takes.len() - 1
+    while m > 0 && stage.takes[m].start > time { m -= 1 }
+    m
+}
+
+priv fn Take.weight(take: Take, time: f32) -> f32 { if take.fade <= 0.0 { 1.0 } else { skeleton.smoothstep(0.0, 1.0, (time - take.start) / take.fade) } }
+
+priv fn Stage.local_pose(stage: Stage, rig: skeleton.Rig, time: f32) -> Vec<skeleton.BoneTransform> {
+    let newest = stage.newest(time)
+    let base = newest
+    while base > 0 && stage.takes[base].weight(time) < 1.0 { base -= 1 }
+    let out = stage.take_pose(rig, stage.takes[base], time)
+    for m in base + 1..newest + 1 {
+        let share = stage.takes[m].weight(time)
+        let over = stage.take_pose(rig, stage.takes[m], time)
+        for i in 0..out.len() {
+            out[i] = skeleton.BoneTransform { position: out[i].position.lerp(over[i].position, share), rotation: out[i].rotation.slerp(over[i].rotation, share) }
+        }
+    }
+    out
+}
+
+priv fn Stage.take_pose(stage: Stage, rig: skeleton.Rig, take: Take, time: f32) -> Vec<skeleton.BoneTransform> {
+    let facts: view ClipFacts = stage.facts[take.facts]
+    let phase = stage.phase(take, time)
+    let moment = facts.moment(rig, phase)
+    [facts.bone(rig, phase, moment, i) for i in 0..rig.parents.len()]
+}
+
+// The pose of the clips with the whole body turned as the hips turn for the look, about the middle between both feet.
+// The feet and the parts above the hips are placed afterwards.
+priv fn Stage.body_pose(stage: Stage, rig: skeleton.Rig, time: f32, plan: Plan) -> Vec<skeleton.BoneTransform> {
+    let local = stage.local_pose(rig, time)
+    let yaw = plan.turned(time)
+    let .Some(w) = plan.window else { return local }
+    if yaw == 0.0 { return local }
+    let middle = stage.windows[w].root.inverse_point(stage.windows[w].middle)
+    let turn = math.Quat.from_rotation_y(yaw)
+    for i in 0..local.len() {
+        if rig.parents[i] >= 0 { continue }
+        local[i] = skeleton.BoneTransform { position: middle.add(turn.mul_vec3(local[i].position.sub(middle))), rotation: turn.mul(local[i].rotation).normalize_or_identity() }
+    }
+    local
+}
+
+// The take that says when a foot stands. A standing clip takes over at once, two moving clips change at half weight.
+fn Stage.leader(stage: Stage, time: f32) -> u64 {
+    let m = stage.newest(time)
+    if m == 0 { return 0 }
+    let take = stage.takes[m]
+    let stands = stage.facts[take.facts].stands || stage.facts[stage.takes[m - 1].facts].stands
+    if !stands && time < take.start + 0.5 * take.fade { m - 1 } else { m }
+}
+
+@derive(Copy) priv struct FootState {
+    on: bool = false, take: u64 = 0, print: Print
+    // In the air: since when, the earliest landing, and whether the clip knows this swing.
+    left: f32 = 0.0, lands: f32 = 0.0, steps: bool = false, barred: bool = false
+}
+
+// The print of the clip alone at one time.
+priv fn Stage.clip_print(stage: Stage, rig: skeleton.Rig, m: u64, foot: u64, time: f32) -> Print {
+    let root = stage.root(time)
+    let facts: view ClipFacts = stage.facts[stage.takes[m].facts]
+    let phase = stage.phase(stage.takes[m], time)
+    stage.legs[foot].print_of(facts.sole(rig, stage.legs[foot], phase, facts.moment(rig, phase), root), root.size, root.position.y)
+}
+
+// A moving clip carries the foot past its print. The middle of the contact keeps both ends equally near.
+priv fn Stage.print_time(stage: Stage, m: u64, foot: u64, time: f32, until: f32) -> f32 {
+    let facts: view ClipFacts = stage.facts[stage.takes[m].facts]
+    if facts.stands { return time }
+    let end = time
+    while end < until && stage.leader(end) == m && facts.touches(foot, stage.phase(stage.takes[m], end)) { end += STEP }
+    0.5 * (time + end)
+}
+
+// The time in the air of a step that the clip does not have: that of the walk that plays, at most that of the slowest walk.
+priv fn Stage.step_time(stage: Stage, m: u64, foot: u64, time: f32) -> f32 {
+    let rate = std.f32.abs(stage.place(time + STEP).turn - stage.place(time).turn) / STEP
+    let slowest = (1.0 - DUTY) * if rate > MOST_TURN / PERIOD { MOST_TURN / rate } else { PERIOD }
+    let facts: view ClipFacts = stage.facts[stage.takes[m].facts]
+    let pace = (stage.phase(stage.takes[m], time + STEP) - stage.phase(stage.takes[m], time)) / STEP
+    if !facts.walks() || pace <= 0.0 { return slowest }
+    std.f32.min(slowest, (1.0 - facts.contacts[foot][0].to + facts.contacts[foot][0].from) / pace)
+}
+
+// FEET-3. The plan decides about contact. It depends on the keys and the clips only, so every time gives the same feet.
+priv fn Stage.plan_feet(mut stage: Stage, rig: skeleton.Rig, until: f32) {
+    stage.contacts = [[], []]
+    let from = stage.nodes[0].time
+    let last = stage.nodes[stage.nodes.len() - 1].time + stage.takes[stage.takes.len() - 1].fade
+    // Both feet may still step once each after the last key.
+    let until = std.f32.max(until, last + 4.0 * PERIOD * (1.0 - DUTY))
+    let n = std.f32.ceil((until - from) / STEP).to_u64() + 1
+    let none = Print { heel: math.Vec3.ZERO, ahead: math.Vec3.Z, yaw: 0.0 }
+    let feet = [FootState { print: none }, FootState { print: none }]
+    let before: u64 = 0
+    for i in 0..n {
+        let t = from + i.to_f32() * STEP
+        let m = stage.leader(t)
+        let stands = stage.facts[stage.takes[m].facts].stands
+        let phase = stage.phase(stage.takes[m], t)
+        let wants = [stage.facts[stage.takes[m].facts].touches(0, phase), stage.facts[stage.takes[m].facts].touches(1, phase)]
+        for f in 0..2 {
+            if feet[f].on { continue }
+            // The new clip may go on with this swing. Otherwise the foot makes a step of its own.
+            if i > 0 && m != before && (wants[f] || stands || stage.facts[stage.takes[before].facts].stands) {
+                feet[f].steps = true
+                feet[f].lands = std.f32.max(feet[f].lands, std.f32.max(feet[f].left, from) + stage.step_time(m, f, t))
+            }
+            if !wants[f] {
+                feet[f].barred = false
+                continue
+            }
+            if feet[f].barred || t < feet[f].lands { continue }
+            if i > 0 { stage.contacts[f].push(Contact { from: t, to: t, print: none }) }
+            feet[f] = FootState { on: true, take: m, print: stage.clip_print(rig, m, f, stage.print_time(m, f, t, until)) }
+            if i == 0 { stage.contacts[f].push(Contact { from: std.f32.NEG_INFINITY, to: t, print: none }) }
+            let k = stage.contacts[f].len() - 1
+            stage.contacts[f][k].print = feet[f].print
+        }
+        before = m
+        let off = [0.0f32, 0.0f32]
+        for f in 0..2 {
+            if !feet[f].on || !wants[f] { continue }
+            // The clip makes this step soon by itself.
+            if !stands && !stage.facts[stage.takes[m].facts].touches(f, stage.phase(stage.takes[m], t + stage.step_time(m, f, t))) { continue }
+            let clip = stage.clip_print(rig, m, f, t)
+            let way = stage.legs[f].way(feet[f].print, clip)
+            if !stands && stage.facts[stage.takes[feet[f].take].facts].stands {
+                // A foot of the standing clip that is behind the walk would pull the pelvis down before the walk lifts it.
+                let lag = stage.legs[f].middle(clip).sub(stage.legs[f].middle(feet[f].print))
+                if lag.dot(stage.root(t).rotation.mul_vec3(stage.facts[stage.takes[m].facts].heading)) > NEAR { off[f] = way }
+            } else if way > (if stands { NEAR } else { FAR }) { off[f] = way }
+        }
+        let first: u64 = if off[1] > off[0] { 1 } else { 0 }
+        for f in [first, 1 - first] {
+            if !feet[f].on { continue }
+            let other = feet[1 - f]
+            let steps = feet[f].take != m && (wants[f] || stage.facts[stage.takes[feet[f].take].facts].stands) || wants[f] && stands
+            if wants[f] {
+                if off[f] == 0.0 || !other.on { continue }
+            } else if !other.on && other.steps && wants[1 - f] {
+                // FEET-5. The other foot comes down first, and at once: a foot that stays behind the body pulls the pelvis down.
+                feet[1 - f].lands = std.f32.min(other.lands, std.f32.max(other.left + SHORTEST_STEP, t))
+                continue
+            }
+            let k = stage.contacts[f].len() - 1
+            stage.contacts[f][k].to = t
+            stage.contacts[f][k].steps = steps
+            feet[f] = FootState { print: none, left: t, lands: if steps && wants[f] { t + stage.step_time(m, f, t) } else { t }, steps, barred: wants[f] && !steps }
+        }
+        for f in 0..2 { if !feet[f].on && feet[f].steps && stage.contacts[f].len() > 0 { stage.contacts[f][stage.contacts[f].len() - 1].steps = true } }
+    }
+    let playing: view ClipFacts = stage.facts[stage.takes[stage.takes.len() - 1].facts]
+    let stays = playing.stands || playing.duration <= 0.0 || stage.nodes[stage.nodes.len() - 1].stride > 0.0
+    for f in 0..2 {
+        // A clip that walks on after the end of the plan takes its feet back.
+        if feet[f].on && stays { stage.contacts[f][stage.contacts[f].len() - 1].to = std.f32.INFINITY }
+        if feet[f].on && !stays { stage.contacts[f][stage.contacts[f].len() - 1].to = from + (n - 1).to_f32() * STEP }
+        for k in 0..stage.contacts[f].len() {
+            let print = stage.contacts[f][k].print
+            let (a, b) = (stage.contacts[f][k].from, stage.contacts[f][k].to)
+            if std.f32.is_finite(a) { stage.contacts[f][k].lands = stage.handover(rig, f, print, a, STEP) }
+            if std.f32.is_finite(b) { stage.contacts[f][k].leaves = stage.handover(rig, f, print, b, -STEP) }
+        }
+    }
+}
+
+// Where the character stands still on one print of each foot, long enough to turn there and back.
+priv fn Stage.find_windows(mut stage: Stage) {
+    let still: Vec<(f32, f32)> = []
+    let open: Option<f32> = .Some(std.f32.NEG_INFINITY)
+    let last = stage.nodes.len() - 1
+    for i in 0..last {
+        let (a, b) = (stage.nodes[i], stage.nodes[i + 1])
+        if a.position.distance(b.position) == 0.0 && a.turn == b.turn && a.size == b.size {
+            if open.is_none() { open = .Some(a.time) }
+            continue
+        }
+        if open is .Some(from) { still.push((from, a.time)) }
+        open = .None
+    }
+    still.push((open ?? stage.nodes[last].time, std.f32.INFINITY))
+    for (from, to) in still {
+        let root = stage.root(if std.f32.is_finite(from) { from } else { stage.nodes[0].time })
+        for l in 0..stage.contacts[0].len() {
+            for r in 0..stage.contacts[1].len() {
+                let (left, right) = (stage.contacts[0][l], stage.contacts[1][r])
+                let window = Window {
+                    from: std.f32.max(from, std.f32.max(left.from, right.from)), to: std.f32.min(to, std.f32.min(left.to, right.to)), contacts: [l, r], root
+                    middle: stage.legs[0].middle(left.print).lerp(stage.legs[1].middle(right.print), 0.5)
+                }
+                if window.to - window.from > HIPS_START + hips_time(0.0) + TURN_BACK { stage.windows.push(window) }
+            }
+        }
+    }
+}
+
+priv fn Stage.hold_at(stage: Stage, rig: skeleton.Rig, foot: u64, print: Print, time: f32) -> Shift {
+    let sole = stage.legs[foot].sole(globals(rig, stage.local_pose(rig, time)), stage.root(time))
+    stage.legs[foot].hold(print, sole)
+}
+
+// The sole meets and leaves the ground with the speed of the clip, so only the way along the ground keeps its speed.
+priv fn Stage.handover(stage: Stage, rig: skeleton.Rig, foot: u64, print: Print, time: f32, inward: f32) -> Handover {
+    let at = stage.hold_at(rig, foot, print, time)
+    let near = stage.hold_at(rig, foot, print, time + inward)
+    let way = near.move_by.sub(at.move_by).scale(1.0 / inward)
+    Handover { at, speed: Shift { move_by: math.Vec3.new(way.x, 0.0, way.z), turn: skeleton.wrap_angle(near.turn - at.turn) / inward } }
+}
+
+// TIME-9. A difference that dies away and keeps its speed at the change. `sign` is -1 toward a landing.
+priv fn Handover.left(h: Handover, since: f32, long: f32, sign: f32) -> Shift {
+    if since >= long || long <= 0.0 { return Shift {} }
+    let x = since / long
+    let a = (2.0 * x - 3.0) * x * x + 1.0
+    let b = ((x - 2.0) * x + 1.0) * x * long * sign
+    Shift { move_by: h.at.move_by.scale(a).add(h.speed.move_by.scale(b)), turn: h.at.turn * a + h.speed.turn * b }
+}
+
+// Where the body is that the feet follow: the root, turned as the hips turn for the look.
+priv fn Stage.body_root(stage: Stage, time: f32, plan: Plan) -> Root {
+    let root = stage.root(time)
+    let .Some(w) = plan.window else { return root }
+    let turn = math.Quat.from_rotation_y(plan.turned(time))
+    let middle = stage.windows[w].middle
+    Root { position: middle.add(turn.mul_vec3(root.position.sub(middle))), rotation: turn.mul(root.rotation).normalize_or_identity(), size: root.size }
+}
+
+// How far the body has turned. The steps use it both ways, so the direction that the body has at 0 does not enter.
+priv fn Root.yaw(root: Root) -> f32 {
+    let way = root.rotation.mul_vec3(math.Vec3.Z)
+    std.f32.atan2(way.x, way.z)
+}
+
+// A print seen from the body: the middle of the foot and its yaw.
+priv fn Stage.seen_print(stage: Stage, foot: u64, print: Print, time: f32, plan: Plan) -> (math.Vec3, f32) {
+    let body = stage.body_root(time, plan)
+    (body.rotation.conjugate().mul_vec3(stage.legs[foot].middle(print).sub(body.position)), print.yaw - body.yaw())
+}
+
+// MOVE-3. A step goes from print to print beside the moving body. It leaves and lands without a speed on the ground.
+// Second: how high the lowest point of the sole is.
+priv fn Stage.step(stage: Stage, foot: u64, from: Print, to: Print, start: f32, end: f32, time: f32, plan: Plan) -> (Print, f32) {
+    let long = end - start
+    let u = skeleton.saturate((time - start) / long)
+    let (a, a_yaw) = stage.seen_print(foot, from, start, plan)
+    let (b, b_yaw) = stage.seen_print(foot, to, end, plan)
+    let (a_next, a_yaw_next) = stage.seen_print(foot, from, start + STEP, plan)
+    let (b_before, b_yaw_before) = stage.seen_print(foot, to, end - STEP, plan)
+    let share = skeleton.smootherstep(u)
+    let x = ((u - 2.0) * u + 1.0) * u * long / STEP
+    let y = (u - 1.0) * u * u * long / STEP
+    let seen = a.lerp(b, share).add(a_next.sub(a).scale(x)).add(b.sub(b_before).scale(y))
+    let yaw = a_yaw + skeleton.wrap_angle(b_yaw - a_yaw) * share + skeleton.wrap_angle(a_yaw_next - a_yaw) * x + skeleton.wrap_angle(b_yaw - b_yaw_before) * y
+    let body = stage.body_root(time, plan)
+    let yaw = yaw + body.yaw()
+    let (s, c) = std.f32.sin_cos(yaw)
+    let ahead = math.Vec3.new(s, 0.0, c).scale(body.size)
+    let middle = body.position.add(body.rotation.mul_vec3(seen))
+    let leg = stage.legs[foot].length * body.size
+    let size = std.f32.min(stage.legs[foot].way(from, to) / (FULL_STRIDE * leg), 1.0)
+    // no source for the shape of the arch
+    (Print { heel: math.Vec3.new(middle.x, body.position.y, middle.z).sub(ahead.scale(stage.legs[foot].along[1] * 0.5)), ahead, yaw }, std.f32.sin(std.f32.PI * u) * (CLEARANCE + size * BALL_RISE * leg))
+}
+
+priv fn Stage.shift(stage: Stage, foot: u64, time: f32, sole: Sole, root: Root, plan: Plan) -> Shift {
+    let list: view Vec<Contact> = stage.contacts[foot]
+    let leg: view Leg = stage.legs[foot]
+    let next: u64 = 0
+    while next < list.len() && list[next].from <= time { next += 1 }
+    if next > 0 && time <= list[next - 1].to {
+        let print = list[next - 1].print
+        let .Some(w) = plan.window else { return leg.hold(print, sole) }
+        let middle = stage.windows[w].middle
+        let footing = plan.footing(foot, time)
+        let held = if footing.yaw == 0.0 { print } else { print.turned(middle, footing.yaw) }
+        let .Some(from) = footing.from else { return leg.hold(held, sole) }
+        let (now, height) = stage.step(foot, held, print.turned(middle, footing.to), from, from + FOOT_TIME, time, plan)
+        return leg.hold(now, sole).raised(height)
+    }
+    if next > 0 && next < list.len() && list[next - 1].steps {
+        let (now, height) = stage.step(foot, list[next - 1].print, list[next].print, list[next - 1].to, list[next].from, time, plan)
+        return leg.hold(now, sole).raised(height)
+    }
+    let blend = if next > 0 && next < list.len() { std.f32.min(RELEASE, list[next].from - list[next - 1].to) } else { RELEASE }
+    let out = Shift {}
+    if next > 0 { out = list[next - 1].leaves.left(time - list[next - 1].to, blend, 1.0) }
+    if next < list.len() {
+        let more = list[next].lands.left(list[next].from - time, blend, -1.0)
+        out = Shift { move_by: out.move_by.add(more.move_by), turn: out.turn + more.turn }
+    }
+    // FEET-4
+    out.raised(std.f32.max(root.position.y - sole.points[sole.lowest()].y - out.move_by.y, 0.0))
+}
+
+priv fn Shift.raised(shift: Shift, by: f32) -> Shift { Shift { move_by: shift.move_by.add(math.Vec3.Y.scale(by)), turn: shift.turn } }
+
+// The whole character at any time: place, clips, feet and gaze. The same arguments give the same bits, in any order of the calls.
+// `gaze` holds the keys of the look with the present places of their targets, or nothing.
+pub fn Stage.frame(stage: Stage, rig: skeleton.Rig, time: f32, gaze: [GazeKey]) -> Frame {
+    let root = stage.root(time)
+    let plan = if stage.gaze.len() > 0 { plan_looks(stage.gaze[0], stage.windows, gaze, root, time) } else { Plan {} }
+    let local = stage.body_pose(rig, time, plan)
+    let pose = globals(rig, local)
+    if stage.contacts.len() == 2 {
+        let shifts = [stage.shift(0, time, stage.legs[0].sole(pose, root), root, plan), stage.shift(1, time, stage.legs[1].sole(pose, root), root, plan)]
+        pose = place_feet(rig, stage.legs, mut local, root, shifts)
+    }
+    if stage.gaze.len() > 0 { stage.gaze[0].look(rig, mut pose, plan.looks, time, plan.turned(time)) }
+    Frame { root, pose }
+}
+
+// Heel, ball and tip of the toes in the world, on the sole. The left foot first.
+pub fn Stage.soles(stage: Stage, frame: Frame) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for leg in stage.legs { for p in leg.sole(frame.pose, frame.root).points { out.push(p) } }
+    out
+}
+
+// Puts the matrices of `Imported.matrices` into the world: rows of 4, 12 numbers for each bone.
+pub fn Frame.place_matrices(frame: Frame, mut matrices: [f32]) {
+    let turn = frame.root.rotation.to_mat3()
+    for i in 0..matrices.len() / 12 {
+        for c in 0..4 {
+            let v = turn.mul_vec3(math.Vec3.new(matrices[i * 12 + c], matrices[i * 12 + 4 + c], matrices[i * 12 + 8 + c])).scale(frame.root.size)
+            if c == 3 { v = v.add(frame.root.position) }
+            matrices[i * 12 + c] = v.x
+            matrices[i * 12 + 4 + c] = v.y
+            matrices[i * 12 + 8 + c] = v.z
+        }
+    }
+}
+
+// The distance that the feet of one loop cover by themselves at size 1. None for a clip that does not walk.
+pub fn natural_stride(rig: skeleton.Rig, clip: str, floor: f32 = 0.0) -> Option<f32> {
+    let .Some(found) = find_clip(rig, clip) else { return .None }
+    let facts = ClipFacts.measure(rig, found, find_legs(rig, floor))
+    if facts.stride > 0.0 { .Some(facts.stride) } else { .None }
+}
