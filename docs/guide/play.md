@@ -15,6 +15,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 | A clear shot | `fog_of_war.has_clear_line` |
 | Cover and hit chance | `combat.grid_cover`, `combat.ModifierSum`, `combat.PercentRoll` |
 | Coloured cells | `indicators.AreaRenderer` and `indicators.draw_area_outline`, in the scene pass |
+| Where and when an attack lands | `effects_view.GroundAreas`, see [marked areas](picture.md#marked-areas-on-the-ground) |
 | The unit under the pointer and the active unit | `ModelInstance.outline` |
 | Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar` |
 | Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar`. `add_amount` adds the number to the one that still shows at that place |
