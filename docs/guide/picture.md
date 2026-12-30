@@ -749,6 +749,29 @@ In the editor, turn **Light → Horizon glow** on and move **Direction** to see 
 
 The formula comes from [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L61). SANG widens the band for each roughness with numbers of its own. Here the filter that already blurs the sky for each roughness does it.
 
+### Night city in reflections
+
+A generated skyline with lit windows stands around the horizon in reflections and in the light on real materials, so metal, glass and wet streets reflect a city that nobody has to build. The sky behind the scene never shows it, and a surface without a real material does not change.
+
+```blood
+let city = flat_renderer.City { seed: 7, windows: 1.0 }
+let refusal = city.cards.add(flat_renderer.LightCard { direction: math.Vec3.new(0.4, 0.5, -1.0), half_width: 0.3, half_height: 0.08, color: math.Vec3.new(4.0, 0.6, 2.4) })
+render_settings.city = .Some(city)
+```
+
+- `skyline` is the height of the tallest blocks in radians, 0.18 as the ready value. 0 gives an open horizon.
+- `windows` is the brightness of a lit window. `window_color` is the common colour and `rare_window_color` the other one, both linear.
+- `seed` picks the city. The same seed gives the same city, byte for byte.
+- `cards.add` adds a light card: a glowing rectangle with a direction, half a width and half a height in radians, and a linear colour. It returns the reason when it refuses a card. A city holds up to 24, and card 25 is refused.
+- `reflection_height` matters in an isometric view alone. There all rays are parallel, so a flat floor would mirror one point. The reflections lie on a ceiling at this height, 14 m as the ready value, and slide over the floor as it moves. A lower ceiling makes them slide faster. The place repeats after 80 m.
+- `.None` turns the city off.
+
+Polished metal shows single windows. The filter that blurs the sky for each roughness blurs the city too, so rough metal and matt surfaces take a soft glow. The engine draws the city again only when its description or the colours of the sky change. Clouds, wind and the camera leave it alone. `app.renderer.surroundings_status().city_count` counts how often. A wrong city is refused as a wrong [glow](#horizon-glow) is.
+
+In the editor, turn **Light → Night city in reflections** on and move **Seed** to see another skyline in the running game. **Keep in level** stores it as `light.city`, and the harness takes the same record as `city` of `set_rendering`. There the skyline is in degrees.
+
+The skyline, the windows and the cards follow [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L492).
+
 ### GPU particles
 
 The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.

@@ -40,6 +40,14 @@
     return saturate(sky.all / max(1 - acos(clamp(surface.normal.y, -1.0, 1.0)) / 3.14159265, 0.5));
 }
 
+// An isometric view has one ray for all of a flat floor. There the surroundings lie on a ceiling over the world, so that they slide over the floor. The place repeats after 80 m, up to 20 m to each side (SANG at 5d13ed9b, sang/gpu_wgsl_env.blood, `env_map_reflect`).
+[ForceInline] float3 way_to_ceiling(float3 position, float3 way) {
+    float share = ceiling_share();
+    if (view.ortho_span <= 0 || share <= 0) return way;
+    float2 place = (abs(frac(position.xz / 80) * 2 - 1) * 2 - 1) * (20 * share);
+    return normalize(way + float3(place.x, 0, place.y) * (saturate(way.y * 4) * max(way.y, 0.0)));
+}
+
 // The light from the surroundings on a surface with a real material. The parts and their names in brackets are from Fdez-Aguera, "A Multiple-Scattering Microfacet Model for Real-Time Image Based Lighting", 2019: what is mirrored after one bounce (FssEss), what comes out after more of them (Fms Ems), and what is left for the colour of the surface (Edss).
 [ForceInline] ReflectedLight light_from_surroundings(SurfacePoint surface, float3 to_eye, Open sky) {
     float seen = share_of_surroundings(surface, sky) * surface.occlusion;
@@ -48,7 +56,7 @@
     // A rough surface mirrors more of what lies around its normal (Lagarde and de Rousiers 2014, `getSpecularDominantDir`, in the form of Filament).
     float a = surface.roughness * surface.roughness;
     float3 way = normalize(lerp(reflect(-to_eye, surface.normal), surface.normal, a * a));
-    float3 mirrored = light_from(way, surface.roughness) * mirrored_opening(surface, to_eye, seen) + light_in_the_dark(day, way) * mirrored_opening(surface, to_eye, surface.occlusion);
+    float3 mirrored = light_from(way_to_ceiling(surface.position, way), surface.roughness) * mirrored_opening(surface, to_eye, seen) + light_in_the_dark(day, way) * mirrored_opening(surface, to_eye, surface.occlusion);
     float3 upright = upright_reflectance(surface), once = mirrored_share(surface, to_eye);
     float2 parts = reflectance_parts(cosine_to_eye(surface, to_eye), surface.roughness);
     float lost = 1 - parts.x - parts.y;
