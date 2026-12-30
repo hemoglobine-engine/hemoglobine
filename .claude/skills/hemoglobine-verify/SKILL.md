@@ -26,7 +26,9 @@ Never play a game in real time to reach a place, and never search a picture of t
 
 ## Faults in the levels
 
-A line such as `FAIL overlap: Crate 26 stands 0.3 m deep in Pillar 6, and 0.05 m is allowed (level.json)` names the rule, the object with its number, what was measured, what is allowed, and the file. New faults come with the next answer of any tool, also for a level that you change inside of the running game and have not saved.
+A line such as `FAIL overlap: Crate 26 stands 0.3 m deep in Pillar 6, and 0.05 m is allowed (level.json) [can be repaired]` names the rule, the object with its number, what was measured, what is allowed, the file, and if the engine can repair it. New faults come with the next answer of any tool, also for a level that you change inside of the running game and have not saved.
+
+`repair_levels` mends all faults marked with `can be repaired` together, saves once, checks again and names each fault that is left. With `dry_run` it lists each change and saves nothing. Call it first with `dry_run` when a thing may stand where it does on purpose. A fault with `a person must decide` has no repair: mend its cause when the task says how, or name it to the person.
 
 Repair the cause. Nobody can mark a fault as accepted. Do not make a tolerance in `rules.json` or `kinds.json` larger to silence it: a person decides that.
 
