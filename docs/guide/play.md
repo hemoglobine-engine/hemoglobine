@@ -225,5 +225,7 @@ let _ = app.begin_scene(scene_view.camera)
 - `skip` gives all events that are left, in their order, with `is_skipped`. Change the world for each event, but show texts and play sounds only when it is not skipped.
 - At each of `confirm_times` the time stands still until `confirm`. A camera that moves at that moment stops too, so end the shot before it.
 - Shots, fades, events and confirm times stand in the order of time and within `duration`. The program stops in `play` when they do not.
+- `aim_item` and `aim_offset` of a viewpoint follow an item of the level. Pass its present place in the `targets` of `Player.view`. Without it the camera aims at `target`.
+- `shake` and `shake_speed` of a viewpoint shake the camera, in meters and in swings per second. Pass `app.canvas.accessibility.shake_scale` as the `shake_scale` of `Player.view`, so that the option of the player counts.
 - A blend keeps the horizon level.
 - `samples/short_story` shows quests, a cutscene and a talk together.
