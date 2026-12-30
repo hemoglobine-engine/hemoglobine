@@ -79,6 +79,15 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
     return is_behind ? -bumped : bumped;
 }
 
+// `lost` is the roughness that the lost bumps give a mirror, see modules/rendering/model_renderer/lost_bumps.blood. The rule of Toksvig for a material with a roughness of its own is then symmetric in both.
+[ForceInline] float rougher(float roughness, float lost) {
+    if (lost <= 0) return roughness;
+    float own = roughness * roughness, more = lost * lost;
+    own *= own;
+    more *= more;
+    return sqrt(sqrt(saturate(1 - (1 - own) * (1 - more) / max(1 - own * more, 1e-6))));
+}
+
 // In this order.
 [ForceInline] float3 occlusion_roughness_metal(float4 uv) {
     float3 numbers = float3(1, material_data.roughness, material_data.metallic);
@@ -87,6 +96,7 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
         numbers.yz *= texel.gb;
         if ((material_data.flags & MATERIAL_JOINS_OCCLUSION) != 0) numbers.x = texel.r;
     }
+    if ((material_data.flags & MATERIAL_HAS_LOST_BUMPS) != 0) numbers.y = rougher(numbers.y, sample_map(lost_bumps_map, NORMAL_MAP, place_on_map(NORMAL_MAP, uv)).r);
     if (has_map(OCCLUSION_MAP)) numbers.x = sample_map(occlusion_map, OCCLUSION_MAP, place_on_map(OCCLUSION_MAP, uv)).r;
     numbers.x = 1 + material_data.occlusion_strength * (numbers.x - 1);
     return numbers;
