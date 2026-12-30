@@ -44,7 +44,10 @@ pub fn Solver.new(rig: armature.Skeleton, free: [bool]) -> Solver {
     for b in 0..rig.bones.len() { for k in 0..list.len() { affects[b * list.len() + k] = rig.under(b.to_u32(), rig.dofs[list[k].to_u64()].bone) } }
     let pairs: Vec<(u32, u32)> = []
     for i in 0..rig.capsules.len() { for j in i + 1..rig.capsules.len() {
-        if rig.collides(rig.capsules[i].layer, rig.capsules[j].layer) { pairs.push((i.to_u32(), j.to_u32())) }
+        let (a, b) = (rig.capsules[i], rig.capsules[j])
+        // The grip places the fingers of a hand. No solver turns them, so none can part the thumb from them.
+        if rig.hands.any({ hand => rig.under(a.bone, hand.bone) && rig.under(b.bone, hand.bone) }) { continue }
+        if rig.collides(a.layer, b.layer) { pairs.push((i.to_u32(), j.to_u32())) }
     } }
     let n = list.len()
     let leg_side: Vec<f32> = Vec.filled(rig.bones.len(), 0.0)
@@ -161,13 +164,15 @@ fn Solver.move_masses(solver: Solver, masses: [math.Vec3], mut out: Vec<math.Vec
     if a == b { 0.0 } else if a { 1.0 } else { -1.0 }
 }
 
-priv fn axis_of(k: u64) -> math.Vec3 { if k == 0 { math.Vec3.X } else if k == 1 { math.Vec3.Y } else { math.Vec3.Z } }
+fn axis_of(k: u64) -> math.Vec3 { if k == 0 { math.Vec3.X } else if k == 1 { math.Vec3.Y } else { math.Vec3.Z } }
 @inline fn part(v: math.Vec3, k: u64) -> f32 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
 
 priv const FLOOR: f32 = 140.0
+// A prop goes at most 5 mm into the ground, with the precision of a hold.
+priv const PROP_SINKS: f32 = 0.005 - SOLVED
 
-priv fn Solver.keep_above(solver: Solver, mut system: System, mut holds: Holds, bone: u32, at: math.Vec3, radius: f32, floor: f32) {
-    holds.of(.Ground, bone, NONE)
+priv fn Solver.keep_above(solver: Solver, mut system: System, mut holds: Holds, kind: HoldKind, bone: u32, at: math.Vec3, radius: f32, floor: f32) {
+    holds.of(kind, bone, NONE)
     let depth = floor + radius - at.y
     let off = -holds.solid(depth, depth)
     if off >= 0.0 { return }
@@ -245,15 +250,32 @@ pub fn Solver.gather(mut solver: Solver, mut system: System, mut holds: Holds, r
             holds.of(.Prop, held.capsule.bone, c.bone)
             solver.push_apart(mut system, mut holds, held.capsule, c, pose, problem)
         } }
+        for solid in problem.solids {
+            for i in 0..rig.capsules.len() { if solver.on_floor[i] && !problem.touches(rig, rig.capsules[i].bone, solid.thing) {
+                holds.of(.Scene, rig.capsules[i].bone, solid.thing)
+                solver.push_out(mut system, mut holds, rig.capsules[i], solid, pose, problem)
+            } }
+            for held in problem.held { if solver.places(rig, held.capsule.bone) && !problem.touches(rig, held.capsule.bone, solid.thing) {
+                holds.of(.PropInScene, held.capsule.bone, solid.thing)
+                solver.push_out(mut system, mut holds, held.capsule, solid, pose, problem)
+            } }
+        }
     }
     if problem.floor is .Some(floor) {
-        for foot in rig.feet { for p in foot.points { solver.keep_above(mut system, mut holds, rig.sites[p.to_u64()].bone, rig.site_at(pose, p).p, 0.0, floor) } }
+        for foot in rig.feet { for p in foot.points { solver.keep_above(mut system, mut holds, .Ground, rig.sites[p.to_u64()].bone, rig.site_at(pose, p).p, 0.0, floor) } }
         for i in 0..rig.capsules.len() {
             if !solver.on_floor[i] { continue }
             let c = rig.capsules[i]
             let own = pose.global[c.bone.to_u64()]
-            solver.keep_above(mut system, mut holds, c.bone, own.point(c.a), c.ra, floor)
-            solver.keep_above(mut system, mut holds, c.bone, own.point(c.b), c.rb, floor)
+            solver.keep_above(mut system, mut holds, .Ground, c.bone, own.point(c.a), c.ra, floor)
+            solver.keep_above(mut system, mut holds, .Ground, c.bone, own.point(c.b), c.rb, floor)
+        }
+        for held in problem.held {
+            let c = held.capsule
+            if !solver.places(rig, c.bone) { continue }
+            let own = pose.global[c.bone.to_u64()]
+            solver.keep_above(mut system, mut holds, .PropInGround, c.bone, own.point(c.a), c.ra, floor - PROP_SINKS)
+            solver.keep_above(mut system, mut holds, .PropInGround, c.bone, own.point(c.b), c.rb, floor - PROP_SINKS)
         }
     }
     if problem.balance > 0.0 && problem.support.len() > 0 {
@@ -316,6 +338,12 @@ pub fn Solver.gather(mut solver: Solver, mut system: System, mut holds: Holds, r
     }
 }
 
+// One solver can leave an arm to another one. It then holds neither the arm nor its prop above the ground or out of a thing.
+priv fn Solver.places(solver: Solver, rig: armature.Skeleton, bone: u32) -> bool {
+    for i in 0..rig.capsules.len() { if rig.capsules[i].bone == bone { return solver.on_floor[i] } }
+    true
+}
+
 priv fn Solver.keep_shoulder(solver: Solver, mut system: System, rig: armature.Skeleton, shoulder: armature.Shoulder, weight: f32, angles: [f32], pose: armature.Pose) {
     let rise = solver.column[shoulder.rise.to_u64()]
     if rise == NONE { return }
@@ -343,6 +371,14 @@ priv fn Solver.push_apart(solver: Solver, mut system: System, mut holds: Holds, 
         let s = solver.sign(k, a.bone, b.bone)
         if s != 0.0 { system.put(k.to_u32(), (-s * problem.collision * solver.moves(k, if s > 0.0 { at_a } else { at_b }).dot(t.normal)).to_f64()) }
     }
+    system.finish((problem.collision * depth).to_f64())
+}
+
+priv fn Solver.push_out(solver: Solver, mut system: System, mut holds: Holds, own: armature.Capsule, solid: Solid, pose: armature.Pose, problem: Problem) {
+    let t = touch_solid(own, solid, pose)
+    let depth = holds.solid(t.depth + if holds.on { 0.0 } else { problem.margin }, t.depth)
+    if depth <= 0.0 { return }
+    for k in 0..solver.free.len() { if solver.sign(k, own.bone, NONE) != 0.0 { system.put(k.to_u32(), (-problem.collision * solver.moves(k, t.at_a).dot(t.normal)).to_f64()) } }
     system.finish((problem.collision * depth).to_f64())
 }
 
