@@ -164,6 +164,8 @@ From the engine folder, pass the path of a built rules project to `tools/level_r
 
 `play_world` is read-only. It reports objects, movements, terrain heights, timeline cues and the ground used by the rules and renderer at the positions in `ground_at`.
 
+`contact_sheet` draws the middles of six equal parts of the saved cutscene into one PNG, three beside each other in two rows, and answers with the file and the six times. `width` and `height` choose the size of which each picture gets a third, 1280 by 720 without them. It shows a new round of the open level without input, so the running round and its save stay as they are. Two sheets of the same cutscene are the same file.
+
 ## Ground and water
 
 ```blood

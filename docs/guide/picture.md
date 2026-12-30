@@ -477,6 +477,33 @@ Upload and draw as for sprites, with `app.renderer.soft_depth()`. Between two po
 
 One frame takes 4096 points for each blend mode. A trail with fewer than two points, an invalid number or more points than the mode has left is refused whole. `particles.ribbons.counts.refused` counts the refusals. Publish it to see it in the editor, as Room does with `ribbon_trails_refused`. In Room, try `--shot trails.png --at -0.6,1.9 --yaw 0 --pitch -50 --trails`.
 
+### Marked areas on the ground
+
+`effects_view.GroundAreas` shows where and when an attack will land. An area is a disc, a ring, a cone, a line or a burn mark that fills up.
+
+```blood
+let config = application.AppConfig { title, shader_dirs, font, shader_files: ["ground_areas"], shader_headers: [effects_view.area_shader_header()] }
+let areas = effects_view.GroundAreas.new(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT)?
+```
+
+In each frame, after `begin_scene_pass`:
+
+```blood
+areas.clear()
+let area = effects.GroundArea { shape: .Cone, center, half_size: math.Vec2.new(2.0, 1.2), turn, color: math.Vec3.new(1.0, 0.2, 0.04), opacity: 0.7, fill, slope: ground.slope(at) }
+let accepted = areas.add([area], .Cover)
+areas.upload()
+areas.draw(scene_pass.pass, app.renderer.view, app.renderer.normal_texture())
+```
+
+- `half_size` is half the length and half the width. The length runs along +X, and `turn` is in radians around +Y. The tip of a cone and the start of a line are at the low end of the length.
+- `fill` goes from 0 to 1. A disc and a burn mark fill from the centre, a ring fills around, and a cone and a line fill from their start.
+- `slope` is how far the ground rises for each metre along world X and world Z, as `interfaces.Terrain.slope` gives it. For a normal `n` it is `math.Vec2.new(-n.x / n.y, -n.z / n.y)`.
+- An area is one flat piece, and it lies 0.2 percent of the distance to the camera in front of the ground. On uneven ground, place `center` a few centimetres higher.
+- Solid things in front hide an area. Set `shows_hidden` of the `GroundAreas` to show each area with `see_through` at half strength through fixed scenery, but not through a character. For a figure made of models, set `ModelInstance.is_character`.
+- One frame takes 1024 areas in each blend mode. A larger batch or an invalid area refuses the whole batch. `areas.counts.refused` counts these batches across frames.
+- `samples/tactics/run.sh --telegraphs` shows the five shapes on a board, and `samples/hills/run.sh --areas` shows them on a slope.
+
 ### Volumetric fog
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
