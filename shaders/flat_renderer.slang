@@ -34,7 +34,9 @@
     float coverage;
     float3 bounced = probe_indirect(surface.position, surface.normal, coverage);
     float pool;
-    float3 color = lit_color(weathered(worn(edged(surface, pixel), pixel), sky.all, ground_at(uint2(pixel)), pool), sky, leaf_transmission(surface_normal[uint2(pixel)].w), nearby_visibility(pixel, depth), bounced, coverage, is_quick, is_person_skin(uint2(pixel)));
+    float2 floor_water;
+    surface = worn(edged(surface, pixel), pixel, floor_water);
+    float3 color = lit_color(weathered(surface, sky.all, ground_at(uint2(pixel)), floor_water, pool), sky, leaf_transmission(surface_normal[uint2(pixel)].w), nearby_visibility(pixel, depth), bounced, coverage, is_quick, is_person_skin(uint2(pixel)));
     return float4(fogged(float4(color, 1), surface.position).rgb, 0);
 }
 

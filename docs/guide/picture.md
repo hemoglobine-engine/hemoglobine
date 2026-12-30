@@ -544,6 +544,7 @@ let render_settings = flat_renderer.RenderSettings { wear_color: 1.0, wear_rough
 - `wear_color`, `wear_roughness` and `wear_relief` are the strengths for the whole picture. Colour and roughness go from 0 to 1 and relief from 0 to 2. At 0 a part is off. All are 0 unless the game sets them, and then the picture is the same as without the wear.
 - `wear_size` is the size of a pattern in metres, 1.5 without another number. A pore is a hundredth of it, 15 mm, which air voids of concrete usually do not exceed (ACI 309.2R-98). The dirt is six times as large, and it shifts the pattern from place to place so that no crack comes back after each repeat.
 - The pattern knows metal, upward faces and everything else, and no wood. Leave `wear` away from wooden things and from lawns, or they get the pores and cracks of concrete.
+- Each face takes the pattern from the side that it looks to most. On a curved body with few polygons the pattern ends at a seam between two faces, so leave `wear` away from small round things.
 - `ground_height` says where the walls stand. A rules game takes the height of its field.
 - A game with levels needs no code. Each kind of `kinds.json` takes the wear unless its row says `"wear": false`. The `light` table of a level file holds `"wear_size"`, `"wear_color"`, `"wear_roughness"` and `"wear_relief"`.
 - In the editor the Light panel has the four sliders below Joint grime. Keep in level writes them into the level.
@@ -1087,6 +1088,25 @@ The renderer estimates hollows from the difference between the smoothed and inte
 `GroundCover.crack_fill()` and `puddle_fill()` derive both levels from saved wetness. The first third fills cracks and the rest raises pools. This split, the height and grade thresholds and the fine relief have no source. The two stages, soft blend and water reflectance follow [Lagarde, Water drop 2b](https://seblagarde.wordpress.com/2013/01/03/water-drop-2b-dynamic-rain-and-its-effects/). Roughness estimates porosity following [Water drop 3b](https://seblagarde.wordpress.com/2013/04/14/water-drop-3b-physically-based-wet-surfaces/).
 
 `App.set_weather` uses the weather clock for the lake-style rings. Custom loops using `weather_view.render_settings_in` get the view clock unless they set `ripple_seconds`. Pass the game's base settings each frame. With `custom_materials` enabled, pools request screen reflections if the game hasn't supplied its own. Low, Medium and orthographic views skip screen traces. The sky supplies reflections where a trace is unavailable. Landscape fragments marked `SURFACE_GROUND` store height, flatness, curvature and paint in the optics target. Lighting and reflections read the same water normal.
+
+### Puddles, lanes and slabs on a flat floor
+
+A flat floor holds water where the entry `ground` of its level says so. The entry also names one lane where people walk, and the size of the paving slabs. When the level opens, the engine makes one map of the ground from it, seen from above. The same entry with the same seed gives the same map.
+
+```json
+"ground": {"min": [-12, -12], "max": [12, 12], "height": 0, "slab": 1.3, "seed": 7,
+  "puddles": [{"at": [-3.5, 4], "radius": [2.6, 2.6], "depth": 0.68, "falloff": 0.77}],
+  "lane": {"from": [-12, 1], "to": [12, 1], "width": 4}}
+```
+
+- All lengths are in metres, and a place is `[x, z]`. `height` says where the floor lies. The map covers level faces up to 0.3 m above it, so walls, tables and roofs stay as they are. Only an instance with `wear` takes it, see [Wear on open faces](#wear-on-open-faces). The strengths of the wear can be 0.
+- The wetness of the level fills the puddles. At 0 there is no water, and puddles begin to stand between 0.15 and 0.3. At 1 a puddle reaches its whole size, and a few hollows between the puddles shine too. Rain draws rings, and the scene shows in the water, as on [landscape](#puddles-and-wet-materials). What a roof covers stays dry.
+- The lane is lighter and smoother than the ground beside it. Its wear is strongest in the middle and ends at half of `width`.
+- `slab` is the side of a slab. Dirt lies along the joints, and a joint has the grime of the [joint band](#edge-bands), whatever its strength. Each slab has a tone of its own. 0 leaves the floor whole.
+- In the editor, press the drop beside the search field of the **Level** panel. The panel shows the map as a flat picture. Drag a puddle on it, or change the numbers below, and the running game follows. **Keep in level** makes one undo step of it, and Save writes the file.
+- A game keeps places dry with `app.renderer.set_dry_zones([flat_renderer.DryZone { center, radius: 2.0 }])`. With an `inner_radius` a zone is a ring, and water stays in its middle. Up to 32 zones count. They stay until the next call, and a game can move them in every frame.
+- A rules game needs no code. A game with a loop of its own calls `app.show_ground(level.ground)` in each frame, and `app.renderer.set_ground_map` takes a map from any other source.
+- Formulas and numbers are those of [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L631).
 
 ### Rain and shelter
 

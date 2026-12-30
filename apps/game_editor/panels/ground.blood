@@ -1,0 +1,270 @@
+namespace game_editor
+
+// The entry `ground` of the level, in the Level panel: its map as a flat picture, and the numbers behind it. The running game shows each change at once, and Keep in level makes one step of undo of all of them.
+
+const GROUND: str = "ground"
+
+struct GroundPanel {
+    is_open: bool = false
+    stored: Option<levels.LevelGround> = .None
+    chosen: Option<levels.LevelGround> = .None
+    puddle: u64 = 0
+    // From the pointer to the middle of the puddle that it holds, in metres.
+    grip: Option<levels.Spot> = .None
+    picture: Option<ui.ImageId> = .None
+    // What `picture` shows, with the puddle that it marks.
+    drawn: Option<(levels.LevelGround, u64)> = .None
+}
+
+@derive(Copy, Eq) enum GrabStep { Take, Move, Drop, Leave }
+
+// `x` and `y` are shares of the picture, from its upper left corner.
+enum GroundMsg { Toggle, Make, Remove, AddPuddle, RemovePuddle, NextPuddle, ToggleLane, Grab { step: GrabStep, x: f32, y: f32 }, Set { name: str, value: f32 }, Keep, Reset }
+
+// No source: a yard of 24 m, the size of the floor in samples/crates.
+priv const NEW_REACH: f32 = 12.0
+// The level from which on water stands at the wetness 1, and that of a full puddle: shaders/flat_renderer_ground.slang.
+priv const SHORE: f32 = 0.4
+priv const FULL: f32 = 0.92
+
+// Another level never takes the draft of the one before it, also when neither has a ground.
+fn Editor.drop_ground_draft(mut editor: Editor) {
+    editor.panels.level.ground.stored = .None
+    editor.panels.level.ground.chosen = .None
+    editor.panels.level.ground.puddle = 0
+    editor.panels.level.ground.grip = .None
+}
+
+fn Editor.sync_ground(mut editor: Editor, ground: Option<levels.LevelGround>) {
+    if editor.panels.level.ground.stored == ground { return }
+    editor.panels.level.ground.stored = ground.clone()
+    editor.panels.level.ground.chosen = ground.clone()
+    editor.panels.level.ground.grip = .None
+}
+
+fn Editor.receive_ground(mut editor: Editor, move msg: GroundMsg) {
+    if msg is .Toggle { editor.panels.level.ground.is_open = !editor.panels.level.ground.is_open; return }
+    match msg {
+        .Make => {
+            let corner = levels.Spot { x: NEW_REACH, z: NEW_REACH }
+            editor.panels.level.ground.chosen = .Some(levels.LevelGround { min: levels.Spot { x: -NEW_REACH, z: -NEW_REACH }, max: corner, puddles: [levels.Puddle { at: levels.Spot { x: 0.0, z: 0.0 } }] })
+            editor.panels.level.ground.puddle = 0
+        }
+        .Remove => { editor.panels.level.ground.chosen = .None }
+        .Reset => { editor.panels.level.ground.chosen = editor.panels.level.ground.stored.clone() }
+        .Keep => {
+            if editor.serves_agent { editor.refuse("Only a person can keep the ground of the level."); return }
+            let entry = if editor.panels.level.ground.chosen is .Some(ground) { "{\"ground\":${std.json.encode(ground)}}" } else { "{}" }
+            editor.run_level_command(level_commands.GROUND_COMMAND, entry, .Panel { name: LEVEL, about: GROUND })
+            return
+        }
+        _ => { if !editor.panels.level.ground.change(msg) { return } }
+    }
+    let entry = if editor.panels.level.ground.chosen is .Some(ground) { "\"ground\":${std.json.encode(ground)}," } else { "" }
+    editor.ask(level_commands.GROUND_COMMAND, "{$entry\"is_preview\":true}", .Quiet)
+}
+
+// False when nothing has changed.
+priv fn GroundPanel.change(mut panel: GroundPanel, msg: GroundMsg) -> bool {
+    let .Some(taken) = panel.chosen.take() else { return false }
+    let ground = move taken
+    let changed = true
+    let last = panel.puddle
+    match msg {
+        .AddPuddle => {
+            if ground.puddles.len() < levels.MAX_PUDDLES {
+                ground.puddles.push(levels.Puddle { at: levels.Spot { x: (ground.min.x + ground.max.x) * 0.5, z: (ground.min.z + ground.max.z) * 0.5 } })
+                panel.puddle = ground.puddles.len() - 1
+            }
+        }
+        .RemovePuddle => {
+            if last < ground.puddles.len() { let _ = (try { ground.puddles.remove(last)? }).ok() }
+            panel.puddle = std.num.min(last, std.num.max(ground.puddles.len(), 1) - 1)
+        }
+        .NextPuddle => {
+            panel.puddle = if last + 1 < ground.puddles.len() { last + 1 } else { 0 }
+            changed = false
+        }
+        .ToggleLane => {
+            let middle = (ground.min.z + ground.max.z) * 0.5
+            ground.lane = if ground.lane.is_some() { .None } else { .Some(levels.Lane { from: levels.Spot { x: ground.min.x, z: middle }, to: levels.Spot { x: ground.max.x, z: middle } }) }
+        }
+        .Grab { step, x, y } => { changed = panel.grab(mut ground, step, x, y) }
+        .Set { name, value } => set_ground(mut ground, last, name, value)
+        _ => { changed = false }
+    }
+    panel.chosen = .Some(move ground)
+    changed
+}
+
+// The pointer takes the nearest puddle and moves it over the picture.
+priv fn GroundPanel.grab(mut panel: GroundPanel, mut ground: levels.LevelGround, step: GrabStep, x: f32, y: f32) -> bool {
+    let size = ground.size()
+    let at = levels.Spot { x: ground.min.x + x * size.x, z: ground.min.z + y * size.z }
+    if step == .Leave || ground.puddles.is_empty() { panel.grip = .None; return false }
+    if step == .Take {
+        let nearest = std.f32.MAX
+        for i in 0..ground.puddles.len() {
+            let (dx, dz) = (ground.puddles[i].at.x - at.x, ground.puddles[i].at.z - at.z)
+            if dx * dx + dz * dz < nearest {
+                nearest = dx * dx + dz * dz
+                panel.puddle = i
+                panel.grip = .Some(levels.Spot { x: dx, z: dz })
+            }
+        }
+        return false
+    }
+    let .Some(grip) = panel.grip else { return false }
+    ground.puddles[panel.puddle].at = levels.Spot { x: std.f32.clamp(at.x + grip.x, ground.min.x, ground.max.x), z: std.f32.clamp(at.z + grip.z, ground.min.z, ground.max.z) }
+    if step == .Drop { panel.grip = .None }
+    true
+}
+
+priv fn set_ground(mut ground: levels.LevelGround, puddle: u64, name: str, value: f32) {
+    match name {
+        "min_x" => { ground.min.x = value }
+        "min_z" => { ground.min.z = value }
+        "max_x" => { ground.max.x = value }
+        "max_z" => { ground.max.z = value }
+        "height" => { ground.height = value }
+        "slab" => { ground.slab = if value < 0.1 { 0.0 } else { value } }
+        "seed" => { ground.seed = value.round().to_u32() }
+        _ => {}
+    }
+    if puddle < ground.puddles.len() {
+        match name {
+            "radius_x" => { ground.puddles[puddle].radius.x = value }
+            "radius_z" => { ground.puddles[puddle].radius.z = value }
+            "depth" => { ground.puddles[puddle].depth = value }
+            "falloff" => { ground.puddles[puddle].falloff = value }
+            _ => {}
+        }
+    }
+    let .Some(lane) = ground.lane else { return }
+    match name {
+        "from_x" => { lane.from.x = value }
+        "from_z" => { lane.from.z = value }
+        "to_x" => { lane.to.x = value }
+        "to_z" => { lane.to.z = value }
+        "width" => { lane.width = value }
+        _ => {}
+    }
+    ground.lane = .Some(lane)
+}
+
+// The map for the eye: dry ground is grey and lighter where people walk, water is blue, and the joints of the slabs are dark. North, the lowest z, is up.
+priv fn ground_picture(ground: levels.LevelGround, puddle: u64) -> (Vec<u8>, u64, u64) {
+    let levels.GroundCells { columns, rows, bytes } = ground.cells()
+    let size = ground.size()
+    let (step_x, step_z) = (size.x / columns.to_f32(), size.z / rows.to_f32())
+    let colors: Vec<u8> = Vec.with_capacity(columns * rows * 4)
+    // Centre the white cross on one cell, even when the puddle is between cells.
+    // At least one cell on each arm keeps it legible on small maps.
+    let arm = std.f32.max(1.0, 0.025 * std.num.max(columns, rows).to_f32())
+    let marked = puddle < ground.puddles.len()
+    let (mark_x, mark_z): (f32, f32) = if marked {
+        let middle = ground.puddles[puddle].at
+        (std.f32.clamp(((middle.x - ground.min.x) / step_x).floor(), 0.0, columns.to_f32() - 1.0),
+         std.f32.clamp(((middle.z - ground.min.z) / step_z).floor(), 0.0, rows.to_f32() - 1.0))
+    } else { (0.0, 0.0) }
+    for row in 0..rows { for column in 0..columns {
+        let cell = (row * columns + column) * 4
+        let (x, z) = (ground.min.x + (column.to_f32() + 0.5) * step_x, ground.min.z + (row.to_f32() + 0.5) * step_z)
+        let grey = 60.0 + bytes[cell + 1].to_f32() * 0.65
+        if ground.slab > 0.0 && (std.f32.rem_euclid(x, ground.slab) < step_x || std.f32.rem_euclid(z, ground.slab) < step_z) { grey *= 0.7 }
+        let water = std.f32.smoothstep(SHORE, FULL, bytes[cell].to_f32() / 255.0)
+        let color = [std.f32.lerp(grey, 30.0, water), std.f32.lerp(grey, 95.0, water), std.f32.lerp(grey, 215.0, water)]
+        if marked {
+            let (dx, dz) = ((column.to_f32() - mark_x).abs(), (row.to_f32() - mark_z).abs())
+            if (dx == 0.0 && dz <= arm) || (dz == 0.0 && dx <= arm) { color = [255.0, 255.0, 255.0] }
+        }
+        for channel in color { colors.push(std.f32.clamp(channel, 0.0, 255.0).to_u8()) }
+        colors.push(255)
+    } }
+    (move colors, columns, rows)
+}
+
+fn Editor.update_ground(mut editor: Editor, mut runner: ui.app.Runner<Pane, Msg>) needs { ui.WindowHost } {
+    let panel: view GroundPanel = editor.panels.level.ground
+    if !panel.is_open { return }
+    let wanted: Option<(levels.LevelGround, u64)> = if panel.chosen is .Some(ground) { if ground.problem().is_none() { .Some((ground.clone(), panel.puddle)) } else { return } } else { .None }
+    if panel.drawn == wanted { return }
+    let old = editor.panels.level.ground.picture.take()
+    let next: Option<ui.ImageId> = .None
+    runner.with_window(.Main) { mut window =>
+        if old is .Some(id) { window.release_image(id) }
+        if wanted is .Some((ground, puddle)) {
+            let (colors, columns, rows) = ground_picture(ground, puddle)
+            next = .Some(window.upload_image(colors, columns, rows))
+        }
+    }
+    editor.panels.level.ground.picture = next
+    editor.panels.level.ground.drawn = move wanted
+    runner.invalidate(.Main)
+}
+
+priv fn ground_slider(mut v: ui.View<Msg>, width: f32, name: str, title: str, value: f32, low: f32, high: f32, step: f32, digits: u8) {
+    v.col(name, ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Hug }) { mut v =>
+            line_of(mut v, "title", title, SMALL_SIZE, INK)
+            word(mut v, "value", format.decimal(value, digits), SMALL_SIZE, INK, ui.FACE_TABULAR_MONO)
+        }
+        ui.kit.slider(mut v, "slider", title, value, ui.kit.SliderSpec { min: low, max: high, step, width }, .Dark) { chosen => .Level(.Ground(.Set { name: name.clone(), value: chosen })) }
+    }
+}
+
+fn Editor.draw_ground(editor: Editor, mut v: ui.View<Msg>) {
+    let panel: view GroundPanel = editor.panels.level.ground
+    let width = editor.left_width - 25.0
+    v.col("ground", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) }), h: .Hug, gap: 5.0 }) { mut v =>
+        heading(mut v, "title", "GROUND")
+        let .Some(ground) = panel.chosen else {
+            text_button(mut v, "make", "Add puddles and slabs", .Plain, .Level(.Ground(.Make)), .Fill)
+            if panel.stored.is_some() { text_button(mut v, "keep", "Keep in level", .Strong, .Level(.Ground(.Keep)), .Fill) }
+            return
+        }
+        let size = ground.size()
+        if panel.picture is .Some(image) {
+            let scale = width / std.f32.max(size.x, size.z)
+            v.image("map", ui.Size { w: size.x * scale, h: size.z * scale }, image)
+            v.on_drag({ event => .Some(.Level(.Ground(.Grab { step: if event.kind == .Start { .Take } else if event.kind == .End { .Drop } else if event.kind == .Cancel { .Leave } else { .Move }, x: event.ratio_x(), y: event.ratio_y() }))) })
+        }
+        note(mut v, "guide", "Drag a puddle. North is up. The wetness of the Light panel fills the puddles.")
+        v.row("puddles", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            text_button(mut v, "add", "Add", .Plain, .Level(.Ground(.AddPuddle)), .Fill)
+            text_button(mut v, "next", "Next", .Plain, .Level(.Ground(.NextPuddle)), .Fill)
+            text_button(mut v, "remove", "Delete", .Plain, .Level(.Ground(.RemovePuddle)), .Fill)
+        }
+        if panel.puddle < ground.puddles.len() {
+            let puddle = ground.puddles[panel.puddle]
+            note(mut v, "place", "Puddle ${panel.puddle + 1} of ${ground.puddles.len()} at ${format.decimal(puddle.at.x, 1)}, ${format.decimal(puddle.at.z, 1)}")
+            ground_slider(mut v, width, "radius_x", "Radius along x (m)", puddle.radius.x, 0.1, levels.MAX_PUDDLE_RADIUS, 0.1, 1)
+            ground_slider(mut v, width, "radius_z", "Radius along z (m)", puddle.radius.z, 0.1, levels.MAX_PUDDLE_RADIUS, 0.1, 1)
+            ground_slider(mut v, width, "depth", "Depth", puddle.depth, 0.0, 1.0, 0.01, 2)
+            ground_slider(mut v, width, "falloff", "Soft edge", puddle.falloff, 0.0, 1.0, 0.01, 2)
+        }
+        text_button(mut v, "lane", if ground.lane.is_some() { "Remove the walked lane" } else { "Add a walked lane" }, .Plain, .Level(.Ground(.ToggleLane)), .Fill)
+        if ground.lane is .Some(lane) {
+            for (name, title, value, low, high) in [
+                ("from_x", "Lane from x (m)", lane.from.x, ground.min.x, ground.max.x), ("from_z", "Lane from z (m)", lane.from.z, ground.min.z, ground.max.z)
+                ("to_x", "Lane to x (m)", lane.to.x, ground.min.x, ground.max.x), ("to_z", "Lane to z (m)", lane.to.z, ground.min.z, ground.max.z)
+                ("width", "Lane width (m)", lane.width, 0.2f32, levels.MAX_LANE_WIDTH)
+            ] { ground_slider(mut v, width, name, title, value, low, high, 0.1, 1) }
+        }
+        ground_slider(mut v, width, "slab", "Slab (m, 0 for none)", ground.slab, 0.0, levels.MAX_SLAB, 0.05, 2)
+        ground_slider(mut v, width, "seed", "Seed", ground.seed.to_f32(), 0.0, levels.MAX_GROUND_SEED.to_f32(), 1.0, 0)
+        for (name, title, value, low, high) in [
+            ("min_x", "Area from x (m)", ground.min.x, -200.0f32, ground.max.x - 1.0), ("max_x", "Area to x (m)", ground.max.x, ground.min.x + 1.0, 200.0f32)
+            ("min_z", "Area from z (m)", ground.min.z, -200.0f32, ground.max.z - 1.0), ("max_z", "Area to z (m)", ground.max.z, ground.min.z + 1.0, 200.0f32)
+            ("height", "Height (m)", ground.height, -20.0f32, 20.0f32)
+        ] { ground_slider(mut v, width, name, title, value, low, high, 0.1, 1) }
+        if panel.chosen != panel.stored {
+            text_button(mut v, "keep", "Keep in level", .Strong, .Level(.Ground(.Keep)), .Fill)
+            text_button(mut v, "reset", "Back to the level", .Plain, .Level(.Ground(.Reset)), .Fill)
+        }
+        text_button(mut v, "take_away", "Remove the ground", .Plain, .Level(.Ground(.Remove)), .Fill)
+    }
+}
+
+// An agent opens and closes this part of the panel. Only a person moves a puddle.
+fn ground_action(name: str) -> Result<Msg, str> { if name == "show" { .Ok(.Level(.Ground(.Toggle))) } else { .Err("ground takes show") } }

@@ -1,0 +1,135 @@
+namespace levels
+
+// Water, worn lanes and slabs on the flat ground of a level. The numbers without a word beside them are those of 96Ems/SANG at 5d13ed9b, sang/scene_render.blood, `scene_ground_map`, and of its example street in docs/SCENES.md.
+
+// Metres on the ground, as [x, z] in the file.
+@derive(Copy, Eq) pub struct Spot { pub x: f32, pub z: f32 }
+
+impl std.Json for Spot {
+    fn to_json(spot: Self, mut out: [u8], mut at: u64) {
+        let values: Vec<f32> = [spot.x, spot.z]
+        std.Json.to_json(values, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Spot fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Spot fails { std.json.Bad } {
+        let start = at
+        let values: Vec<f32> = std.Json.from_json_at(bytes, mut at, depth)?
+        if values.len() != 2 { fail std.json.Bad { at: start, expected: "x and z in metres", found: .Other } }
+        Spot { x: values[0], z: values[1] }
+    }
+    fn absent() -> Spot fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "x and z in metres", found: .Other } }
+}
+
+// `falloff` is the share of the radius over which the water runs out at the edge, and `depth` how full the hollow gets.
+@std.Json(deny_unknown_fields) @derive(Copy, Eq, std.Json) pub struct Puddle { pub at: Spot, pub radius: Spot = Spot { x: 2.6, z: 2.6 }, pub depth: f32 = 0.68, pub falloff: f32 = 0.77 }
+
+// Where people walk, from one end to the other. The wear is strongest in the middle and ends at half of the width.
+@std.Json(deny_unknown_fields) @derive(Copy, Eq, std.Json) pub struct Lane { pub from: Spot, pub to: Spot, pub width: f32 = 6.4 }
+
+// The entry `ground` of a level file. `height` says where the ground lies. A slab of 0 metres leaves the ground whole.
+@std.Json(deny_unknown_fields) @derive(Eq, std.Json) pub struct LevelGround {
+    pub min: Spot
+    pub max: Spot
+    pub height: f32 = 0.0
+    pub puddles: Vec<Puddle> = []
+    @std.Json(omit_empty) pub lane: Option<Lane> = .None
+    pub slab: f32 = 1.3
+    pub seed: u32 = 1
+}
+
+pub const MAX_PUDDLES: u64 = 64 // No source.
+// The limits of the sliders in the editor. No source.
+pub const MAX_PUDDLE_RADIUS: f32 = 12.0
+pub const MAX_LANE_WIDTH: f32 = 20.0
+pub const MAX_SLAB: f32 = 5.0
+pub const MAX_GROUND_SEED: u32 = 9999
+// The example street has 252 cells on 42 m.
+priv const CELL_SIZE: f32 = 1.0 / 6.0
+priv const MAX_CELLS: u64 = 1024 // On each side. No source.
+
+pub fn LevelGround.problem(ground: LevelGround) -> Option<str> {
+    for value in [ground.min.x, ground.min.z, ground.max.x, ground.max.z, ground.height] { if !value.is_finite() { return .Some("The area of the ground needs finite numbers.") } }
+    if ground.max.x <= ground.min.x || ground.max.z <= ground.min.z { return .Some("The ground needs a max above its min.") }
+    if !ground.slab.is_finite() || ground.slab != 0.0 && (ground.slab < 0.1 || ground.slab > MAX_SLAB) { return .Some("A slab is 0.1 to $MAX_SLAB metres wide, or 0 for none.") }
+    if ground.seed > MAX_GROUND_SEED { return .Some("The seed goes from 0 to $MAX_GROUND_SEED.") }
+    if ground.puddles.len() > MAX_PUDDLES { return .Some("At most $MAX_PUDDLES puddles fit on the ground.") }
+    for puddle in ground.puddles {
+        if !puddle.at.x.is_finite() || !puddle.at.z.is_finite() { return .Some("A puddle needs a finite place.") }
+        for radius in [puddle.radius.x, puddle.radius.z] { if !radius.is_finite() || radius < 0.1 || radius > MAX_PUDDLE_RADIUS { return .Some("The radius of a puddle is 0.1 to $MAX_PUDDLE_RADIUS metres.") } }
+        for share in [puddle.depth, puddle.falloff] { if !share.is_finite() || share < 0.0 || share > 1.0 { return .Some("The depth and the falloff of a puddle are between 0 and 1.") } }
+    }
+    if ground.lane is .Some(lane) {
+        for value in [lane.from.x, lane.from.z, lane.to.x, lane.to.z] { if !value.is_finite() { return .Some("The lane needs finite places.") } }
+        if !lane.width.is_finite() || lane.width < 0.2 || lane.width > MAX_LANE_WIDTH { return .Some("The lane is 0.2 to $MAX_LANE_WIDTH metres wide.") }
+    }
+    .None
+}
+
+pub fn LevelGround.size(ground: LevelGround) -> Spot { Spot { x: ground.max.x - ground.min.x, z: ground.max.z - ground.min.z } }
+
+// The map, seen from above. Each cell has the level that water reaches, the wear, how strong the slabs show, and nothing. The first row lies at the lowest z. The same entry gives the same bytes.
+pub struct GroundCells { pub columns: u64, pub rows: u64, pub bytes: Vec<u8> }
+
+priv fn cell_count(length: f32) -> u64 { std.num.clamp((length / CELL_SIZE).ceil().to_u64(), 1u64, MAX_CELLS) }
+
+pub fn LevelGround.cells(ground: LevelGround) -> GroundCells {
+    let size = ground.size()
+    let (columns, rows) = (cell_count(size.x), cell_count(size.z))
+    let (step_x, step_z) = (size.x / columns.to_f32(), size.z / rows.to_f32())
+    let seed = ground.seed.to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity(columns * rows * 4)
+    for row in 0..rows {
+        let z = ground.min.z + (row.to_f32() + 0.5) * step_z
+        for column in 0..columns {
+            let x = ground.min.x + (column.to_f32() + 0.5) * step_x
+            let water = 0.2 + 0.38 * (0.58 * smooth_noise(x, z, 5.6, seed + 11) + 0.42 * smooth_noise(x, z, 2.4, seed + 23))
+            let uneven = 0.76 + 0.48 * smooth_noise(x, z, 1.1, seed + 37)
+            for puddle in ground.puddles {
+                let (dx, dz) = ((x - puddle.at.x) / puddle.radius.x, (z - puddle.at.z) / puddle.radius.z)
+                let inside = std.f32.clamp((1.0 - std.f32.sqrt(dx * dx + dz * dz)) / std.f32.max(puddle.falloff, 0.0001), 0.0, 1.0)
+                water += puddle.depth * inside * inside * (3.0 - 2.0 * inside) * uneven
+            }
+            let lane = if ground.lane is .Some(way) { way.share_at(x, z) } else { 0.0f32 }
+            let wear = 0.24 + 0.4 * lane + 0.24 * cell_noise(column * 7 + row * 131 + 3 + seed)
+            let slab = if ground.slab > 0.0 { 0.22 + 0.36 * cell_noise((column / 5) * 97 + (row / 5) * 57 + 9 + seed) } else { 0.0f32 }
+            for share in [water, wear, slab] { bytes.push((std.f32.clamp(share, 0.0, 1.0) * 255.0).to_u8()) }
+            bytes.push(0)
+        }
+    }
+    GroundCells { columns, rows, bytes: move bytes }
+}
+
+// 1 in the middle of the lane and 0 from half of its width on.
+priv fn Lane.share_at(lane: Lane, x: f32, z: f32) -> f32 {
+    let (way_x, way_z) = (lane.to.x - lane.from.x, lane.to.z - lane.from.z)
+    let squared = way_x * way_x + way_z * way_z
+    let along = if squared > 0.0 { std.f32.clamp(((x - lane.from.x) * way_x + (z - lane.from.z) * way_z) / squared, 0.0, 1.0) } else { 0.0f32 }
+    let (dx, dz) = (x - lane.from.x - way_x * along, z - lane.from.z - way_z * along)
+    let share = std.f32.clamp(1.0 - std.f32.sqrt(dx * dx + dz * dz) / (lane.width * 0.5), 0.0, 1.0)
+    share * share * (3.0 - 2.0 * share)
+}
+
+// Steele, Lea and Flood, "Fast Splittable Pseudorandom Number Generators" (2014).
+@overflow(wrap)
+priv fn cell_noise(number: u64) -> f32 {
+    let mixed = number + 0x9E3779B97F4A7C15
+    mixed = (mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9
+    mixed = (mixed ^ (mixed >> 27)) * 0x94D049BB133111EB
+    mixed = mixed ^ (mixed >> 31)
+    (mixed >> 40).to_f32() / 16777216.0
+}
+
+// Noise between the corners of cells of `cell` metres. It repeats after 1024 of them.
+priv fn smooth_noise(x: f32, z: f32, cell: f32, seed: u64) -> f32 {
+    let (left, low) = ((x / cell).floor(), (z / cell).floor())
+    let (share_x, share_z) = (x / cell - left, z / cell - low)
+    share_x = share_x * share_x * (3.0 - 2.0 * share_x)
+    share_z = share_z * share_z * (3.0 - 2.0 * share_z)
+    let near = std.f32.lerp(corner_noise(left, low, seed), corner_noise(left + 1.0, low, seed), share_x)
+    let far = std.f32.lerp(corner_noise(left, low + 1.0, seed), corner_noise(left + 1.0, low + 1.0, seed), share_x)
+    std.f32.lerp(near, far, share_z)
+}
+
+priv fn corner_noise(column: f32, row: f32, seed: u64) -> f32 { cell_noise(wrapped(column) * 131 + wrapped(row) * 17 + seed) }
+
+priv fn wrapped(number: f32) -> u64 { std.f32.rem_euclid(number, 1024.0).to_u64() }
