@@ -574,6 +574,8 @@ Polished metal shows single windows. The filter that blurs the sky for each roug
 
 In the editor, turn **Light → Night city in reflections** on and move **Seed** to see another skyline in the running game. **Keep in level** stores it as `light.city`, and the harness takes the same record as `city` of `set_rendering`. There the skyline is in degrees.
 
+A level can hold the light cards itself, see [Light cards in a level](world.md#light-cards-in-a-level).
+
 The skyline, the windows and the cards follow [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L492).
 
 ### GPU particles
