@@ -31,6 +31,7 @@ if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
 - A body that falls or jumps against an edge grabs it when `ledge_config` is set and the player steers at it. The jump key or the direction takes it up, and the opposite direction lets go. `is_hanging` and `ledge_climb_progress` are for the animation.
 - A body slides on a solid that is steeper than `static_world.Config.max_slope`. With `lies_down: false` it stays on its feet, can jump, and takes its speed along.
 - `CharacterBody.step` does all of this but the ledges. `advance` moves only along the ground.
+- `body.fingerprint()` and `hero.fingerprint()` give the whole state as one number. See [Comparing a character between two runs](#comparing-a-character-between-two-runs).
 
 The walking body sweeps each horizontal move to the first blocking side, then sweeps the remaining distance along that side. This also applies to pushes, paths, slides, currents and rule walkers. A rise within step height is checked at the foot radius. A high step blocks at the body radius. Custom `Environment` implementations with obstacles should supply `sweep` for continuous collision detection and keep `push_out` for overlap recovery. The sweep takes a unit direction and a distance in metres. In an empty environment its default returns `.None`.
 
@@ -94,6 +95,31 @@ for event in events {
 - A volume that is off or has moved away sends `Left`. `set_position` takes the middle of its lower side.
 - `TriggerTracker.reset(who)` forgets where a body was and sends no events. Use it after a jump to a checkpoint.
 - For wind, add the values of all volumes for which `tracker.is_inside(who, volume)` is true, and give the sum to `Input.acceleration`.
+
+### Comparing a character between two runs
+
+`CharacterBody.fingerprint` turns a character into one number of 64 bits. The same state always gives the same number, and a change in the last bit of any one covered value gives another one. Taking it changes nothing.
+
+| Covered | Values |
+| --- | --- |
+| Place and speed | Position, foot height, facing, all speeds, the speed of the floor, pushes, distance walked |
+| Ground | If the body is in the air, and for this floor and the one before: height, tilt and the solid that it belongs to |
+| Jump | Vertical speed, highest point, air jumps used, both time windows for a late or an early jump |
+| Slide | State, times, speed, start height and the lock |
+| Path | All points, the next one, waiting, the time without progress, the corner that the body rounds |
+
+It leaves out what only the picture reads: the place and foot height before the last step, and the phase and weight of the stride. It also leaves out `contacts`, the list of what the last step touched, because each step empties it first. `Controller.fingerprint` adds the jump, climb or ledge that the body is in, and the settings of the controller. `CharacterBody.step` takes its settings from the game, so a game that changes them during a run must compare them itself.
+
+Both numbers come from `visit_state` in `modules/physics/character_controller/visit_state.blood`. When you add a value that a later step reads, add it there.
+
+Room and Crates print the number after each fixed step of a script. Two runs with the same script on the same build and Mac give the same lines:
+
+```sh
+cd samples/room
+./out/room --script "keys W 2; keys D 1 run; wait 1" --character-fingerprint 2>first.log
+./out/room --script "keys W 2; keys D 1 run; wait 1" --character-fingerprint 2>second.log
+diff <(grep '^character ' first.log) <(grep '^character ' second.log)
+```
 
 ## A character with clothes
 
