@@ -41,7 +41,7 @@ Each fault says if the engine can repair it or if a person must decide, and why.
 
 What belongs to a prefab or stands by a relation is not moved, and the answer names it. A repair plans all changes together, saves once and checks again, and it leaves no fault that was not there before. A thing whose own repair does not help keeps its place, and the others are mended. While a fault hides a part of the level, such as a missing model or a prefab that nobody can read, or while a layer is not loaded, no thing is dropped or pushed, because it may stand on what is missing. With `dry_run`, or `--dry-run`, it lists each change with its old and its new value and saves nothing. A running game that edits the level makes the changes itself, so nothing that it has not saved is lost, and one undo takes the whole repair back. It does not save the repair while it holds other changes.
 
-The page Problems shows the change below each fault with a button **Repair**, and **Show changes** lists what **Repair all** would do to a level. Without a running game **Take back** is the undo, as long as nobody else has changed the file.
+The page Problems shows the change below each fault with a button **Repair**, and **Show changes** lists what **Repair all** would do to a level. Without a running game **Undo** and **Take back** in Problems restore the file as long as nobody else has changed it.
 
 `tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one, and 2 when it cannot check. With `--repair` it counts what is left after the repair, and 2 also means that a level could not be repaired. `--repair --dry-run` ends with the code of the real repair. `--json` gives the changes and what is left as data.
 
