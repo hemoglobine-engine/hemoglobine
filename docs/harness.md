@@ -173,6 +173,8 @@ Omit `fog` to inherit the game's choice and preserve any legacy `mist_density`. 
 
 The optional fog fields `wisps` and `pooling` range from 0 to 1 and default to zero. `wisp_size` ranges from 0.1 to 120 m and defaults to 6 m. `pool_level` ranges from −120 to 120 m in world Y and defaults to 1 m. For the editor action `light`, use `fog_wisps`, `fog_wisp_size`, `fog_pooling` and `fog_pool_level`. In `describe`, `rendering.fog_travel` gives the prepared horizontal [X, Z] wind displacement in metres before any local gust. It reads zero with an inactive grid.
 
+An isometric view measures the same fog along the ground. It reads `density`, `height`, `color` and the optional fields `start` (0 m or more, default 10), `end` (at least 1 m after `start` and at most 1200 m, default 60) and `base_height` (−120 to 120 m in world Y, default 0). The perspective view ignores these three. For the editor action `light`, use `fog_start`, `fog_end` and `fog_base_height`.
+
 Use `set_quality` to replace the running game's graphics profile. For example, send `{"preset":"Medium","textures":"High","fog":"Extreme"}`. Fields are `preset`, `lighting`, `textures`, `depth`, `fog`, `clouds` and `effects`. Each accepts `Scene`, `Low`, `Medium`, `High`, `Highest` or `Extreme` in that order. Send an empty object to restore Scene. Omitted overrides inherit the preset. Invalid names or values reject the entire update. These settings do not edit the level. The editor action `light` accepts a single name such as `quality_fog` with numeric text from 0 to 5 in the same order.
 
 Read the requested profile in `rendering.quality` and the current depth target dimensions, sun map side and view mip bias in `depth_size`, `shadow_pixels` and `texture_bias` after a frame.

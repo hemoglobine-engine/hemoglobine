@@ -52,7 +52,7 @@ A game can pass `camera.Camera.isometric(target, turn, half_height)` to `app.beg
 
 The default lens remains perspective. In the harness, pass a positive `ortho_half_height`, a `target` and an optional `turn` to `set_camera` for isometry. Use `free` to release it. The frame event and `describe` report `ortho_half_height`. The editor actions are `isometric`, `turn_left` and `turn_right`.
 
-Near and far enclose the centre symmetrically. Eye clearance is the greater of 32 metres and twice the half height (no source for this margin). Geometry beyond that depth range clips. The preview keeps directional shadows and GPU occlusion culling. It omits perspective screen reflections, the planar water mirror, ambient occlusion and contact shadows, lens and motion blur, distance mist, volume fog and lamp glow. The game keeps its settings when you switch back. Content streamed around a player still depends on what the game has loaded.
+Near and far enclose the centre symmetrically. Eye clearance is the greater of 32 metres and twice the half height (no source for this margin). Geometry beyond that depth range clips. The preview keeps directional shadows and GPU occlusion culling. It omits perspective screen reflections, the planar water mirror, ambient occlusion and contact shadows, lens and motion blur, distance mist, volume fog and lamp glow. [Fog along the ground](#fog-in-an-isometric-view) takes the place of mist and volume fog. The game keeps its settings when you switch back. Content streamed around a player still depends on what the game has loaded.
 
 ## Models and instances
 
@@ -507,6 +507,21 @@ Both strengths default to zero. The grid applies both effects to the combined sc
 Rules games gather visible fog groups automatically. In a custom loop, submit the visible set before preparing each scene. For each `volumetric_fog.Region`, set `low` and `high` to the resolved group position minus and plus half its scale. Set `turn` to `levels.turn_of(group.rotation)` for rotation about that midpoint. The defaults keep an axis-aligned box. Set `ellipsoid` for the inscribed ellipsoid. Supply extinction as `density`, RGB scattering fractions as `albedo` and inward fade in metres as `feather`.
 
 With no global volume, a nonempty set requests a grid with zero background extinction and the default 120 m range. With global fog, placements share its depth range, lights and phase function. Local density is independent of the height profile. Low keeps only the existing distance mist fallback for global fog.
+
+### Fog in an isometric view
+
+An isometric picture has no perspective, so the distance from the camera says nothing about what is far away. When the level or the game has a fog, this view measures it along the ground from one point. The air is clear up to `start` metres around that point and thickens to its full strength at `end` metres. Density, colour and scale height are those of the volume fog. The other settings of the volume, placed fog volumes and weather mist do nothing here. The fog looks the same on every preset.
+
+```blood
+render_settings.volume_fog = .Some(volumetric_fog.Settings { density: 0.05 })
+render_settings.ground_fog = flat_renderer.GroundFog { start: 6.0, end: 20.0, focus: .Some(marker) }
+```
+
+- Without `focus` the point is the `focus_point` of the scene. Rules games pass the feet of the player, or the middle of the level when it has no player. The clear circle moves with that point in the same frame. Zooming, panning and turning the camera change no fog.
+- At and below `base_height` the fog is half as strong again. That part falls to about 37% at one scale height above, so high places stand clearer than low ground.
+- For density ρ and a distance d along the ground, a surface keeps the share exp(−ρ · min(max(d − start, 0), end − start) · (1 + h/2)) of its light. h is 1 up to the base height and exp(−(y − base) / scale height) above it. The formula follows [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L97), with the density per metre that the other fog of the engine has.
+- Where nothing stands, the fog lies at the height of the point, so the clear circle goes on behind the end of a floor without an edge. Give the ground below a player as `focus`, not the middle of the body.
+- The perspective view ignores `ground_fog` and keeps its volume.
 
 ### Reflections
 

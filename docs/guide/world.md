@@ -114,6 +114,8 @@ Set **Pool level (world Y, m)** to the surface of the layer you want, then raise
 
 Both strengths start at zero. They affect the whole medium, including fog inside placed shapes. To vary just those shapes, leave Fog on and set global Density to zero. Use Medium or higher to see the volume.
 
+In an [isometric view](picture.md#inspect-a-level-in-isometric-view) the sliders change. The fog lies around the player there, or around the middle of a level without one. **Start (m)** is the edge of the clear circle, and at **End (m)** the fog has its full strength. Both count along the ground. **Base height (world Y, m)** and **Fade height (m)** give low ground more fog than high places. **Distance**, wisps and pooling belong to the perspective view and come back with it. See [the formula](picture.md#fog-in-an-isometric-view).
+
 Watch the game as you move the sliders. Choose **Keep in level** to record all the Light choices in one undo step, then save the level. Switching Fog off keeps its values for next time. **Give the light back to the game** clears all level lighting choices. Games without level editing can still preview the effect.
 
 New projects start with fog on. An older file keeps its original mist or game settings until you choose fog. [Volumetric fog](picture.md#volumetric-fog) explains how to use the saved choice in a custom game.

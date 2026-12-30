@@ -58,6 +58,11 @@ struct Clouds { float amount, threshold, density; };
     float3 direction = view.ortho_span > 0 ? -view.back.xyz : normalize(view.right.xyz * ndc.x + view.up.xyz * ndc.y - view.back.xyz);
     float3 sky = sky_with_sun(direction, SUN_DISC);
     if (!has_air()) sky = clouded(direction, sky, view.pixels_per_meter_at_1m);
+    if (view.ortho_span > 0 && settings.ground_fog_medium.x > 0 && direction.y < 0) {
+        // Where a level has no ground the fog lies at the height of the focus, so the clear circle goes on behind the last floor without an edge.
+        float3 near = point_at(pixel, 1);
+        return ground_fogged(near + direction * ((settings.ground_fog_medium.w - near.y) / direction.y), float4(sky, 1));
+    }
     if (settings.level_mist.x > 0) {
         // A slanted ray traverses a longer layer. At the horizon it sees
         // the same limit as distant geometry, including gaps in foliage.
