@@ -31,7 +31,7 @@ struct CrawlBindings {
     keys: Vec<[Diagonal; 2]>
     idle: [Diagonal; 2]
     rest_tips: [math.Vec3; 2]
-    duty: f32, stride: f32, period: f32, scale: f32
+    duty: f32, stride: f32, period: f32, scale: f32, height: f32
     still: u32, moving: u32, full_body: SlotId
 }
 
@@ -59,6 +59,7 @@ pub fn CharacterAnimations.bind_crawl(mut animations: CharacterAnimations, sourc
     library.clips[still].sample(0.0, mut angles)
     for i in 0..3 { angles[i] *= scale }
     rig.apply(angles, mut pose)
+    let height = pose.root.y
     body.prone_feet(mut pose)
     let idle = [Diagonal.read(rig, pose, 0, 1.0), Diagonal.read(rig, pose, 1, 1.0)]
     let keys: Vec<[Diagonal; 2]> = []
@@ -83,7 +84,7 @@ pub fn CharacterAnimations.bind_crawl(mut animations: CharacterAnimations, sourc
     }
     let full_body = animations.slot(slot)?
     animations.crawl = .Some(CrawlBindings {
-        body: move body, keys: move keys, idle, rest_tips, duty, stride, period: clip.duration(), scale, full_body
+        body: move body, keys: move keys, idle, rest_tips, duty, stride, period: clip.duration(), scale, height, full_body
         still: still.to_u32(), moving: moving.to_u32()
     })
 }
@@ -170,22 +171,39 @@ priv fn CrawlPrint.place(mut foot: CrawlPrint, bind: CrawlBindings, step: Passag
 // FEET-1. In a turn the outside support travels farther than the
 // root. Use the longer path for the stride clock so neither chain
 // has to reach farther than the measured stroke.
-priv fn CrawlState.targets(mut state: CrawlState, bind: CrawlBindings, previous: armature.Transform, now: armature.Transform, size: f32, dt: f32) -> [Diagonal; 2] {
-    let distance = now.p.distance(previous.p) / size
-    let (yaw, _) = animation.facing(previous.q.conjugate().mul(now.q))
+fn CharacterAnimator.plan_crawl(mut actor: CharacterAnimator, animations: CharacterAnimations, request: Request, dt: f32) {
+    actor.animator.machine.cycle = .None
+    let .Some(bind) = animations.crawl else { return }
+    if request.stance != .Prone || request.mount.is_some() || !actor.is_slot_free(bind.full_body) || dt <= 0.0 {
+        actor.crawl = CrawlState {}
+        return
+    }
+    let size = actor.scale / bind.scale
+    let travel = if actor.is_first_step { math.Vec3.ZERO } else { actor.position.sub(actor.output.root.p) }
+    let turn = math.Quat.from_rotation_y(-actor.previous_facing)
+    let local = turn.mul_vec3(math.Vec3.new(travel.x, 0.0, travel.z)).scale(1.0 / size)
+    let yaw = animation.wrap(actor.facing - actor.previous_facing)
+    let distance = local.length()
     if yaw != 0.0 {
-        for i in 0..2 {
-            let at = bind.keys[0][i].tip.scale(size)
-            distance = std.f32.max(distance, now.point(at).distance(previous.point(at)) / size)
+        let change = math.Quat.from_rotation_y(yaw)
+        for pair in bind.keys[0] {
+            for at in [pair.tip, pair.wrist] {
+                distance = std.f32.max(distance, local.add(change.mul_vec3(at).sub(at)).length())
+            }
         }
     }
-    let moving = distance > 0.0
+    actor.animator.machine.cycle = .Some(animation.CycleStep { clip: bind.moving, phase: actor.crawl.phase, advance: distance / bind.stride })
+    actor.set_number(animations.parameters.speed, distance / (dt * bind.scale))
+}
+
+priv fn CrawlState.targets(mut state: CrawlState, bind: CrawlBindings, previous: armature.Transform, now: armature.Transform, size: f32, dt: f32, yaw: f32, cycle: animation.CycleStep) -> [Diagonal; 2] {
+    let moving = cycle.advance > 0.0
     if !state.active {
         if !moving { return bind.idle }
         state.active = true
         for i in 0..2 { state.feet[i].at = bind.idle[i].world(previous, size) }
     }
-    let advance = if moving { distance / bind.stride } else { dt / bind.period }
+    let advance = if moving { cycle.advance } else { dt / bind.period }
     state.phase = std.f32.rem_euclid(state.phase + advance, 1.0)
     let step = Passage { now, previous, size, phase: state.phase, advance, yaw, moving }
     let wants = [state.feet[0].place(bind, step, 0), state.feet[1].place(bind, step, 1)]
@@ -193,18 +211,39 @@ priv fn CrawlState.targets(mut state: CrawlState, bind: CrawlBindings, previous:
     wants
 }
 
-fn CharacterAnimator.follow_crawl(mut actor: CharacterAnimator, rig: armature.Skeleton, animations: CharacterAnimations, request: Request, frame: armature.Transform, dt: f32) -> bool {
-    let .Some(bind) = animations.crawl else { return false }
+priv fn Request.uses_hand(request: Request, rig: armature.Skeleton, set: animation.AnimationSet, index: u64) -> bool {
+    let hand = rig.hands[index].bone
+    for action in request.actions {
+        let mask = set.graph.slots[action.slot.index.to_u64()].mask
+        if action.weight > 0.0 && set.masks.list[mask.to_u64()].bones[hand.to_u64()] > 0.0 { return true }
+    }
+    if request.props.any({ prop => prop.hand.to_u64() == index || prop.other_hand_in_prop.is_some() }) { return true }
+    for contact in request.contacts {
+        match contact.part {
+            .Hand(i) => { if i.to_u64() == index { return true } }
+            .Site(site) => { if rig.under(rig.sites[site.index.to_u64()].bone, hand) { return true } }
+            .Foot(_) => ()
+        }
+    }
+    false
+}
+
+fn CharacterAnimator.follow_crawl(mut actor: CharacterAnimator, rig: armature.Skeleton, animations: CharacterAnimations, request: Request, frame: armature.Transform, dt: f32) {
+    let .Some(bind) = animations.crawl else { return }
+    let .Some(cycle) = actor.animator.machine.cycle else { return }
     let tracks = actor.animator.base_tracks()
-    if request.stance != .Prone || request.mount.is_some() || request.actions.any({ action => action.slot == bind.full_body }) ||
-        tracks.len() != 1 || (tracks[0].clip != bind.still && tracks[0].clip != bind.moving) {
+    if tracks.len() != 1 || (tracks[0].clip != bind.still && tracks[0].clip != bind.moving) {
         actor.crawl = CrawlState {}
-        return false
+        return
     }
     let size = actor.scale / bind.scale
     let body: view compendium_run.Body = bind.body
     let previous = if actor.is_first_step { frame } else { actor.output.root }
-    let wants = actor.crawl.targets(bind, previous, frame, size, dt)
+    let yaw = animation.wrap(actor.facing - actor.previous_facing)
+    let wants = actor.crawl.targets(bind, previous, frame, size, dt, yaw, cycle)
+    let share = 1.0 - std.f32.smoothstep(bind.height, bind.height + body.sheet.ankle_up.to_f32(), actor.local_pose.root.y / size)
+    if share <= 0.0 { return }
+    let original = actor.local_pose.root
     actor.local_pose.root = actor.local_pose.root.scale(1.0 / size)
     body.rig.globals(mut actor.local_pose)
     // FEET-7. Project the pelvis onto the interval shared by the
@@ -227,16 +266,24 @@ fn CharacterAnimator.follow_crawl(mut actor: CharacterAnimator, rig: armature.Sk
     }
     actor.local_pose.root = actor.local_pose.root.scale(size)
     rig.read_angles(actor.local_pose, mut actor.joint_angles)
-    for foot in rig.feet { rig.clamp_bone(mut actor.joint_angles, foot.toe.to_u64()) }
-    rig.apply(actor.joint_angles, mut actor.local_pose)
-    if actor.crawl.active && request.actions.len() == 0 && request.props.len() == 0 && request.contacts.len() == 0 {
-        for i in 0..2 {
-            let hand = body.sides[1 - i].hand
-            let slot = rig.limbs.find_index({ limb => limb.end == hand }) ?? continue
-            let goal = armature.Transform { p: wants[i].wrist.scale(size), q: actor.local_pose.global[hand.to_u64()].q }
-            actor.limbs.reach(rig, slot, mut actor.joint_angles, mut actor.local_pose, goal, 1.0, math.Vec3.ZERO, std.f32.INFINITY, true)
+    if share < 1.0 {
+        let base = actor.animator.output()
+        actor.joint_angles[2] = std.f32.lerp(original.z, actor.joint_angles[2], share)
+        for j in 3..rig.dofs.len() {
+            let bone = rig.dofs[j].bone
+            if rig.under(bone, body.sides[0].thigh) || rig.under(bone, body.sides[1].thigh) {
+                actor.joint_angles[j] = std.f32.lerp(base[j], actor.joint_angles[j], share)
+            }
         }
-        rig.globals(mut actor.local_pose)
     }
-    true
+    rig.clamp(mut actor.joint_angles)
+    rig.apply(actor.joint_angles, mut actor.local_pose)
+    for i in 0..2 {
+        if request.uses_hand(rig, animations.set, 1 - i) { continue }
+        let hand = body.sides[1 - i].hand
+        let slot = rig.limbs.find_index({ limb => limb.end == hand }) ?? continue
+        let goal = armature.Transform { p: wants[i].wrist.scale(size), q: actor.local_pose.global[hand.to_u64()].q }
+        actor.limbs.reach(rig, slot, mut actor.joint_angles, mut actor.local_pose, goal, share, math.Vec3.ZERO, std.f32.INFINITY, true)
+    }
+    rig.globals(mut actor.local_pose)
 }
