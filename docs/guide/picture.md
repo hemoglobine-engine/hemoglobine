@@ -44,9 +44,9 @@ let _ = app.begin_scene(shake.apply(camera))
 
 ### Inspect a level in isometric view
 
-Choose **Isometric** above the running game. The stage enters Inspect and looks down a cube diagonal. The panel shows the current heading. Its arrows turn the view by 90° about the centre. Right-drag to pan across the ground and scroll to zoom. A left click still selects a thing. Left-drag on a handle to edit it, or use the Select tool to draw a selection box. Press **F** to frame the selection without changing the angle.
+Open **Perspective** above the running game and choose **Isometric**. The stage enters **Edit** and looks down a cube diagonal. A small bar at the lower left shows the current heading. Its arrows turn the view by 90° about the centre. Right-drag to pan across the ground and scroll to zoom. A left click still selects a thing. Left-drag on a handle to edit it, or use the Select tool to draw a selection box. Press **F** to frame the selection without changing the angle.
 
-Choose **Isometric** again or **Inspect** to restore the previous perspective orbit. **Play** hands the camera and input back to the game. These controls leave level data alone.
+Choose **Perspective** in the same menu to restore the previous perspective orbit. **Play** hands the camera and input back to the game. These controls leave level data alone.
 
 A game can pass `camera.Camera.isometric(target, turn, half_height)` to `app.begin_scene`. Turn zero looks from positive X and Z. The heading increases by a quarter turn each step and wraps after four. A positive half height is the distance in metres from the centre to the top edge. Width follows the picture aspect ratio. The vertical pixel count divided by twice the half height gives pixels per metre at every depth. `View.screen_to_ray` moves the ray origin across the picture plane. Use that origin with the returned direction for picking.
 
@@ -245,7 +245,7 @@ For scenery that must not open, set `app.renderer.hidden_ring` to a `flat_render
 
 `model_draws.opened_count()` says how many models opened in the last frame. Only these take the longer shader. A frame without `cutout` costs nothing.
 
-In Room, start `--third --at 0.7,-3.6 --yaw 0 --pitch -12 --far 9 --shot house.png` with and without `--cutout`, `--ring` and `--whole-material NAME`. `--isometric 5 --cutout-path` shows the way around the house. In the editor, open the command `cutout` of the running game, choose what opens, and then choose **Isometric**.
+In Room, start `--third --at 0.7,-3.6 --yaw 0 --pitch -12 --far 9 --shot house.png` with and without `--cutout`, `--ring` and `--whole-material NAME`. `--isometric 5 --cutout-path` shows the way around the house. In the editor, press ⌘K, search for the command **Cutout** of the running game, choose what opens, press **Run**, and then choose **Isometric** under **Perspective**.
 
 ## Scan of hidden characters
 
@@ -281,7 +281,7 @@ app.renderer.instances.set_rebuild(house, .Some(model_renderer.Rebuild { height:
 - The effect works for each model of `model_renderer`, with textures, materials, masks and glass. Glass above the cut stays glass and gets the grid. Other instances of the same model stay as they are.
 - `Instances.set_rebuild` is for a cut that moves in each frame. `Instances.update` works too, but it counts as a change of the still world, which makes diffuse probes start again.
 - The shadow is that of the whole model.
-- In the editor, choose an object and drag **Cut height** in the Object tab. An agent gives `set_object` a `rebuild_height`.
+- In the editor, choose an object and drag **Cut height** under **Build effect** on its page. An agent gives `set_object` a `rebuild_height`.
 - `samples/outpost/run.sh --rebuild` builds its houses in this way.
 
 ### A material that glows by itself
@@ -304,7 +304,7 @@ let refused = app.renderer.set_material_glow(gate, "rune", models.MaterialGlow {
 - `phase` shifts the rhythm by an angle in radians, so two materials with one mode need not move together. The clock is that of the view.
 - The answer is `.None`, or the reason of a refusal. An unknown material, a negative colour and a number that is not finite are refused and change nothing. `models.GlowMode.from_name` gives `.None` for an unknown name.
 - Call it when the glow changes, not in each frame.
-- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The Material panel sets both beside the emission, and its sphere shows the movement. To preview a saved material through the editor session, use `do` with action `show`, name `material` and the project-relative path in `text`. Opening the preview preserves unsaved edits and never writes the file.
+- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The page of the material sets both under **Glow** as **Motion** and **Phase**, and its sphere shows the movement. To preview a saved material through the editor session, use `do` with action `show`, name `material` and the project-relative path in `text`. Opening the preview preserves unsaved edits and never writes the file.
 - Diffuse probes take the full colour without the movement when they are built.
 - `samples/flooded_ruin/run.sh --measure --glow` shows each mode on its flame model.
 
@@ -341,7 +341,7 @@ let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2),
 
 ### Rectangle and disc lights
 
-Choose a [lamp face in Light](world.md#edit-lamps-in-light) for a window or a luminous panel. A nearby floor picks up its shape. On polished boards the reflection follows the eye. Increasing roughness spreads the reflection. The light supplies no visible mesh.
+Choose a [lamp face](world.md#edit-lamps-in-light) for a window or a luminous panel. A nearby floor picks up its shape. On polished boards the reflection follows the eye. Increasing roughness spreads the reflection. The light supplies no visible mesh.
 
 For a custom lamp set `lighting.Light.area` to a `lighting.Area` and aim the unit vector `direction` out of the front. Use `.Rectangle` with a unit `right` perpendicular to the front and full `width` and `height` in metres. Give `.Disc` its **radius** in metres. Use positive, finite sizes. A face takes precedence over cone, tube and radius. Each face occupies one lamp in the clusters. Reach still fades to zero at `range` from the centre, even for a very wide panel.
 
@@ -351,7 +351,7 @@ The renderer clips the face at the receiver horizon and integrates its edges usi
 
 ### Soft lamp shadows
 
-Give a point or spot light a positive `radius` to keep a chair leg’s shadow sharp at the floor and soften it farther away. Increasing the radius widens the transition without changing the lamp’s output, reach or cone. Zero keeps the original fixed filter. Level lamps default to zero. [Set the radius in Light](world.md#edit-lamps-in-light).
+Give a point or spot light a positive `radius` to keep a chair leg’s shadow sharp at the floor and soften it farther away. Increasing the radius widens the transition without changing the lamp’s output, reach or cone. Zero keeps the original fixed filter. Level lamps default to zero. [Set the radius in the editor](world.md#edit-lamps-in-light).
 
 The renderer follows [Fernando’s percentage-closer soft shadows](https://developer.download.nvidia.com/shaderlibrary/docs/shadow_PCSS.pdf). It searches the still and moving maps for nearer surfaces. If a receiver is distance `d` from the lamp and the blockers average `b`, the estimated filter radius on the receiver is `radius × (d − b) / b`. The search and comparisons stay in one tile. Radius edits reuse its depth data.
 
@@ -433,7 +433,7 @@ let render_settings = flat_renderer.RenderSettings {
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
-- `fxaa` smooths the edges of the finished picture. It needs no earlier frame, so it also works in a single picture, and in a window while `app.renderer.antialiasing.is_enabled` is false. Set `fxaa.is_enabled` to true. `fxaa.set_edge_threshold(value)` says how strong an edge must be and starts at 0.05. `fxaa.set_softening(value)` says how much fine detail is softened and starts at 0.25. Both accept 0 to 1 and return false without a change otherwise. Grain, noise, outlines and the interface come after it and stay sharp. The Speed tab lists its passes as `film colors` and `fxaa`. Compare both looks in a running game with `set_picture` and `{"fxaa":true}`.
+- `fxaa` smooths the edges of the finished picture. It needs no earlier frame, so it also works in a single picture, and in a window while `app.renderer.antialiasing.is_enabled` is false. Set `fxaa.is_enabled` to true. `fxaa.set_edge_threshold(value)` says how strong an edge must be and starts at 0.05. `fxaa.set_softening(value)` says how much fine detail is softened and starts at 0.25. Both accept 0 to 1 and return false without a change otherwise. Grain, noise, outlines and the interface come after it and stay sharp. The **Profiler** lists its passes as `film colors` and `fxaa`. Compare both looks in a running game with `set_picture` and `{"fxaa":true}`.
 - `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
 - `dither` adds fixed triangular noise to hide bands in smooth skies on SDR and HDR screens. It starts on at one display step. `film.set_dither_strength(value)` accepts 0 to 4 and returns false without changing the strength otherwise. Switch `film.dither` off to keep the strength for later. Try `set_picture` with `{"dither":true,"dither_strength":1}` in a running game. Each call replaces the session overrides, and `{}` restores the game settings.
@@ -453,7 +453,7 @@ The table takes and gives sRGB colours as the screen shows them, after all other
 
 The game window starts in **Auto**. On an HDR screen, bright light such as the sun, a flame or a bulb can exceed paper white. Paper white is the brightness of ordinary white text. The film keeps the colour of the graded picture and uses the exposed light to decide how much brighter to make each highlight. The interface and outlines stay within paper white. On an SDR screen the game uses its usual BGRA8 picture.
 
-Open **Light → HDR display output** in the editor while a game runs. The panel reports the peak available to the window as a multiple of paper white. This can change with the screen, brightness and power settings. **Standard** forces BGRA8. **Auto** follows the screen again. The choice lasts for this session and stays out of the level. The editor's shared preview is always SDR. Use a game window to see the effect.
+Open **HDR display** on the page **Sun and sky** of the editor while a game runs. **Output** reports the peak available to the window as a multiple of paper white. This can change with the screen, brightness and power settings. **Standard** forces BGRA8. **Auto** follows the screen again. The choice lasts for this session and stays out of the level. The editor's shared preview is always SDR. Use a game window to see the effect.
 
 - Set `HEMOGLOBINE_HDR=0` before launch to start in Standard. In the application loop, `app.display_output.automatic` selects the mode. A low-level `platform.Window` uses BGRA8 unless its owner sets `allows_hdr` and handles both target formats.
 - In the harness, send `set_display_output` with `{"automatic":false}` or `{"automatic":true}`. Read `display_output` after the next frame. It reports the preference, whether there is a `window`, whether the drawable is `linear`, the value of `paper` and the current `headroom`. A linear drawable with headroom 1 has no extra range yet.
@@ -523,7 +523,7 @@ let render_settings = flat_renderer.RenderSettings { edge_wear: 1.0, joint_grime
 - `edge_bands` of an instance says that its solid surfaces take the bands. It is false unless the game sets it. Give it to props, walls and floors. Leave it away from the bodies of people and animals and from plants.
 - `edge_wear` and `joint_grime` are the strengths of the two bands for the whole picture, from 0 to 1. Both are 0 unless the game sets them, and then the bands cost nothing.
 - A game with levels needs no code. Each kind of `kinds.json` takes the bands unless its row says `"edge_bands": false`. The `light` table of a level file holds `"edge_wear"` and `"joint_grime"`. The flat ground takes the bands, and actors do not.
-- In the editor the Light panel has the sliders Edge wear and Joint grime. Keep in level writes them into the level.
+- In the editor, **Edge wear** and **Joint grime** stand under **Surface wear** on the page **Sun and sky**. **Keep in level** writes them into the level.
 - `HEMOGLOBINE_EDGE_BANDS` in the environment replaces the strengths of the game: `0` hides both bands, `1` shows both, `wear` and `grime` show one, and `all` shows both on every model, also on grass and tree crowns. `app.renderer.edge_band_override` does the same from code, with a `flat_renderer.EdgeBandOverride`.
 - The edge band is 3.175 mm wide on each face, the radius of an eased edge on lumber of 2 inches (NELMA, "Standard Grading Rules for Northeastern Lumber", 2021, paragraph 710.0). The joint band is 20 mm wide on each face. That width has no source.
 - At strength 1 the edge band doubles the colour on the edge, and the joint band keeps 0.29 of the colour in the joint and makes the surface matt. The two colour factors are the usual ridge and valley of the curvature in the Workbench of Blender 3.6. From there each band falls off evenly to its far side.
@@ -547,7 +547,7 @@ let render_settings = flat_renderer.RenderSettings { wear_color: 1.0, wear_rough
 - Each face takes the pattern from the side that it looks to most. On a curved body with few polygons the pattern ends at a seam between two faces, so leave `wear` away from small round things.
 - `ground_height` says where the walls stand. A rules game takes the height of its field.
 - A game with levels needs no code. Each kind of `kinds.json` takes the wear unless its row says `"wear": false`. The `light` table of a level file holds `"wear_size"`, `"wear_color"`, `"wear_roughness"` and `"wear_relief"`.
-- In the editor the Light panel has the four sliders below Joint grime. Keep in level writes them into the level.
+- In the editor, the four sliders stand below **Joint grime** under **Surface wear** on the page **Sun and sky**. **Keep in level** writes them into the level.
 - Formulas and numbers are those of [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L602).
 
 What the bands do not do:
@@ -592,7 +592,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ### Procedural sprites
 
-Select one unlocked emitter and open **Particles**. The seven buttons show halo, spark, ring, smoke, flame, lightning and glint. Choose one and click **Use**. **Preset** restores the drawing supplied by the motion preset. In **Object**, set `orientation` to `camera`, `ground` or `direction` (the emitter's local +Y axis). Set `blend` to `add` or `cover`. The `seed` controls the pattern inside smoke, flame and lightning.
+Select one unlocked emitter and choose **Edit curves** beside **Curves** on its page. The seven buttons show halo, spark, ring, smoke, flame, lightning and glint. Choose one and click **Use on selected emitter**. To restore the drawing supplied by the motion preset, clear **Sprite** on the page of the emitter. On the same page, set `orientation` to `camera`, `ground` or `direction` (the emitter's local +Y axis). Set `blend` to `add` or `cover`. The `seed` controls the pattern inside smoke, flame and lightning.
 
 For direct drawing, use the same particle renderer and request the opaque depth copy before opening the scene pass.
 
@@ -675,11 +675,11 @@ debris_models.update(debris, looks, mut app.renderer.instances, app.steps.fracti
 
 ### Volumetric fog
 
-[Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
+The page [Fog](world.md#set-fog-in-light) of the editor stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
 
 Level fog uses the renderer defaults for base height (0 m), anisotropy and history. Its height is the scale height. Low estimates scattered light from the sky and sun, tinted by the level fog colour. For distance d and density ρ it retains a fraction exp(−ρd − (2ρd)²) of the surface light. The first term matches the near-field slope of the volume. The second term suppresses distant silhouettes without tracing a grid. The factor of two is an artistic choice with no source. Weather adds its usual exponential attenuation. Rays into the sky use the scale height to keep the sky overhead clear while the horizon fades.
 
-Medium uses 32-pixel tiles up to 80 × 45 with 48 layers. Scene and High use 16-pixel tiles up to 160 × 90 with 48 layers for uniform fog. Wisps or pooling refine this to 12-pixel tiles up to 192 × 108 with 72 layers. Highest uses 8-pixel tiles up to 256 × 144 with 96 layers. A Highest preset keeps the legacy grid for uniform volumes unless you set the Fog slider explicitly. Extreme uses 4-pixel tiles up to 320 × 180 with 128 layers. These are design budgets with no source. Tiles count internal scene pixels. At the Extreme cap, two lighting volumes and the integration volume together use about 169 MiB of RGBA16F storage, including the extra integration slice. A near plane beyond the fog range leaves the grid empty. With zero density and no placed fog the renderer also releases the grid and skips both volume passes.
+Medium uses 32-pixel tiles up to 80 × 45 with 48 layers. Scene and High use 16-pixel tiles up to 160 × 90 with 48 layers for uniform fog. Wisps or pooling refine this to 12-pixel tiles up to 192 × 108 with 72 layers. Highest uses 8-pixel tiles up to 256 × 144 with 96 layers. A Highest preset keeps the legacy grid for uniform volumes unless you set **Fog** under **Quality** explicitly. Extreme uses 4-pixel tiles up to 320 × 180 with 128 layers. These are design budgets with no source. Tiles count internal scene pixels. At the Extreme cap, two lighting volumes and the integration volume together use about 169 MiB of RGBA16F storage, including the extra integration slice. A near plane beyond the fog range leaves the grid empty. With zero density and no placed fog the renderer also releases the grid and skips both volume passes.
 
 `RenderSettings.mist_density` is the thin mist of the whole scene. It takes the colour of the sky behind it. Below trees, in a cave or in a deep valley the mist gets less light than that: `mist_color` sets its light then.
 
@@ -725,7 +725,7 @@ Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays
 
 A captured room retains its original light. As the beam and ambient sky depart from that lighting, the renderer fades the stale part of the reflection toward the current filtered sky. A fresh capture restores local detail with the exposure meter’s response time during playback. This is an approximation between captures. Only a new set of complete faces can show changed local geometry and its shadows. Screen hits still read this frame directly. External cubes supplied without a capture time keep their normal weight.
 
-Use `--reflections` in Room at Scene, High or Highest. The sample takes its first snapshot after positioning the models and lights. It refreshes after a door settles or the geometry, surface appearance, texture detail, lamps, clock, quality or installed shaders change. Rewriting the same transform and playing the idle pose do not restart a capture. It waits for two matching lighting observations and skips pending harness views, sleep transitions and shader reloads. It leaves the player and the player’s shadow out of the cubes. If the initial capture fails, the error propagates to the caller. A failed refresh keeps the last successful maps and logs a warning. Another observed state change permits a retry. It also refreshes after a light change from the harness command `set_rendering`, which the editor's Light panel sends. A game reads that change with `app.shown_sky`, `app.shown_settings` and `app.rendering_revision`. In a window Room draws at most one face between game frames and filters after the last face. The first face fixes the model poses for the whole set. A moving object can change every frame. The next refresh picks up its latest pose, so the reflection follows one refresh behind. A change of lighting or loss of the captured resources discards the unfinished set. `--reflection-burst` draws the whole set in one frame gap, as a single picture does.
+Use `--reflections` in Room at Scene, High or Highest. The sample takes its first snapshot after positioning the models and lights. It refreshes after a door settles or the geometry, surface appearance, texture detail, lamps, clock, quality or installed shaders change. Rewriting the same transform and playing the idle pose do not restart a capture. It waits for two matching lighting observations and skips pending harness views, sleep transitions and shader reloads. It leaves the player and the player’s shadow out of the cubes. If the initial capture fails, the error propagates to the caller. A failed refresh keeps the last successful maps and logs a warning. Another observed state change permits a retry. It also refreshes after a light change from the harness command `set_rendering`, which the pages **Sun and sky** and **Fog** of the editor send. A game reads that change with `app.shown_sky`, `app.shown_settings` and `app.rendering_revision`. In a window Room draws at most one face between game frames and filters after the last face. The first face fixes the model poses for the whole set. A moving object can change every frame. The next refresh picks up its latest pose, so the reflection follows one refresh behind. A change of lighting or loss of the captured resources discards the unfinished set. `--reflection-burst` draws the whole set in one frame gap, as a single picture does.
 
 Use `--reflection-budget P` in a Room window to trade refresh frequency for game work. The default target is 4 percent, adjustable from 1 to 100. After one face the next submission waits until that share of the regular frames covers the capture work so far. Each side uses the larger of accumulated CPU time and GPU time. Idle frames earn no credit. The target is approximate because a face and the final filter each run as a whole, and the filter publishes as soon as it completes. Lower values take longer to follow movement but preserve all six faces, their resolution and their filtering. Room normally shades reflections on the visible mesh of the brass vase. A depth test keeps the existing light on the background and on objects that cover the vase. The default uses local probes and the sky, with no screen rays or screen mip generation. Faces reuse the current sky and bounced light, keeping independent sun shadows at the Low preset’s shadow resolution. For screen-space hits, `--reflection-steps N` adds 1 to 128 steps per ray within the rectangle. Zero skips tracing. Use `--reflection-full` for the full window and independently lit captures. This selects 48 steps unless overridden.
 
@@ -760,7 +760,7 @@ render_settings.horizon_band = .Some(flat_renderer.HorizonBand {
 
 A negative colour, strength or sharpness, or a band without a direction, is refused. The last valid band stays, and `app.renderer.surroundings_refusal()` says why. `HorizonBand.problem` asks the same before.
 
-In the editor, turn **Light → Horizon glow** on and move **Direction** to see the glow walk over the metal. **Keep in level** stores it with the other light choices as `light.horizon_band`. A rules game uses it at once. A custom game passes its settings through `application.with_surroundings(settings, level.light)`. The harness takes the same record as `horizon_band` of `set_rendering`.
+In the editor, turn on **Glow** under **Horizon glow** on the page **Sun and sky** and move **Direction** to see the glow walk over the metal. **Keep in level** stores it with the other light choices as `light.horizon_band`. A rules game uses it at once. A custom game passes its settings through `application.with_surroundings(settings, level.light)`. The harness takes the same record as `horizon_band` of `set_rendering`.
 
 The formula comes from [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L61). SANG widens the band for each roughness with numbers of its own. Here the filter that already blurs the sky for each roughness does it.
 
@@ -783,7 +783,7 @@ render_settings.city = .Some(city)
 
 Polished metal shows single windows. The filter that blurs the sky for each roughness blurs the city too, so rough metal and matt surfaces take a soft glow. The engine draws the city again only when its description or the colours of the sky change. Clouds, wind and the camera leave it alone. `app.renderer.surroundings_status().city_count` counts how often. A wrong city is refused as a wrong [glow](#horizon-glow) is.
 
-In the editor, turn **Light → Night city in reflections** on and move **Seed** to see another skyline in the running game. **Keep in level** stores it as `light.city`, and the harness takes the same record as `city` of `set_rendering`. There the skyline is in degrees.
+In the editor, turn on **City** under **Night city** on the page **Sun and sky** and move **Seed** to see another skyline in the running game. **Keep in level** stores it as `light.city`, and the harness takes the same record as `city` of `set_rendering`. There the skyline is in degrees.
 
 A level can hold the light cards itself, see [Light cards in a level](world.md#light-cards-in-a-level).
 
@@ -896,7 +896,7 @@ app.draw_particles(scene_pass)
 ## Models from Blender or from a model pack
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. For a model pack, keep the files that a `.gltf` refers to inside its folder.
-   To look at the file and its clips before you import it, open the tab Viewer of the editor, see [the editor](../harness.md#the-editor).
+   To look at the file and its clips before you import it, press ⌘K in the editor, choose **Show viewer** and then **Choose…**, see [the editor](../harness.md#the-editor).
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
 3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. Install `basisu` with `brew install basis_universal`. To keep only mip levels that fit in 1024 by 1024 pixels, run `engine/tools/models.sh --max-texture-size 1024 models assets/models`. This applies to glTF imports.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
@@ -964,7 +964,7 @@ After an error the scene stays as it was, the answer has the sentence, and the l
 
 ### Smooth surfaces from coarse models
 
-A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, select `models/NAME.glb` in the Assets panel and choose **Smooth surface…**.
+A coarse `.forma`, `.glb` or `.gltf` becomes a smooth model when `NAME.subdivision.json` lies beside it, for example `{"levels": 2, "crease_angle": 35, "crease": 10}`. Build it with `tools/models.sh`. In the editor, right-click `NAME.glb` under **Models** in the list of files, choose **File details** and then **Smooth surface…**.
 
 Each level makes about four times the triangles. The model then gets its levels of detail as each other model does, so a distant one draws few triangles. A crease of 10 stays sharp. A smaller number rounds the edge, and 0 smooths it. The vertex attribute `_CREASE` marks single edges. [The model file](../model_format.md#subdivision-surfaces) names each number and each limit. For Forma, edges above the chosen angle get the specified sharpness. By default the limit is 35 degrees and the sharpness is 10.
 
@@ -974,7 +974,7 @@ Clothes use the Forma path. For example, put `knit_cap.subdivision.json` beside 
 
 ### From glTF to a packaged material
 
-The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
+The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The sphere on the page of the material and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
 
 | glTF input | Shared file fields | Stored data and renderer behavior |
 |---|---|---|
@@ -1061,7 +1061,7 @@ Run `python3 -I tools/shader_cache.py` with compilers and games closed for a rea
 
 Forest, Mountains and new rules games get a physical sky automatically. `skylight.Sky.from_day(day)` uses the sun, moon, stars and haze for that day. It starts with 0.25 cloud cover, the clear weather setting in Forest. `weather_view.sky_in(day, conditions)` takes the weather's cover instead, including zero.
 
-In **Light**, select **Physical** or **Painted**. **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Give the light back to the game** clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
+On **Sun and sky**, set **Style** to **Physical** or **Painted**. **Cover** under **Clouds** sets the cover for either style. In a rules game, choose **Keep in level** and save. The style and sliders share one undo step. **Use game values** in the head of the page clears the overrides. A level can set `"sky_style": "Painted"` or `"sky_style": "Physical"` in `light`. Omitting it leaves the default in control.
 
 For a custom atmosphere pass `.Some(air)` as the air argument. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air. For the keyframe colors and flat clouds use `skylight.Sky.painted(day, cover)`. Passing `.None` for air also selects the painted sky.
 
@@ -1071,9 +1071,9 @@ The date, hour and latitude come from `time_of_day.Day`. The year defaults to 20
 
 ### Day cycle in a level
 
-Start a rules game and open **Light**. Choose the year, month, day and latitude. Positive latitudes are north. Changing the month or year shortens the selected date to the last valid day if needed. Set **Start hour** and the number of simulation minutes in **Day length**. Drag the length to zero for **Fixed**. Physical **Haze** multiplies airborne particles independently of fog. Zero gives clean air, 1 a clear day and 4 the maximum. Painted keeps the date and clock and ignores haze.
+Start a rules game and open **Sun and sky**. Write the **Date** as `2026-06-21`, press Enter and set **Latitude**. Positive latitudes are north. A date that does not exist is refused. Set **Hour** and the number of simulation minutes in **Day length**. Drag the length to zero for **Fixed**. Physical **Haze** multiplies airborne particles independently of fog. Zero gives clean air, 1 a clear day and 4 the maximum. Painted keeps the date and clock and ignores haze.
 
-Drag **Scrub 24 hours** to check a time without changing the start or advancing play. Both endpoints show midnight. **Return to game clock** follows elapsed play again. Choose **Keep in level**, then save. Only the authored settings enter the file, even if you keep them while scrubbing.
+Drag **Scrub** to check a time without changing the start or advancing play. Both endpoints show midnight. **Return to game clock** follows elapsed play again. Choose **Keep in level**, then save. Only the authored settings enter the file, even if you keep them while scrubbing.
 
 For example, this `light` entry starts at 06:30 and reaches 12:30 after five minutes of play.
 
@@ -1085,9 +1085,9 @@ Each turn repeats the chosen date. Pausing stops the clock and loading a round r
 
 ### Smooth sunrise and sunset
 
-Try a three-minute day in **Light**. The line under **Day cycle** follows the light casting shadows. At sunset the shadow direction begins to turn toward the moon. It finishes when the sun reaches 5° below the horizon. Sunrise runs the same path in reverse. Scrub in either direction to see the transition. The percentage measures progress along the arc. **No direct light** means neither disc supplies a beam. The sky still lights the scene.
+Try a three-minute day on **Sun and sky**. **Light** under **Sky** names the light casting shadows. At sunset the shadow direction begins to turn toward the moon. It finishes when the sun reaches 5° below the horizon. Sunrise runs the same path in reverse. Scrub in either direction to see the transition. The percentage measures progress along the arc. **Night** or **no light** means neither disc supplies a beam. The sky still lights the scene.
 
-The renderer uses one set of directional shadows. It moves the beam through the upper hemisphere as the sun fades. The eye adapts across the width of each disc as it crosses the horizon. The physical discs keep their separate directions, and changing **Noon sun** leaves moonlight alone. Painted keeps its own night direction. Repeating level days fix the orbital positions and phase at the date’s noon and turn the sky once in 24 hours so midnight joins smoothly. For a calendar that advances through dates, leave `Day.repeats` false.
+The renderer uses one set of directional shadows. It moves the beam through the upper hemisphere as the sun fades. The eye adapts across the width of each disc as it crosses the horizon. The physical discs keep their separate directions, and changing **Sun** under **Exposure** leaves moonlight alone. Painted keeps its own night direction. Repeating level days fix the orbital positions and phase at the date’s noon and turn the sky once in 24 hours so midnight joins smoothly. For a calendar that advances through dates, leave `Day.repeats` false.
 
 All shadow cascades follow each change of direction together. A change in daylight finishes the sky filter and updates the enabled diffuse probe field in the current frame. This costs more work per moving frame. Under steady light the renderer can reuse the maps and spread wind or camera updates over several frames.
 
@@ -1097,9 +1097,9 @@ Use `Sky.with_clouds(cover)` to replace the cover from 0 to 1. A higher `RenderS
 
 ### Cloud types and cloud map
 
-Open **Light → Clouds** while the game runs. Use a physical sky. In **Light → Quality**, set Clouds to Medium or higher for spatial coverage and ground shadows. Choose **Fair** for scattered small clouds, **Broken** for larger banks with gaps, **Overcast** for a low blanket or **Storm** for tall, dense clouds. Each choice sets an initial **Cover**. Moving that slider keeps the type. A running weather front controls the amount while active. The type alone starts no rain.
+Open **Sun and sky** while the game runs. Use a physical sky. Under **Quality**, set **Clouds** to Medium or higher for spatial coverage and ground shadows. Under **Clouds**, choose **Fair** for scattered small clouds, **Broken** for larger banks with gaps, **Overcast** for a low blanket or **Storm** for tall, dense clouds. Each choice sets an initial **Cover**. Moving that slider keeps the type. A running weather front controls the amount while active. The type alone starts no rain.
 
-To place a bank, select **Paint**, choose a radius and drag across the map. Release to see the result. The first stroke replaces the automatic distribution with the painted area. With no prior type it uses Broken. Lighter cells have more cloud. **Erase** cuts holes, **Clear map** removes all lower clouds and **Automatic** restores the procedural distribution for the selected type. Switching type keeps the mask. High streaks have a separate control under **Lighting**.
+To place a bank, set **Map** to **Painted** and **Brush** to **Paint**, choose a **Radius** and drag across the map. Release to see the result. The first stroke replaces the automatic distribution with the painted area. With no prior type it uses Broken. Lighter cells have more cloud. **Erase** cuts holes, **Clear map** removes all lower clouds and **Automatic** restores the procedural distribution for the selected type. Switching type keeps the mask. High streaks have a separate control, **High**.
 
 The map spans 8192 meters and repeats from the world origin at its center. North is up, east increases X and south increases Z. Wind moves detail through each bank. The renderer looks up the same coverage and height profile along camera and light rays. At noon with an overhead sun, shade falls under the bank. As the sun drops, shadows extend away from it. The local shadow map fades to average shade at its perimeter. Low and Painted keep their flat clouds and use only the amount.
 
@@ -1107,7 +1107,7 @@ For a rules game, choose **Keep in level**, then save. Undo or redo changes all 
 
 ### Cloud lighting
 
-In **Light → Physical**, set some cloud cover and scrub past sunset. Watch **Cloud base** and **Cloud tops** as the ground loses direct light. The sun can still reach the underside of the layer through a long path of air that filters out most of the blue. As it sinks lower, the base goes dark before the tops. Try a moonlit night, then raise **Haze** and look at the distant banks near the horizon.
+On **Sun and sky**, use the physical style, set some cloud cover and scrub past sunset. Watch **Base** and **Tops** under **Clouds** as the ground loses direct light. The sun can still reach the underside of the layer through a long path of air that filters out most of the blue. As it sinks lower, the base goes dark before the tops. Try a moonlit night, then raise **Haze** and look at the distant banks near the horizon.
 
 The two rows show which discs reach the air above you at 1500 and 4000 meters above sea level. The dots show the hue of their combined direct light, normalized to the brightest channel. **Sky only** means both direct contributions are zero. These readings describe incoming light before cloud shadows. They appear only when the volume is active.
 
@@ -1117,19 +1117,19 @@ The renderer intersects the cloud shell at the planet radius used by the [atmosp
 
 ### High clouds
 
-Look up through gaps in the main clouds just before sunrise or after sunset. The thin streaks catch sunlight first in the morning and last in the evening. In **Light → Physical**, watch **Cirrus (9 km)** while scrubbing the hour. Its dot shows the direct light overhead. Streaks closer to the horizon can catch the sun at a different time.
+Look up through gaps in the main clouds just before sunrise or after sunset. The thin streaks catch sunlight first in the morning and last in the evening. Under **Clouds**, watch **Cirrus**, the layer at 9 km, while scrubbing the hour. Its dot shows the direct light overhead. Streaks closer to the horizon can catch the sun at a different time.
 
-Move **High clouds** from 1 (default) to 0 to fade the streaks away. **Clouds** controls overall cover, so setting it to zero clears both layers. Low keeps its still layer and Painted keeps its own sky. In a rules game, use **Keep in level** and save. Games can set `RenderSettings.high_clouds` or the optional `LevelLight.high_clouds` from 0 to 1.
+Move **High** from 1 (default) to 0 to fade the streaks away. **Cover** controls overall cover, so setting it to zero clears both layers. Low keeps its still layer and Painted keeps its own sky. In a rules game, use **Keep in level** and save. Games can set `RenderSettings.high_clouds` or the optional `LevelLight.high_clouds` from 0 to 1.
 
 The renderer samples a thin sheet behind the lower clouds, following [Schneider and Vos, slides 73 and 86–88](https://www.advances.realtimerendering.com/s2015/The%20Real-time%20Volumetric%20Cloudscapes%20of%20Horizon%20-%20Zero%20Dawn%20-%20ARTR.pdf). Its height is midway through the [WMO range for temperate cirrus](https://cloudatlas.wmo.int/en/observation-of-clouds-from-aircraft-descriptions-cirrus.html). It moves with the same wind. Each sample uses the local horizon and air transmission for the sun and moon. Scattering uses an isotropic approximation with zenith fill and a Rayleigh estimate of the foreground sky. The sheet filters the discs and stars, casts no ground shadows and is intended for views from below.
 
 ### Cloud detail
 
-In **Light → Clouds** or **Light → Lighting → Physical**, **Cloud highlights** controls the forward peak of sunlight in the lower clouds. Try 0 for the softest highlights, 0.65 for the default or 1 for the full scattering peak. It leaves the ground light, sky exposure, haze, moon and cirrus alone. Use **Keep in level** and save to retain it. The engine field is `RenderSettings.cloud_highlights`. The default and the shape of the rolloff have no source.
+Under **Clouds** on **Sun and sky**, **Highlights** controls the forward peak of sunlight in the lower clouds. Try 0 for the softest highlights, 0.65 for the default or 1 for the full scattering peak. It leaves the ground light, sky exposure, haze, moon and cirrus alone. Use **Keep in level** and save to retain it. The engine field is `RenderSettings.cloud_highlights`. The default and the shape of the rolloff have no source.
 
-In **Light → Lighting → Physical**, move **Cloud detail** to adjust the smaller rounded folds of the cloud surface without changing the weather or ground shadows. The readout shows the strength and current ray step count. **Inactive** means the game has no cloud volume. In a rules game, use **Keep in level** and save to retain the choice. The equivalent fields are `RenderSettings.cloud_detail` and the optional `LevelLight.cloud_detail`. At 0 you see the large forms alone. At 1 (the default) high-frequency 3D noise carves smaller folds into the sides and tops. Remapping keeps the densest parts solid.
+Under **Clouds** on **Sun and sky**, move **Detail** to adjust the smaller rounded folds of the cloud surface without changing the weather or ground shadows. Its field shows the strength, and **Steps** under **Quality** shows the current ray step count. **Off** beside **Volume** means the game has no cloud volume. In a rules game, use **Keep in level** and save to retain the choice. The equivalent fields are `RenderSettings.cloud_detail` and the optional `LevelLight.cloud_detail`. At 0 you see the large forms alone. At 1 (the default) high-frequency 3D noise carves smaller folds into the sides and tops. Remapping keeps the densest parts solid.
 
-**Light → Quality** reports the cloud view, ray steps and ground shadow size. The authored map stays at 16 × 16 across tiers.
+**Quality** on **Sun and sky** reports the cloud view, ray steps and ground shadow size as **Clouds**, **Steps** and **Shade map**. The authored map stays at 16 × 16 across tiers.
 
 Medium, High, Highest and Extreme cloud settings march up to 16, 32, 64 and 96 steps per ray respectively. Scene follows `Air.cloud_quality` with 16 for Low, 32 for Medium (the default), 64 for High and 96 for Highest. The Low graphics preset uses a stationary layer and skips the volume and its shadows. The sun, moon and stars still shine through gaps.
 
@@ -1158,11 +1158,11 @@ Look for **cloud noise** and **cloud weather** at initialization, then **cloud s
 
 ### From clear weather to a storm
 
-With the game running, open **Weather**, choose **Storm** and drag **Transition time**. Watch the sky, rain and wet ground in the viewport. At the default six seconds, wind and clouds build over four seconds. Rain and fog build from second two to second six. Water keeps accumulating after the sky settles. **Clear** eases the rain first and lets the ground dry.
+With the game running, open **Weather**, choose **Storm** and drag **Change in**. Watch the sky, rain and wet ground in the viewport. At the default six seconds, wind and clouds build over four seconds. Rain and fog build from second two to second six. Water keeps accumulating after the sky settles. **Clear** eases the rain first and lets the ground dry.
 
-The slider sets the time for the whole transition, from instant to 60 seconds. Moving it partway through keeps the current percentage and changes the remaining speed. **Hold** freezes the preview. A game menu can stay open while you preview. **Return to game weather** discards the preview.
+The slider sets the time for the whole transition, from instant to 60 seconds. Moving it partway through keeps the current percentage and changes the remaining speed. **Pause** (⌘P) freezes the preview. A game menu can stay open while you preview. **Use game values** in the head of the page discards the preview.
 
-In a rules game choose **Keep in level** to keep the preset and time as one undo step. Save the level to keep them on disk. Each new round starts at that preset. **Remove level weather** restores the game's own sky and surface settings. The Light tab's values stay in the file. While weather is active it controls clouds, wetness and snow and adds fog to the Light settings.
+In a rules game choose **Keep in level** to keep the preset and time as one undo step. Save the level to keep them on disk. Each new round starts at that preset. **Remove level weather** in the "…" menu restores the game's own sky and surface settings. The values of **Sun and sky** and **Fog** stay in the file. While weather is active it controls clouds, wetness and snow and adds fog to the light settings.
 
 For a custom loop, include `"falling_weather"` in `AppConfig.shader_files`. Application supplies the header. Create a `weather.Front.new()` once. Call `front.change_to("storm")` or `front.change_to("clear")` on the event and `front.update(app.steps.seconds)` once per fixed step. Pass the reading at the camera's world XZ position to `app.set_weather(.Some(front.at(position)))?` before drawing the scene. Application handles the sky, mist, ground and rain draw. Avoid a second manual draw of the precipitation. Pass `.None` to release the reading. The editor preview leaves that game reading alone.
 
@@ -1172,15 +1172,15 @@ Wind is in metres per second, rain in millimetres per hour and fog density in in
 
 ### Puddles and wet materials
 
-Aim low across exposed, gently sloping landscape. Start **Storm** and choose **Hidden** under **Rain preview** to see the surface through the downpour. Watch **Cracks filled** rise first. Low parts of the material height map turn glossy. As **Puddle level** rises, pools spread out from hollows and ripple in the rain. Choose **Clear**. When the rain stops, the rings stop and the reflections remain until the water recedes. **Hold** pauses both the rings and the filling.
+Aim low across exposed, gently sloping landscape. Start **Storm** and set **Show** under **Rain** to **Hidden** to see the surface through the downpour. Watch **Cracks** under **Details** rise first. Low parts of the material height map turn glossy. As **Puddles** under **Now** rises, pools spread out from hollows and ripple in the rain. Choose **Clear**. When the rain stops, the rings stop and the reflections remain until the water recedes. **Pause** stops both the rings and the filling.
 
 The percentages show how full each stage is. Ground shape, material relief, shelter and paint determine the area you see. A rough stone also darkens as it absorbs water. Metal keeps its colour. Models get this thin film response. Standing water belongs to landscape ground.
 
-To change where water collects, open a terrain material with a `height_map` in **Material**.
+To change where water collects, click a terrain material with a `height_map` under **Materials** in the list of files.
 
-1. Choose **Auto** for the terrain's own hollows, **Collect** to favour a pool or **Drain** to keep pools away. The **Puddle bias** field accepts intermediate values from −1 to 1. Existing materials default to zero.
-2. Save the material. For a local correction that preserves the dry picture, keep the maps, tint and tile size, change the path and choose **Save copy**.
-3. In **Terrain**, add the material to the palette, select **Paint**, brush the correction and save. Reopen the level and check it in **Weather**. Use the level for this check. The material sphere shows the model maps.
+1. Under **Puddles**, set **Water** to **Auto** for the terrain's own hollows, **Collect** to favour a pool or **Drain** to keep pools away. **Amount** accepts intermediate values from −1 to 1. Existing materials default to zero.
+2. Save the material with ⌘S. For a local correction that preserves the dry picture, keep the maps, tint and tile size and choose **Save as copy** in the "…" menu.
+3. On **Terrain**, choose **Paint**, add the material with **Add** under **Materials**, brush the correction and save. Reopen the level and check it in **Weather**. Use the level for this check. The material sphere shows the model maps.
 
 The renderer estimates hollows from the difference between the smoothed and interpolated terrain heights. World-space detail breaks up the shoreline. The brush blends the signed corrections of the strongest four layers before the surface floods. Even **Collect** respects steep slopes and [shelter](#rain-and-shelter). **Drain** still allows wet stone and filled cracks. Plain landscape without a height map can form pools but has no mapped cracks. Water changes the shading only. It does not move between cells or displace geometry.
 
@@ -1202,14 +1202,14 @@ A flat floor holds water where the entry `ground` of its level says so. The entr
 - The wetness of the level fills the puddles. At 0 there is no water, and puddles begin to stand between 0.15 and 0.3. At 1 a puddle reaches its whole size, and a few hollows between the puddles shine too. Rain draws rings, and the scene shows in the water, as on [landscape](#puddles-and-wet-materials). What a roof covers stays dry.
 - The lane is lighter and smoother than the ground beside it. Its wear is strongest in the middle and ends at half of `width`.
 - `slab` is the side of a slab. Dirt lies along the joints, and a joint has the grime of the [joint band](#edge-bands), whatever its strength. Each slab has a tone of its own. 0 leaves the floor whole.
-- In the editor, press the drop beside the search field of the **Level** panel. The panel shows the map as a flat picture. Drag a puddle on it, or change the numbers below, and the running game follows. **Keep in level** makes one undo step of it, and Save writes the file.
+- In the editor, choose **Puddles** in the group **World**. The page shows the map as a flat picture. Drag a puddle on it, or change the numbers below, and the running game follows. **Keep in level** makes one undo step of it, and ⌘S writes the file.
 - A game keeps places dry with `app.renderer.set_dry_zones([flat_renderer.DryZone { center, radius: 2.0 }])`. With an `inner_radius` a zone is a ring, and water stays in its middle. Up to 32 zones count. They stay until the next call, and a game can move them in every frame.
 - A rules game needs no code. A game with a loop of its own calls `app.show_ground(level.ground)` in each frame, and `app.renderer.set_ground_map` takes a map from any other source.
 - Formulas and numbers are those of [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L631).
 
 ### Rain and shelter
 
-In **Weather**, start **Storm**, then **Hold** the game. Under **Rain preview**, choose **Streaks** to see the nearby drops, **Sheets** for the distant grey curtains or **Splashes** for incoming drops and the spray at contact. Compare **All** with **Hidden** to check an interior. The sky, wind, fog and surface wetness stay the same when you switch views. Counts show submitted streaks, sheet planes and burst sites before clipping. **Return to game weather** clears the selection. The level never stores this view.
+On **Weather**, start **Storm**, then **Pause** the game. Under **Rain**, set **Show** to **Streaks** to see the nearby drops, **Sheets** for the distant grey curtains or **Splashes** for incoming drops and the spray at contact. Compare **All** with **Hidden** to check an interior. The sky, wind, fog and surface wetness stay the same when you switch views. Counts show submitted streaks, sheet planes and burst sites before clipping. **Use game values** clears the selection. The level never stores this view.
 
 Rain uses a vertical depth map centred on the camera's detail area. The highest shadow-casting model or participating landscape surface catches the drops. Under a roof the floor stays dry and you can still see rain through an opening. A dry, clear frame skips the pass. Wet ground keeps using it as the weather clears.
 
@@ -1217,7 +1217,7 @@ The map spans 128 metres on each axis with 5 cm horizontal cells. The sheet stac
 
 ### One wind field
 
-Open **Weather** and choose **Send gust through view**. In Storm, watch the rain tilt as the gust arrives. The panel shows the extra speed here and the total signed X and Z speeds. A gust crosses the point ahead of the camera, or the centre of an isometric view. **Hold** stops it. **Return to game weather** ends the preview. **Keep in level** stores only the starting preset and transition time. Planted trees in rules games follow the active weather automatically.
+Open **Weather** and choose **Send gust**. In Storm, watch the rain tilt as the gust arrives. **Gust** shows the extra speed here, and **Wind X** and **Wind Z** under **Details** show the total signed speeds. A gust crosses the point ahead of the camera, or the centre of an isometric view. **Pause** stops it. **Use game values** ends the preview. **Keep in level** stores only the starting preset and transition time. Planted trees in rules games follow the active weather automatically.
 
 For a custom scene, use one front for all six responses. The default direction is +X. Supply a horizontal unit direction in `weather.Wind` as the second argument to `Front.new` to change it. Call `front.send_gust(aim)` once with a world XZ point. It returns false for a nonfinite aim or an overlapping launch. The centre moves at 16.25 m/s. The radius of 16.25 m and the four-second path are art choices with no source. At the centre the gust adds up to the configured full wind speed. Wind samples are velocities in metres per second.
 
@@ -1254,14 +1254,14 @@ The inspector loads the models and decodes each distinct texture with the same r
 
 A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high`, `highest` and `extreme`. Without a preset it uses `Scene`.
 
-In the editor, open **Light → Quality** with a game running. Pick the preset and override individual sliders. Move a slider all the way left for Auto. Changing the preset leaves explicit overrides in place. The readouts show the last prepared frame. These preferences last for the session and stay separate from **Keep in level**.
+In the editor, open **Perspective** above a running game and pick the preset in **Quality**. Override single steps under **Quality** on **Sun and sky**. **Automatic** follows the preset. Changing the preset leaves explicit overrides in place. The readouts below the steps show the last prepared frame. These preferences last for the session and stay separate from **Keep in level**.
 
 For a game, call `app.renderer.set_graphics_quality(flat_renderer.GraphicsQuality { preset: .High, fog: .Extreme, depth: .Highest })` before setting the view. Read it with `graphics_quality()`. The existing `set_quality` API resets overrides and `quality()` reports Extreme as Highest to older menus. A game that reapplies its menu at startup may replace the launch profile.
 
 Set `HEMOGLOBINE_GRAPHICS_QUALITY` to a JSON object such as `{"preset":"High","fog":"Extreme","depth":"Highest"}` to supply the entire profile after the startup preset. Omitted fields take `Scene`. On an individual setting that means follow the preset. On the preset it means use the game defaults.
 
 - **Lighting** controls sun maps, shadow filtering, sky updates and diffuse probes. **Clouds** controls the sky volume independently.
-- **Scene & depth** sizes the material and depth buffers together so their pixels line up. Extreme adds up to 1.25× per axis below 3840 × 2160. The full-display lock keeps native size. Dynamic resolution can still lower the scale.
+- **Scene** sizes the material and depth buffers together so their pixels line up. Extreme adds up to 1.25× per axis below 3840 × 2160. The full-display lock keeps native size. Dynamic resolution can still lower the scale.
 - **Textures** adds +2, +1, 0, −0.25 or −0.5 levels of mip bias from Low to Extreme to the usual view bias for terrain, mapped materials, model tint and water. This changes sampling detail within the available images. It does not increase source resolution or release resident mip levels.
 - **Fog** controls the volume separately from the scene resolution. See the grid sizes above. Low preserves distance mist only.
 - **Effects** controls post effects. High uses authored reflection steps. Highest and Extreme raise enabled screen reflection rays to at least 72 and 96 steps. The new budgets are choices with no source.
@@ -1290,7 +1290,7 @@ These budgets are starting values with no measured performance guarantee. A new 
 
 A level with many still lamps can store their light once and then show it at one small, steady cost per pixel, however many lamps there are. The box holds direct lamp light with blocked paths. Bounced light comes from the probes below, which still count the stored lamps.
 
-Select a point lamp in **Light → Level lamps** and choose a group from **0** to **3** instead of **Live**. Save the level. `rules_game` stores the light of all marked lamps when the level loads and after each finished edit, and writes the count and the milliseconds into the log. **Stored light** and **Live lamps** above the list switch the picture between both, and **Keep in level** saves the choice as `light.stored_lamps`. A lamp in the level file carries `"stored_group": 0`. Spots, rectangles, discs, lamps for characters only, lamps that flicker and lamps with a **Light** track on the timeline stay live.
+Select a point lamp, turn on **Store light** under **Mixing** and choose a **Group** from **0** to **3**. Save the level. `rules_game` stores the light of all marked lamps when the level loads and after each finished edit, and writes the count and the milliseconds into the log. **Stored** under **Stored lamps** on **Sun and sky** switches the picture between stored and live light, and **Keep in level** saves the choice as `light.stored_lamps`. A lamp in the level file carries `"stored_group": 0`. Spots, rectangles, discs, lamps for characters only, lamps that flicker and lamps with a **Light** track on the timeline stay live.
 
 In a game of your own, mark the lamps and make one call after the level is built. Add dynamic lamps of the next frame before the call, and call `lights.clear_stored()` when the game changes to another level, so that its groups begin with their own colours:
 
@@ -1315,7 +1315,7 @@ Room with `--stored-lamps` stores its 110 lamps. O switches to live lamps, and K
 
 A small or plain game can draw its whole scene in one step, for a weak graphics card. The full renderer first stores all surfaces and then lights them. The simple path colours each surface while it draws it, straight into the picture.
 
-Call `app.renderer.set_render_path(.Simple)` between two frames, before setting the view, and `.Full` to go back. Read it with `render_path()`. It is also the field `path` of `GraphicsQuality`, so `HEMOGLOBINE_GRAPHICS_QUALITY='{"path":"Simple"}'` starts any game with it. A change of the preset with `set_quality` keeps the path. In the editor, choose **Simple path** in **Light → Quality** while the game runs.
+Call `app.renderer.set_render_path(.Simple)` between two frames, before setting the view, and `.Full` to go back. Read it with `render_path()`. It is also the field `path` of `GraphicsQuality`, so `HEMOGLOBINE_GRAPHICS_QUALITY='{"path":"Simple"}'` starts any game with it. A change of the preset with `set_quality` keeps the path. In the editor, open **Perspective** while the game runs and set **Renderer** to **Simple**.
 
 The simple path draws all solid models and the characters in one pass. It has these parts:
 
@@ -1346,7 +1346,7 @@ A [debug view](#debug-views) temporarily uses the surfaces of the full renderer.
 
 ### Debug views
 
-A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
+A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Perspective** with a game running and choose from **Show**. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
 
 | View | What it shows |
 |---|---|
@@ -1364,7 +1364,7 @@ Depth, isometric depth, shadow map, base colour, stored lamp light and glow go t
 
 ### Bounced light
 
-In **Light → Bounced light**, choose **Off**, **One** or **Two**. One lets a lit red wall tint a nearby floor. Two also picks up light from a second surface, useful under a roof or around a corner. Preview the result, then choose **Keep in level** and save. The level's `light.bounces` is an integer from 0 to 2. Games using `rules_game` default to Two unless they own their lighting. Low and Medium suspend the field.
+Under **Bounced light** on **Sun and sky**, set **Bounces** to **Off**, **One** or **Two**. One lets a lit red wall tint a nearby floor. Two also picks up light from a second surface, useful under a roof or around a corner. Preview the result, then choose **Keep in level** and save. The level's `light.bounces` is an integer from 0 to 2. Games using `rules_game` default to Two unless they own their lighting. Low and Medium suspend the field.
 
 For a custom scene set `RenderSettings.bounces` to `.Some(2)` and pass the player's position as the focus. The automatic grid covers 13 × 5 × 13 points at 1 m spacing. It follows the focus in whole cells. Only newly exposed points need tracing for a step under fixed light with static geometry. The overlapping points stay at their world positions. Large jumps refill the field. At the edge, the last half cell is reserved for overlap. The light fades over one spacing with the continuous movement of the focus. Changes to static placements or visibility, including cell arrivals and departures, rebuild the automatic scene. An empty or invalid replacement clears the old light and reports the reason.
 

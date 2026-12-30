@@ -26,7 +26,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 | `character_mesh` | Body, proportions and features, skin weights, clothes, hidden skin |
 | `character_renderer` | Draws characters, for the eye and for shadows |
 
-`samples/animation` shows it in the first and in the third person. The tab Animation of the editor plays and corrects the clips, and `samples/studio` is the tool of the command line that builds, checks and measures them.
+`samples/animation` shows it in the first and in the third person. The editor plays and corrects the clips in the animation tab of a body, and `samples/studio` is the tool of the command line that builds, checks and measures them.
 
 ## Legacy goal editor
 
@@ -121,31 +121,31 @@ A gait also makes the motions that repeat without a step. `swings` moves a joint
 
 ## Correct an animation by hand
 
-Open the tab **Animation** at the left of the editor (`tools/editor.sh`). The stage shows the body instead of the game, the panel Pose stands at the right and the panel Clip below. The editor uses the open project’s skeletons and animations. An engine sample without its own skeletons or animations can preview the engine library.
+Open the editor (`tools/editor.sh`) and choose a body in the group **Animations** of the list **Files** at the left. It opens as a tab in the middle, which shows the body instead of the game, with the lanes of the clip under the picture. The list **Clips** stands below the files, and the inspector at the right shows the chosen keyframe and the clip. The editor uses the open project’s skeletons and animations. An engine sample without its own skeletons or animations can preview the engine library.
 
 Keyframe controls apply to clips with editable keys. Measured clips have separate corrections and, for eligible gaits, a speed slider. The build takes a clip from [the animation compendium](#the-animation-compendium) if there is a request for it, even beside a file with keyframes of the same name. The editor shows such a clip, but it offers no handles and no keyframes, so old keyframes cannot get into the game. All human clips of the engine come from the compendium today. A new file in `assets/animation/clips` without a request of the same name can change by hand.
 
-1. Choose a clip in the list. Pull a blue handle on the body: a hand, an elbow, a foot, the hips or the look target. Or drag a keyframe in the panel Clip, or a value in the panel Pose. A pull between two keyframes makes a new one. ⌘Z takes a step back.
-2. A draft shows at once. The solved clip follows after some seconds. The editor saves the source by itself, and writes the solved clip into `assets/animation/built`, so the game plays it at its next start. A clip that the body cannot meet stays out of the game, and the panel Pose says why.
-3. Press **Approve this clip** when it is good. The editor approves it as soon as it is solved. The clip becomes an example, and it keeps the style of that moment for ever.
+1. Choose a clip in the list **Clips**. Pull a blue handle on the body: a hand, an elbow, a foot, the hips or the look target. Or drag a keyframe in the lane **Keyframes**, or change a value in the inspector. A pull between two keyframes makes a new one. ⌘Z or the undo button in the bar takes a step back.
+2. A draft shows at once. The solved clip follows after some seconds. The editor saves the source by itself, and writes the solved clip into `assets/animation/built`, so the game plays it at its next start. A clip that the body cannot meet stays out of the game, and the section **Problems** of the inspector says why.
+3. Choose **Approve clip** in the “…” menu of the inspector when it is good. The editor approves it as soon as it is solved. The clip becomes an example, and it keeps the style of that moment for ever.
 4. Run `samples/studio/run.sh learn`. It compares the first version of each approved clip with the approved one. It changes the numbers of `style.json` that explain the difference: delays, ease, stiffness of each group, the relaxed posture.
 5. Run `samples/studio/run.sh build`. All other clips now have the new style.
 
 A click on the body or on a row of the list gives the keyboard to the clip: Space plays and stops, ← and → go one frame, ↑ and ↓ choose another clip, `,` and `.` go to the next keyframe, K inserts one and Backspace deletes it, B takes the clothes off, H hides the handles, and 1 to 5 choose the view. A drag beside the handles turns the camera, with Shift it moves it, and the wheel goes nearer.
 
-A source, a prop, a style or a built clip that another program changes shows at once while the tab is open. An agent corrects a clip in its source file or builds it again, and shows it in the editor with the action `animation`.
+A source, a prop, a style or a built clip that another program changes shows at once while the animation is in front. An agent corrects a clip in its source file or builds it again, and shows it in the editor with the action `animation`.
 
 `learn` tests itself. It learns from all approved clips but one, and measures that one. It writes nothing if this does not help, or if a clip becomes impossible with the new style. `learn --dry` only tells the change.
 
 ## Preview an animal and change the speed of its gait
 
-Use the buttons above **Search animations** to choose a human or an animal. The **Body** picker also lists project skeletons without an animation style. The engine dog has a skinned mesh. The six other animals with built clips use their skeleton capsules. The **Clip** panel has one lane per foot.
+Choose a human or an animal in the group **Animations** of the list **Files**. **Body** in the section **Clip** of the inspector also lists project skeletons without an animation style. The engine dog has a skinned mesh. The six other animals with built clips use their skeleton capsules. The lanes under the picture have one row per foot.
 
-Select a walk, trot or gallop of the bear, deer, dog or hare. For a four-legged gait request in `assets/animation/CREATURE/compendium/NAME.json`, **Pose** shows the Froude number, stride time, stride length and **Speed** in metres per second. The slider stays within the gait limits for the standing hip height and the solver’s cadence range. Clips with a speed in their names, such as `gallop_f_4`, have no slider.
+Select a walk, trot or gallop of the bear, deer, dog or hare. For a four-legged gait request in `assets/animation/CREATURE/compendium/NAME.json`, the section **Gait** of the inspector shows the Froude number, stride time, stride length and **Speed** in metres per second. The slider stays within the gait limits for the standing hip height and the solver’s cadence range. Clips with a speed in their names, such as `gallop_f_4`, have no slider.
 
 Dragging **Speed** solves the preview again and saves the speed in the request. Press ⌘Z to undo or ⇧⌘Z to redo. The editor reloads changes made in the request file. The agent action `animation_creature` selects a creature by name.
 
-The game keeps playing the installed clip. **Pose** warns when the new gait differs from it. Before installing the new gait, choose an absolute path for `FOLDER` and follow these steps.
+The game keeps playing the installed clip. The section **Gait** says **Not in the game yet** when the new gait differs from it. Before installing the new gait, choose an absolute path for `FOLDER` and follow these steps.
 
 1. Run `samples/studio/run.sh build NAME --creature CREATURE --out FOLDER`. Check for `NAME passes the compiler checks`.
 2. From `samples/studio`, run `./out/studio animal-motion FOLDER/NAME.clip FOLDER/NAME.json --creature CREATURE --fps 60`.

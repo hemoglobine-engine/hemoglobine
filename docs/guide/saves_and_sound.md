@@ -48,7 +48,7 @@ For a custom application, set the `format` field in `application.SaveConfig` to 
 
 Custom menus that match `save.Slot` should now match `.Corrupt(reason)` and `.Incompatible(reason)`. Use `slot.reason()` for the message alone. When storing `save.EncodedState` outside application slots, account for its new JSON representation. It encodes the payload directly.
 
-The reader refuses newer versions, missing or conflicting fields, invalid JSON, unsafe numbers and states that fail decoding. No step guesses the meaning of a field or converts units or array elements. Use the **Saves** tab in the editor to inspect the running rules game's decisions.
+The reader refuses newer versions, missing or conflicting fields, invalid JSON, unsafe numbers and states that fail decoding. No step guesses the meaning of a field or converts units or array elements. Open **Values** in the drawer of the editor to inspect the running rules game's decisions under **Saves**.
 
 ## Sound
 
@@ -74,7 +74,7 @@ The reader refuses newer versions, missing or conflicting fields, invalid JSON, 
 - The log names each music file that cannot open, with the reason. Without the app, `Player.take_file_problems` gives the same text.
 - A game that ships the engine names the copyright of the decoder. The texts are in `modules/foundation/platform/vorbis/libogg/COPYING` and `modules/foundation/platform/vorbis/libvorbis/COPYING`.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
-- `app.sound_cost()` gives the time that the last block of sound took, the longest time since the sound started, and the number of blocks that took longer to make than they play. It gives nothing without a sound output and before the first block. The tab Speed of the editor and the command `profile` show the same values.
+- `app.sound_cost()` gives the time that the last block of sound took, the longest time since the sound started, and the number of blocks that took longer to make than they play. It gives nothing without a sound output and before the first block. The view **Averages** of the page Profiler in the editor and the command `profile` show the same values.
 - On macOS the output buffer starts at 25 ms. Two gaps within 10 seconds make it 10 ms longer, by two steps at most. After two minutes without a gap it becomes one step shorter, and the sound fades out and in again for that, 40 ms each. A device that cannot take a length keeps the nearest one. `app.sound_buffer()` gives the length that the device took and the number of gaps, and the log has a line for each change. On Windows it gives nothing, and the buffer has the size that the system offers.
 
 Call `setup.duck_under(music_group, speech_group)` to lower a group under dialogue. Both groups must already exist. The optional `game_audio.Ducking` settings use a threshold in dB, a positive reduction in dB and attack, hold and release times in seconds.

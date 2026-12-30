@@ -1,0 +1,453 @@
+namespace game_editor
+
+priv const MENU_WIDTH: f32 = 250.0
+priv const MENU_LINE: f32 = 11.0
+priv const MENU_PAD: f32 = 5.0
+priv const INSERT_WIDTH: f32 = 440.0
+priv const INSERT_COLUMNS: u64 = 4
+priv const INSERT_KINDS: [str; 5] = ["All", "Prefabs", "Lights", "Areas", "Models"]
+
+// Whose colour the sliders change.
+@derive(Eq) enum ColorTarget { Item(str), Rebuild(str), Fog, Light(str), Material(u64), Foam, Skin { is_glow: bool } }
+
+// The menus and the small pages that open at a control. `Choices` holds its own rows, and the others make theirs while they are open.
+enum MenuKind { Choices(Vec<MenuRow>), Project, Run, Undo, Item, Layer(str), Snap, View, Insert, New, Color(ColorTarget) }
+
+// A line of a menu. One without a title is a dividing line.
+struct MenuRow { title: str = "", msg: Option<Msg> = .None, keys: str = "", symbol: str = "", check: Option<bool> = .None, dot: Option<u32> = .None, is_danger: bool = false, is_enabled: bool = true, inside: Vec<MenuRow> = [] }
+
+struct OpenMenu { kind: MenuKind, area: ui.Rect, inside: Option<u64> = .None, index: Option<u64> = .None }
+
+// `Run` closes the menu and sends what its row says.
+enum MenuMsg { Open { menu: MenuKind, area: ui.Rect }, Close, Inside(u64), Move(i64), Enter, Run(Vec<Msg>), Search(str), Kind(str), AskName(Naming), WriteName(str), TakeName, DropName }
+
+// The name of a menu for `state`.
+fn MenuKind.name(kind: MenuKind) -> str { match kind { .Choices(_) => "choices", .Project => "project", .Run => "run", .Undo => "undo", .Item => "object", .Layer(_) => "layer", .Snap => "snap", .View => "view", .Insert => "insert", .New => "new", .Color(_) => "color" } }
+
+struct InsertPage { search: str = "", kind: str = "All" }
+
+fn menu_line() -> MenuRow { MenuRow {} }
+
+fn menu_row(title: str, move msg: Msg, keys: str = "", is_on: Option<bool> = .None, is_enabled: bool = true) -> MenuRow { MenuRow { title: title.clone(), msg: .Some(move msg), keys: keys.clone(), check: is_on, is_enabled } }
+
+// The rows of a select: each choice with its message, and a check at the one that counts.
+fn choice_rows(items: [(str, bool, Msg)]) -> Vec<MenuRow> { [menu_row(item.0, item.2.clone(), "", .Some(item.1)) for item in items] }
+
+fn Editor.receive_menu(mut editor: Editor, mut bench: workbench.Workbench, move msg: MenuMsg, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Open { menu, area } => {
+            if menu is .Insert {
+                editor.insert = InsertPage {}
+                commands.focus(insert_field())
+            }
+            editor.menu = .Some(OpenMenu { kind: move menu, area })
+        }
+        .Close => {
+            editor.menu = .None
+            if editor.serves_agent { editor.palette.is_open = false }
+        }
+        .Inside(index) => if editor.menu is .Some(open) {
+            let next = open.clone()
+            next.inside = if open.inside == .Some(index) { .None } else { .Some(index) }
+            editor.menu = .Some(next)
+        }
+        .Move(by) => {
+            let .Some(open) = editor.menu.clone() else { return }
+            let rows = editor.menu_rows(open.kind)
+            if rows.is_empty() { return }
+            let count = rows.len().to_i64()
+            let at = if open.index is .Some(index) { index.to_i64() + by } else if by > 0 { 0 } else { count - 1 }
+            // A dividing line and a row that does nothing now are not a place to stop.
+            for _ in 0..rows.len() {
+                at = (at + count) % count
+                let row: view MenuRow = rows[at.to_u64()]
+                if row.title != "" && row.is_enabled { break }
+                at += by
+            }
+            let next = open.clone()
+            next.index = .Some(((at + count) % count).to_u64())
+            editor.menu = .Some(next)
+        }
+        .Enter => {
+            let .Some(open) = editor.menu.clone() else { return }
+            if open.kind is .Insert {
+                let found = editor.insertables()
+                if found.is_empty() { return }
+                return editor.receive_menu(mut bench, .Run([found[0].message()]), mut commands)
+            }
+            let rows = editor.menu_rows(open.kind)
+            let .Some(index) = open.index else { return }
+            if index >= rows.len() { return }
+            if rows[index].inside.len() > 0 { return editor.receive_menu(mut bench, .Inside(index), mut commands) }
+            if rows[index].msg is .Some(next) { editor.receive_menu(mut bench, .Run([next.clone()]), mut commands) }
+        }
+        .Run(next) => {
+            editor.menu = .None
+            for one in next { editor.pass_on(mut bench, one.clone(), mut commands) }
+        }
+        .AskName(naming) => {
+            editor.naming = .Some(move naming)
+            commands.focus(sheet_name_field())
+        }
+        .WriteName(text) => if editor.naming is .Some(naming) { editor.naming = .Some(Naming { title: naming.title.clone(), text, action: naming.action.clone() }) }
+        .DropName => { editor.naming = .None }
+        .TakeName => {
+            let .Some(naming) = editor.naming.take() else { return }
+            if naming.text.trim() == "" { editor.naming = .Some(move naming); return }
+            editor.pass_on(mut bench, tree_message(TreeAction { action: naming.action.clone(), name: naming.text.trim().clone() }), mut commands)
+        }
+        .Search(text) => { editor.insert.search = move text }
+        .Kind(name) => {
+            editor.insert.kind = move name
+            if editor.menu is .Some(open) { editor.menu = .Some(OpenMenu { inside: .None, ..open.clone() }) }
+        }
+    }
+}
+
+// What stands in each menu.
+fn Editor.menu_rows(editor: Editor, kind: MenuKind) -> Vec<MenuRow> {
+    match kind {
+        .Choices(rows) => rows.clone()
+        .Project => editor.project_rows()
+        .Run => {
+            let has_project = editor.project.is_some()
+            [
+                menu_row("Run", .Games(.Start), "⌘R", .None, has_project && editor.next_game == 0), menu_row("Run in own window", .Games(.StartInWindow), "", .None, has_project)
+                menu_row("Player options…", .ShowPanel(ACCESSIBILITY), "", .None, editor.has_command(ACCESSIBILITY)), menu_line(), menu_row("Export…", .Build(.Page(true)), "", .None, has_project)
+            ]
+        }
+        .Undo => editor.undo_rows()
+        .Item => editor.item_rows()
+        .Layer(name) => editor.layer_rows(name)
+        .New => [menu_row("Import…", .Assets(.Import), "", .None, editor.project.is_some()), menu_row("New material", .Material(.New)), menu_row("New particles", .Particles(.New)), menu_row("New level…", .Assets(.Kind("Levels"))), menu_row("New terrain", .ShowPanel(TERRAIN), "", .None, !editor.panels.files.rows.any({ row => row.path == landscape.TERRAIN_FILE })), menu_line(), menu_row("Recovery copies", .Files(.Recovery))]
+        .Snap | .View | .Insert | .Color(_) => []
+    }
+}
+
+// An agent shows a menu to the person, or closes it again. It cannot choose in it.
+fn Editor.menu_message(editor: Editor, name: str) -> Result<Msg, str> {
+    let stage = editor.stage_area()
+    let (menu, x, y): (MenuKind, f32, f32) = match name {
+        "project" => (.Project, 98.0, 12.0), "run" => (.Run, editor.window.w * 0.5 - 130.0, 12.0), "undo" => (.Undo, stage.x + stage.w - 60.0, TOP_HEIGHT + 4.0)
+        "new" => (.New, editor.left_width - 30.0, TOP_HEIGHT + 40.0), "insert" => (.Insert, editor.left_width - 30.0, TOP_HEIGHT + 260.0), "object" => (.Item, stage.x + stage.w * 0.4, stage.y + 60.0)
+        "snap" => (.Snap, stage.x + 400.0, stage.y + BAR_INSET), "view" => (.View, stage.x + stage.w - 134.0, stage.y + BAR_INSET), "close" => return .Ok(.Menu(.Close))
+        _ => return .Err("the menus are menu_project, menu_run, menu_undo, menu_new, menu_insert, menu_object, menu_snap, menu_view and menu_close")
+    }
+    .Ok(.Menu(.Open { menu: move menu, area: ui.Rect { x, y, w: 28.0, h: 28.0 } }))
+}
+
+priv fn Editor.project_rows(editor: Editor) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    let here = if editor.project is .Some(index) { editor.projects[index].folder.clone() } else { "" }
+    if here != "" { rows.push(MenuRow { symbol: "cube", dot: if editor.is_running() { .Some(GREEN) } else { .None }, ..menu_row(last_part(here), .Menu(.Close), "", .Some(true)) }) }
+    for folder in editor.recent {
+        if folder == here || rows.len() > 6 { continue }
+        rows.push(MenuRow { symbol: "cube", ..menu_row(last_part(folder), .Projects(.OpenFolder(folder.clone())), "", .Some(false)) })
+    }
+    rows.push(menu_line())
+    let samples: Vec<MenuRow> = [MenuRow { symbol: "cube", ..menu_row(editor.projects[i].name, .Projects(.Open(i))) } for i in 0..editor.projects.len() if editor.projects[i].is_sample]
+    if samples.len() > 0 { rows.push(MenuRow { title: "Samples", inside: move samples }) }
+    rows.push(menu_row("Open…", .Projects(.ChooseFolder(.Open)), "⌘O"))
+    rows.push(menu_row("New project…", .NewGame(.Open), "⌘N"))
+    rows.push(menu_row("All projects", .Projects(.OpenStartScreen), "⇧⌘O"))
+    rows
+}
+
+priv const UNDO_ROWS: u64 = 14
+
+// The newest step stands on top, and the one that counts now has the check.
+priv fn Editor.undo_rows(editor: Editor) -> Vec<MenuRow> {
+    let state = editor.history_state()
+    let count = state.steps.len()
+    let first = std.num.min(count, state.position + 6)
+    let rows: Vec<MenuRow> = []
+    for back in 0..UNDO_ROWS {
+        if back > first { break }
+        let i = first - back
+        let title = if i == 0 { if state.file == "" { "Start" } else { "Open ${last_part(state.file)}" } } else { state.steps[i - 1].clone() }
+        rows.push(menu_row(title, .History(.Jump(i)), "", .Some(i == state.position), !state.busy))
+    }
+    if first >= UNDO_ROWS {
+        rows.push(menu_line())
+        rows.push(menu_row("Start", .History(.Jump(0)), "", .Some(state.position == 0), !state.busy))
+    }
+    rows
+}
+
+// What one does with the chosen objects. The keys are those that the list and the picture take.
+priv fn Editor.item_rows(editor: Editor) -> Vec<MenuRow> {
+    let row: view Option<LevelRow> = editor.chosen_row()
+    let is_item = row.is_some()
+    let (is_hidden, is_locked, prefab) = if row is .Some(item) { (item.is_hidden == .Some(true), item.is_locked == .Some(true), item.prefab.is_some()) } else { (false, false, false) }
+    let has_tree = is_item && editor.has_command("level_structure")
+    let layers: Vec<MenuRow> = []
+    if editor.panels.level.list is .Some(level) { for layer in level.layers { layers.push(menu_row(layer.name, tree_message(TreeAction { action: "assign", name: layer.name.clone() }))) } }
+    layers.push(menu_line())
+    layers.push(menu_row("No layer", tree_message(TreeAction { action: "assign" })))
+    let rows = [
+        menu_row("Focus", .Stage(.Frame), "F", .None, editor.selected != ""), menu_line()
+        menu_row("Duplicate", .Level(.Copy), "⌘D", .None, is_item), menu_row("Copy", .Level(.CopyText), "⌘C", .None, is_item), menu_row("Paste", .Level(.Paste), "⌘V", .None, editor.panels.level.copied != ""), menu_line()
+        menu_row("Group", tree_message(TreeAction { action: "group", name: "Group" }), "⌘G", .None, has_tree), MenuRow { title: "Move to layer", is_enabled: has_tree, inside: move layers }
+        menu_row("Move to top level", tree_message(TreeAction { action: "parent" }), "", .None, has_tree && (if row is .Some(item) { item.parent.is_some() } else { false }))
+        menu_row("Make prefab…", .Menu(.AskName(Naming { title: "Make prefab", text: if row is .Some(item) { std.text.lower(item.name) } else { "" }, action: "make" })), "", .None, has_tree)
+    ]
+    if prefab { for (title, action) in [("Apply to prefab", "apply"), ("Revert to prefab", "revert"), ("Unpack prefab", "unpack")] { rows.push(menu_row(title, tree_message(TreeAction { action: action.clone() }))) } }
+    rows.push(menu_line())
+    rows.push(menu_row(if is_hidden { "Show" } else { "Hide" }, .Level(.Hide), "H", .None, is_item))
+    rows.push(menu_row(if is_locked { "Unlock" } else { "Lock" }, .Level(.Lock), "L", .None, is_item))
+    rows.push(MenuRow { title: "Select", inside: [menu_row("All", .Level(.All), "⌘A"), menu_row("Same kind", .Level(.SameKind)), menu_row("Invert", .Level(.Invert))] })
+    rows.push(menu_row("Show all", .Level(.ShowAll)))
+    rows.push(menu_row("Unlock all", .Level(.UnlockAll)))
+    rows.push(menu_line())
+    rows.push(MenuRow { is_danger: true, ..menu_row("Delete", .Level(.Delete), "⌫", .None, is_item) })
+    rows
+}
+
+fn tree_message(move action: TreeAction) -> Msg { .Level(.Tree(.Run(move action))) }
+
+priv fn Editor.layer_rows(editor: Editor, name: str) -> Vec<MenuRow> {
+    let .Some(level) = editor.panels.level.list else { return [] }
+    let .Some(index) = level.layers.find_index({ layer => layer.name == name }) else { return [menu_row("Add layer", tree_message(TreeAction { action: "add_layer", name: "Layer ${level.layers.len() + 1}" }))] }
+    let layer: view levels.Layer = level.layers[index]
+    [
+        menu_row("Visible", tree_message(TreeAction { action: "edit_layer", name: name.clone(), visible: .Some(!layer.is_visible) }), "", .Some(layer.is_visible))
+        menu_row("Locked", tree_message(TreeAction { action: "edit_layer", name: name.clone(), locked: .Some(!layer.is_locked) }), "", .Some(layer.is_locked))
+        menu_row("Load", tree_message(TreeAction { action: "edit_layer", name: name.clone(), loaded: .Some(!layer.is_loaded) }), "", .Some(layer.is_loaded)), menu_line()
+        menu_row("Move selection here", tree_message(TreeAction { action: "assign", name: name.clone() }), "", .None, editor.level_item().is_some())
+        menu_row("Add layer", tree_message(TreeAction { action: "add_layer", name: "Layer ${level.layers.len() + 1}" })), menu_line()
+        MenuRow { is_danger: true, ..menu_row("Remove layer, keep objects", tree_message(TreeAction { action: "remove_layer", name: name.clone() })) }
+    ]
+}
+
+priv fn rows_height(rows: [MenuRow]) -> f32 {
+    let height = MENU_PAD * 2.0
+    for i in 0..rows.len { height += if rows[i].title == "" { MENU_LINE } else { ROW_HEIGHT } }
+    height
+}
+
+// The ground of everything that floats over the window.
+fn floating(mut v: ui.View<Msg>, pad: f32 = MENU_PAD) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(RAISED)), border: .Some(color(HOVER)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(pad), shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+}
+
+// Puts something at a place of the window.
+fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, draw: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: std.f32.max(x, 0.0), top: std.f32.max(y, 0.0), right: 0.0, bottom: 0.0 } }), w: .Hug, h: .Hug }) { mut v => draw(mut v) }
+}
+
+fn Editor.draw_menu(editor: Editor, mut v: ui.View<Msg>) {
+    let .Some(open) = editor.menu else { return }
+    let rows = editor.menu_rows(open.kind)
+    let (width, height): (f32, f32) = match open.kind {
+        .Choices(_) => (std.f32.max(open.area.w, 150.0), rows_height(rows)), .Snap => (280.0, 154.0), .View => (280.0, 184.0), .Insert => (INSERT_WIDTH, 420.0), .Color(_) => (250.0, 120.0), _ => (MENU_WIDTH, rows_height(rows))
+    }
+    v.stack("menu", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill }) { mut v =>
+        v.rect("away", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(.Menu(.Close))
+        v.decorative()
+        v.key(.Escape, ui.Mods {}, .Menu(.Close))
+        if rows.len() > 0 {
+            v.key(.Down, ui.Mods {}, .Menu(.Move(1)))
+            v.key(.Up, ui.Mods {}, .Menu(.Move(-1)))
+            v.key(.Enter, ui.Mods {}, .Menu(.Enter))
+        }
+        let x = std.f32.clamp(open.area.x, 8.0, std.f32.max(editor.window.w - width - 8.0, 8.0))
+        let below = open.area.y + open.area.h + 4.0
+        // Without room below, it stands above its control, or as low as it fits.
+        let y = if below + height <= editor.window.h - 8.0 { below } else if open.area.y - height - 4.0 >= 8.0 { open.area.y - height - 4.0 } else { std.f32.max(editor.window.h - height - 8.0, 8.0) }
+        placed(mut v, "place", x, y) { mut v => match open.kind {
+            .Snap => v.col("card", ui.Box { style: floating(mut v, 12.0), w: .Fixed { pt: width }, h: .Hug, gap: 6.0 }) { mut v => editor.draw_snap(mut v) }
+            .View => v.col("card", ui.Box { style: floating(mut v, 12.0), w: .Fixed { pt: width }, h: .Hug, gap: 6.0 }) { mut v => editor.draw_view_options(mut v) }
+            .Color(target) => v.col("card", ui.Box { style: floating(mut v, 12.0), w: .Fixed { pt: width }, h: .Hug, gap: 6.0 }) { mut v => editor.draw_color(mut v, target) }
+            .Insert => editor.draw_insert(mut v)
+            _ => editor.draw_rows(mut v, "card", rows, width, open.index, open.inside)
+        } }
+        if open.kind is .Insert && open.inside.is_some() {
+            placed(mut v, "inside", x + INSERT_WIDTH - 116.0, y + 40.0) { mut v => editor.draw_rows(mut v, "card", choice_rows([(kind.clone(), kind == editor.insert.kind, Msg.Menu(.Kind(kind.clone()))) for kind in INSERT_KINDS]), 106.0, .None, .None) }
+        }
+        if open.inside is .Some(index) { if index < rows.len() {
+            let inside: view Vec<MenuRow> = rows[index].inside
+            let inner = rows_height(inside.view_of())
+            let left = if x + width * 2.0 + 2.0 <= editor.window.w { x + width - 4.0 } else { x - width + 4.0 }
+            let top = std.f32.min(y + rows_height(rows[0..index]) - MENU_PAD * 2.0, std.f32.max(editor.window.h - inner - 8.0, 8.0))
+            placed(mut v, "inside", left, top) { mut v => editor.draw_rows(mut v, "card", inside.view_of(), width, .None, .None) }
+        } }
+    }
+}
+
+priv fn Editor.draw_rows(editor: Editor, mut v: ui.View<Msg>, key: str, rows: [MenuRow], width: f32, chosen: Option<u64>, open: Option<u64>) {
+    let most = editor.window.h - 24.0
+    let box = ui.Box { style: floating(mut v), w: .Fixed { pt: width }, h: if rows_height(rows) > most { .Fixed { pt: most } } else { .Hug } }
+    v.col(key, box) { mut v => v.scroll("rows", ui.Box { h: .Hug }) { mut v => for i in 0..rows.len {
+        let row: view MenuRow = rows[i]
+        if row.title == "" {
+            v.col_ix(i, ui.Box { h: .Fixed { pt: MENU_LINE }, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0) }) }) { mut v => v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: filled(mut v, HOVER) }) }
+            continue
+        }
+        let is_hot = chosen == .Some(i) || open == .Some(i)
+        v.stack_ix(i, ui.Box { h: .Fixed { pt: ROW_HEIGHT } }) { mut v =>
+            if row.is_enabled {
+                let id = v.scope_id().child("item")
+                let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(if is_hot { color(HOVER) } else { ui.Color.clear() }), hover_bg: .Some(color(if is_hot { HOVER } else { LIFTED })), pressed_bg: .Some(color(HOVER)), radius: 5.0, pad: ui.Insets.zero(), focus_for: id })
+                // A kind of the insert page leaves the page open.
+                let msg: Msg = if row.inside.len() > 0 { .Menu(.Inside(i)) } else if row.msg is .Some(.Menu(.Kind(kind))) { .Menu(.Kind(kind.clone())) } else if row.msg is .Some(next) { .Menu(.Run([next.clone()])) } else { .Menu(.Close) }
+                v.button_box("item", row.title, .Fill, .Fill, style, move msg)
+                v.describe(if row.check == .Some(true) { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.keys)
+            }
+            v.row("face", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }), h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.decorative()
+                if row.check is .Some(is_on) { if is_on { symbol(mut v, "check", "checkmark", 14.0, 10.0, INK) } else { v.spacer("check", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 }) } }
+                if row.symbol != "" { symbol(mut v, "sign", row.symbol, 14.0, 12.0, QUIET) }
+                line_of(mut v, "title", row.title, TEXT_SIZE, if !row.is_enabled { FAINT } else if row.is_danger { 0xff7d76 } else { INK })
+                if row.keys != "" { word(mut v, "keys", row.keys, TEXT_SIZE, if is_hot { QUIET } else { FAINT }) }
+                if row.dot is .Some(rgb) { symbol(mut v, "dot", "circle.fill", 10.0, 7.0, rgb) }
+                if row.inside.len() > 0 { symbol(mut v, "arrow", "chevron.right", 12.0, 9.0, QUIET) }
+            }
+        }
+    } } }
+}
+
+// Whose colour is it, and what is it now?
+priv fn Editor.color_text(editor: Editor, target: ColorTarget) -> str {
+    match target {
+        .Item(name) => {
+            let now = if editor.panels.object.item is .Some(item) { if item.properties.find_index({ property => property.name == name }) is .Some(i) { item.properties[i].value.clone() } else { "" } } else { "" }
+            draft_or(editor.panels.object.item_drafts, name, now)
+        }
+        .Rebuild(name) => editor.rebuild_color(name)
+        .Fog => editor.panels.light.fog_color()
+        .Light(name) => editor.panels.light.color_text(name)
+        .Material(index) => if index < editor.panels.material.fields.len() { editor.panels.material.fields[index].text.clone() } else { "" }
+        .Foam => editor.panels.terrain.foam_text()
+        .Skin { is_glow } => editor.panels.assets.player.skin_color(is_glow)
+    }
+}
+
+priv fn color_messages(target: ColorTarget, text: str) -> Vec<Msg> {
+    match target {
+        .Item(name) => [.Object(.EditItem { name: name.clone(), text: text.clone() }), .Object(.CommitItem(name.clone()))]
+        .Rebuild(name) => [.Object(.RebuildColor { name: name.clone(), text: text.clone() })]
+        .Fog => fog_color_messages(text)
+        .Light(name) => [.Light(.Color { name: name.clone(), text: text.clone() })]
+        .Material(index) => [.Material(.Change { index, text: text.clone() })]
+        .Foam => foam_color_messages(text)
+        .Skin { is_glow } => [.Assets(.Clip(if is_glow { ClipAction.Glow(text.clone()) } else { ClipAction.Base(text.clone()) }))]
+    }
+}
+
+priv fn Editor.draw_color(editor: Editor, mut v: ui.View<Msg>, target: ColorTarget) {
+    let rgb = levels.parse_color(editor.color_text(target)) ?? 0u32
+    for (i, label) in [(0u32, "Red"), (1, "Green"), (2, "Blue")] {
+        let shift = 16 - i * 8
+        let value = (rgb >> shift & 255).to_f32()
+        prop(mut v, label, label) { mut v =>
+            slider(mut v, "slider", label, value, ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: 120.0 }) { chosen =>
+                let next = rgb & ~(255u32 << shift) | chosen.to_u32() << shift
+                .Field(.Put(color_messages(target, model_renderer.Tint.from_hex(next).text())))
+            }
+            word(mut v, "number", "${value.to_u32()}", SMALL_SIZE, INK, ui.FACE_TABULAR_MONO)
+        }
+    }
+}
+
+// The steps and the surfaces to which the handles go.
+priv fn Editor.draw_snap(editor: Editor, mut v: ui.View<Msg>) {
+    let options: view HandleOptions = editor.stage.options
+    snap_row(mut v, "Grid", "m", options.grid, options.has_grid, .Grid, { text => .GridStep(text.clone()) })
+    snap_row(mut v, "Angles", "°", options.angle, options.has_angles, .Angles, { text => .AngleStep(text.clone()) })
+    snap_row(mut v, "Surface", "", "", options.has_surfaces, .Surfaces, { text => .GridStep(text.clone()) })
+    snap_row(mut v, "Corners", "", "", options.has_corners, .Corners, { text => .GridStep(text.clone()) })
+}
+
+priv fn snap_row(mut v: ui.View<Msg>, label: str, unit: str, text: str, is_on: bool, move toggle: OptionMsg, change: fn(str) -> OptionMsg) {
+    v.row(label, ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        line_of(mut v, "label", label, TEXT_SIZE, INK)
+        if unit != "" {
+            v.col("step", ui.Box { w: .Fixed { pt: 52.0 }, h: .Hug }) { mut v => text_field(mut v, "field", label, text, true, { move typed => .Stage(.Option(change(typed))) }, .Menu(.Close)) }
+            word(mut v, "unit", unit, SMALL_SIZE, QUIET)
+        }
+        switch(mut v, "switch", label, is_on, .Stage(.Option(move toggle)))
+    }
+}
+
+// How the picture of the game looks here. The level does not change.
+priv fn Editor.draw_view_options(editor: Editor, mut v: ui.View<Msg>) {
+    let is_flat = editor.stage.perspective.is_some()
+    segments(mut v, "projection", [("Perspective", !is_flat, if is_flat { .Stage(.Isometric) } else { .Menu(.Close) }), ("Isometric", is_flat, if is_flat { .Menu(.Close) } else { .Stage(.Isometric) })])
+    editor.draw_picture_options(mut v)
+    prop_switch(mut v, "outlines", "Outlines", !editor.stage.hides_marks, .Stage(.Marks))
+}
+
+@derive(Eq) struct Insertable { name: str, symbol: str, kind: str, path: str = "" }
+
+priv fn fixture_symbol(name: str) -> str { match std.text.lower(name) { "lamp" | "light" => "lightbulb", "fog" => "cloud.fog", "sound" => "speaker.wave.2", "reverb" => "waveform", "emitter" => "sparkles", "trigger" => "square.dashed", "camera" => "camera", "area" => "square.dashed", "point" => "mappin", "path" => "point.topleft.down.to.point.bottomright.curvepath", _ => "cube" } }
+
+// All that can go into the level, with the prefabs first.
+priv fn insert_field() -> ui.Id { ui.key("root").child("menu").child("place").child("card").child("head").child("search").child("field") }
+
+priv fn Insertable.message(one: Insertable) -> Msg { if one.kind == "Prefabs" { tree_message(TreeAction { action: "place", name: one.name.clone() }) } else { .Level(.Add(one.name.clone())) } }
+
+priv fn Editor.insertables(editor: Editor) -> Vec<Insertable> {
+    let .Some(level) = editor.panels.level.list else { return [] }
+    let wanted = std.text.lower(editor.insert.search.trim())
+    let found: Vec<Insertable> = [Insertable { name: name.clone(), symbol: "shippingbox", kind: "Prefabs" } for name in level.prefabs]
+    let fixtures: Vec<Insertable> = []
+    let models: Vec<Insertable> = []
+    for name in level.can_add {
+        let sign = fixture_symbol(name)
+        let kind = if sign == "cube" { "Models" } else if sign == "lightbulb" { "Lights" } else { "Areas" }
+        if sign == "cube" { models.push(Insertable { name: name.clone(), symbol: sign, kind }) } else { fixtures.push(Insertable { name: name.clone(), symbol: sign, kind }) }
+    }
+    found.append_move(move fixtures)
+    found.append_move(move models)
+    let kind = editor.insert.kind.clone()
+    [one.clone() for one in found if (kind == "All" || one.kind == kind) && (wanted == "" || std.text.lower(one.name).contains(wanted))]
+}
+
+priv fn Editor.draw_insert(editor: Editor, mut v: ui.View<Msg>) {
+    let found = editor.insertables()
+    v.col("card", ui.Box { style: floating(mut v, 0.0), w: .Fixed { pt: INSERT_WIDTH }, h: .Hug }) { mut v =>
+        v.row("head", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(10.0) }), h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            search_field(mut v, "search", "Search", editor.insert.search, { move text => .Menu(.Search(move text)) }, .Fill, .Some(.Menu(.Enter)))
+            v.col("kinds", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug }) { mut v =>
+                v.stack("kind", ui.Box { h: .Fixed { pt: ROW_HEIGHT } }) { mut v =>
+                    let id = v.scope_id().child("open")
+                    let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(color(LIFTED)), hover_bg: .Some(color(HOVER)), pressed_bg: .Some(color(HOVER)), radius: 6.0, pad: ui.Insets.zero(), focus_for: id })
+                    v.button_box("open", "Kind: ${editor.insert.kind}", .Fill, .Fill, style, .Menu(.Inside(0)))
+                    v.row("face", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 5.0, bottom: 0.0 } }), h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                        v.decorative()
+                        line_of(mut v, "shown", editor.insert.kind, TEXT_SIZE, INK)
+                        symbol(mut v, "sign", "chevron.up.chevron.down", 12.0, 9.0, QUIET)
+                    }
+                }
+            }
+        }
+        v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: filled(mut v, HOVER) })
+        v.scroll("tiles", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), h: .Fixed { pt: 332.0 }, gap: 4.0 }) { mut v =>
+            for r in 0..(found.len() + INSERT_COLUMNS - 1) / INSERT_COLUMNS {
+                if r * INSERT_COLUMNS >= MAX_ROWS { break }
+                v.row_ix(r, ui.Box { h: .Fixed { pt: 76.0 }, gap: 4.0 }) { mut v =>
+                    for c in 0..INSERT_COLUMNS {
+                        let i = r * INSERT_COLUMNS + c
+                        if i >= found.len() { v.spacer("none$c", .Fill, .Fill); continue }
+                        editor.insert_tile(mut v, c, found[i])
+                    }
+                }
+            }
+            if found.is_empty() { note(mut v, "none", "Nothing found") }
+        }
+    }
+}
+
+priv fn Editor.insert_tile(editor: Editor, mut v: ui.View<Msg>, index: u64, one: Insertable) {
+    v.stack_ix(index, ui.Box { h: .Fill }) { mut v =>
+        let id = v.scope_id().child("add")
+        let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LIFTED)), pressed_bg: .Some(color(HOVER)), radius: 7.0, pad: ui.Insets.zero(), focus_for: id })
+        v.button_box("add", one.name, .Fill, .Fill, style, .Menu(.Run([one.message()])))
+        v.col("face", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 14.0, right: 4.0, bottom: 0.0 } }), h: .Fill, gap: 7.0, align: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v, "sign", one.symbol, 26.0, 21.0, QUIET)
+            v.text_box("name", one.name, .Fill, .Fixed { pt: 17.0 }, v.style(ui.Style { font: ui.Font.aligned(SMALL_SIZE, ui.FACE_REGULAR, .Center), color: .Some(color(INK)), pad: ui.Insets.zero() }))
+        }
+    }
+}

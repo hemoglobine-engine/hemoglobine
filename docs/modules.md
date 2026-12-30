@@ -445,11 +445,11 @@ impl interfaces.ValueSource<str> for Bag {
 
 ### Edit talks in the editor
 
-The tab Dialogue of the editor opens a dialogue file of the project: a JSON file with an object `talks`, in the folder of the project or in its folder `assets`. It lists the talks and the asides. The tab Lines shows the lines of the chosen talk in reading order, with the answers of the chosen line. The tab Preview plays the talk with the session of the engine and with the values that you set there.
+A dialogue file of the project opens from the list **Files** at the left of the editor as a tab in the middle: a JSON file with an object `talks`, in the folder of the project or in its folder `assets`. The list **Talks** below the files holds the talks and the asides. **Edit** shows the lines of the chosen talk in reading order, with the answers below their line, and the inspector at the right has the fields of what is chosen. **Play** plays the talk with the session of the engine and with the values that you set in the inspector.
 
 - A field takes its text over with Enter. A condition is written as in the file, `coins >= 5`, and several stand with `;` between them.
 - An effect is `set NAME NUMBER` or `add NAME NUMBER`.
-- For a game action, declare its argument count in the file's `actions` object. With `{"give": 2}`, type `call give ["key", "1"]` in `do`. The file stores `{"action": "give", "args": ["key", "1"]}`. The editor checks the name and argument count. Preview shows the call and the game carries it out. A game using `next_event` collects calls with `take_actions` after each event.
+- For a game action, declare its argument count in the file's `actions` object. With `{"give": 2}`, type `call give ["key", "1"]` in **Then set**. The file stores `{"action": "give", "args": ["key", "1"]}`. The editor checks the name and argument count. **Play** shows the call and the game carries it out. A game using `next_event` collects calls with `take_actions` after each event.
 - The `speakers` object maps each name to a list of tags. Those tags and the line's own `tags` can trigger asides. Use `if` to check a named value. Select a talk to edit the file's `speakers` and `actions` as JSON objects. Both default to empty.
 - A way is the id of a line. Several branches are `ID if CONDITION and CONDITION; ID`. The last branch has no condition. An empty way ends the talk.
 - Save refuses while the parser finds an error. An entry that nobody changed keeps its bytes. A changed entry is written in the layout of `samples/dialogue_tree/dialogue.json`.
