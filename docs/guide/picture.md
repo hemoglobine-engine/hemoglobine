@@ -588,7 +588,7 @@ areas.draw(scene_pass.pass, app.renderer.view, app.renderer.normal_texture())
 
 ### Debris boxes
 
-`effects.Debris` holds chips, splinters and other small boxes that a hit throws. They tumble, bounce and slide on the ground and on fixed scenery, come to rest and fade. They change nothing in the game: they never touch each other, a character or a physical body.
+`effects.Debris` holds chips, splinters and other small boxes that a hit throws. They tumble, bounce and slide on the ground and on fixed scenery, come to rest and fade. They never hit each other, a character or a physical body.
 
 ```blood
 let debris = effects.Debris.new()
@@ -600,7 +600,7 @@ debris.step(world, app.steps.seconds)
 debris_models.update(debris, looks, mut app.renderer.instances, app.steps.fraction)
 ```
 
-- Call `step` in each fixed step, and `update` in each frame. `world` answers `interfaces.WorldQueries`, for example a `static_world.StaticWorld`. The last argument of `step` picks the layers that stop a piece.
+- Call `step` in each fixed step and `update` in each frame. Pass a `world` that answers `interfaces.WorldQueries` for the ground and fixed scenery only, such as `static_world.StaticWorld`. The last argument of `step` picks the layers that stop a piece. Moving bodies can share those layers, so keep them out of this query.
 - `seed` gives the first spin. The same throws and seeds before the same steps give the same motion in every run.
 - `kind` picks an entry of `looks`: a model with its material, and a tint. The model fills a cube of 1 m around its origin, and `size` stretches it.
 - A piece lives for 6 seconds, or for its `lifetime`. It fades in the last 1.5 seconds and casts no shadow then.
