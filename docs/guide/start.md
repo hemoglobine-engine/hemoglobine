@@ -119,7 +119,7 @@ Start a rules game with saved terrain. Choose **Terrain → Rivers and lakes**. 
 
 Choose **New lake** and click inside a depression. **Level** sets the surface elevation in world metres. Each click moves one grid interval. **Fine level** moves a tenth of a metre. Lowering the surface to the seed's height empties the lake. Above a saddle the water can spread into a neighbouring valley, all the way to the map edge.
 
-**Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam).
+**Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam). **Flow cycles** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps).
 
 Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. **Finish water** leaves the draft in Terrain and returns the game to its saved ground. **Save** keeps the [water shapes](world.md#painted-water) for play.
 

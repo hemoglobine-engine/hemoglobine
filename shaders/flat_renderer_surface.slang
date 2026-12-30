@@ -18,6 +18,8 @@ static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STAN
 // Landscape has fixed dielectric optics, so its optics target can carry
 // height, slope eligibility, local curvature and signed brush correction.
 static const uint SURFACE_GROUND = 16;
+// The cut is a visibility change, not a worn ridge on the model.
+static const uint SURFACE_CUT_RIM = 64;
 // An imported character has these optics too, so its target can carry a glow with a colour of its own: three shares and one power of two (character_renderer.metal).
 static const uint SURFACE_GLOWS = 32;
 [ForceInline] float3 shared_exponent_light(float4 stored) { return stored.rgb * exp2(round(stored.a * 255) - 128); }
