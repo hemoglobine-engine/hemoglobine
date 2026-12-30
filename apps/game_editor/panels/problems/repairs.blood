@@ -1,0 +1,159 @@
+namespace game_editor
+
+priv const REPAIRED: str = "repaired"
+
+// What the engine would do to one level so that all of its simple faults are gone. A click on Repair all sends exactly the changes of this list.
+// `key` says for which faults and for which text of the level it was made.
+struct LevelRepair { level: str, key: Vec<u8>, repair: scene_checks.RepairPlan }
+
+// A repair of a file that no game held. Take back writes the old text again.
+struct FileRepair { level: str, before: str, after: str }
+
+@derive(std.Json) priv struct RepairReply { words: str, is_saved: bool }
+
+priv fn counted(count: u64, name: str) -> str { if count == 1 { "1 $name" } else { "$count ${name}s" } }
+
+priv fn real_path(path: str) -> str needs { std.sys.Fs } { (try { std.sys.Fs.resolve(path)? }).ok() ?? std.path.normalize(path) }
+
+// Plans the repair of each level with a fault that can be repaired. A plan checks its level several times, so one for the same faults in the same text stays.
+fn LevelChecks.plan_repairs(mut checks: LevelChecks, files: [str]) needs { std.sys.Fs } {
+    let known = std.mem.take(mut checks.plans)
+    for level in files {
+        let faults: Vec<scene_checks.Finding> = [fault.clone() for fault in checks.faults if fault.level == level]
+        if !faults.any({ fault => fault.repair.len() > 0 }) { continue }
+        let .Some(bytes) = (try { std.sys.Fs.read(level)? }).ok() else { continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        let key = std.hash.blake3(std.bytes.of_str("$text\n${std.text.join([fault.text.clone() for fault in faults], "\n")}")).to_vec()
+        if known.find_index({ old => old.level == level && old.key == key }) is .Some(i) {
+            checks.plans.push(known[i].clone())
+            continue
+        }
+        let (repair, _) = checks.checker.plan_repair(level, text)
+        checks.plans.push(LevelRepair { level: level.clone(), key, repair })
+    }
+}
+
+// The game in the view edits this level, so the change belongs there and `undo` takes it back.
+priv fn Editor.holds_level(editor: Editor, level: str) -> bool needs { std.sys.Fs } {
+    let .Some(index) = editor.project else { return false }
+    let .Some(list) = editor.panels.level.list else { return false }
+    editor.is_running() && real_path(if list.file.starts_with("/") { list.file.clone() } else { "${editor.projects[index].folder}/${list.file}" }) == real_path(level)
+}
+
+// Why the file of the level stays as it is, or nothing. A game outside of the view can hold changes that no file has, and it would later write its own level over the repair.
+priv fn refusal_of_other_game(level: str) -> Option<str> needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let found: Option<level_commands.RunningLevel> = .None
+    match move level_commands.find_running_level(real_path(level)) {
+        .Ok(game) => { found = move game }
+        .Err(reason) => return .Some("$reason, so nothing was changed.")
+    }
+    if move found is .Some(game) {
+        let reason = "${game.title} (process ${game.process}) edits ${last_part(level)}, so nothing was changed. Open this game here first, or end it."
+        game.close()
+        return .Some(reason)
+    }
+    .None
+}
+
+// Makes the changes that the person or the agent has seen, and no other. A thing that is not as it was then refuses all of them.
+fn Editor.repair_level(mut editor: Editor, bench: workbench.Workbench, level: str, changes: [levels.LevelChange]) needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !editor.serves_agent && editor.has_moved_rows() { return }
+    if editor.holds_level(level) {
+        if editor.has_unsaved(editor.game) { return editor.refuse("Save the level first. The repairs in Problems were planned for its file, and the game holds other changes.") }
+        editor.run_level_command(level_commands.REPAIR_COMMAND, "{\"changes\":${std.json.encode(changes.to_vec())}}", .Panel { name: PROBLEMS, about: REPAIRED })
+        // ⌘Z belongs to the level now.
+        editor.focus_document(LEVEL)
+        return
+    }
+    if refusal_of_other_game(level) is .Some(reason) { return editor.refuse(reason) }
+    let bytes = std.sys.Fs.read(level) catch { std.sys.IoError { kind, .. } => return editor.refuse("$level: ${kind.message()}") }
+    let before = std.text.from_utf8_lossy(bytes)
+    match levels.text_with_changes(level, before, changes) {
+        .Err(reason) => editor.refuse(reason)
+        .Ok(after) => {
+            if bench.save_text(level, after, .Some(before.clone())) is .Some(reason) { return editor.refuse(reason) }
+            editor.panels.problems.repaired = .Some(FileRepair { level: level.clone(), before, after: after.clone() })
+            editor.focus_document(LEVEL)
+            editor.check_levels()
+            editor.say("${last_part(level)} is saved with ${counted(changes.len, "change")}. Take back in Problems brings the old level back.")
+        }
+    }
+}
+
+// A game takes over undo for its own level. A repair of a different file
+// can still be taken back from Problems while that game runs.
+priv fn Editor.game_owns_repair(editor: Editor) -> bool {
+    let .Some(old) = editor.panels.problems.repaired else { return false }
+    let .Some(level) = editor.panels.level.list else { return false }
+    let file = if level.file.starts_with("/") { level.file.clone() } else { "${level.project}/${level.file}" }
+    editor.is_running() && std.path.normalize(file) == std.path.normalize(old.level)
+}
+
+// What the game has done with a repair.
+fn Editor.take_repair(mut editor: Editor, answer: Answer) {
+    if answer.about != REPAIRED { return }
+    if answer.is_refusal { return editor.refuse(answer.text) }
+    let .Some(reply) = (try { std.json.decode<RepairReply>(answer.text)? }).ok() else { return }
+    if reply.is_saved && editor.game_owns_repair() { editor.panels.problems.repaired = .None }
+    editor.say(if reply.is_saved { "${reply.words}. ⌘Z takes it back." } else { "${reply.words}. The level has other changes that are not saved, so this one is not saved either. ⌘Z takes it back." })
+    editor.panels.files.wants_check = true
+}
+
+// The undo of a repair without a game. The file must still be as the repair has left it.
+fn Editor.take_repair_back(mut editor: Editor, bench: workbench.Workbench) needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(old) = editor.panels.problems.repaired.take() else { return }
+    let now = (try { std.sys.Fs.read(old.level)? }).ok() ?? []
+    if std.text.from_utf8_lossy(now) != old.after { return editor.refuse("${last_part(old.level)} has changed since the repair, so it stays as it is.") }
+    let reason = if editor.holds_level(old.level) { Option<str>.Some("The game edits ${last_part(old.level)} now. Stop it first, then take the repair back.") } else { refusal_of_other_game(old.level) }
+    if reason.is_none() { reason = bench.save_text(old.level, old.before, .Some(old.after.clone())) }
+    if reason is .Some(problem) {
+        editor.refuse(problem)
+        editor.panels.problems.repaired = .Some(move old)
+        return
+    }
+    editor.check_levels()
+    editor.say("${last_part(old.level)} is as it was before the repair.")
+}
+
+// The button that an agent names: Repair all of a level by its file, or Repair of one fault by its object. Without a name it is the first level with a plan.
+fn Editor.repair_action(editor: Editor, name: str) -> Result<Msg, str> {
+    let .Some(checks) = editor.panels.problems.checks else { return .Err("no project is open") }
+    for plan in checks.plans {
+        if name != "" && name != plan.level && !plan.level.ends_with("/$name") { continue }
+        if plan.repair.plan.changes.len() > 0 { return .Ok(.Problems(.Repair { level: plan.level.clone(), changes: plan.repair.plan.changes.clone() })) }
+    }
+    for fault in checks.faults { if name != "" && fault.repair.len() > 0 && (fault.object == name || editor.fault_object(fault) == name) { return .Ok(.Problems(.Repair { level: fault.level.clone(), changes: fault.repair.clone() })) } }
+    .Err(if name == "" { "no fault can be repaired" } else { "$name has no fault that can be repaired. `repair` takes the file of a level, the name of an object with a fault, or no name" })
+}
+
+fn Editor.draw_repairs(editor: Editor, mut v: ui.View<Msg>, checks: LevelChecks) {
+    if editor.panels.problems.repaired is .Some(old) && checks.is_below(old.level) && !editor.game_owns_repair() { v.row("repaired", under_symbols(mut v)) { mut v =>
+        line_of(mut v, "title", "${last_part(old.level)} was repaired without a game", TEXT_SIZE, QUIET)
+        text_button(mut v, "take_back", "Take back", .Quiet, .Problems(.TakeRepairBack))
+    } }
+    for plan in checks.plans {
+        let changes: view Vec<levels.LevelChange> = plan.repair.plan.changes
+        let is_shown = editor.panels.problems.shown_plan == plan.level
+        v.row("all ${plan.level}", under_symbols(mut v)) { mut v =>
+            line_of(mut v, "title", "${last_part(plan.level)}   ·   ${if changes.len() == 0 { "No repair leaves fewer faults" } else { "Repair all makes ${counted(changes.len(), "change")} and leaves ${counted(plan.repair.left.len(), "fault")}" }}", TEXT_SIZE, INK)
+            if changes.len() > 0 {
+                text_button(mut v, "show", if is_shown { "Hide changes" } else { "Show changes" }, .Quiet, .Problems(.ShowPlan(if is_shown { "" } else { plan.level.clone() })))
+                text_button(mut v, "repair", "Repair all", .Plain, .Problems(.Repair { level: plan.level.clone(), changes: plan.repair.plan.changes.clone() }))
+            }
+        }
+        if is_shown { v.col("changes ${plan.level}", under_words(mut v)) { mut v => for i in 0..changes.len() { v.row_ix(i, ui.Box { h: .Hug }) { mut v => line_of(mut v, "line", changes[i].line(), SMALL_SIZE, QUIET, ui.FACE_MONO) } } } }
+    }
+}
+
+// Beside the fault: Repair, or that a person must decide and why. The change that Repair makes stands below.
+fn draw_repair_of(mut v: ui.View<Msg>, fault: scene_checks.Finding) {
+    if fault.repair.len() == 0 {
+        word(mut v, "person", "You decide", SMALL_SIZE, FAINT)
+        show_tip(mut v, if fault.stays == "" { "The engine cannot know what is right here." } else { fault.stays })
+        return
+    }
+    text_button(mut v, "repair", "Repair", .Plain, .Problems(.Repair { level: fault.level.clone(), changes: fault.repair.clone() }))
+    show_tip(mut v, change_words(fault))
+}
+
+fn change_words(fault: scene_checks.Finding) -> str { std.text.join([change.line() for change in fault.repair], ", ") }
