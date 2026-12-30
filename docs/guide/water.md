@@ -51,7 +51,7 @@ out/water_pictures loop 32 256 7 0.05 out/loop
 ```
 
 - `water.wave_picture(size, seed, strength)` holds the tilt of small waves. `strength` is the greatest height that a crest can have, as a share of the side of the water that the picture covers.
-- `water.wave_loop(count, size, seed, strength)` holds the same waves in motion. The last picture leads back to the first one. Take 16 pictures or more.
+- `water.wave_loop(count, size, seed, strength)` holds the same waves in motion. The last picture leads back to the first one. Take 16 pictures or more. To export a loop one picture at a time, use `water.WaveLoop.new(count, size, seed, strength)` and call `picture(i)` for each index from 0 through `count - 1`, as the command line does.
 - `water.current_picture(size, seed, base_speed)` holds a current with smooth bends. `base_speed` goes from 0 to 1, and the speed changes by up to 0.3 around it. The result never leaves 0 to 1.
 
 Each picture is RGBA with 8 bits. A byte of a direction holds 128 + 127 * value, so 128 is 0. The waves hold the normal: red is x, green is z and blue is up. The current holds its direction in red (x) and green (z), and its speed in blue as byte / 255. Still water has blue 0.
