@@ -84,7 +84,7 @@ While a game started by the editor is open, the editor periodically copies its u
 
 A clip that plays with a second person shows both bodies while the tab Animation is open. `assets/animation_pairs.json` names the two clips of each pair and the place of the second body in the frame of the first: `x` and `z` in metres and `yaw` in degrees. Forward is negative Z, and the left of the body is negative X. `distance` reads one number from another data file and moves the body by `x` and `z` times that number, so the number is typed in one file only. Both clips read the time of the timeline, which is as long as the chosen clip. A loop repeats at its own length, and a clip that plays once holds its last frame. The button Partner on the stage and the key P hide and show the second body, and an agent does the same with the action `animation_partner`.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. The Dialogue and Animation panels accept structured edits to project files. Approval stays with the person using the window. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
 Use `open_file` with a path from `files` as `name` to expand a folder or read text. For a compiler jump, pass `open_file` the exact location after a compiler arrow (`--> `) in `problems`. The `code` state reports the file, line count, highlighted line (zero for a file opened without a target) and whether the view is shown. Use `show` with `code` or `game` to switch between source and stage. Only a person can open an external editor.
 
@@ -108,6 +108,37 @@ Unsaved dialogue work in the current project stays in `state.drafts` even when t
 | `preview` | A line id, or nothing for the start |
 | `choose` | The number of an offer. `fail` after it lets a check fail |
 | `value` | `NAME=NUMBER` for the preview |
+
+### Animation through the editor
+
+Use the `editor` tool with `{"action":"show","name":"animation"}`. Read `animation` in the reply or ask for `state`. Wait while `kind` is `reading`. An `empty` library has a body and no clips. In that case, `can_add` tells you whether you can create the first clip. For `error`, read `problem`. Check the selected `creature`, the drawn `body` and `preview_ready` before using `look`.
+
+| Action | Argument and effect |
+|---|---|
+| `animation` | Set `name` to one of `clip_names` or use `body/BODY` with a skeleton from `bodies`. |
+| `animation_creature` | Set `name` to a member of `creatures`. Wait for that body to load before choosing a clip. |
+| `animation_add` | Give a new clip name in `name`. Start with a lowercase letter and use lowercase letters, digits and underscores. The editor saves the source and selects it. |
+| `animation_view`, `animation_clothes` | Use a camera name from `views` for the first action. The second toggles clothing on a human. |
+| `animation_controls`, `animation_partner` | Toggle human pose handles or the second body of a paired clip. |
+| `animation_bind`, `animation_game` | Toggle bind pose when `can_bind`, or project playback when `can_show_game`. For project playback, `name` may be a route from `routes`. |
+| `animation_play`, `animation_reverse` | Toggle playback or its direction when `can_play`. |
+| `animation_time`, `animation_frame`, `animation_speed` | Send `text` with seconds from zero through `duration`, a frame step of `-1` or `1`, or a speed factor of `0.1`, `0.25` or `1`. Seeking pauses the clip. |
+
+For the following actions, set `name` to the selected `clip`. Key and edit numbers start at 1. Zero in `chosen_keyframe` or `chosen_edit` means no selection. Frame numbers start at 0. The editor reports the actual values after rounding, including the limits imposed by neighbouring keys.
+
+| Action | `text` and effect |
+|---|---|
+| `animation_key` | Send a key number from `key_times`, `insert` at the current time or `delete` on a selected key. For `kind` of `keys`, `pass` toggles pass-through and `clear` clears the selection. For `joints`, `extend` appends a second of motion. |
+| `animation_value` | For a selected human key, use `key=value` from `values`. Time and hold use seconds. Bend, turn, twist and side use degrees. Crouch and weight use the ranges shown. |
+| `animation_joint` | For `joints`, send an axis from `axes` to see its value and limits. Send `axis=value` to set it at the current frame, adding a key if needed. Use metres for root translation and degrees for rotations. |
+| `animation_gait` | Set gait speed in metres per second between `gait.least` and `gait.most`. |
+| `animation_undo`, `animation_redo` | Use the selection's history when `undo_steps` or `redo_steps` is positive. |
+| `animation_goal` | Stage `key=value` from `motion_goals` when `can_rebuild`. A goal change invalidates the previous solve. |
+| `animation_rebuild`, `animation_discard` | Preview the staged motion goals or restore the saved clip. Wait for the solve to finish and check `error` and `issues`. |
+| `animation_correction` | When `can_correct`, use `add=axis`, `select=index`, `degrees=value` or `delete`. To change timing, send a frame field from `correction_values` such as `full_from_frame=6`. Values run through `last_frame`. |
+| `animation_publish`, `animation_apply_correction` | Save playback when `can_publish`, or apply the pending correction when `can_apply_correction`. |
+
+The editor saves key, gait and correction edits in the project automatically. Motion goals stay in the preview until publication. Check the returned `message`, the editor's `notice` and the next `state` for file errors. Restart a running game to load the saved clips. A solved or published clip still needs visual review. Only a person can approve a clip.
 
 ### Accessibility
 

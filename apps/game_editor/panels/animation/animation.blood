@@ -66,8 +66,8 @@ enum AnimationMsg {
     Frame, GaitSpeed(f32), Search(str), Choose(u64), NextClip(bool), Play, Reverse, Bind, GamePose(str), Speed(f32), Frames(f32), Time(f32), Key(u64), NextKey(bool), Lanes(ui.DragEvent)
     Value { number: authoring.Number, value: f32 }, PassThrough, InsertKey, DeleteKey, ClearKey, Undo, Redo, Approve, GiveToGame, RebuildPlan, DiscardPlan, MotionGoal { index: u64, value: f64 }
     View(BodyView), Clothes, Controls, Partner, Pointer(ui.InputEvent)
-    NewClipName(str), AddClip, OpenEngineLibrary, PickBody, Body(str), Axis(u64), Joint(rig_clips.Change)
-    Channel(str), AddEdit, ChooseEdit(u64), EditDegrees(f32), EditFrame { which: clip_corrections.EditFrame, value: f32 }, DeleteEdit, KeepCorrection, RemoveCorrection
+    NewClipName(str), AddNamedClip(str), AddClip, OpenEngineLibrary, PickBody, Body(str), Axis(u64), Joint(rig_clips.Change)
+    Channel(str), ApplyCorrection, AddNamedEdit(str), AddEdit, ChooseEdit(u64), EditDegrees(f32), EditFrame { which: clip_corrections.EditFrame, value: f32 }, DeleteEdit, KeepCorrection, RemoveCorrection
 }
 
 fn animation_panel() -> Panel { Panel { name: ANIMATION, place: .Left, label: { _ => "Animation" }, draw: Editor.draw_creature_library, brings: [POSE, CLIP] } }
@@ -102,7 +102,8 @@ fn Editor.moves_body(editor: Editor) -> bool {
         if !panel.gait.is_empty() && (panel.gait[0].is_solving || !panel.gait[0].is_saved) { return true }
         return panel.rigs[0].playing || panel.is_drawing || panel.still_frames < SETTLING_FRAMES
     }
-    if editor.panels.animation.clips.len() == 0 || editor.panels.animation.clips[0].clips.is_empty() { return false }
+    if editor.panels.animation.clips.is_empty() { return false }
+    if editor.panels.animation.clips[0].clips.is_empty() { return editor.panels.animation.is_drawing || editor.panels.animation.still_frames < SETTLING_FRAMES }
     editor.panels.animation.clips[0].is_playing || editor.panels.animation.is_drawing || editor.panels.animation.still_frames < SETTLING_FRAMES
 }
 
@@ -117,10 +118,12 @@ fn Editor.receive_animation(mut editor: Editor, move msg: AnimationMsg) needs { 
         .GaitSpeed(value) => { if !editor.panels.animation.gait.is_empty() { editor.panels.animation.gait[0].set_speed(value.to_f64()) } }
         .Undo => {
             if !editor.panels.animation.gait.is_empty() { editor.panels.animation.gait[0].undo() }
+            else if !editor.panels.animation.rigs.is_empty() { editor.panels.animation.rigs[0].history(false) }
             else if !editor.panels.animation.clips.is_empty() { editor.panels.animation.change_clip(.Undo, editor.lanes_width()) }
         }
         .Redo => {
             if !editor.panels.animation.gait.is_empty() { editor.panels.animation.gait[0].redo() }
+            else if !editor.panels.animation.rigs.is_empty() { editor.panels.animation.rigs[0].history(true) }
             else if !editor.panels.animation.clips.is_empty() { editor.panels.animation.change_clip(.Redo, editor.lanes_width()) }
         }
         .PickBody => { editor.panels.animation.picking = !editor.panels.animation.picking }
@@ -141,6 +144,10 @@ fn Editor.receive_animation(mut editor: Editor, move msg: AnimationMsg) needs { 
         .Partner => { editor.panels.animation.hides_partner = !editor.panels.animation.hides_partner }
         .Pointer(event) => editor.point_at_body(event)
         .NewClipName(text) => { editor.panels.animation.new_clip_name = move text }
+        .AddNamedClip(name) => {
+            editor.panels.animation.new_clip_name = move name
+            if editor.panels.animation.rigs.is_empty() { editor.panels.animation.add_clip() } else { editor.panels.animation.add_joint_clip() }
+        }
         .AddClip => {
             if editor.panels.animation.rigs.is_empty() { editor.panels.animation.add_clip() } else { editor.panels.animation.add_joint_clip() }
         }
@@ -207,6 +214,10 @@ priv fn AnimationPanel.change_clip(mut panel: AnimationPanel, move msg: Animatio
 
 fn AnimationPanel.correct(mut panel: AnimationPanel, move msg: AnimationMsg, rig: armature.Skeleton, now: f64) needs { std.sys.Fs } {
     match move msg {
+        .ApplyCorrection => {
+            if panel.gait.is_empty() || panel.gait[0].game_has_it { panel.desk.apply_to_playback(panel.assets, rig, now) }
+        }
+        .AddNamedEdit(channel) => panel.desk.add_edit(rig, channel, now)
         .AddEdit => panel.desk.add_edit(rig, panel.channel, now)
         .ChooseEdit(index) => panel.desk.select_edit(index)
         .EditDegrees(value) => panel.desk.set_degrees(rig, value, now)
@@ -317,6 +328,7 @@ fn AnimationPanel.flush_clips(mut panel: AnimationPanel) -> bool needs { std.sys
     } else if !panel.clips.is_empty() {
         panel.clips[0].end_drag()
         panel.clips[0].save(true)
+        if panel.clips[0].has_changes() { return false }
         panel.batch = panel.clips[0].batch
         panel.desk.save(panel.assets, panel.clips[0].kit.rig, panel.now, true)
     }
@@ -332,6 +344,9 @@ fn AnimationPanel.close_clips(mut panel: AnimationPanel) needs { std.sys.Fs } {
     panel.checked_clip = ""
     panel.built_status = .Checking
     panel.search = ""
+    panel.list = ClipList {}
+    panel.is_bare = false
+    panel.hides_partner = false
     panel.picking = false
     panel.held_key = .None
     panel.hovered = .None
@@ -446,13 +461,13 @@ fn Editor.update_animation(mut editor: Editor, bench: workbench.Workbench, worke
         editor.panels.animation.still_frames = 0
         runner.invalidate(.Main)
     }
-    if !editor.panels.animation.clips[0].clips.is_empty() && editor.moves_body() && !editor.panels.animation.is_drawing { editor.ask_for_body(worker) }
+    if editor.moves_body() && !editor.panels.animation.is_drawing { editor.ask_for_body(worker) }
 }
 
 priv fn Editor.ask_for_body(mut editor: Editor, worker: AnimationWorker) {
     let stage = editor.stage_area()
     let scale = std.f32.max(editor.window.scale, 1.0)
-    if !editor.panels.animation.clips[0].can_show_game() { editor.panels.animation.clips[0].shows_game = false }
+    if editor.panels.animation.desk.state() == .Waiting || !editor.panels.animation.clips[0].can_show_game() { editor.panels.animation.clips[0].shows_game = false }
     let target = editor.panels.animation.clips[0].update_pose()
     let clips: view clip_editor.ClipEditor = editor.panels.animation.clips[0]
     let eye = clips.eye_transform()
@@ -470,16 +485,15 @@ priv fn Editor.ask_for_body(mut editor: Editor, worker: AnimationWorker) {
             framing.pitch = std.f32.min(framing.pitch + half, 88.0)
         }
     }
-    let shows = !clips.shows_bind && !editor.panels.animation.hides_partner
-    let props = if shows { editor.panels.animation.partner_props() } else { [] }
-    // BodyScene.set keeps the last transform for each prop name.
-    let own = if clips.shows_bind { [] } else { clips.held_props() }
-    for prop in move own { props.push(move prop) }
+    let empty = clips.clips.is_empty()
+    let shows = !empty && !clips.shows_bind && !editor.panels.animation.hides_partner
+    let props = clips.held_props()
+    let partner_props = if shows { editor.panels.animation.partner_props() } else { [] }
     let picture = BodyPicture {
-        route: if clips.shows_game { clips.route.clone() } else { "" }, game_pose: clips.shows_game, duration: clips.playback_duration(), clip: clips.entry().name.clone(), seconds: clips.visible_time(), engine: worker.engine.clone(), assets: clips.assets.clone(), body: clips.kit.rig.name.clone(), generation: editor.panels.animation.batch, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, focus: target
-        cam: framing.camera(target, eye), pose: clips.pose.clone(), props: move props, eye: eye.p
+        route: if clips.shows_game { clips.route.clone() } else { "" }, game_pose: clips.shows_game, duration: clips.playback_duration(), clip: if empty { "" } else { clips.entry().name.clone() }, seconds: clips.visible_time(), engine: worker.engine.clone(), assets: clips.assets.clone(), body: clips.kit.rig.name.clone(), generation: editor.panels.animation.batch, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, focus: target
+        cam: framing.camera(target, eye), pose: clips.pose.clone(), props: move props, partner_props: move partner_props, eye: eye.p
         partner: if shows { editor.panels.animation.partner_pose() } else { .None }
-        points: if !clips.shows_bind && clips.entry().source.is_some() && clips.entry().clip.is_some() { clip_editor.body_control_positions(clips.kit.rig, clips.pose) } else { [] }
+        points: if !empty && !clips.shows_game && !clips.shows_bind && clips.entry().source.is_some() && clips.entry().clip.is_some() { clip_editor.body_control_positions(clips.kit.rig, clips.pose) } else { [] }
         is_bare: editor.panels.animation.is_bare, is_first_person: editor.panels.animation.view.view == .Eye
     }
     editor.panels.animation.still_frames += 1
@@ -556,7 +570,7 @@ priv fn Editor.clip_state(editor: Editor) -> Option<AnimationState> {
     let panel: view AnimationPanel = editor.panels.animation
     if !panel.rigs.is_empty() { return .Some(panel.rig_state()) }
     if panel.clips.len() == 0 || panel.clips[0].clips.len() == 0 { return .Some(AnimationState {
-        preview_ready: panel.drawn.is_some(), body: panel.body.clone(), bodies: panel.bodies.clone(), clip: "", status: "Reading", error: "", issues: [], seconds: 0.0, duration: 0.0, is_playing: false, keyframes: 0, chosen_keyframe: 0, waits_for_game: false, clips: 0, to_check: 0, problem: panel.problem.clone()
+        preview_ready: panel.drawn.is_some(), body: panel.body.clone(), bodies: panel.bodies.clone(), clip: "", status: if !panel.clips.is_empty() { "Bind pose" } else { "Reading" }, error: "", issues: [], seconds: 0.0, duration: 0.0, is_playing: false, keyframes: 0, chosen_keyframe: 0, waits_for_game: false, clips: 0, to_check: 0, problem: panel.problem.clone()
         partner: "", partner_seconds: 0.0, partner_duration: 0.0, partner_place: [], shows_partner: false, bodies_drawn: 0
     }) }
     let clips: view clip_editor.ClipEditor = panel.clips[0]

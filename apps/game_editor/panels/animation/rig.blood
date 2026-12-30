@@ -13,6 +13,7 @@ fn AnimationPanel.add_joint_clip(mut panel: AnimationPanel) needs { std.sys.Fs }
             return
         }
         panel.rigs[0].add(name)?
+        panel.list.reveals = true
         panel.new_clip_name = ""
         panel.search = ""
     } catch {
@@ -22,7 +23,14 @@ fn AnimationPanel.add_joint_clip(mut panel: AnimationPanel) needs { std.sys.Fs }
 }
 
 fn AnimationPanel.change_rig(mut panel: AnimationPanel, move msg: AnimationMsg) needs { std.sys.Fs } {
+    if msg is .Bind {
+        panel.rigs[0].playing = false
+        panel.rigs[0].shows_game = false
+        panel.rigs[0].shows_bind = !panel.rigs[0].shows_bind && panel.rigs[0].bind_pose.is_some()
+        return
+    }
     if panel.rigs[0].names.is_empty() { return }
+    if msg is .Choose(_) | .NextClip(_) { panel.list.reveals = true }
     let time = panel.rigs[0].time
     let frame = panel.rigs[0].frame()
     let rate = panel.rigs[0].rate()
@@ -35,13 +43,21 @@ fn AnimationPanel.change_rig(mut panel: AnimationPanel, move msg: AnimationMsg) 
             if forward && i + 1 < names.len() { panel.rigs[0].choose(names[i + 1]) }
             if !forward && i > 0 { panel.rigs[0].choose(names[i - 1]) }
         }
-        .Play => { panel.rigs[0].playing = !panel.rigs[0].playing }
+        .GamePose(_) => {
+            panel.rigs[0].shows_bind = false
+            panel.rigs[0].shows_game = !panel.rigs[0].shows_game && panel.rigs[0].can_show_game()
+        }
+        .Reverse => { panel.rigs[0].reversed = !panel.rigs[0].reversed }
+        .Play => { panel.rigs[0].shows_bind = false; panel.rigs[0].playing = !panel.rigs[0].playing }
         .Speed(factor) => { panel.rigs[0].speed = factor }
         .Frames(count) => panel.rigs[0].seek((frame.to_f32() + count) / rate)
         .Time(seconds) => panel.rigs[0].seek(seconds)
         .InsertKey => panel.rigs[0].change(.Insert)
         .DeleteKey => panel.rigs[0].change(.Delete)
-        .Joint(change) => panel.rigs[0].change(change)
+        .Joint(change) => {
+            if change is .Set(axis, _) { panel.axis = axis }
+            panel.rigs[0].change(change)
+        }
         .NextKey(forward) => {
             let .Some(source) = panel.rigs[0].source else { return }
             let next = time
@@ -54,7 +70,16 @@ fn AnimationPanel.change_rig(mut panel: AnimationPanel, move msg: AnimationMsg) 
             }
             panel.rigs[0].seek(next)
         }
-        .GiveToGame => panel.rigs[0].publish()
+        .GiveToGame => {
+            if panel.gait.is_empty() { panel.rigs[0].publish() } else if panel.desk.correction.is_none() {
+                panel.gait[0].publish()
+                if panel.gait[0].game_has_it {
+                    panel.desk.reopen(panel.assets)
+                    panel.rigs[0].refresh_playback()
+                    panel.checked_clip = ""
+                }
+            }
+        }
         correction => panel.correct(move correction, panel.rigs[0].rig, panel.now)
     }
 }
@@ -100,16 +125,17 @@ fn Editor.update_rig(mut editor: Editor, worker: AnimationWorker) -> bool needs 
         let library: view rig_clips.Library = panel.rigs[0]
         let pose = library.pose.clone()
         // Bodies swimming around their origin need room below it. Offset only the preview.
-        if library.rig.feet.is_empty() && !library.rig.capsules.is_empty() {
+        if library.bind_pose.is_none() && library.rig.feet.is_empty() && !library.rig.capsules.is_empty() {
             for place in mut pose.global { place.p.y += library.rig.height }
             pose.root.y += library.rig.height
         }
         let target = pose.global[0].p.add(math.Vec3.Y.scale(panel.focus_height))
         let eye = library.rig.site_at(pose, library.rig.eye)
         let picture = BodyPicture {
+            clip: library.name(), seconds: library.time, duration: library.duration(), game_pose: library.shows_game,
             engine: worker.engine.clone(), assets: panel.assets.clone(), body: panel.body.clone(), generation: panel.batch
             width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, focus: target
-            cam: panel.view.camera(target, eye), pose: move pose, props: [], eye: eye.p, points: [], is_bare: true, is_first_person: panel.view.view == .Eye
+            cam: panel.view.camera(target, eye), pose: move pose, props: [], eye: eye.p, points: [], is_bare: panel.is_bare, is_first_person: panel.view.view == .Eye
         }
         editor.panels.animation.still_frames += 1
         editor.panels.animation.is_drawing = worker.pictures.try_send(move picture).is_ok()
@@ -119,6 +145,7 @@ fn Editor.update_rig(mut editor: Editor, worker: AnimationWorker) -> bool needs 
 
 priv fn AnimationPanel.advance_rig(mut panel: AnimationPanel, now: f64) -> str needs { std.sys.Fs } {
     panel.now = now
+    if panel.desk.state() == .Waiting || !panel.gait.is_empty() && !panel.gait[0].game_has_it { panel.rigs[0].shows_game = false }
     panel.rigs[0].advance(now)
     let name = if panel.rigs[0].measured { panel.rigs[0].name() } else { "" }
     if panel.desk.name != name {
@@ -145,8 +172,9 @@ fn AnimationPanel.rig_state(panel: AnimationPanel) -> AnimationState {
     let count = if library.source is .Some(source) { source.joint_keys.len() } else { 0 }
     let key = if library.source is .Some(source) { if source.joint_keys.find_index({ key => key.frame == library.frame() }) is .Some(i) { i + 1 } else { 0 } } else { 0 }
     AnimationState {
-        preview_ready: panel.drawn.is_some(), body: panel.body.clone(), bodies: panel.bodies.clone(), clip: library.name(), clips: library.names.len(), status: if count > 0 { "Joint keys" } else { "Playback" }
-        seconds: library.time, duration: library.duration(), is_playing: library.playing, keyframes: count, chosen_keyframe: key, waits_for_game: false
+        shows_bind: library.shows_bind, reversed: library.reversed, shows_game: library.shows_game, can_show_game: library.can_show_game()
+        preview_ready: panel.drawn.is_some() && panel.still_frames > 1 && panel.problem == "" && library.problem == "", body: panel.body.clone(), bodies: panel.bodies.clone(), clip: library.name(), clips: library.names.len(), status: if library.names.is_empty() { "Bind pose" } else if count > 0 { "Joint keys" } else { "Playback" }
+        seconds: library.time, duration: library.duration(), is_playing: library.playing, keyframes: count, chosen_keyframe: key, waits_for_game: library.waits_for_game() || (!panel.gait.is_empty() && !panel.gait[0].game_has_it)
         to_check: 0, issues: [], error: library.problem.clone(), problem: panel.problem.clone(), correction: panel.desk.state().word()
         correction_edits: if panel.desk.correction is .Some(current) { current.edits.len() } else { 0 }
     }

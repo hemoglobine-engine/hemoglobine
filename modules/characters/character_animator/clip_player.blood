@@ -1,0 +1,189 @@
+namespace character_animator
+
+@derive(Copy) pub enum ClipClock {
+    Once
+    Loop
+    Seconds(f32)
+    Progress(f32)
+    Cycles(f32)
+    Distance(f32)
+    Move(math.Vec3)
+}
+
+pub struct ClipRequest {
+    pub name: str
+    pub clock: ClipClock = .Once
+    pub serial: u32 = 0
+    pub blend: f32 = 0.33
+    pub stride: f32 = 0.0
+}
+
+@derive(Copy, Eq) pub enum ClipDirection { Still, Forward, Backward, Left, Right }
+
+@derive(Copy) pub struct ClipMovement {
+    pub direction: ClipDirection = .Still
+    pub gait: animation.ForwardGait = .Other
+    pub distance: f32 = 0.0
+    pub speed: f32 = 0.0
+}
+
+pub struct ClipPlayer {
+    pub pose: armature.Pose
+    pub props: Vec<(str, armature.Transform)> = []
+    priv rig: armature.Skeleton
+    priv bind: armature.Pose
+    priv scale: f32
+    priv slot: animation.SlotState = animation.SlotState {}
+    priv serial: u32 = 0
+    priv previous: Option<math.Vec3> = .None
+    priv ground: Option<math.Vec2> = .None
+    priv motion: ClipMovement = ClipMovement {}
+    priv walk_limit: f32
+    priv stride_phase: Option<f32> = .None
+    priv mask: animation.Mask
+    priv transition: animation.Inertializer
+    priv before: Vec<f32>
+    priv angles: Vec<f32>
+    priv remaining: f32 = 0.0
+    priv ended: bool = true
+}
+
+pub fn ClipPlayer.new(rig: armature.Skeleton, bind: armature.Pose, scale: f32 = 1.0) -> ClipPlayer {
+    let factor = if scale > 0.0 && std.f32.is_finite(scale) { scale } else { 1.0f32 }
+    let sized = if factor == 1.0 { rig.clone() } else { rig.with(armature.Proportions { height: rig.height * factor }) }
+    let pose = bind.clone()
+    if factor != 1.0 {
+        pose.root = sized.bones[0].rest.add(bind.root.sub(rig.bones[0].rest).scale(factor))
+        sized.globals(mut pose)
+    }
+    let limit = animation.walk_limit(sized)
+    ClipPlayer {
+        pose: pose.clone(), bind: move pose, scale: factor, walk_limit: if limit > 0.0 { limit } else { animation.RUN_AT }, mask: animation.Mask.full(sized)
+        transition: animation.Inertializer.new(sized), before: sized.rest_angles(), angles: sized.rest_angles(), rig: move sized
+    }
+}
+
+pub fn ClipPlayer.movement(mut player: ClipPlayer, position: math.Vec3, heading: math.Vec2, dt: f32) -> ClipMovement {
+    let here = math.Vec2.new(position.x, position.z)
+    let delta = here.sub(player.ground ?? here)
+    player.ground = .Some(here)
+    if dt <= 0.0 || !std.f32.is_finite(dt) { return ClipMovement { distance: 0.0, ..player.motion } }
+    let distance = delta.length()
+    let speed = distance / dt
+    let stationary = TurnConfig {}.moving_speed * player.scale
+    if !std.f32.is_finite(speed) || speed <= stationary {
+        player.motion = ClipMovement {}
+        return player.motion
+    }
+    let ahead = delta.dot(heading)
+    let right = heading.x * delta.y - heading.y * delta.x
+    let direction: ClipDirection = if std.f32.abs(right) > std.f32.abs(ahead) {
+        if right > 0.0 { .Right } else { .Left }
+    } else if ahead < 0.0 { .Backward } else { .Forward }
+    let gait = player.motion.gait.for_speed(speed, player.walk_limit)
+    player.motion = ClipMovement { direction, gait, distance, speed }
+    player.motion
+}
+
+pub fn ClipPlayer.reset(mut player: ClipPlayer) {
+    player.ground = .None
+    player.motion = ClipMovement {}
+    player.stop()
+}
+
+priv fn ClipPlayer.stop(mut player: ClipPlayer) {
+    player.slot = animation.SlotState {}
+    player.previous = .None
+    player.stride_phase = .None
+    player.transition.reset()
+    player.remaining = 0.0
+    player.ended = true
+    player.pose = player.bind.clone()
+    player.props.clear()
+}
+
+pub fn ClipPlayer.time(player: ClipPlayer) -> f32 { player.slot.to }
+
+pub fn ClipPlayer.finished(player: ClipPlayer) -> bool { player.ended && player.remaining <= 0.0 }
+
+pub fn ClipPlayer.seek(mut player: ClipPlayer, library: animation.Library, name: str, seconds: f32) -> bool {
+    player.reset()
+    player.advance(library, ClipRequest { name: name.clone(), clock: .Seconds(seconds) }, 0.0)
+}
+
+priv fn ClipClock.repeats(clock: ClipClock) -> bool {
+    match clock { .Once | .Progress(_) => false, _ => true }
+}
+
+priv fn ClipClock.travels(clock: ClipClock) -> bool {
+    match clock { .Move(_) | .Distance(_) => true, _ => false }
+}
+
+priv fn ClipPlayer.distance(mut player: ClipPlayer, clock: ClipClock) -> f32 {
+    let previous = player.previous
+    player.previous = .None
+    match clock {
+        .Distance(delta) => delta
+        .Move(position) => {
+            player.previous = .Some(position)
+            if previous is .Some(last) { position.distance(last) } else { 0.0 }
+        }
+        _ => 0.0
+    }
+}
+
+priv fn ClipPlayer.drive(mut player: ClipPlayer, clip: animation.Clip, request: ClipRequest, scale: f32, dt: f32) {
+    let duration = clip.duration()
+    let loops = clip.loops && request.clock.repeats()
+    player.slot.options.loops = loops
+    let delta = player.distance(request.clock)
+    player.slot.driven = match request.clock {
+        .Once | .Loop => .None
+        .Seconds(t) => .Some(if loops { std.f32.rem_euclid(t, duration) } else { t })
+        .Progress(part) => .Some(duration * std.f32.clamp(part, 0.0, 1.0))
+        .Cycles(cycles) => .Some(duration * std.f32.rem_euclid(cycles, 1.0))
+        .Distance(_) | .Move(_) => {
+            let path = clip.roots[0].inverse().mul(clip.roots[clip.count - 1])
+            let stride = if request.stride > 0.0 { request.stride } else { std.f32.hypot(path.x, path.z) * scale }
+            if stride > 0.0 {
+                let t = player.slot.to + delta / stride * duration
+                .Some(if loops { std.f32.rem_euclid(t, duration) } else { t })
+            } else { .None }
+        }
+    }
+    if player.slot.driven is .Some(t) { if !std.f32.is_finite(t) { player.slot.driven = .Some(player.slot.to) } }
+    let _ = player.slot.advance(clip, dt)
+    player.slot.to = if loops { std.f32.rem_euclid(player.slot.to, duration) } else { std.f32.clamp(player.slot.to, 0.0, duration) }
+    player.stride_phase = if request.clock.travels() && loops { .Some(player.slot.to / duration) } else { .None }
+    player.ended = !loops && player.slot.to >= duration
+}
+
+pub fn ClipPlayer.advance(mut player: ClipPlayer, library: animation.Library, request: ClipRequest, dt: f32) -> bool {
+    let .Some(index) = library.find(request.name) else {
+        if player.slot.clip != armature.NONE { player.stop() }
+        return false
+    }
+    let clip: view animation.Clip = library.clips[index]
+    let elapsed = if dt > 0.0 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
+    let switch = player.slot.clip != index.to_u32() || request.serial != player.serial
+    let blend = switch && player.slot.clip != armature.NONE && request.blend > 0.0
+    if switch {
+        let start = if request.clock.travels() && request.serial == player.serial { (player.stride_phase ?? 0.0) * clip.duration() } else { 0.0f32 }
+        player.slot = animation.SlotState { clip: index.to_u32(), from: start, to: start, options: animation.PlayOptions { blend_out: 0.0 } }
+        player.serial = request.serial
+        player.remaining = if blend { request.blend } else { 0.0 }
+        if !blend { player.transition.reset() }
+    }
+    let scale = library.root_scale * player.scale
+    player.drive(clip, request, scale, elapsed)
+    clip.local_angles(player.rig, player.slot.to, scale, mut player.angles)
+    if blend {
+        clip.local_angles(player.rig, player.slot.from, scale, mut player.before)
+        player.transition.request(player.rig, player.before, player.angles, player.mask, elapsed, request.blend)
+    }
+    player.transition.apply(player.rig, mut player.angles, elapsed)
+    player.remaining = std.f32.max(0.0, player.remaining - elapsed)
+    player.rig.apply(player.angles, mut player.pose)
+    player.props = clip.props_at(player.rig, player.slot.to, player.pose)
+    true
+}
