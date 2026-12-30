@@ -289,6 +289,7 @@ let render_settings = flat_renderer.RenderSettings {
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
+- `fxaa` smooths the edges of the finished picture. It needs no earlier frame, so it also works in a single picture, and in a window while `app.renderer.antialiasing.is_enabled` is false. Set `fxaa.is_enabled` to true. `fxaa.set_edge_threshold(value)` says how strong an edge must be and starts at 0.05. `fxaa.set_softening(value)` says how much fine detail is softened and starts at 0.25. Both accept 0 to 1 and return false without a change otherwise. Grain, noise, outlines and the interface come after it and stay sharp. The Speed tab lists its passes as `film colors` and `fxaa`. Compare both looks in a running game with `set_picture` and `{"fxaa":true}`.
 - `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
 - `dither` adds fixed triangular noise to hide bands in smooth skies on SDR and HDR screens. It starts on at one display step. `film.set_dither_strength(value)` accepts 0 to 4 and returns false without changing the strength otherwise. Switch `film.dither` off to keep the strength for later. Try `set_picture` with `{"dither":true,"dither_strength":1}` in a running game. Each call replaces the session overrides, and `{}` restores the game settings.
@@ -325,6 +326,7 @@ Each such request replaces the file with the full frame before cropping, in rows
 The frames of a window are joined with the ones before them (temporal antialiasing). So edges are smooth, and a picture that `dynamic_resolution` draws with fewer pixels gets sharp again after some frames.
 
 - It is on. `app.renderer.antialiasing.is_enabled = false` turns it off.
+- `upscale_filter` in the `RenderSettings` chooses how a picture with fewer pixels grows to the full size without this joining. `.SmoothCurve` is the default and weighs the 12 nearest pixels with a sharp curve. `.Soft` blends the 4 nearest ones. `.Sharpened` strengthens the soft picture against its 4 neighbours. The choice shows in single pictures, such as those of `look` and `shot`, and in a window while the joining is off. The joining already gives a picture in full size, so the filter has nothing to do there. At full size all three give the same picture. The interface always has the full size of the window. Try `set_picture` with `{"upscale_filter":"Soft"}` while the game runs. It needs no restart.
 - The renderer checks for cuts before updating motion, ambient occlusion and fog, including when antialiasing is off. A change of output size, near plane, time moving backwards, a gap of at least a quarter second, a large turn or a jump of at least five metres starts fresh history. A normal scene scale adjustment keeps the joined picture. Call `app.renderer.reset_history()` for smaller teleports and scene switches. Quality changes and successful shader reloads do this automatically.
 - `App.draw`, `Renderer.draw`, the pictures of `look` and the order `shot` of a script draw one complete picture without it. The order `film` shows it as a window does.
 - A thing that `App.begin_surface_pass` draws needs `surface_output` or `moving_surface_output`. Without them it counts as a person: its edges flicker a little, because nobody knows how it moves.
@@ -1009,6 +1011,23 @@ Low and Medium use a fixed sun shadow edge and four comparisons for zero-radius 
 Without real materials in the frame, each preset takes a light shader that leaves them out. The picture stays the same, and the renderer chooses it by itself.
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Debug views
+
+A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
+
+| View | What it shows |
+|---|---|
+| Surface direction | The direction in the world as red, green and blue for x, y and z. A byte of 0 is −1 and 255 is 1. |
+| Base colour | The colour of the surface before any light, with its decals. |
+| Depth | The distance from the camera. Near is dark. White is the end of the last shadow cascade, the `far_distance` of the fourth entry in `cascades` that `describe` answers under `lighting`: a camera with a perspective has no far end. No source for that choice. |
+| Isometric depth | Distance along the view, with white at the far plane of the isometric camera. A perspective camera uses the minimum isometric range (63.95 m with the default near plane). |
+| Glow | The light that materials, instances and vertices give themselves, at a quarter of its strength and without the air before them. |
+| Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
+| Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
+| Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+
+Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
 
 ### Bounced light
 
