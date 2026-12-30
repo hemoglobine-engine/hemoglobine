@@ -198,6 +198,8 @@ Movement keys set the object’s world position and move its box in the rules on
 
 A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before **Play** and **Save**.
 
+A **Subtitle** key has a text and a duration, and its bar in the lane is as long as the line stays. The game draws the line low in the picture and above the sound captions, with the text size and the subtitle background that the player chose. A line without a text or a duration, a line that ends after the timeline and two lines that overlap are refused, and the message quotes them.
+
 Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
 
 ### Package a macOS app from the command line
