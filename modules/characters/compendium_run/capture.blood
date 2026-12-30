@@ -6,8 +6,239 @@ namespace compendium_run
 // feet slide (CHECK-6). `root_scale` is the height of the hips of this rig against the rig that the clip was written for, `animation.armature_scale`.
 pub struct CaptureOptions { pub fps: f32 = 60.0, pub margin: f32 = 0.5, pub kind: str = "", pub gravity: Option<f32> = .None, pub feet_planted: bool = true, pub root_scale: f32 = 1.0 }
 
+pub const LEAST_RATE: f64 = 60.0 // WORK-5
+pub const DUMPED_STRIDES: u64 = 3 // CHECK-2 asks for 2.5 at least
+const LEAST_FRAMES: u64 = 5 // check.py and check_hands.py refuse fewer
+const TOUCH: f32 = 0.005 // check.py: a sole point this close to the ground touches it
+const FLIGHT_FRAMES: u64 = 4 // check.py measures the free fall over this many frames in a row
+const TRUNK_RADIUS: f64 = 0.07 // UPPER-3, share of the height
+const FOREARM_RADIUS: f64 = 0.023 // UPPER-3
+const SHANK_RADIUS: f64 = 0.026 // UPPER-3
+const LEAST_TRAVEL: f32 = 0.05 // A loop that moves less in metres stays on its place. No source.
+
+// WORK-5: the frames of the clip itself, or more when it has fewer than 60 a second. A loop goes on for three strides. A clip that plays once holds its
+// first and its last pose for `margin` frames.
+pub struct Playback { pub clip: animation.Clip, pub frames: u64, pub spans: u64, pub margin: u64 = 0 }
+
+pub fn Playback.of(clip: animation.Clip, rate: f64, margin: f64 = 0.0) -> Playback {
+    let intervals = std.num.max(clip.count, 2) - 1
+    let target = std.f64.max(rate, LEAST_RATE)
+    let subdivisions = std.num.max(1u64, std.f64.ceil(clip.duration().to_f64() * target / intervals.to_f64()).to_u64())
+    let spans = intervals * subdivisions
+    let playback = Playback { clip: clip.clone(), frames: if clip.loops { spans * DUMPED_STRIDES } else { spans + 1 }, spans }
+    if !clip.loops {
+        playback.margin = std.f64.ceil(margin * playback.fps()).to_u64()
+        playback.frames += 2 * playback.margin
+    }
+    playback
+}
+pub fn Playback.fps(playback: Playback) -> f64 { playback.spans.to_f64() / playback.clip.duration().to_f64() }
+
+priv fn Playback.frame_of_clip(playback: Playback, frame: u64) -> u64 {
+    if playback.clip.loops { return frame }
+    std.num.min(std.num.max(frame, playback.margin) - playback.margin, playback.spans)
+}
+pub fn Playback.time(playback: Playback, frame: u64) -> f32 { frame_time(playback.clip, playback.spans, playback.frame_of_clip(frame)) }
+pub fn Playback.pose(playback: Playback, rig: armature.Skeleton, frame: u64, mut pose: armature.Pose) { frame_pose(playback.clip, playback.spans, rig, playback.frame_of_clip(frame), mut pose) }
+
+// WORK-5. Round once so a frame and its subdivisions sample the same
+// side of a contact edge, including the last sample of a non-loop.
+pub fn frame_time(clip: animation.Clip, spans: u64, frame: u64) -> f32 {
+    let within = if clip.loops { frame % spans } else { frame }
+    // Preserve exact key times. Rounding the duration first can
+    // move a release key one float past an inclusive contact.
+    if clip.count > 1 {
+        let parts = spans/(clip.count-1)
+        if within%parts == 0 { return (within/parts).to_f32()*clip.step }
+    }
+    (clip.duration().to_f64() * within.to_f64() / spans.to_f64()).to_f32()
+}
+pub fn frame_pose(clip: animation.Clip, spans: u64, rig: armature.Skeleton, frame: u64, mut pose: armature.Pose) {
+    let time = frame_time(clip, spans, frame)
+    let root = clip.root_at(time)
+    if clip.loops {
+        let whole = clip.roots[clip.count - 1].mul(clip.roots[0].inverse())
+        for _ in 0..frame / spans { root = whole.mul(root) }
+    }
+    clip.pose_with_root(rig, time, root, mut pose)
+}
+
+fn point_text(p: math.Vec3) -> str { "[${p.x.to_f64()}, ${p.y.to_f64()}, ${p.z.to_f64()}]" }
+pub fn joints_text(joints: [(str, math.Vec3)], lift: f32 = 0.0) -> str {
+    let parts: Vec<str> = []
+    for (name, p) in joints { parts.push("\"$name\": ${point_text(p.add(math.Vec3.Y.scale(lift)))}") }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+// How far a clip takes the body, and the name that CHECK-2 has for the direction.
+@derive(Copy) pub struct Travel { pub far: f32, whole: animation.Root }
+pub fn Travel.of(clip: animation.Clip) -> Travel {
+    let whole = clip.roots[0].inverse().mul(clip.roots[clip.count - 1])
+    Travel { far: std.f32.hypot(whole.x, whole.z), whole }
+}
+pub fn Travel.is_gait(travel: Travel, clip: animation.Clip) -> bool { clip.loops && travel.far > LEAST_TRAVEL }
+pub fn Travel.name(travel: Travel) -> str {
+    let whole = travel.whole
+    if travel.far <= LEAST_TRAVEL { "none" } else if std.f32.abs(whole.x) > std.f32.abs(whole.z) { "side" } else if whole.z < 0.0 { "forward" } else { "backward" }
+}
+
+pub fn kind_of(clip: animation.Clip, walks: bool, feet: u64) -> str {
+    if !walks { return if clip.loops && clip.stands_all_the_time(feet) { "stand" } else { "action" } }
+    let planted: f32 = 0.0
+    for own in clip.contacts { planted += own.to - own.from }
+    if planted / feet.to_f32() < clip.duration() * 0.5 { "run" } else { "walk" }
+}
+
+// CHECK-2: one recording. `more` holds other fields of the file, each with a comma behind it, and `ground` is a height or a list of one entry for each frame.
+pub struct MotionFile { pub kind: str, pub fps: f64, pub loops: bool, pub travel: str, pub more: str = "", pub ground: str = "0.0", rest: str, tall: f64, frames: Vec<str> = [] }
+
+pub fn MotionFile.of(rig: armature.Skeleton, marks: Landmarks, clip: animation.Clip, kind: str, fps: f64) -> MotionFile {
+    MotionFile { kind: kind.clone(), fps, loops: clip.loops, travel: Travel.of(clip).name(), rest: joints_text(marks.joints(rig, rig.rest_pose())), tall: height_of(rig) }
+}
+pub fn MotionFile.record(mut file: MotionFile, joints: [(str, math.Vec3)], lift: f32 = 0.0) { file.frames.push(joints_text(joints, lift)) }
+pub fn MotionFile.text(file: MotionFile) -> str {
+    """
+{"kind": "${file.kind}", ${file.more}"fps": ${file.fps}, "loop": ${file.loops}, "travel": "${file.travel}",
+"axes": {"left": [-1, 0, 0], "up": [0, 1, 0], "forward": [0, 0, -1], "units_per_metre": 1}, "ground": ${file.ground},
+"radii": {"trunk": ${file.tall * TRUNK_RADIUS}, "forearm": ${file.tall * FOREARM_RADIUS}, "shank": ${file.tall * SHANK_RADIUS}},
+"rest": ${file.rest},
+"frames": [
+${std.text.join(file.frames, ",\n")}
+]}
+"""
+}
+
+// The clip with the hips at the height that the game gives them on this rig.
+fn captured_clip(rig: armature.Skeleton, clip: animation.Clip, options: CaptureOptions) -> animation.Clip fails { data_tables.DataError } {
+    if clip.width != rig.dofs.len() || clip.count == 0 { fail data_tables.make_error("${clip.name} is no clip of the body ${rig.name}") }
+    if clip.duration() <= 0.0 { fail data_tables.make_error("WORK-5: ${clip.name} has no duration") }
+    let own = clip.clone()
+    if options.root_scale != 1.0 { for frame in 0..own.count { for i in 0..3 { own.angles[frame * own.width + i] *= options.root_scale } } }
+    own
+}
+
 // The text of `motion.json` for `check.py`, from the clip as the game plays it on this rig.
-pub fn motion_capture(rig: armature.Skeleton, clip: animation.Clip, options: CaptureOptions) -> str fails { data_tables.DataError } { fail data_tables.make_error("${clip.name} cannot be captured yet") }
+pub fn motion_capture(rig: armature.Skeleton, clip: animation.Clip, options: CaptureOptions) -> str fails { data_tables.DataError } {
+    let marks = Landmarks.of(rig)?
+    let playback = Playback.of(captured_clip(rig, clip, options)?, options.fps.to_f64(), options.margin.to_f64())
+    if playback.frames < LEAST_FRAMES { fail data_tables.make_error("${clip.name} has ${playback.frames} frames, and check.py needs $LEAST_FRAMES") }
+    let pose = rig.rest_pose()
+    let frames: Vec<Vec<(str, math.Vec3)>> = []
+    for frame in 0..playback.frames {
+        playback.pose(rig, frame, mut pose)
+        frames.push(marks.joints(rig, pose))
+    }
+    let kind = if options.kind != "" { options.kind.clone() } else if leaves_ground(playback, frames) { "jump" } else { kind_of(playback.clip, Travel.of(playback.clip).is_gait(playback.clip) && is_upright(frames[0]), rig.feet.len()) }
+    if !["walk", "run", "stand", "jump", "action"].any({ known => known == kind }) { fail data_tables.make_error("CHECK-2 knows walk, run, stand, jump and action, and not $kind") }
+    let file = MotionFile.of(rig, marks, playback.clip, kind, playback.fps())
+    if options.gravity is .Some(gravity) {
+        if gravity <= 0.0 { fail data_tables.make_error("The gravity of ${clip.name} must be more than 0") }
+        file.more.push("\"gravity\": ${gravity.to_f64()}, ")
+    }
+    if !options.feet_planted {
+        if kind != "action" { fail data_tables.make_error("CHECK-6: only the feet of an action may slide, and ${clip.name} is a $kind") }
+        file.more.push("\"feet_planted\": false, ")
+    }
+    for joints in frames { file.record(joints) }
+    file.text()
+}
+
+fn mark(joints: [(str, math.Vec3)], name: str) -> math.Vec3 {
+    for (own, p) in joints { if own == name { return p } }
+    math.Vec3.ZERO
+}
+
+// A loop of a body that lies or crawls is no gait of chapters 6 and 7. The trunk of a walk is nearer to upright than to level. No source.
+priv fn is_upright(joints: [(str, math.Vec3)]) -> bool {
+    let trunk = mark(joints, "chest").sub(mark(joints, "pelvis"))
+    trunk.y > std.f32.hypot(trunk.x, trunk.z)
+}
+
+priv fn in_air(joints: [(str, math.Vec3)]) -> bool {
+    for (name, p) in joints { if (name.starts_with("heel_") || name.starts_with("ball_") || name.starts_with("toe_")) && p.y <= TOUCH { return false } }
+    true
+}
+
+// CHECK-2: a jump goes from standing to standing, and an upright body has both feet in the air long enough to measure the fall. A body that is
+// thrown on its back lifts its feet too, but it lies.
+priv fn leaves_ground(playback: Playback, frames: [Vec<(str, math.Vec3)>]) -> bool {
+    if playback.clip.loops || in_air(frames[0]) || in_air(frames[frames.len() - 1]) { return false }
+    let row: u64 = 0
+    for joints in frames {
+        row = if in_air(joints) && is_upright(joints) { row + 1 } else { 0 }
+        if row >= FLIGHT_FRAMES { return true }
+    }
+    false
+}
+
+// How far a part moves, or turns, against the pelvis in each span: metres or radians from one frame to the next. A part is one of the 22 joints of
+// CHECK-2, or a bone of the rig, whose tip counts. Another name gives nothing.
+priv fn part_steps(rig: armature.Skeleton, marks: Option<Landmarks>, clip: animation.Clip, spans: u64, part: str, turns: bool) -> Vec<f32> {
+    let of_mark: Option<u32> = if marks is .Some(own) { own.bone(part) } else { .None }
+    let .Some(bone) = if of_mark.is_some() { of_mark } else { rig.find_bone(part) } else { return [] }
+    let out: Vec<f32> = Vec.with_capacity(spans)
+    let pose = rig.rest_pose()
+    let (place, turn) = (math.Vec3.ZERO, math.Quat.IDENTITY)
+    for frame in 0..=spans {
+        frame_pose(clip, spans, rig, frame, mut pose)
+        let (p, q) = (math.Vec3.ZERO, math.Quat.IDENTITY)
+        if turns {
+            q = pose.global[0].q.conjugate().mul(pose.global[bone.to_u64()].q).normalize_or_identity()
+        } else if marks is .Some(own) && of_mark.is_some() {
+            let joints = own.joints(rig, pose)
+            p = mark(joints, part).sub(mark(joints, "pelvis"))
+        } else { p = rig.tip(pose, bone).sub(pose.global[0].p) }
+        if frame > 0 { out.push(if turns { armature.to_rotation_vector(turn.conjugate().mul(q).normalize_or_identity()).length() } else { p.distance(place) }) }
+        place = p
+        turn = q
+    }
+    out
+}
+
+// The frame before the largest step that lies more than `apart` frames from all chosen ones.
+priv fn largest_step(steps: [f32], chosen: [(u64, str)], apart: u64) -> Option<u64> {
+    let (best, largest): (Option<u64>, f32) = (.None, -1.0)
+    for frame in 0..steps.len() {
+        if chosen.any({ own => std.num.max(own.0, frame) - std.num.min(own.0, frame) <= apart }) { continue }
+        if steps[frame] > largest {
+            best = .Some(frame)
+            largest = steps[frame]
+        }
+    }
+    best
+}
+
+// WORK-7: the chosen frames and those where a part moves fastest against the pelvis, up to `slots` of them in order, each with its reason. When every
+// part has one, the next round takes the frames where the same parts turn fastest.
+pub fn telling_frames(rig: armature.Skeleton, clip: animation.Clip, spans: u64, chosen: [(u64, str)], parts: [str], slots: u64, apart: u64) -> Vec<(u64, str)> {
+    let marks = (try Landmarks.of(rig)).ok()
+    let out: Vec<(u64, str)> = [(own.0, own.1.clone()) for own in chosen]
+    for round in 0..2 { for part in parts {
+        if out.len() >= slots { break }
+        let steps = part_steps(rig, marks, clip, spans, part, round == 1)
+        let found = largest_step(steps, out, apart)
+        if found.is_none() { found = largest_step(steps, out, 0) }
+        let .Some(best) = found else { continue }
+        out.push((best, if round == 0 { "$part is fastest against the pelvis" } else { "$part turns fastest against the pelvis" }))
+    } }
+    out.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    out
+}
 
 // WORK-7: the times of the frames that tell the most, in order: half of them evenly spaced, and half where a part moves or turns fastest against the pelvis.
-pub fn telling_times(rig: armature.Skeleton, clip: animation.Clip, parts: [str], count: u64) -> Vec<f32> { [] }
+// The parts are joints of CHECK-2 such as `wrist_l`, or bones. A clip that plays once shows its last pose.
+pub fn telling_times(rig: armature.Skeleton, clip: animation.Clip, parts: [str], count: u64) -> Vec<f32> {
+    if count == 0 || clip.count == 0 || clip.width != rig.dofs.len() { return [] }
+    let playback = Playback.of(clip, LEAST_RATE)
+    let even = count - count / 2
+    let gaps = if clip.loops { even } else { std.num.max(even, 2) - 1 }
+    let chosen: Vec<(u64, str)> = [(i * playback.spans / gaps, "evenly spaced") for i in 0..even]
+    // Two pictures lie at least half as far apart as `count` even ones would, as in the eye sheet of the studio (samples/studio/eye_view.blood).
+    let moments = telling_frames(rig, playback.clip, playback.spans, chosen, parts, count, playback.spans / (2 * count))
+    let out: Vec<f32> = []
+    for (frame, _) in moments {
+        let time = frame_time(playback.clip, playback.spans, frame)
+        if out.is_empty() || time > out[out.len() - 1] { out.push(time) }
+    }
+    out
+}
