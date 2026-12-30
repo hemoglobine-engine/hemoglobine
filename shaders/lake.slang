@@ -4,7 +4,7 @@
 #include "screen_trace.slang"
 #include "sky_openness.slang"
 
-struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; float3 flow : FLOW; float4 foam : FOAM; };
+struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; float3 flow : FLOW; float4 foam : FOAM; float2 current : CURRENT; };
 
 [shader("vertex")]
 LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
@@ -12,6 +12,7 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
     out.world = vertices[vertex_id].position.xyz;
     out.flow = vertices[vertex_id].flow.xyz;
     out.foam = lake_foams.bodies[uint(vertices[vertex_id].flow.w)];
+    out.current = vertices[vertex_id].current;
     out.depth = vertices[vertex_id].position.w;
     out.position = to_clip(out.world);
     return out;
@@ -33,6 +34,7 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
 
 #include "rain_rings.slang"
 #include "shore_foam.slang"
+#include "flow_map.slang"
 
 // One sample of the generated wave pictures. `how` holds repeats per metre, a shift and the share in the slope. A byte holds 128 + 127 * value, and blue is the height of the normal.
 [ForceInline] float2 picture_slope(Texture2D<float4> picture, float2 place, float4 how) {
@@ -40,8 +42,15 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
     return -tilt.rg / max(tilt.b, 1.0 / 127) * how.w;
 }
 
-// `has_pictures` is a constant for each call.
-[ForceInline] float4 rippled_lake(LakeFragment in, bool has_pictures) {
+[ForceInline] float2 small_waves(float2 place, float pixel_size, bool has_pictures) {
+    float2 slope;
+    if (has_pictures) slope = picture_slope(ripple_picture, place, ripples.first) + picture_slope(next_ripple_picture, place, ripples.second);
+    else slope = ripple_slope(place, view.time, lake.wind.xy, pixel_size);
+    return slope;
+}
+
+// `has_pictures` and `has_flow` are constants for each call.
+[ForceInline] float4 rippled_lake(LakeFragment in, bool has_pictures, bool has_flow) {
     float grain = noise2(in.world.xz * 9 + view.time * 0.4);
     float line_share = shore_foam(in.depth, in.foam.w, grain);
     if (in.depth <= 0) discard;
@@ -49,9 +58,12 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
     float distance = length(ray);
     float3 to_eye = view.ortho_span > 0 ? view.back.xyz : -ray / distance;
     float pixel_size = 1 / (pixels_per_meter_at(distance) * max(abs(to_eye.y), 0.05));
-    float2 slope;
-    if (has_pictures) slope = picture_slope(ripple_picture, in.world.xz, ripples.first) + picture_slope(next_ripple_picture, in.world.xz, ripples.second);
-    else slope = ripple_slope(in.world.xz, view.time, lake.wind.xy, pixel_size);
+    float2 slope = 0;
+    if (has_flow) {
+        // Each copy moves with the current only inside of its cycle. So the ripples never stretch for longer than that.
+        float2 current = current_at(in.world.xz, in.current);
+        for (int i = 0; i < 2; i++) if (flow_cycle.shares[i] > 0) slope += flow_cycle.shares[i] * small_waves(in.world.xz - current * flow_cycle.meters[i], pixel_size, has_pictures);
+    } else slope = small_waves(in.world.xz, pixel_size, has_pictures);
     slope += rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
     // A pattern fixed in stream coordinates travels around bends.
     // No source for the 1 m/s drift, streak scale, contrast or tint.
@@ -84,19 +96,35 @@ LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
 }
 
 [shader("fragment")]
-float4 lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, false); }
+float4 lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, false, false); }
 
 [shader("fragment")]
-float4 picture_lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, true); }
+float4 picture_lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, true, false); }
 
-// The same periodic field displaces vertices and gives the fragment its normal.
-[shader("vertex")]
-LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
+[shader("fragment")]
+float4 flow_lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, false, true); }
+
+[shader("fragment")]
+float4 flow_picture_lake_fs(LakeFragment in) : SV_Target { return rippled_lake(in, true, true); }
+
+// The same periodic field displaces vertices and gives the fragment its normal. `has_flow` is a constant for each call.
+[ForceInline] LakeFragment raised_lake(uint vertex_id, bool has_flow) {
     float4 p = vertices[vertex_id].position;
-    float displacement = sample_tile_base(wave_map, p.xz * optics.absorption.w).z * smoothstep(0.0, 0.5, p.w);
+    float height = 0;
+    if (has_flow) {
+        float2 current = current_at(p.xz, vertices[vertex_id].current);
+        for (int i = 0; i < 2; i++) if (flow_cycle.shares[i] > 0) height += flow_cycle.shares[i] * sample_tile_base(wave_map, (p.xz - current * flow_cycle.meters[i]) * optics.absorption.w).z;
+    } else height = sample_tile_base(wave_map, p.xz * optics.absorption.w).z;
+    float displacement = height * smoothstep(0.0, 0.5, p.w);
     float3 world = p.xyz + float3(0, displacement, 0);
-    return { to_clip(world), world, p.w + displacement, float3(0), lake_foams.bodies[uint(vertices[vertex_id].flow.w)] };
+    return { to_clip(world), world, p.w + displacement, float3(0), lake_foams.bodies[uint(vertices[vertex_id].flow.w)], vertices[vertex_id].current };
 }
+
+[shader("vertex")]
+LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) { return raised_lake(vertex_id, false); }
+
+[shader("vertex")]
+LakeFragment flow_wave_lake_vs(uint vertex_id : SV_VulkanVertexID) { return raised_lake(vertex_id, true); }
 
 // Trace to the estimated bed, then use the opaque depth there to shorten the
 // underwater path against submerged objects. Reject foreground silhouettes
@@ -153,11 +181,15 @@ static const float MIRROR_THICKNESS = 4.0, HIDDEN_LIGHT = 0.06;
     return shown.a < 0 ? sky_to(way) : shown.rgb;
 }
 
-// `has_mirror` is a constant for each call.
-[ForceInline] float4 wave_lake(LakeFragment in, bool has_mirror) {
+// `has_mirror` and `has_flow` are constants for each call.
+[ForceInline] float4 wave_lake(LakeFragment in, bool has_mirror, bool has_flow) {
     float3 to_eye = view.ortho_span > 0 ? view.back.xyz : normalize(view.eye.xyz - in.world);
     float2 uv = in.world.xz * optics.absorption.w;
-    float4 wave = sample_repeating(wave_map, uv, view.texture_bias);
+    float4 wave = 0;
+    if (has_flow) {
+        float2 current = current_at(in.world.xz, in.current);
+        for (int i = 0; i < 2; i++) if (flow_cycle.shares[i] > 0) wave += flow_cycle.shares[i] * sample_repeating(wave_map, uv - current * flow_cycle.meters[i] * optics.absorption.w, view.texture_bias);
+    } else wave = sample_repeating(wave_map, uv, view.texture_bias);
     float pixel_size = 1 / (pixels_per_meter_at(distance(in.world, view.eye.xyz)) * max(abs(to_eye.y), 0.05));
     float2 slope = wave.xy * smoothstep(0.0, 0.5, in.depth) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
     float3 normal = normalize(float3(-slope.x, 1, -slope.y));
@@ -206,11 +238,23 @@ static const float MIRROR_THICKNESS = 4.0, HIDDEN_LIGHT = 0.06;
 [shader("fragment")]
 float4 wave_lake_fs(LakeFragment in) : SV_Target {
     if (in.depth <= 0) discard;
-    return wave_lake(in, false);
+    return wave_lake(in, false, false);
 }
 
 [shader("fragment")]
 float4 mirror_lake_fs(LakeFragment in) : SV_Target {
     if (in.depth <= 0) discard;
-    return wave_lake(in, true);
+    return wave_lake(in, true, false);
+}
+
+[shader("fragment")]
+float4 flow_wave_lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    return wave_lake(in, false, true);
+}
+
+[shader("fragment")]
+float4 flow_mirror_lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    return wave_lake(in, true, true);
 }
