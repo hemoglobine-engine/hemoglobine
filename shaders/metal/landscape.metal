@@ -21,13 +21,14 @@ template <typename T> static inline T catmull_rom_slope(T p0, T p1, T p2, T p3, 
 template <typename T> static inline T upper_bound(T p0, T p1, T p2, T p3) { return max(p1, p2) + 0.5 * max(T(0), min(p1 - p0, p2 - p3)); }
 template <typename T> static inline T lower_bound(T p0, T p1, T p2, T p3) { return min(p1, p2) - 0.5 * max(T(0), min(p0 - p1, p3 - p2)); }
 
+static inline float4x4 join_quads(float4 quad00, float4 quad10, float4 quad01, float4 quad11) {
+    return float4x4(float4(quad00.w, quad00.x, quad01.w, quad01.x), float4(quad00.z, quad00.y, quad01.z, quad01.y), float4(quad10.w, quad10.x, quad11.w, quad11.x), float4(quad10.z, quad10.y, quad11.z, quad11.y));
+}
 static inline float4x4 read_height_patch(texture2d<float> heights, int2 cell, int stride, int2 size) {
     if (stride == 1 && all(cell > 0) && all(cell + 2 < size)) {
         constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
         float2 texel_size = 1.0 / float2(heights.get_width(), heights.get_height()), uv = float2(cell) * texel_size;
-        float4 quad00 = heights.gather(nearest_sampler, uv), quad10 = heights.gather(nearest_sampler, uv + float2(2, 0) * texel_size);
-        float4 quad01 = heights.gather(nearest_sampler, uv + float2(0, 2) * texel_size), quad11 = heights.gather(nearest_sampler, uv + 2 * texel_size);
-        return float4x4(float4(quad00.w, quad00.x, quad01.w, quad01.x), float4(quad00.z, quad00.y, quad01.z, quad01.y), float4(quad10.w, quad10.x, quad11.w, quad11.x), float4(quad10.z, quad10.y, quad11.z, quad11.y));
+        return join_quads(heights.gather(nearest_sampler, uv), heights.gather(nearest_sampler, uv + float2(2, 0) * texel_size), heights.gather(nearest_sampler, uv + float2(0, 2) * texel_size), heights.gather(nearest_sampler, uv + 2 * texel_size));
     }
     bool has_mips = heights.get_num_mip_levels() > 1;
     uint level = has_mips ? ctz(uint(stride)) : 0;
@@ -37,6 +38,27 @@ static inline float4x4 read_height_patch(texture2d<float> heights, int2 cell, in
     #define COLUMN(column) float4(heights.read(uint2(column, rows.x), level).r, heights.read(uint2(column, rows.y), level).r, heights.read(uint2(column, rows.z), level).r, heights.read(uint2(column, rows.w), level).r)
     return float4x4(COLUMN(columns.x), COLUMN(columns.y), COLUMN(columns.z), COLUMN(columns.w));
     #undef COLUMN
+}
+
+static inline float4x4 read_cliff_distances(texture2d<float> cliffs, int2 cell) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    float2 texel_size = 1.0 / float2(cliffs.get_width(), cliffs.get_height()), uv = float2(cell) * texel_size;
+    return join_quads(cliffs.gather(nearest_sampler, uv, int2(0), component::y), cliffs.gather(nearest_sampler, uv + float2(2, 0) * texel_size, int2(0), component::y),
+                      cliffs.gather(nearest_sampler, uv + float2(0, 2) * texel_size, int2(0), component::y), cliffs.gather(nearest_sampler, uv + 2 * texel_size, int2(0), component::y));
+}
+
+static inline float4 spline_weights(float fraction) {
+    float inverse = 1.0 - fraction;
+    return float4(inverse * inverse * inverse, 3 * fraction * fraction * fraction - 6 * fraction * fraction + 4, 3 * inverse * inverse * inverse - 6 * inverse * inverse + 4, fraction * fraction * fraction) / 6;
+}
+static inline float4 spline_slope_weights(float fraction) {
+    float inverse = 1.0 - fraction;
+    return float4(-inverse * inverse, 3 * fraction * fraction - 4 * fraction, -(3 * inverse * inverse - 4 * inverse), fraction * fraction) * 0.5;
+}
+static inline float2 spline_slope(float4x4 values, float2 fraction) {
+    float4 weights_x = spline_weights(fraction.x), slope_weights_x = spline_slope_weights(fraction.x);
+    return float2(dot(spline_weights(fraction.y), slope_weights_x.x * values[0] + slope_weights_x.y * values[1] + slope_weights_x.z * values[2] + slope_weights_x.w * values[3]),
+                  dot(spline_slope_weights(fraction.y), weights_x.x * values[0] + weights_x.y * values[1] + weights_x.z * values[2] + weights_x.w * values[3]));
 }
 
 static inline GroundSample interpolate_heights(float4x4 heights, float2 fraction, bool smooth_shading) {
@@ -57,14 +79,7 @@ static inline GroundSample interpolate_heights(float4x4 heights, float2 fraction
         out.slope = float2(catmull_rom(row_slopes.x, row_slopes.y, row_slopes.z, row_slopes.w, fraction.y), catmull_rom_slope(rows.x, rows.y, rows.z, rows.w, fraction.y));
     }
     out.shading_slope = out.slope;
-    if (smooth_shading) {
-        float2 inverse = 1.0 - fraction;
-        float4 weights_x = float4(inverse.x * inverse.x * inverse.x, 3 * fraction.x * fraction.x * fraction.x - 6 * fraction.x * fraction.x + 4, 3 * inverse.x * inverse.x * inverse.x - 6 * inverse.x * inverse.x + 4, fraction.x * fraction.x * fraction.x) / 6;
-        float4 weights_y = float4(inverse.y * inverse.y * inverse.y, 3 * fraction.y * fraction.y * fraction.y - 6 * fraction.y * fraction.y + 4, 3 * inverse.y * inverse.y * inverse.y - 6 * inverse.y * inverse.y + 4, fraction.y * fraction.y * fraction.y) / 6;
-        float4 slope_weights_x = float4(-inverse.x * inverse.x, 3 * fraction.x * fraction.x - 4 * fraction.x, -(3 * inverse.x * inverse.x - 4 * inverse.x), fraction.x * fraction.x) * 0.5;
-        float4 slope_weights_y = float4(-inverse.y * inverse.y, 3 * fraction.y * fraction.y - 4 * fraction.y, -(3 * inverse.y * inverse.y - 4 * inverse.y), fraction.y * fraction.y) * 0.5;
-        out.shading_slope = float2(dot(weights_y, slope_weights_x.x * heights[0] + slope_weights_x.y * heights[1] + slope_weights_x.z * heights[2] + slope_weights_x.w * heights[3]), dot(slope_weights_y, weights_x.x * heights[0] + weights_x.y * heights[1] + weights_x.z * heights[2] + weights_x.w * heights[3]));
-    }
+    if (smooth_shading) out.shading_slope = spline_slope(heights, fraction);
     return out;
 }
 
@@ -109,6 +124,8 @@ static inline GroundSample sample_heights(constant LandscapeData& data, Landscap
             out.is_cliff = true;
             out.height += cliff.x * (narrow_step * narrow_step * (3 - 2 * narrow_step) - wide_step * wide_step * (3 - 2 * wide_step));
             out.slope += slope;
+            // The direction between four corners jumps at each cell and would cut the shade there.
+            if (smooth_shading && all(cliff_cell > 0) && all(int2(cliff_cell) + 2 < size)) slope = cliff.x * step_slope * spline_slope(read_cliff_distances(textures.cliffs, int2(cliff_cell)), fraction) / data.spacing;
             out.shading_slope += slope;
         }
     }
@@ -236,6 +253,13 @@ template <bool HAS_BACKDROP = true, bool HAS_TRENCHES = true> static inline Grou
 
 struct PatchVertex { float3 position; float2 ground_position; float height_offset; };
 
+static inline bool touches_finer_patch(uint finer_sides, uint2 cell) {
+    bool2 is_low = cell == 0, is_high = cell == PATCH_POINTS - 1;
+    uint sides = (is_low.x ? 1 : 0) | (is_high.x ? 2 : 0) | (is_low.y ? 4 : 0) | (is_high.y ? 8 : 0);
+    if (all(is_low || is_high)) sides |= 16u << (uint(is_high.x) + 2 * uint(is_high.y));
+    return (finer_sides & sides) != 0;
+}
+
 static inline PatchVertex patch_vertex(constant View& view, constant LandscapeData& data, LandscapeTextures textures, constant LandscapePatch& patch, uint vertex_index) {
     float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = data.backdrop_size.x > 0 ? data.backdrop_origin : float2(0);
     float2 area_max = data.backdrop_size.x > 0 ? area_min + (data.backdrop_size - 1) * data.backdrop_spacing : data.extent;
@@ -243,6 +267,7 @@ static inline PatchVertex patch_vertex(constant View& view, constant LandscapeDa
     float2 ground_position = clamp(grid_cell * patch.cell_size, area_min, area_max);
     float height = sample_landscape(data, textures, view.eye.xz, ground_position, false).height;
     float morph = saturate((distance(view.eye.xyz, float3(ground_position.x, height, ground_position.y)) / patch.range - 0.75) / 0.2);
+    if (touches_finer_patch(patch.finer_sides, uint2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS))) morph = 0;
     if (morph > 0) {
         ground_position = clamp((grid_cell - fmod(patch_cell, 2.0) * morph) * patch.cell_size, area_min, area_max);
         height = sample_landscape(data, textures, view.eye.xz, ground_position, false).height;

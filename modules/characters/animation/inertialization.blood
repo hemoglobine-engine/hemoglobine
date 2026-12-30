@@ -4,8 +4,6 @@ priv const OVERSHOOT: f32 = 2.0
 
 @derive(Copy) pub struct Decay {
     pub offset: f32 = 0.0, pub push: f32 = 0.0, pub time: f32 = 0.0, pub long: f32 = 0.0
-    pub reaches: bool = false
-    pub release_left: f32 = 0.0
 }
 
 pub fn Decay.start(offset: f32, velocity: f32, long: f32) -> Decay {
@@ -29,14 +27,6 @@ pub fn Decay.now(decay: Decay) -> f32 {
     if decay.is_over() { return 0.0 }
     let s = decay.time / decay.long
     let u = (1.0 - s) * (1.0 - s)
-    if decay.release_left > 0.0 {
-        // TIME-9. A reversal keeps the velocity of the outgoing reach
-        // only while it still had time left. The new pose starts now.
-        let t = std.f32.min(1.0, decay.time / decay.release_left)
-        return decay.offset * u * (1.0 + 2.0 * s) + decay.push * t * (1.0 - t) * (1.0 - t)
-    }
-    // Keep the TIME-9 velocity correction when a reach interrupts another motion.
-    if decay.reaches { return decay.offset * (1.0 - reach_share(s)) + decay.push * s * u }
     u * u * (decay.offset + (4.0 * decay.offset + decay.push) * s)
 }
 
@@ -59,29 +49,57 @@ pub fn Decay.sweep(mut decay: Decay, dt: f32) -> f32 {
     decay.offset * decay.long * (swept(from) - swept(to))
 }
 
+@derive(Copy) priv struct PoseDelta {
+    offset: math.Vec3 = math.Vec3.ZERO
+    velocity: math.Vec3 = math.Vec3.ZERO
+    elapsed: f32 = 0.0
+    duration: f32 = 0.0
+    reaches: bool = false
+}
+
+priv fn PoseDelta.begin(offset: math.Vec3, velocity: math.Vec3, duration: f32, reaches: bool) -> PoseDelta {
+    let size = offset.length()
+    if duration <= 0.0 || size < 1.0e-6 { return PoseDelta {} }
+    let speed = velocity.length()
+    let away = velocity.dot(offset) > 0.0
+    let span = if away || speed < 1.0e-6 { duration } else { std.f32.min(duration, 5.0 * size / speed) }
+    PoseDelta { offset, velocity: if away { math.Vec3.ZERO } else { velocity }, duration: span, reaches }
+}
+
+priv fn PoseDelta.step(mut change: PoseDelta, dt: f32) -> math.Vec3 {
+    change.elapsed += dt
+    if change.elapsed >= change.duration { return math.Vec3.ZERO }
+    let t = change.elapsed / change.duration
+    let left = (1.0 - t) * (1.0 - t)
+    let weight = if change.reaches { 1.0 - reach_share(t) } else { left * (1.0 + 2.0 * t) }
+    let tail = std.f32.min(0.2, change.duration)
+    let speed = std.f32.max(0.0, 1.0 - change.elapsed / tail)
+    change.offset.scale(weight).add(change.velocity.scale(change.elapsed * speed * speed))
+}
+
 pub struct Inertializer {
     pub scale: Vec<f32>
-    priv decays: Vec<Decay>
+    priv translation: PoseDelta = PoseDelta {}
+    priv rotations: Vec<PoseDelta>
     priv last: Vec<f32>
-    priv rate: Vec<f32>
+    priv previous: Vec<f32>
     priv root_x: Decay = Decay {}
     priv root_z: Decay = Decay {}
     priv root_yaw: Decay = Decay {}
     priv root_rate: Root = Root {}
-    priv turn: u64
     priv ready: bool = false
 }
 
 pub fn Inertializer.new(rig: armature.Skeleton) -> Inertializer {
-    let n = rig.dofs.len()
-    Inertializer { scale: Vec.filled(n, 1.0), decays: Vec.filled(n, Decay {}), last: Vec.filled(n, 0.0), rate: Vec.filled(n, 0.0), turn: turn_dof(rig) }
+    Inertializer {
+        scale: Vec.filled(rig.dofs.len(), 1.0), rotations: Vec.filled(rig.bones.len(), PoseDelta {})
+        last: rig.rest_angles(), previous: rig.rest_angles()
+    }
 }
 
 pub fn Inertializer.reset(mut inertializer: Inertializer) {
-    for i in 0..inertializer.decays.len() {
-        inertializer.decays[i] = Decay {}
-        inertializer.rate[i] = 0.0
-    }
+    inertializer.translation = PoseDelta {}
+    for i in 0..inertializer.rotations.len() { inertializer.rotations[i] = PoseDelta {} }
     inertializer.root_x = Decay {}
     inertializer.root_z = Decay {}
     inertializer.root_yaw = Decay {}
@@ -89,41 +107,49 @@ pub fn Inertializer.reset(mut inertializer: Inertializer) {
     inertializer.ready = false
 }
 
-pub fn Inertializer.request(mut inertializer: Inertializer, before: [f32], after: [f32], mask: Mask, dt: f32, time: f32, reaches: bool = false) {
+priv fn origin(angles: [f32]) -> math.Vec3 { math.Vec3.new(angles[0], angles[1], angles[2]) }
+
+priv fn difference(a: math.Quat, b: math.Quat) -> math.Vec3 {
+    armature.to_rotation_vector(a.mul(b.conjugate()).normalize_or_identity())
+}
+
+pub fn Inertializer.request(mut inertializer: Inertializer, rig: armature.Skeleton, before: [f32], after: [f32], mask: Mask, dt: f32, time: f32, reaches: bool = false) {
     if !inertializer.ready { return }
-    for i in 0..inertializer.last.len() {
-        if mask.weights[i] <= 0.0 { continue }
-        let offset = inertializer.last[i] - before[i]
-        let moved = after[i] - before[i]
-        if i == inertializer.turn {
-            offset = wrap(offset)
-            moved = wrap(moved)
-        }
-        let target = if dt > 1.0e-5 { moved / dt } else { inertializer.rate[i] }
-        let left = inertializer.decays[i].long - inertializer.decays[i].time
-        let turning = inertializer.decays[i].reaches && left > 0.0
-        let speed = inertializer.rate[i] - target
-        inertializer.decays[i] = Decay.start(offset, speed, std.f32.max(time * inertializer.scale[i], left))
-        if reaches {
-            inertializer.decays[i].reaches = true
-            if inertializer.decays[i].push * offset > 0.0 { inertializer.decays[i].push = 0.0 }
-        } else if turning && speed * offset > 0.0 {
-            // TIME-4/9. Capping the old speed to the incoming pose
-            // difference alone makes a hand jump on cancellation.
-            let tail = std.f32.min(0.2, left)
-            inertializer.decays[i].release_left = tail
-            inertializer.decays[i].push = speed * tail
-        }
+    let rate = if dt > 1.0e-5 { 1.0 / dt } else { 0.0f32 }
+    if mask.weights[0] > 0.0 {
+        let last = origin(inertializer.last)
+        let start = origin(before)
+        let speed = last.sub(origin(inertializer.previous)).sub(origin(after).sub(start)).scale(rate)
+        inertializer.translation = PoseDelta.begin(last.sub(start), speed, time * inertializer.scale[0], reaches)
+    }
+    for i in 0..rig.bones.len() {
+        if mask.bones[i] <= 0.0 { continue }
+        let bone: view armature.Bone = rig.bones[i]
+        if bone.dofs[0] == armature.NONE && bone.dofs[1] == armature.NONE && bone.dofs[2] == armature.NONE { continue }
+        let last = bone.turn(inertializer.last)
+        let start = bone.turn(before)
+        let outgoing = difference(last, bone.turn(inertializer.previous))
+        let incoming = difference(bone.turn(after), start)
+        let duration = time * inertializer.scale[bone.first.to_u64()]
+        inertializer.rotations[i] = PoseDelta.begin(difference(last, start), outgoing.sub(incoming).scale(rate), duration, reaches)
     }
 }
 
 pub fn Inertializer.apply(mut inertializer: Inertializer, rig: armature.Skeleton, mut angles: [f32], dt: f32) {
-    for i in 0..inertializer.decays.len() { angles[i] += inertializer.decays[i].step(dt) }
+    let shift = inertializer.translation.step(dt)
+    angles[0] += shift.x
+    angles[1] += shift.y
+    angles[2] += shift.z
+    for i in 0..rig.bones.len() {
+        if inertializer.rotations[i].elapsed >= inertializer.rotations[i].duration { continue }
+        let offset = armature.from_rotation_vector(inertializer.rotations[i].step(dt))
+        let bone: view armature.Bone = rig.bones[i]
+        let q = offset.mul(bone.turn(angles)).normalize_or_identity()
+        bone.angles(q, mut angles)
+    }
     rig.clamp(mut angles)
-    for i in 0..inertializer.last.len() {
-        let moved = angles[i] - inertializer.last[i]
-        if i == inertializer.turn { moved = wrap(moved) }
-        if inertializer.ready && dt > 1.0e-5 { inertializer.rate[i] = moved / dt }
+    for i in 0..angles.len() {
+        inertializer.previous[i] = if inertializer.ready { inertializer.last[i] } else { angles[i] }
         inertializer.last[i] = angles[i]
     }
     inertializer.ready = true

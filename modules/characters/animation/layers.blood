@@ -1,11 +1,22 @@
 namespace animation
 
-pub fn override_layer(rig: armature.Skeleton, mut base: [f32], layer: [f32], mask: Mask, weight: f32) {
-    let turn = turn_dof(rig)
-    for i in 0..base.len() {
-        let share = std.f32.clamp(mask.weights[i] * weight, 0.0, 1.0)
-        if share > 0.0 { base[i] = mix_angle(base[i], layer[i], share, i == turn) }
+priv fn mix_layer(rig: armature.Skeleton, mut base: [f32], layer: [f32], mask: Mask, weight: f32, skip: [u32]) {
+    for j in 0..3 { base[j] = std.f32.lerp(base[j], layer[j], std.f32.clamp(mask.weights[j] * weight, 0.0, 1.0)) }
+    for i in 0..rig.bones.len() {
+        let share = mask.bones[i] * weight
+        if share <= 0.0 || on_chain(skip, i.to_u32()) { continue }
+        let bone: view armature.Bone = rig.bones[i]
+        if share >= 1.0 {
+            for d in bone.dofs { if d != armature.NONE { base[d.to_u64()] = layer[d.to_u64()] } }
+        } else {
+            let mixed = bone.turn(base).slerp(bone.turn(layer), share).normalize_or_identity()
+            bone.angles(mixed, mut base)
+        }
     }
+}
+
+pub fn override_layer(rig: armature.Skeleton, mut base: [f32], layer: [f32], mask: Mask, weight: f32) {
+    mix_layer(rig, mut base, layer, mask, weight, [])
     rig.clamp(mut base)
 }
 
@@ -14,34 +25,67 @@ priv fn on_chain(chain: [u32], bone: u32) -> bool {
     false
 }
 
-pub fn override_model_space(rig: armature.Skeleton, mut base: [f32], layer: [f32], mask: Mask, weight: f32, trunk: [u32]) {
+pub fn override_model_space(rig: armature.Skeleton, mut base: [f32], layer: [f32], mask: Mask, weight: f32, trunk: [u32], neck: [u32] = []) {
     if weight <= 0.0 { return }
     let base_turn = rig.bones[0].turn(base)
     let layer_turn = rig.bones[0].turn(layer)
-    let turn = turn_dof(rig)
-    for i in 0..base.len() {
-        let share = std.f32.clamp(mask.weights[i] * weight, 0.0, 1.0)
-        if share > 0.0 && !on_chain(trunk, rig.dofs[i].bone) { base[i] = mix_angle(base[i], layer[i], share, i == turn) }
+    let (_, base_pitch) = facing(base_turn)
+    let (yaw, pitch) = facing(layer_turn)
+    let extension = 0.0f32
+    for bone in neck {
+        let joint: view armature.Bone = rig.bones[bone.to_u64()]
+        if joint.dofs[0] == armature.NONE { continue }
+        let hinge = rig.dofs[joint.dofs[0].to_u64()]
+        extension += std.f32.max(joint.flex.x * hinge.lo, joint.flex.x * hinge.hi)
     }
+    let right = math.Quat.from_rotation_y(yaw).mul_vec3(math.Vec3.X)
+    let incline = math.Quat.from_axis_angle(right, std.f32.clamp(base_pitch - pitch, -extension, 0.0))
+    mix_layer(rig, mut base, layer, mask, weight, trunk)
     let parent = rig.bones[0].turn(base)
     for bone in trunk {
         let b = bone.to_u64()
         base_turn = base_turn.mul(rig.bones[b].turn(base))
         layer_turn = layer_turn.mul(rig.bones[b].turn(layer))
         let share = std.f32.clamp(mask.bones[b] * weight, 0.0, 1.0)
-        let goal = base_turn.slerp(layer_turn, share).normalize_or_identity()
+        let goal = base_turn.slerp(incline.mul(layer_turn), share).normalize_or_identity()
         parent = turn_bone(rig, mut base, b, parent, goal)
+    }
+    if trunk.len() > 0 && neck.len() > 0 {
+        let top = trunk[trunk.len() - 1]
+        let share = std.f32.clamp(mask.bones[top.to_u64()] * weight, 0.0, 1.0)
+        if share > 0.0 {
+            let correction = math.Quat.IDENTITY.slerp(layer_turn.mul(parent.conjugate()).normalize_or_identity(), share)
+            for hand in rig.hands {
+                let limb = limb_of(rig, hand.bone) ?? continue
+                let arm = rig.limbs[limb].root.to_u64()
+                if mask.bones[arm] <= 0.0 || !rig.under(arm.to_u32(), top) { continue }
+                let shoulder = parent.mul(path_turn(rig, base, rig.bones[arm].parent, top))
+                let goal = correction.mul(shoulder).mul(rig.bones[arm].turn(base))
+                let _ = turn_bone(rig, mut base, arm, shoulder, goal)
+            }
+            let before = parent
+            for i in 0..neck.len() {
+                let bone = neck[i].to_u64()
+                before = before.mul(rig.bones[bone].turn(base))
+                let part = (i + 1).to_f32() / neck.len().to_f32()
+                let goal = math.Quat.IDENTITY.slerp(correction, part).mul(before)
+                if mask.bones[bone] > 0.0 { parent = turn_bone(rig, mut base, bone, parent, goal) }
+                else { parent = parent.mul(rig.bones[bone].turn(base)) }
+            }
+        }
     }
     rig.clamp(mut base)
 }
 
 pub fn additive_layer(rig: armature.Skeleton, mut base: [f32], layer: [f32], reference: [f32], mask: Mask, weight: f32) {
-    let turn = turn_dof(rig)
-    for i in 0..base.len() {
-        let share = mask.weights[i] * weight
+    for j in 0..3 { base[j] += (layer[j] - reference[j]) * mask.weights[j] * weight }
+    for i in 0..rig.bones.len() {
+        let share = mask.bones[i] * weight
         if share == 0.0 { continue }
-        let more = layer[i] - reference[i]
-        base[i] += share * if i == turn { wrap(more) } else { more }
+        let bone: view armature.Bone = rig.bones[i]
+        let delta = armature.to_rotation_vector(bone.turn(layer).mul(bone.turn(reference).conjugate()))
+        let turn = armature.from_rotation_vector(delta.scale(share)).mul(bone.turn(base)).normalize_or_identity()
+        bone.angles(turn, mut base)
     }
     rig.clamp(mut base)
 }

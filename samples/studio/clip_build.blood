@@ -107,7 +107,7 @@ fn build_motion(motion: clip_editor.MotionSource, kit: authoring.Kit, character:
     let clip_file = compiled.clip.encode()
     let written = animation.Clip.decode(clip_file) catch { animation.BadClip { what } => return BuildResult { text: "${compiled.clip.name}: $what" } }
     let report = animation_check.check(kit.rig, written, compiled.problems, compiled.open, motion is clip_editor.MotionSource.Gait(_))
-    let sheet_file = render_clip_sheet(kit, character, compiled.plan, written, report) catch { _ => return BuildResult { text: "could not encode the picture" } }
+    let sheet_file = render_clip_sheet(kit, character, compiled.plan.held, written, report.open) catch { _ => return BuildResult { text: "could not encode the picture" } }
     let text = "${report.text()}\n  ${compiled.rounds} rounds, cost ${compiled.cost}"
     if written.held.len() > 0 {
         let (depth, finger) = deepest_finger(kit, written)
@@ -166,10 +166,49 @@ priv fn body_center_and_half_height(skeleton: armature.Skeleton) -> (math.Vec3, 
     (min.lerp(max, 0.5), std.f32.max(skeleton.height, height_for_length) * 0.584)
 }
 
-priv fn draw_sheet_column(kit: authoring.Kit, character: Option<character_mesh.Character>, mut picture: contact_sheet.Picture, column: u64, pose: armature.Pose, props: [authoring.HeldPose], time: f32) {
+@derive(Copy) priv struct SheetRange {
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn SheetRange.include(mut bounds: SheetRange, point: math.Vec3, radius: f32) {
+    let pad = math.Vec3.new(radius, radius, radius)
+    bounds.low = bounds.low.min(point.sub(pad))
+    bounds.high = bounds.high.max(point.add(pad))
+}
+
+priv fn SheetRange.extend(mut bounds: SheetRange, kit: authoring.Kit, pose: armature.Pose, props: [authoring.HeldPose], time: f32) {
+    let origin = math.Vec3.new(pose.root.x, 0.0, pose.root.z)
+    for joint in pose.global { bounds.include(joint.p.sub(origin), 0.0) }
+    for cap in kit.rig.capsules {
+        let bone = pose.global[cap.bone.to_u64()]
+        bounds.include(bone.point(cap.a).sub(origin), cap.ra)
+        bounds.include(bone.point(cap.b).sub(origin), cap.rb)
+    }
+    for item in props {
+        if time < item.from || time > item.to { continue }
+        let place = pose.global[kit.rig.hands[item.hand].bone.to_u64()].mul(item.pose.held)
+        for shape in kit.props[item.prop].shapes {
+            if shape.is_box { bounds.include(place.point(shape.a.lerp(shape.b, 0.5)).sub(origin), shape.half.length()) }
+            else {
+                bounds.include(place.point(shape.a).sub(origin), shape.radius)
+                bounds.include(place.point(shape.b).sub(origin), shape.radius)
+            }
+        }
+    }
+}
+
+priv fn SheetRange.camera(bounds: SheetRange) -> (math.Vec3, f32) {
+    let size = bounds.high.sub(bounds.low)
+    let width = std.f32.hypot(size.x, size.z)
+    let height = std.f32.max(size.y, size.y * std.f32.cos(0.35) + width * std.f32.sin(0.35))
+    (bounds.low.lerp(bounds.high, 0.5), std.f32.max(height, width * CELL_HEIGHT.to_f32() / CELL_WIDTH.to_f32()) * 0.584)
+}
+
+priv fn draw_sheet_column(kit: authoring.Kit, character: Option<character_mesh.Character>, mut picture: contact_sheet.Picture, column: u64, pose: armature.Pose, props: [authoring.HeldPose], time: f32, bounds: SheetRange) {
     let skeleton: view armature.Skeleton = kit.rig
-    let (center, half_height) = body_center_and_half_height(skeleton)
-    let target = math.Vec3.new(pose.root.x, center.y, pose.root.z + center.z - skeleton.bones[0].rest.z)
+    let (center, half_height) = bounds.camera()
+    let target = math.Vec3.new(pose.root.x + center.x, center.y, pose.root.z + center.z)
     let body = if character is .Some(mesh) { Option.Some(mesh.posed(1, pose, 0)) } else { Option<character_mesh.Posed>.None }
     for row in 0..SHEET_VIEW_COUNT {
         let cell = contact_sheet.Cell { x: column * CELL_WIDTH, y: row * CELL_HEIGHT, w: CELL_WIDTH, h: CELL_HEIGHT }
@@ -191,7 +230,31 @@ priv fn draw_sheet_column(kit: authoring.Kit, character: Option<character_mesh.C
 fn write_keyframe_sheet(assets: str, creature: str, name: str, path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
     let kit = load_kit(assets, creature)?
     let character = load_character(assets, creature, kit.rig)?
-    let source: authoring.ClipSource = data_tables.load("${clip_editor.animation_folder(assets, creature)}/clips/$name.json")?
+    draw_keys(assets, creature, name, path, kit, character)?
+}
+
+fn write_keyframe_sheets(assets: str, creature: str, names: [str], folder: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    if names.is_empty() { fail data_tables.make_error("keys needs one or more clip names") }
+    std.sys.Fs.make_dir_all(folder)?
+    let kit = load_kit(assets, creature)?
+    let character = load_character(assets, creature, kit.rig)?
+    for name in names { draw_keys(assets, creature, name, "$folder/$name.png", kit, character)? }
+}
+
+priv fn draw_keys(assets: str, creature: str, name: str, path: str, kit: authoring.Kit, character: Option<character_mesh.Character>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    let folder = clip_editor.animation_folder(assets, creature)
+    if clip_editor.is_compendium_clip(assets, creature, name)? {
+        let clip = clip_editor.load_built_clip("$folder/built/$name.clip")?
+        let props: Vec<authoring.HeldPose> = []
+        for item in clip.held {
+            let hand = grip.HandPose { hand: item.hand, held: item.transform(), dofs: [], angles: [] }
+            props.push(authoring.HeldPose { prop: kit.prop(item.prop)?, hand: item.hand.to_u64(), from: item.from, to: item.to, pose: move hand })
+        }
+        let ride = rider_of(assets, name, clip)?
+        std.sys.Fs.write(path, render_clip_sheet(kit, character, props, clip, [], ride)?)?
+        return
+    }
+    let source: authoring.ClipSource = data_tables.load("$folder/clips/$name.json")?
     let plan = authoring.Plan.new(kit, source)?
     let picture = contact_sheet.Picture.new(plan.keys.len() * CELL_WIDTH, SHEET_VIEW_COUNT * CELL_HEIGHT, SHEET_BACKGROUND)
     for held in plan.held {
@@ -203,25 +266,44 @@ fn write_keyframe_sheet(assets: str, creature: str, name: str, path: str) needs 
         std.sys.Stdio.eprintln("${kit.props[held.prop].name}: fingers along ${fingers.x}, ${fingers.y}, ${fingers.z}, palm faces ${palm.x}, ${palm.y}, ${palm.z}, at ${position.x}, ${position.y}, ${position.z}")
     }
     let pose = kit.rig.rest_pose()
+    let bounds = SheetRange {}
+    for key in plan.keys {
+        kit.rig.apply(key.angles, mut pose)
+        bounds.extend(kit, pose, plan.held, key.time)
+    }
     for i in 0..plan.keys.len() {
         kit.rig.apply(plan.keys[i].angles, mut pose)
-        draw_sheet_column(kit, character, mut picture, i, pose, plan.held, plan.keys[i].time)
+        draw_sheet_column(kit, character, mut picture, i, pose, plan.held, plan.keys[i].time, bounds)
         std.sys.Stdio.eprintln("keyframe at ${plan.keys[i].time} s")
         for (goal, cost) in plan.explain(kit, i)? { if cost > 0.2 { std.sys.Stdio.eprintln("  ${two_decimals(cost)}  $goal") } }
     }
     write_picture(picture, path)?
 }
 
-priv fn render_clip_sheet(kit: authoring.Kit, character: Option<character_mesh.Character>, plan: authoring.Plan, clip: animation.Clip, report: animation_check.Report) -> Vec<u8> fails { image.Error } {
+priv fn sheet_pose(clip: animation.Clip, rig: armature.Skeleton, ride: Option<compendium_run.Rider>, time: f32, mut pose: armature.Pose) {
+    clip.pose_at(rig, time, mut pose)
+    if ride is .Some(place) && place.kind == "boarding" {
+        pose.root = board_world(place, pose.root, time / clip.duration())
+        rig.globals(mut pose)
+    }
+}
+
+priv fn render_clip_sheet(kit: authoring.Kit, character: Option<character_mesh.Character>, held: [authoring.HeldPose], clip: animation.Clip, issues: [animation_check.NamedHold], ride: Option<compendium_run.Rider> = .None) -> Vec<u8> fails { image.Error } {
     let picture = contact_sheet.Picture.new(FRAME_COUNT * CELL_WIDTH, SHEET_VIEW_COUNT * CELL_HEIGHT, SHEET_BACKGROUND)
     let skeleton: view armature.Skeleton = kit.rig
     let pose = skeleton.rest_pose()
+    let bounds = SheetRange {}
     for column in 0..FRAME_COUNT {
         let time = clip.duration() * column.to_f32() / (FRAME_COUNT - 1).to_f32()
-        clip.pose_at(skeleton, time, mut pose)
-        draw_sheet_column(kit, character, mut picture, column, pose, plan.held, time)
+        sheet_pose(clip, skeleton, ride, time, mut pose)
+        bounds.extend(kit, pose, held, time)
+    }
+    for column in 0..FRAME_COUNT {
+        let time = clip.duration() * column.to_f32() / (FRAME_COUNT - 1).to_f32()
+        sheet_pose(clip, skeleton, ride, time, mut pose)
+        draw_sheet_column(kit, character, mut picture, column, pose, held, time, bounds)
         let column_seconds = clip.duration() / FRAME_COUNT.to_f32()
-        if !report.open.any({ hold => std.f32.abs(hold.time - time) < column_seconds * 0.55 }) { continue }
+        if !issues.any({ hold => std.f32.abs(hold.time - time) < column_seconds * 0.55 }) { continue }
         for x in 0..CELL_WIDTH { for y in 0..8 { picture.mark(column * CELL_WIDTH + x, y, PROBLEM_COLOR) } }
     }
     encode_png(picture)?
