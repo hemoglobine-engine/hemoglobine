@@ -220,6 +220,25 @@ let settings = flat_renderer.RenderSettings { scan: .Some(flat_renderer.ScanFill
 - An object thinner than about three pixels of the scene hides nothing for the scan.
 - Try `samples/room` with `--scan`, and `samples/animation` with `--scan` for `character_renderer`.
 
+### A building that appears from the ground up
+
+`ModelInstance.rebuild` cuts one instance at a height in the world. Below the cut the model looks finished. On the cut lies a glowing band, and above the band the model is a dark body with a glowing grid. Nothing becomes transparent.
+
+```blood
+let share = build_seconds / BUILD_TIME
+app.renderer.instances.set_rebuild(house, .Some(model_renderer.Rebuild { height: ground + (house_height + 0.1) * share }))
+```
+
+- `height` is the only number that a game must give. Move it from the foot of the model to a little above its top. Above the top the effect ends, and the picture is the same as without it.
+- `band_width` and `band_color` are for the band, which is brightest at the cut. `grid_spacing` and `grid_color` are for the lines. The light of the grid swings between 50 and 100 percent.
+- `darkness` from 0 to 1 says how dark the surface above the cut is, also under the band, so the band keeps its colour. It also dims what the instance and its materials give off there.
+- `strength` is the light of the band and the grid, on the scale of `emissive_strength`.
+- The effect works for each model of `model_renderer`, with textures, materials, masks and glass. Glass above the cut stays glass and gets the grid. Other instances of the same model stay as they are.
+- `Instances.set_rebuild` is for a cut that moves in each frame. `Instances.update` works too, but it counts as a change of the still world, which makes diffuse probes start again.
+- The shadow is that of the whole model.
+- In the editor, choose an object and drag **Cut height** in the Object tab. An agent gives `set_object` a `rebuild_height`.
+- `samples/outpost/run.sh --rebuild` builds its houses in this way.
+
 ### A material that glows by itself
 
 One material of a model can breathe, flow or flicker without further calls, for example a rune, a screen or a power core.
