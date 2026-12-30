@@ -1,0 +1,101 @@
+namespace mixer
+
+// The channel for raw speech that the game hands over piece by piece, such as a made voice. The pieces lie one after the other in one ring,
+// so two lines never sound at once. All numbers are from SANG (github.com/96Ems/SANG at 5d13ed9, `sang/audio_rt.blood` and `audio_host.c`).
+pub const SPEECH_FRAMES: u64 = 192000
+priv const CUT_TIME: f32 = 0.05
+priv const PAUSE_TIME: f32 = 0.03
+priv const FALL_TIME: f32 = 0.2
+priv const RISE_TIME: f32 = 0.7
+// The loudness counts over 512 frames, which is one block of SANG.
+priv const MEASURED_BLOCKS: u64 = 4
+
+// `position` is the next frame of the ring. A line that was cut sounds no further than `cut_end`, also if another cut comes in its fade.
+@derive(Copy) struct Speech {
+    stream: StreamId
+    bus: BusId
+    position: u64 = 0
+    cut_end: u64 = 0
+    is_sounding: bool = false
+    pause_fade: Ramp = Ramp { value: 1.0, target: 1.0 }
+    cut_fade: Ramp = Ramp { value: 1.0, target: 1.0 }
+    powers: [f32; 4] = [0.0; 4]
+}
+
+// The longest ramp of whole blocks that is over in time where the sound leaves `Mixer.render`, also if the call comes inside of a block.
+priv fn ramp_within(time: f32) -> f32 { ((frames_in(time) - (BLOCK_FRAMES - 1) - LATENCY_FRAMES) / BLOCK_FRAMES).to_f32() / BLOCKS_PER_SECOND }
+
+// It copies whole frames out of the ring, so each one is heard once. A cut fades the old line and then goes on at the first frame after the
+// cut. A pause stays at its place when its fade is over.
+fn Mixer.render_speech(mut mixer: Mixer, desk: Desk) {
+    let .Some(speech) = mixer.speech else { return }
+    // The cut is read first, so all frames before it are there.
+    let cut = desk.speech_cut.load(.Acquire)
+    let (written, _) = desk.streams[speech.stream.index].supply()
+    let is_paused = desk.speech_paused.load(.Relaxed) == 1
+    if is_paused != (speech.pause_fade.target == 0.0) {
+        // Without a line there is nothing to fade, and one that comes now must not be heard.
+        if is_paused && !speech.is_sounding { speech.pause_fade = Ramp.new(0.0) } else { speech.pause_fade.approach(if is_paused { 0.0 } else { 1.0 }, ramp_within(PAUSE_TIME)) }
+    }
+    if speech.position < cut {
+        if speech.cut_fade.is_off() || !speech.is_sounding { speech.position = cut } else if speech.cut_fade.target > 0.0 {
+            speech.cut_end = cut
+            speech.cut_fade.approach(0.0, ramp_within(CUT_TIME))
+        }
+    }
+    if speech.position >= cut { speech.cut_fade = Ramp.new(1.0) }
+    let end = if speech.position < cut { speech.cut_end } else { written }
+    let count = if speech.pause_fade.is_off() { 0 } else { std.num.min(end - speech.position, BLOCK_FRAMES) }
+    let (first_pause, last_pause) = speech.pause_fade.advance()
+    let (first_cut, last_cut) = speech.cut_fade.advance()
+    let power = 0.0f32
+    if count > 0 {
+        let (first_gain, last_gain) = (first_pause * first_cut, last_pause * last_cut)
+        let growth = (last_gain - first_gain) / BLOCK_FRAMES.to_f32()
+        desk.streams[speech.stream.index].fill_window(mut mixer.left, false, end, speech.position.to_i64(), BLOCK_FRAMES)
+        for k in 0..BLOCK_FRAMES {
+            mixer.left[k] *= first_gain + growth * k.to_f32()
+            power += mixer.left[k] * mixer.left[k]
+        }
+        mixer.buses[speech.bus.index].receive(mixer.left, mixer.left, 1.0, 1.0)
+        speech.position += count
+    }
+    desk.streams[speech.stream.index].publish_place(speech.position.to_f64())
+    let is_sounding = count > 0
+    if is_sounding != speech.is_sounding {
+        speech.is_sounding = is_sounding
+        for bus in mut mixer.buses { bus.under_speech.approach(if is_sounding { bus.volume_under_speech } else { 1.0 }, ramp_within(if is_sounding { FALL_TIME } else { RISE_TIME })) }
+    }
+    speech.powers[mixer.frame / BLOCK_FRAMES % MEASURED_BLOCKS] = power
+    let sum = 0.0f32
+    for one in speech.powers { sum += one }
+    desk.speech_loudness.store(std.f32.sqrt(sum / (MEASURED_BLOCKS * BLOCK_FRAMES).to_f32()).to_bits(), .Relaxed)
+    mixer.speech = .Some(speech)
+}
+
+// The next calls belong to the thread that gives the orders. They need no room in its queue.
+// It takes mono samples at 48000 Hz and answers how many. No more than `SPEECH_FRAMES` can wait.
+pub fn Desk.write_speech(desk: Desk, samples: [f32]) -> u64 {
+    let .Some(stream) = desk.speech_stream else { return 0 }
+    let count = std.num.min(samples.len(), SPEECH_FRAMES - desk.waiting_speech())
+    desk.write_stream(stream, samples[0..count], samples[0..count])
+}
+
+// How many frames are still to come, without those of a line that was cut.
+pub fn Desk.waiting_speech(desk: Desk) -> u64 {
+    let .Some(stream) = desk.speech_stream else { return 0 }
+    let (written, _) = desk.streams[stream.index].supply()
+    written - std.num.max(desk.played_frames(stream), desk.speech_cut.load(.Relaxed))
+}
+
+// All that waits goes, and what comes after this call begins when the old line has faded out.
+pub fn Desk.cut_speech(desk: Desk) {
+    let .Some(stream) = desk.speech_stream else { return }
+    let (written, _) = desk.streams[stream.index].supply()
+    desk.speech_cut.store(written, .Release)
+}
+
+pub fn Desk.pause_speech(desk: Desk, is_paused: bool) { desk.speech_paused.store(if is_paused { 1 } else { 0 }, .Relaxed) }
+
+// The root of the mean power, from 0 to 1, as of the last block. The volume of the bus does not count, so a mouth also moves for a player who has turned the speech off.
+pub fn Desk.speech_loudness(desk: Desk) -> f32 { std.f32.min(1.0, std.f32.from_bits(desk.speech_loudness.load(.Relaxed))) }
