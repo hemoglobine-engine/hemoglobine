@@ -926,6 +926,23 @@ Without real materials in the frame, each preset takes a light shader that leave
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
 
+### Debug views
+
+A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
+
+| View | What it shows |
+|---|---|
+| Surface direction | The direction in the world as red, green and blue for x, y and z. A byte of 0 is −1 and 255 is 1. |
+| Base colour | The colour of the surface before any light, with its decals. |
+| Depth | The distance from the camera. Near is dark. White is the end of the last shadow cascade, the `far_distance` of the fourth entry in `cascades` that `describe` answers under `lighting`: a camera with a perspective has no far end. No source for that choice. |
+| Isometric depth | The way from the near to the far end of an isometric camera. With another camera it shows the stored depth, which is nearly white from a few metres on. |
+| Glow | The light that materials, instances and vertices give themselves, at a quarter of its strength and without the air before them. |
+| Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
+| Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
+| Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+
+Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
+
 ### Bounced light
 
 In **Light → Bounced light**, choose **Off**, **One** or **Two**. One lets a lit red wall tint a nearby floor. Two also picks up light from a second surface, useful under a roof or around a corner. Preview the result, then choose **Keep in level** and save. The level's `light.bounces` is an integer from 0 to 2. Games using `rules_game` default to Two unless they own their lighting. Low and Medium suspend the field.
