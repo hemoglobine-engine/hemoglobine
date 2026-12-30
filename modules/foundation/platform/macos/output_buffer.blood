@@ -13,10 +13,49 @@ pub fn OutputBuffer.text(buffer: OutputBuffer) -> str {
 }
 
 // The fade before and after a shorter buffer: 40 ms, as in SANG (audio_rt.blood, `ADAPT_FADE_FRAMES`).
-priv const FADE_FRAMES: u64 = 1920
-// The game takes an output for lost that asks for nothing for a second (`LOSS_TIME` in `game_audio`). A longer jump is another device or
-// another clock.
-priv const LONGEST_GAP: f64 = 1.0
+const FADE_FRAMES: u64 = 1920
+
+// How long the output buffer must be. The start of 25 ms is a decision for this engine. The other numbers are those of SANG (audio_rt.blood,
+// `AudioAdapt`): two gaps within ten seconds make it one step longer, and two minutes without a gap make it one step shorter. The caller gives
+// the time in seconds, on a clock that never goes back.
+priv const FIRST_LENGTH_US: u64 = 25_000
+priv const LENGTH_STEP_US: u64 = 10_000
+priv const MOST_STEPS: u64 = 2
+priv const LONGEST_LENGTH_US: u64 = 60_000
+priv const GAP_WINDOW: f64 = 10.0
+priv const QUIET_TIME: f64 = 120.0
+
+@derive(Copy) struct BufferRule {
+    priv steps: u64 = 0
+    // The gap that waits for a second one.
+    priv first_gap: Option<f64> = .None
+    // The last gap or the last change of the length.
+    priv quiet_since: f64 = 0.0
+}
+
+fn BufferRule.length_us(rule: BufferRule) -> u64 { std.num.min(FIRST_LENGTH_US + rule.steps * LENGTH_STEP_US, LONGEST_LENGTH_US) }
+
+// It says if the buffer becomes longer.
+fn BufferRule.note_gap(mut rule: BufferRule, time: f64) -> bool {
+    rule.quiet_since = time
+    let is_second = if rule.first_gap is .Some(first) { time - first <= GAP_WINDOW } else { false }
+    if !is_second || rule.steps == MOST_STEPS {
+        rule.first_gap = .Some(time)
+        return false
+    }
+    rule.first_gap = .None
+    rule.steps += 1
+    true
+}
+
+// It says if the buffer becomes shorter.
+fn BufferRule.note_quiet(mut rule: BufferRule, time: f64) -> bool {
+    if rule.steps == 0 || time - rule.quiet_since < QUIET_TIME { return false }
+    rule.steps -= 1
+    rule.quiet_since = time
+    rule.first_gap = .None
+    true
+}
 
 // AudioHardware.h and AudioUnitProperties.h.
 priv const BUFFER_FRAMES: u32 = 0x6673697A
@@ -26,8 +65,8 @@ priv const STARTS_AT_ZERO: u32 = 2007
 // CoreAudioBaseTypes.h: the sample time and the host time of an AudioTimeStamp are valid.
 const VALID_TIMES: u64 = 3
 
-// The game says how long the buffer must be, the worker of the output sets it, and the thread of the sound counts the gaps. Lengths are in
-// microseconds, and 0 is unknown.
+// The sound callback timestamps gaps and requests a length. The game dispatches changes
+// to the output worker. Lengths are in microseconds and zero means unknown.
 struct BufferState {
     queue: std.sync.Atomic<u64>
     priv wanted: std.sync.Atomic<u64>
@@ -42,6 +81,8 @@ struct BufferState {
     priv run: std.sync.Atomic<u64>
     // 1 while the sound goes down to silence for a shorter buffer.
     priv hush: std.sync.Atomic<u64>
+    // A delay alone cannot prove that the callback finished its fade.
+    silent: std.sync.Atomic<u64>
     // 1 if the unit converts the rate of the mixer to another one of the device.
     priv converts: std.sync.Atomic<u64>
     // The seconds of one tick of the host time.
@@ -50,8 +91,8 @@ struct BufferState {
 
 fn BufferState.new() -> BufferState {
     BufferState {
-        queue: std.sync.Atomic.new<u64>(0), wanted: std.sync.Atomic.new<u64>(0), seen: std.sync.Atomic.new<u64>(0), taken: std.sync.Atomic.new<u64>(0), block: std.sync.Atomic.new<u64>(0), checked_block: std.sync.Atomic.new<u64>(0)
-        gaps: std.sync.Atomic.new<u64>(0), run: std.sync.Atomic.new<u64>(0), hush: std.sync.Atomic.new<u64>(0), converts: std.sync.Atomic.new<u64>(0), tick: std.sync.Atomic.new<u64>(0)
+        queue: std.sync.Atomic.new<u64>(0), wanted: std.sync.Atomic.new<u64>(FIRST_LENGTH_US), seen: std.sync.Atomic.new<u64>(0), taken: std.sync.Atomic.new<u64>(0), block: std.sync.Atomic.new<u64>(0), checked_block: std.sync.Atomic.new<u64>(0)
+        gaps: std.sync.Atomic.new<u64>(0), run: std.sync.Atomic.new<u64>(0), hush: std.sync.Atomic.new<u64>(0), silent: std.sync.Atomic.new<u64>(0), converts: std.sync.Atomic.new<u64>(0), tick: std.sync.Atomic.new<u64>(0)
     }
 }
 
@@ -61,8 +102,8 @@ priv fn is_near(length: u64, other: u64) -> bool { 8 * (std.num.max(length, othe
 priv fn microseconds(frames: u64, rate: f64) -> u64 { (frames.to_f64() / rate * 1.0e6).round().to_u64() }
 
 // It says if the worker has to come. The default device can change, and the new one has a size of its own. Its blocks then tell it.
-priv fn BufferState.want(state: BufferState, length: u64) -> bool {
-    state.wanted.store(length, .Release)
+priv fn BufferState.want(state: BufferState) -> bool {
+    let length = state.wanted.load(.Acquire)
     if state.seen.load(.Acquire) != length { return true }
     let (block, taken) = (state.block.load(.Relaxed), state.taken.load(.Acquire))
     if block == 0 || taken == 0 { return false }
@@ -97,6 +138,11 @@ fn BufferState.fit(state: BufferState, unit: u64, is_running: bool) -> f64 needs
     if is_running && frames < current && state.hush.swap(1, .AcqRel) == 0 {
         // The fade begins with the next block, and the last block of it has to be heard.
         return FADE_FRAMES.to_f64() / AUDIO_SAMPLE_RATE.to_f64() + 2.0 * current.to_f64() / rate
+    }
+    if is_running && frames < current && state.silent.load(.Acquire) == 0 {
+        // Try again from the game thread. Leave the worker free to restart a lost output.
+        state.seen.store(0, .Release)
+        return 0.0
     }
     if frames != current {
         let _ = Rt.set_unit_property(unit, BUFFER_FRAMES, GLOBAL_SCOPE, 0, [frames], 4)
@@ -149,19 +195,27 @@ fn BlockStart.has_gap_before(last: BlockStart, next: BlockStart, converts: bool,
     let block = last.frames.to_f64() / rate
     let step = if converts { (next.host_time - last.host_time) * tick } else { (next.sample_time - last.sample_time) / rate }
     let lost = step - block
-    lost > (if converts { 0.5 * block } else { 0.5 / rate }) && lost < LONGEST_GAP
+    lost > (if converts { 0.5 * block } else { 0.5 / rate })
 }
 
-// The thread of the sound calls it for each block. It gives the run of the block, and the gain that the sound goes to.
-fn BufferState.note_block(state: BufferState, last: Option<BlockStart>, next: BlockStart) -> (u64, f32) {
+// Evaluate gaps on the output clock. A late game frame must not turn two widely
+// separated gaps into a pair, or reset the quiet interval when the game catches up.
+fn BufferState.note_block(state: BufferState, last: Option<BlockStart>, next: BlockStart, valid: bool, mut rule: BufferRule) -> (u64, u64) {
     let run = state.run.load(.Acquire)
     state.block.store(microseconds(next.frames, AUDIO_SAMPLE_RATE.to_f64()), .Relaxed)
-    if last is .Some(before) && before.has_gap_before(BlockStart { run, ..next }, state.converts.load(.Relaxed) != 0, std.f64.from_bits(state.tick.load(.Relaxed))) { let _ = state.gaps.fetch_add(1, .Relaxed) }
-    (run, if state.hush.load(.Acquire) == 0 { 1.0 } else { 0.0 })
+    if valid {
+        let tick = std.f64.from_bits(state.tick.load(.Relaxed))
+        let now = next.host_time * tick
+        let gap = last is .Some(before) && before.has_gap_before(BlockStart { run, ..next }, state.converts.load(.Relaxed) != 0, tick)
+        if gap { let _ = state.gaps.fetch_add(1, .Relaxed) }
+        let changed = if gap { rule.note_gap(now) } else { rule.note_quiet(now) }
+        if changed { state.wanted.store(rule.length_us(), .Release) }
+    }
+    (run, if state.hush.load(.Acquire) == 0 { FADE_FRAMES } else { 0 })
 }
 
-// It stands between the system and `hemoglobine_render_sound`, and only the thread of the sound holds it.
-linear struct OutputFeed { state: std.sync.Shared<OutputState>, last: Option<BlockStart> = .None, gain: f32 = 1.0 }
+// Only the callback holds the gain and the gap history.
+linear struct OutputFeed { state: std.sync.Shared<OutputState>, last: Option<BlockStart> = .None, gain: u64 = FADE_FRAMES, rule: BufferRule = BufferRule {} }
 const OUTPUT_FEED: std.hot.BoxKey<OutputFeed> = std.hot.box_key()
 
 fn box_output_feed(move state: std.sync.Shared<OutputState>) -> u64 {
@@ -176,17 +230,19 @@ fn box_output_feed(move state: std.sync.Shared<OutputState>) -> u64 {
 }
 
 // Left and right lie in turn. It gives the gain after the last frame. Outside of a fade nobody calls it, so the sound stays as the mixer made it.
-fn fade_block(out: u64, frames: u64, gain: f32, goal: f32) -> f32 needs { Rt } {
+fn fade_block(out: u64, frames: u64, gain: u64, goal: u64) -> u64 needs { Rt } {
     let level = gain
-    let step = 1.0 / FADE_FRAMES.to_f32()
+    // Count frames to hit both endpoints exactly, without accumulating floating-point error.
     let part: [f32; 256] = [0.0; 256]
     let done: u64 = 0
     while done < 2 * frames {
         let count = std.num.min(2 * frames - done, 256)
         let _ = Rt.f32s_at(mut part, out + 4 * done, 4 * count)
-        for i in 0..count {
-            if i % 2 == 0 { level = if goal > level { std.f32.min(level + step, goal) } else { std.f32.max(level - step, goal) } }
-            part[i] *= level
+        for frame in 0..(count / 2) {
+            if level < goal { level += 1 } else if level > goal { level -= 1 }
+            let scale = level.to_f32() / FADE_FRAMES.to_f32()
+            part[2 * frame] *= scale
+            part[2 * frame + 1] *= scale
         }
         let _ = Rt.copy_floats(out + 4 * done, part, 4 * count)
         done += count
@@ -201,7 +257,7 @@ pub fn AudioEngine.output_buffer(engine: AudioEngine) -> Option<OutputBuffer> {
 }
 
 // The game calls it in each frame. The worker of the output comes only when there is something to change.
-pub fn AudioEngine.keep_buffer(engine: AudioEngine, length_us: u64) needs { Rt } {
+pub fn AudioEngine.keep_buffer(engine: AudioEngine) needs { Rt } {
     if !engine.realtime || engine.control == 0 || engine.worker == 0 || engine.queue == 0 || std.os.target() is .Windows { return }
-    if engine.with_state({ state => state.buffer.want(length_us) && state.pending.load(.Acquire) == 0 }) { engine.give_order(.Fit) }
+    if engine.with_state({ state => state.buffer.want() && state.pending.load(.Acquire) == 0 }) { engine.give_order(.Fit) }
 }
