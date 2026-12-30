@@ -27,12 +27,16 @@ OutlineMaskVertex outline_mask_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
 // The scene was drawn with the jitter, and the outlines are not.
 [ForceInline] float scene_depth_at(DepthTexture2D scene_depth, float2 pixel) { return scene_depth[min(uint2(max(pixel * output_size.zw * view.size.xy + view.jitter, 0.0)), uint2(view.size.xy) - 1)]; }
 
-[ForceInline] uint outline_number(float2 pixel, float distance, uint outline) {
+// What hides a surface at this distance has a greater depth than this. The margin keeps the surface itself out. character_renderer.metal holds the same for the scan: change both.
+[ForceInline] float covering_depth(float distance) {
     float slope = (abs(ddx(distance)) + abs(ddy(distance))) * max(output_size.y * view.size.w, 1.0);
-    if (outlines[outline].is_visible_through_walls < 0.5) {
-        float margin = min(1.5 * slope, MAX_MASK_SLOPE_MARGIN * distance) + MASK_DEPTH_MARGIN * distance;
-        if (scene_depth_at(scene_depth_for_mask, pixel) > (view.ortho_span > 0 ? 1 - (distance - margin - view.near_distance) / view.ortho_span : view.near_distance / (distance - margin))) discard;
-    }
+    float margin = min(1.5 * slope, MAX_MASK_SLOPE_MARGIN * distance) + MASK_DEPTH_MARGIN * distance;
+    return view.ortho_span > 0 ? 1 - (distance - margin - view.near_distance) / view.ortho_span : view.near_distance / (distance - margin);
+}
+
+[ForceInline] uint outline_number(float2 pixel, float distance, uint outline) {
+    float covering = covering_depth(distance);
+    if (outlines[outline].is_visible_through_walls < 0.5 && scene_depth_at(scene_depth_for_mask, pixel) > covering) discard;
     return outline + 1;
 }
 

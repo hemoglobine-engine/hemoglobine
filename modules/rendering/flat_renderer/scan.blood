@@ -1,0 +1,85 @@
+namespace flat_renderer
+
+// The lists of the scanned models and characters. Each renderer counts its own lists.
+@derive(Copy) struct ScanLists { models: Option<u64>, characters: Option<u64> }
+
+// `fronts` holds the number of the character that is seen in a pixel, and `shapes` the nearest hidden surface. Both passes use `depth`, one after the other.
+priv struct ScanTargets { fronts: platform.Texture, shapes: platform.Texture, depth: platform.Texture }
+
+// The hidden parts of scanned characters, in three passes over the finished picture. shaders/flat_renderer_scan.slang says what each of them does.
+struct ScanPasses {
+    priv front_pipeline: platform.Pipeline
+    // For the materials with a mask of their own.
+    priv masked_front_pipeline: platform.Pipeline
+    priv shape_pipeline: platform.Pipeline
+    priv masked_shape_pipeline: platform.Pipeline
+    priv fill_pipeline: platform.Pipeline
+    priv linear_fill: platform.Pipeline
+    priv depth_state: platform.DepthState
+    priv targets: Option<ScanTargets> = .None
+}
+
+fn ScanPasses.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> ScanPasses needs { platform.Rt } fails { platform.GpuError } {
+    let front_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "scan_vs", fragment_function: "scan_front_fs", color_formats: [model_renderer.SCAN_FRONT_FORMAT], depth_format: .Some(.Depth32F) })?
+    let masked_front_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "masked_scan_vs", fragment_function: "masked_scan_front_fs", color_formats: [model_renderer.SCAN_FRONT_FORMAT], depth_format: .Some(.Depth32F) })?
+    let shape_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "scan_vs", fragment_function: "scan_shape_fs", color_formats: [model_renderer.SCAN_SHAPE_FORMAT], depth_format: .Some(.Depth32F) })?
+    let masked_shape_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "masked_scan_vs", fragment_function: "masked_scan_shape_fs", color_formats: [model_renderer.SCAN_SHAPE_FORMAT], depth_format: .Some(.Depth32F) })?
+    // SANG covers the surface and adds the light of the scan by the same share, which is this blend.
+    let fill_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "scan_fs", color_formats: [.Bgra8], blend: .Alpha })?
+    let linear_fill = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "scan_linear_fs", color_formats: [.Rgba16F], blend: .Alpha })?
+    ScanPasses { front_pipeline, masked_front_pipeline, shape_pipeline, masked_shape_pipeline, fill_pipeline, linear_fill, depth_state: gpu.create_depth_state(.Greater, true) }
+}
+
+// Call it before `draw`, which only reads the targets that this makes. A game that shows no scan has none.
+fn ScanPasses.resize(mut passes: ScanPasses, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
+    if passes.targets is .Some(targets) && targets.depth.w == width && targets.depth.h == height { return }
+    if passes.targets.take() is .Some(taken) {
+        let ScanTargets { fronts, shapes, depth } = move taken
+        fronts.free()
+        shapes.free()
+        depth.free()
+    }
+    passes.targets = .Some(ScanTargets {
+        fronts: gpu.create_texture(model_renderer.SCAN_FRONT_FORMAT, width, height, true, false, .Private), shapes: gpu.create_texture(model_renderer.SCAN_SHAPE_FORMAT, width, height, true, false, .Private)
+        depth: gpu.create_texture(.Depth32F, width, height, true, false, .Private)
+    })
+}
+
+fn ScanPasses.draw(
+    passes: ScanPasses, frame: platform.Frame, model_draws: model_renderer.Renderer, character_draws: CharacterDraws, view: camera.View, lists: ScanLists, fill: ScanFill, scene_depth: platform.TextureRef, to: platform.TextureRef, display: platform.DisplayRange
+) needs { platform.Rt } {
+    let .Some(targets) = passes.targets else { return }
+    let output_size: [f32; 4] = [to.w.to_f32(), to.h.to_f32(), 1.0 / to.w.to_f32(), 1.0 / to.h.to_f32()]
+    for are_fronts in [true, false] {
+        let target = if are_fronts { targets.fronts.as_ref() } else { targets.shapes.as_ref() }
+        let pass = frame.begin_pass([platform.ColorTarget { texture: target, clear_color: .Some(NOTHING) }], .Some(targets.depth.as_ref()), .Some(0.0), if are_fronts { "scan fronts" } else { "scan shapes" })
+        pass.set_fragment_texture(0, scene_depth)
+        if !are_fronts { pass.set_fragment_texture(1, targets.fronts) }
+        if lists.models is .Some(list) {
+            pass.set_depth_state(passes.depth_state)
+            model_draws.bind_scans(pass)
+            pass.set_fragment_data(0, view.constants)
+            pass.set_fragment_data(OUTPUT_SLOT, output_size)
+            let (pipeline, masked) = if are_fronts { (passes.front_pipeline, passes.masked_front_pipeline) } else { (passes.shape_pipeline, passes.masked_shape_pipeline) }
+            model_draws.draw_shapes(pass, view, list, pipeline, model_renderer.DrawRange {}, .Some(masked))
+        }
+        if lists.characters is .Some(list) { character_draws.draw_scans(pass, view, list, are_fronts, output_size) }
+        pass.end()
+    }
+
+    let pass = frame.begin_pass([platform.ColorTarget { texture: to }], .None, .None, "scan")
+    if to.format == .Rgba16F {
+        pass.set_pipeline(passes.linear_fill)
+        pass.set_fragment_value(FILM_SLOT, Film {}.pixel_data(view.time, display))
+    } else { pass.set_pipeline(passes.fill_pipeline) }
+    pass.set_cull_mode(.None)
+    pass.set_fragment_value(SCAN_FILL_SLOT, fill.shader_data(view.time, to.h))
+    pass.set_fragment_texture(0, targets.shapes)
+    shader_library.draw_fullscreen(move pass)
+}
+
+priv fn ScanFill.shader_data(fill: ScanFill, seconds: f32, height: u64) -> ScanFillData {
+    ScanFillData {
+        color: platform.float4_from(fill.color, 1.0), grid_spacing: fill.grid_spacing, sweep_row: std.f32.fract(seconds * fill.speed) * height.to_f32(), rim: std.f32.max(fill.rim, 0.0), reserved: 0.0
+    }
+}
