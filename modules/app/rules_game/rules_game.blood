@@ -63,7 +63,7 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     if multiple || level.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) {
         audio_setup.room_count = 2
     }
-    let sounds = Sounds.new(mut audio_setup, level, multiple)
+    let sounds = Sounds.new(mut audio_setup, level, multiple, editing || !files.timeline.source.music.is_empty())
     let shader_files: Vec<str> = ["falling_weather"]
     // A project can override a single shader or include without editing the
     // engine checkout. Keep the configured directory for all other sources.
@@ -92,7 +92,7 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     if app_config.script.is_some() || !app.has_window() { splash.end() }
     let save_worker = application.new_scoped_save_worker(save_files)
     app.offer_commands(level_commands.commands_for(.Workbench, true))
-    app.offer_commands([open_level_info(), play_world_info(), terrain_preview_info(), save_slots_info(), effect_info()])
+    app.offer_commands([open_level_info(), play_world_info(), terrain_preview_info(), save_slots_info(), effect_info(), contact_sheet_info()])
     app.offer_commands(water_view.look_commands())
     let runner = app.start(app_config)
     let pages = PageWorker.new(editing || game.files.painted.is_some())
@@ -137,6 +137,8 @@ priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, m
     game.menu.screen.open(app.saves.slot_list, 0.0, true)
     while !app.input.quit_requested {
         poll_reloads(mut app)
+        // No frame is open here. A look on its way still holds the upload slot that the sheet needs.
+        if !game.sheets.is_empty() && !runner.has_pending_look() { game.draw_sheets(mut app, config, rules) }
         let .Some(context) = app.next_frame(mut runner) else { continue }
         app.update_saves(save_worker, validate)
         splash.take_input(mut app.input)
@@ -164,6 +166,8 @@ struct Game<S: std.Storable> {
     fog_regions: Vec<volumetric_fog.Region> = []
     rooms: RoomZones = RoomZones {}
     emitters: SceneEffects = SceneEffects {}
+    // The contact sheets that somebody waits for.
+    sheets: Vec<SheetJob> = []
     commands: Commands
     menu: Menu
     data_folder: Option<str>
@@ -247,13 +251,14 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
     }
     // Only materialize the player inventory when a save is due.
     if app.saves.is_autosave_due(AUTOSAVE_SECONDS) { let _ = app.autosave(game.save_title(config), game.saved()) }
+    // A camera and a gaze follow the things where this step has put them.
+    game.files.timeline.follow_movements(game.files.world)
     game.picture.show(mut app, game.files, game.editor, game.round, game.land, app.steps.fraction)
     let focus_point = game.focus_point(app.steps.fraction)
     let orbit = camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)
     let lens = game.place_fixtures(mut app.renderer.lights, orbit)
     // A bad resolved transform must not leave fog from an earlier level.
     if !app.renderer.volume_fog.set_regions(game.fog_regions) { let _ = app.renderer.volume_fog.set_regions([]) }
-    game.files.timeline.follow_movements(game.files.world)
     let shot = game.files.timeline.player.view(lens, 1.0, game.files.timeline.targets, app.canvas.accessibility.shake_scale)
     let eye = shot.camera
     // An orbit can stand far above the room. Keep its ears with the player, facing the same way.
@@ -265,9 +270,16 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
     game.follow_ground(mut app, config.folder, pages)
     game.rooms.follow(mut app, game.editor, game.round.shown.hidden)
     game.sounds.sources.follow(mut app, config.folder, game.editor, game.round.shown.hidden, listener, game.files.timeline)
+    game.sounds.follow_song(mut app, game.files.timeline.song(config.folder))
     game.publish(mut app, focus_point)
     game.draw_texts(mut app)
     game.menu.draw(mut app.canvas, app.saves.slot_list, game.commands.map, app.input.last_device, app.frame_time.seconds, now)
+    game.emitters.prepare(mut app, config.folder, game.editor, game.round.shown.hidden)
+    game.begin_picture(mut app, frame, game.scene(config, focus_point))
+}
+
+// The light, the sky and the air of the level at the time of the round.
+fn Game.scene<S: std.Storable>(game: Game<S>, config: GameConfig, focus_point: math.Vec3) -> application.Scene {
     let light = if config.uses_own_light { levels.LevelLight {} } else { game.editor.level.light }
     let clock = light.clock(time_of_day.DayClock { start_hour: config.start_hour, hours_per_second: config.hours_per_second, seconds: game.round.seconds })
     let day = time_of_day.Day { repeats: true, ..light.sky_day(levels.DEFAULT_DAY, clock.hour()) }
@@ -286,8 +298,10 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
         cloud_highlights: light.cloud_highlights ?? defaults.cloud_highlights, high_clouds: light.high_clouds ?? defaults.high_clouds
         wetness: light.wetness ?? defaults.wetness, snow_cover: light.snow_cover ?? defaults.snow_cover, edge_wear: light.edge_wear ?? defaults.edge_wear, joint_grime: light.joint_grime ?? defaults.joint_grime
     }
-    game.emitters.prepare(mut app, config.folder, game.editor, game.round.shown.hidden)
-    let scene = application.Scene { focus_point, sky, clock: .Some(clock), render_settings, fog: game.editor.level.light.fog }
+    application.Scene { focus_point, sky, clock: .Some(clock), render_settings, fog: game.editor.level.light.fog }
+}
+
+fn Game.begin_picture<S: std.Storable>(mut game: Game<S>, mut app: application.App, frame: platform.Frame, move scene: application.Scene) -> application.ScenePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     let pass = if game.land.take() is .Some(taken) {
         let land = move taken
         let started = land.begin(mut app, frame, move scene)
@@ -299,7 +313,7 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
 }
 
 // The middle of the player, or the middle of the level without one.
-priv fn Game.focus_point<S: std.Storable>(game: Game<S>, fraction: f32) -> math.Vec3 {
+fn Game.focus_point<S: std.Storable>(game: Game<S>, fraction: f32) -> math.Vec3 {
     if game.round.shown.actors.find_index({ actor => actor.name == PLAYER }) is .Some(index) { return game.round.actor_position(index, fraction).add(math.Vec3.new(0.0, game.round.shown.actors[index].size.y * 0.5, 0.0)) }
     if game.files.painted is .Some(world) {
         let middle = world_center(game.files.world)
@@ -358,6 +372,13 @@ priv fn Game.draw_texts<S: std.Storable>(game: Game<S>, mut app: application.App
     if game.round.shown.words != "" {
         let speech = app.canvas.subtitle(game.round.shown.speaker, game.round.shown.words, app.canvas.w - 48.0)
         speech.draw(mut app.canvas, app.canvas.w * 0.5, line)
+        line += speech.height()
+    }
+    // The line of the timeline stands low in the picture. A large text can fill it so far that the words of the rules come first.
+    if game.files.timeline.player.subtitle() is .Some(text) {
+        let subtitle = app.canvas.subtitle("", text, app.canvas.w - 48.0)
+        let top = std.f32.max(app.captions_top() - subtitle.height(), line)
+        subtitle.draw(mut app.canvas, app.canvas.w * 0.5, top)
     }
     let notice = if game.file_notice != "" { game.file_notice.clone() }
         else if game.travel.stats.problem != "" { game.travel.stats.problem.clone() }
@@ -419,6 +440,13 @@ priv fn Game.edit_level<S: std.Json + std.Clone + std.Storable>(mut game: Game<S
                     if game.enter(mut app, config, rules, request.file, .Open, .None) is .Some(reason) { app.refuse(command, reason) }
                     else { app.answer(command, game.files.world.level) }
                 }
+            }
+            continue
+        }
+        if command.name == CONTACT_SHEET_COMMAND {
+            match command.decode<SheetWish>() {
+                .Ok(wish) => game.sheets.push(SheetJob { command: command.clone(), wish })
+                .Err(reason) => app.refuse(command, reason)
             }
             continue
         }
@@ -652,4 +680,5 @@ fn Game.install<S: std.Storable>(mut game: Game<S>, mut app: application.App, co
     game.retry_watched.clear()
     game.travel.invalidate()
     game.files = move files
+    game.sounds.retry_song()
 }
