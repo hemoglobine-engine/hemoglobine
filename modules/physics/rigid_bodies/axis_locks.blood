@@ -1,0 +1,139 @@
+namespace rigid_bodies
+
+// Movement along the axes of the world and turns around them that a body cannot make. They do not turn with the body.
+// They hold the chosen coordinates of Body.position. A body with all three turning locks keeps its exact rotation.
+@derive(Copy, Eq, std.Json) pub struct AxisLocks {
+    pub move_x: bool = false
+    pub move_y: bool = false
+    pub move_z: bool = false
+    pub turn_x: bool = false
+    pub turn_y: bool = false
+    pub turn_z: bool = false
+}
+
+// One bit for each locked axis of a `Motion`.
+priv const HELD_X: u32 = 1
+const HELD_Y: u32 = 2
+priv const HELD_Z: u32 = 4
+priv const HELD_MOVES: u32 = 7
+// The bits of the turns lie above those of the moves, in the same order.
+priv const TURN_SHIFT: u32 = 3
+
+// No source. A body that gives way to a push by less than this share of what it would without locks counts as held. An impulse there would only spin it about a tiny lever.
+priv const HELD_SHARE: f32 = 0.01
+
+fn AxisLocks.holds_all_turns(locks: AxisLocks) -> bool { locks.turn_x && locks.turn_y && locks.turn_z }
+
+fn AxisLocks.free_move(locks: AxisLocks, velocity: math.Vec3) -> math.Vec3 { free_along(locks.held(), velocity) }
+
+fn AxisLocks.free_turn(locks: AxisLocks, turn: math.Vec3) -> math.Vec3 {
+    free_along(locks.held() >> TURN_SHIFT, turn)
+}
+
+// If a push in this direction can neither move nor turn the body.
+fn AxisLocks.holds(locks: AxisLocks, push: math.Vec3) -> bool { locks.holds_all_turns() && locks.free_move(push) == math.Vec3.ZERO }
+
+fn AxisLocks.held(locks: AxisLocks) -> u32 {
+    let held: u32 = 0
+    if locks.move_x { held |= HELD_X }
+    if locks.move_y { held |= HELD_Y }
+    if locks.move_z { held |= HELD_Z }
+    if locks.turn_x { held |= HELD_X << TURN_SHIFT }
+    if locks.turn_y { held |= HELD_Y << TURN_SHIFT }
+    if locks.turn_z { held |= HELD_Z << TURN_SHIFT }
+    held
+}
+
+// The part of a vector along the axes without a movement lock.
+@inline fn free_along(held: u32, v: math.Vec3) -> math.Vec3 {
+    if (held & HELD_MOVES) == 0 { return v }
+    math.Vec3.new(if (held & HELD_X) != 0 { 0.0 } else { v.x }, if (held & HELD_Y) != 0 { 0.0 } else { v.y }, if (held & HELD_Z) != 0 { 0.0 } else { v.z })
+}
+
+// A locked turn is a bearing that takes up any torque around its axis. What is left turns the body as its whole mass demands.
+fn SymmetricMatrix.with_locked_turns(matrix: SymmetricMatrix, locks: AxisLocks) -> SymmetricMatrix {
+    let rest = matrix
+    if locks.turn_x { rest = rest.without_axis(math.Vec3.X) }
+    if locks.turn_y { rest = rest.without_axis(math.Vec3.Y) }
+    if locks.turn_z { rest = rest.without_axis(math.Vec3.Z) }
+    rest
+}
+
+priv fn SymmetricMatrix.without_axis(matrix: SymmetricMatrix, axis: math.Vec3) -> SymmetricMatrix {
+    let row = matrix.apply(axis)
+    let own = row.dot(axis)
+    let by = if own > 0.0 { row.scale(1.0 / own) } else { math.Vec3.ZERO }
+    // The products leave a rounding error in the row of the axis, and the rotation must stay exact.
+    let free = math.Vec3.ONE.sub(axis)
+    SymmetricMatrix {
+        xx: (matrix.xx - row.x * by.x) * free.x, yy: (matrix.yy - row.y * by.y) * free.y, zz: (matrix.zz - row.z * by.z) * free.z
+        xy: (matrix.xy - row.x * by.y) * free.x * free.y, xz: (matrix.xz - row.x * by.z) * free.x * free.z, yz: (matrix.yz - row.y * by.z) * free.y * free.z
+    }
+}
+
+// The part of the mobility that comes from movement alone.
+@inline fn Motion.move_mobility(motion: Motion, direction: math.Vec3) -> f32 {
+    if (motion.held & HELD_MOVES) == 0 { return motion.inverse_mass }
+    motion.inverse_mass * free_along(motion.held, direction).length_sq()
+}
+
+// If a push along the direction meets mostly locks, as it does on the world.
+fn Motion.is_fixed_along(motion: Motion, direction: math.Vec3) -> bool {
+    motion.inverse_mass == 0.0 || (motion.held & HELD_MOVES) != 0 && free_along(motion.held, direction).length_sq() < 0.5
+}
+
+// If neither a move nor a turn lets the body give way to a push there. The world and the solids that the game moves never do.
+priv fn Motion.is_held_at(motion: Motion, offset: math.Vec3, direction: math.Vec3) -> bool { motion.mobility(offset, direction) <= HELD_SHARE * motion.inverse_mass }
+
+priv fn Motion.is_held_around(motion: Motion, axis: math.Vec3) -> bool { motion.inverse_mass == 0.0 || free_along(motion.held >> TURN_SHIFT, axis).length_sq() <= HELD_SHARE }
+
+priv fn Motion.is_held_in_place(motion: Motion, direction: math.Vec3) -> bool { motion.move_mobility(direction) <= HELD_SHARE * motion.inverse_mass }
+
+fn has_move_locks(first: Motion, second: Motion) -> bool { ((first.held | second.held) & HELD_MOVES) != 0 }
+
+// Movement locks tie the two directions of friction to each other. Each one leaves room for the push of the other, or together they would turn a slide around.
+// Where the locks hold both bodies along the normal, the contact still ends a turn into the surface but pushes nothing out.
+fn Contact.fit_to_locks(mut contact: Contact, first: Motion, second: Motion) {
+    let coupling = (first.coupling(contact.first_offset, contact.tangent, contact.bitangent) + second.coupling(contact.second_offset, contact.tangent, contact.bitangent)).abs()
+    contact.normal_mass = contact.held_mass(first, second, contact.normal, 0.0)
+    contact.tangent_mass = contact.held_mass(first, second, contact.tangent, coupling)
+    contact.bitangent_mass = contact.held_mass(first, second, contact.bitangent, coupling)
+    if first.is_held_in_place(contact.normal) && second.is_held_in_place(contact.normal) { contact.separation = std.f32.max(contact.separation, 0.0) }
+}
+
+priv fn Motion.coupling(motion: Motion, offset: math.Vec3, one: math.Vec3, other: math.Vec3) -> f32 {
+    motion.inverse_mass * free_along(motion.held, one).dot(other) + offset.cross(one).dot(motion.inverse_inertia.apply(offset.cross(other)))
+}
+
+priv fn Contact.held_mass(contact: Contact, first: Motion, second: Motion, direction: math.Vec3, coupling: f32) -> f32 {
+    if first.is_held_at(contact.first_offset, direction) && second.is_held_at(contact.second_offset, direction) { return 0.0 }
+    1.0 / (first.mobility(contact.first_offset, direction) + second.mobility(contact.second_offset, direction) + coupling)
+}
+
+// What a row of a joint can move, or 0 where the locks hold both ends.
+fn JointRow.free_mobility(row: JointRow, first: Motion, second: Motion, mobility: f32) -> f32 {
+    if (first.held | second.held) == 0 { return mobility }
+    let is_held = if row.angular { first.is_held_around(row.axis) && second.is_held_around(row.axis) } else {
+        first.is_held_at(row.first_offset, row.axis) && second.is_held_at(row.second_offset, row.axis)
+    }
+    if is_held { 0.0 } else { mobility }
+}
+
+// Copy locked coordinates exactly. A hull or compound can turn its centre of mass around its origin.
+fn AxisLocks.keep_position(locks: AxisLocks, anchor: math.Vec3, wanted: math.Vec3) -> math.Vec3 {
+    let position = wanted
+    if locks.move_x { position.x = anchor.x }
+    if locks.move_y { position.y = anchor.y }
+    if locks.move_z { position.z = anchor.z }
+    position
+}
+
+fn Body.place(mut body: Body, center: math.Vec3, rotation: math.Quat) {
+    let old = body.position
+    if !body.locks.holds_all_turns() { body.rotation = rotation }
+    body.set_center(center)
+    body.position = body.locks.keep_position(old, body.position)
+}
+
+// The share of the usual weight that presses the body on what it stands on. A body that cannot fall presses on nothing.
+fn Body.weight_scale(body: Body) -> f32 { if body.locks.move_y { 0.0 } else { body.gravity_scale } }
