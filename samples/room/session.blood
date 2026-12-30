@@ -2,7 +2,7 @@ namespace room
 
 priv const STICK_LOOK_SPEED: f32 = 2.6
 
-pub struct Session { pub game: Game, pub screens: Screens, pub level: Level, commands: Commands, sounds: Sounds, start_state: GameState, opening: Opening = Opening {} }
+pub struct Session { pub game: Game, pub screens: Screens, pub level: Level, commands: Commands, sounds: Sounds, start_state: GameState, prints_fingerprint: bool = false, actions: Vec<StepAction> = [], pub bot: Option<LevelBot> = .None, opening: Opening = Opening {} }
 
 pub fn Session.new(move game: Game, move screens: Screens, move level: Level, move sounds: Sounds) -> Session {
     let start_state = capture_state(game, screens)
@@ -27,6 +27,7 @@ fn Session.restore(mut session: Session, mut app: application.App, saved: GameSt
     session.screens.music_player.restore(session.screens.music_library, saved.music)
     session.screens.radio.restore(saved.radio)
     session.screens.random = saved.random.clone()
+    session.actions.clear()
     app.renderer.auto_exposure.reset()
 }
 
@@ -50,8 +51,8 @@ pub fn Session.handle_screen_input(mut session: Session, mut app: application.Ap
     match event {
         .Nothing => ()
         .Interact => session.interact(mut app, state)
-        .ToggleLamp => session.game.toggle_lamp(mut app.renderer)
-        .ToggleView => session.game.camera_rig.set_first_person(!session.game.camera_rig.is_first_person())
+        .ToggleLamp => session.actions.push(.SwitchLamp)
+        .ToggleView => session.actions.push(.SwitchView)
         .NewGame => {
             let start_state = session.start_state.clone()
             session.restore(mut app, start_state)
@@ -77,9 +78,9 @@ pub fn Session.handle_screen_input(mut session: Session, mut app: application.Ap
 
 pub fn Session.handle_walk_commands(mut session: Session, mut app: application.App, state: FrameState) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if session.commands.game.is_pressed(.Interact) { session.interact(mut app, state) }
-    if session.commands.game.is_pressed(.ToggleLamp) { session.game.toggle_lamp(mut app.renderer) }
-    if session.commands.game.is_pressed(.ToggleView) { session.game.camera_rig.set_first_person(!session.game.camera_rig.is_first_person()) }
-    for i in 0..HOUR_PRESETS.len() { if session.commands.game.is_pressed(.Hour(i)) { session.game.day.hour = HOUR_PRESETS[i] } }
+    if session.commands.game.is_pressed(.ToggleLamp) { session.actions.push(.SwitchLamp) }
+    if session.commands.game.is_pressed(.ToggleView) { session.actions.push(.SwitchView) }
+    for i in 0..HOUR_PRESETS.len() { if session.commands.game.is_pressed(.Hour(i)) { session.actions.push(.SetHour(i)) } }
     if session.commands.game.is_pressed(.NextResolution) {
         let resolution = session.screens.menu.settings.integer(RESOLUTION)
         let _ = session.screens.menu.settings.set(RESOLUTION, ((resolution + 2) % 3).to_f32())
@@ -96,15 +97,12 @@ pub fn Session.handle_walk_commands(mut session: Session, mut app: application.A
 fn Session.interact(mut session: Session, mut app: application.App, state: FrameState) needs { std.sys.Fs } {
     let .Some(target) = session.game.target else { return }
     match target {
-        .Door => {
-            session.game.toggle_door()
-            session.screens.show_subtitle(mut app.canvas, if session.game.is_door_open { "The door creaks open." } else { "The door falls shut." }, state.now)
-        }
-        .LampSwitch => session.game.toggle_lamp(mut app.renderer)
+        .Door => session.actions.push(.UseDoor)
+        .LampSwitch => session.actions.push(.SwitchLamp)
         .Notes => session.open_screen(mut app, .Journal, state)
         .Ida => session.open_screen(mut app, .Talk, state)
         .Sofa => session.open_screen(mut app, .Rest, state)
-        .Barrel => if session.screens.backpack.add_item(.Apple) { session.game.take_apple() } else { session.screens.show_notice(mut app.canvas, "Inventory full", true, state.now) }
+        .Barrel => session.actions.push(.TakeApple)
     }
 }
 
@@ -112,9 +110,76 @@ pub fn Session.look_with_stick(mut session: Session, dt: f32) {
     session.game.camera_rig.rotate(session.commands.game.axis(.LookLeft, .LookRight) * STICK_LOOK_SPEED * dt, session.commands.game.axis(.LookUp, .LookDown) * STICK_LOOK_SPEED * dt)
 }
 
-pub fn Session.step(mut session: Session, step_count: u64, step_seconds: f32) {
-    let input = MoveInput { forward: session.commands.game.axis(.Back, .Forward), right: session.commands.game.axis(.Left, .Right), is_running: session.commands.game.is_held(.Run) }
-    for _ in 0..step_count { session.game.step(input, mut session.level, step_seconds) }
+// The rules change only inside of a step, so a replay does the same thing at the same step.
+priv fn Session.act(mut session: Session, mut app: application.App, action: StepAction, state: FrameState) {
+    match action {
+        .None => ()
+        .UseDoor => {
+            session.game.toggle_door()
+            session.screens.show_subtitle(mut app.canvas, if session.game.is_door_open { "The door creaks open." } else { "The door falls shut." }, state.now)
+        }
+        .SwitchLamp => session.game.toggle_lamp(mut app.renderer)
+        .TakeApple => {
+            // A second press can wait while the first one takes the last apple.
+            if session.game.apples_in_barrel == 0 { return }
+            if session.screens.backpack.add_item(.Apple) { session.game.take_apple() } else { session.screens.show_notice(mut app.canvas, "Inventory full", true, state.now) }
+        }
+        .SwitchView => session.game.camera_rig.set_first_person(!session.game.camera_rig.is_first_person())
+        .SetHour(preset) => { session.game.day.hour = HOUR_PRESETS[preset] }
+    }
+}
+
+// For a picture, which plays no steps.
+pub fn Session.finish_actions(mut session: Session, mut app: application.App, state: FrameState) {
+    for action in std.mem.take(mut session.actions) { session.act(mut app, action, state) }
+}
+
+// Several keys can go down in one frame, and a frame can play no step. Each step takes one action, in their order.
+priv fn Session.live_input(mut session: Session) -> u32 {
+    let walk = MoveInput {
+        forward: session.commands.game.axis(.Back, .Forward), right: session.commands.game.axis(.Left, .Right), is_running: session.commands.game.is_held(.Run)
+        yaw: session.game.camera_rig.yaw
+    }
+    let input = StepInput { walk, pitch: session.game.camera_rig.save_state().pitch ?? 0.0, action: session.actions.try_remove(0) ?? .None }
+    input.encode()
+}
+
+// A replay or a bot plays, and the person only watches.
+pub fn Session.is_watched(session: Session, tape: replay.InputTape) -> bool { tape.is_playing() || session.bot.is_some() }
+
+// None ends the run of a bot.
+priv fn Session.next_input(mut session: Session) -> Option<u32> needs { std.sys.Stdio } {
+    let .Some(taken) = session.bot.take() else { return .Some(session.live_input()) }
+    let bot = taken
+    let input = bot.next_input(session.game, session.level)
+    session.bot = .Some(move bot)
+    input
+}
+
+pub fn Session.step(mut session: Session, mut app: application.App, mut tape: replay.InputTape, mut fingerprints: replay.Fingerprints, state: FrameState) needs { std.sys.Fs, std.sys.Stdio } {
+    if tape.is_recording() && app.steps.count > 0 { tape.begin_steps(session.state_number()) }
+    for _ in 0..app.steps.count {
+        let live: Option<u32> = if tape.is_playing() { .Some(0) } else { session.next_input() }
+        let .Some(played) = live else {
+            app.input.quit_requested = true
+            break
+        }
+        let .Some(number) = tape.next(played) else { break }
+        let input = StepInput.decode(number)
+        session.act(mut app, input.action, state)
+        // The camera of a replay looks where the player looked, and that of a bot where the bot looks.
+        if session.is_watched(tape) { session.game.camera_rig.set_rotation(input.walk.yaw / RADIANS_PER_DEGREE, input.pitch / RADIANS_PER_DEGREE) }
+        session.game.step(input.walk, mut session.level, app.steps.seconds)
+        session.screens.step_radio(app.steps.seconds, session.game.day.hour)
+        session.screens.water_fight.step(app.steps.seconds, state.now)
+        if session.prints_fingerprint { std.sys.Stdio.eprintln("character step=${session.game.step_count} fingerprint=${session.game.body.fingerprint()}") }
+        if fingerprints.enabled() || tape.is_recording() {
+            let after = session.state_number()
+            if fingerprints.enabled() { fingerprints.add(after) }
+            tape.end_step(after)
+        }
+    }
+    if tape.is_finished() { app.input.quit_requested = true }
 }
 
 pub fn Session.update_target(mut session: Session, view: camera.View, aim_point: Option<math.Vec2>) { session.game.target = session.game.find_target(session.level, view, aim_point) }
