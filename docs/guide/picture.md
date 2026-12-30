@@ -690,13 +690,13 @@ let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
 | `FallingShards` | Shards that break off a point, drift to the side, fall faster and fade out, again and again |
 | `RayFan` | Thin rays from one point between two angles, which beat gently |
 
-- Make one `SpriteBudget` for each frame and give it to all patterns. The first caller is served first. `emit` returns how many sprites the pattern got.
+- Make one `SpriteBudget` for each frame and give it to all patterns. Each sprite, ring or line costs one. The first caller is served first. `emit` returns how many the pattern got, including zero when the budget is empty.
 - An orbit that gets fewer sprites spreads them over the whole circle, and a fan spreads its rays over the whole angle.
 - For a point on a character, `crown` is `skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
 - Two seeds start at different places of the same movement.
 - Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
-- `effects.ground_ring` and `effects.ground_line` give a thin ring and a line as an `effects.GroundArea`. They do not take from the sprite budget.
-- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. `--aura-budget 24` makes the budget small. The sample publishes the counts as `aura_sprites`.
+- `effects.ground_ring` and `effects.ground_line` each return an `effects.GroundArea`. Call `area.emit(mut budget, mut areas)` to draw from the same budget, then submit the areas to `effects_view.GroundAreas`. Its own batch limit still applies.
+- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. With `--aura ring,line,orbit --aura-budget 1`, only the ring gets a place. The sample publishes the requested and granted counts for every part as `aura_sprites`.
 
 ### Fire
 
