@@ -1,7 +1,8 @@
 #include "models.slang"
 
 // The high bits of the packed emissive colour are per-instance flags.
-[ForceInline] bool character_instance(Stand instance) { return (asuint(instance.more.z) & INSTANCE_CHARACTER) != 0; }
+[ForceInline] uint instance_flags(Stand instance) { return asuint(instance.more.z); }
+[ForceInline] bool is_character(uint flags) { return (flags & INSTANCE_CHARACTER) != 0; }
 
 static const uint VERTEX_NORMAL_WORD = 3, VERTEX_BONE_WORD = 4;
 

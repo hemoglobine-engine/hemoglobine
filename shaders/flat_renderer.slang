@@ -12,6 +12,7 @@
 #include "instance_effects.slang"
 #include "flat_renderer_outlines.slang"
 #include "flat_renderer_materials.slang"
+#include "flat_renderer_scan.slang"
 #include "flat_renderer_lamp_glow.slang"
 #include "flat_renderer_surroundings.slang"
 #include "flat_renderer_reflections.slang"
@@ -40,7 +41,7 @@
 [shader("fragment")] float4 plain_light_fs(Full in) : SV_Target { return light_at(in.at.xy, false, false); }
 [shader("fragment")] float4 plain_quick_light_fs(Full in) : SV_Target { return light_at(in.at.xy, false, true); }
 
-struct EmissionVertex { float4 at : SV_Position; float3 position : POSITION; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct EmissionVertex { float4 at : SV_Position; float3 position : POSITION; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint flags : FLAGS; };
 
 [shader("vertex")]
 EmissionVertex emission_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -53,13 +54,18 @@ EmissionVertex emission_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
     out.at.z *= 1.00002;
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
+    out.flags = instance_flags(instance);
     return out;
 }
 
 [shader("fragment")]
 float4 emission_fs(EmissionVertex in) : SV_Target { return fogged(instance_light(in.position, in.emissive, in.flash), in.position); }
 
-struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+// For flat_renderer_debug_views.slang.
+[shader("fragment")]
+float4 glow_alone_fs(EmissionVertex in) : SV_Target { return float4(in.emissive, 0); }
+
+struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint flags : FLAGS; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
 TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -71,7 +77,7 @@ TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstan
     o.color = own.rgb * unpackUnorm4x8ToFloat(s.tint).rgb;
     o.material = own.a;
     o.opacity = s.more.x;
-    o.character = character_instance(s);
+    o.flags = instance_flags(s);
     o.emissive = emissive_light(s);
     o.flash = flash_color(s);
     return o;
@@ -79,12 +85,12 @@ TransparentV transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstan
 
 [shader("fragment")]
 float4 transparent_fs(TransparentV in) : SV_Target {
-    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material), in.character != 0);
+    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material), is_character(in.flags));
     float4 lit = float4(lit_color(surface, open_sky_over(surface.normal)), 1);
     return fogged(with_instance_light(lit, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 
-struct TexturedTransparentVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float3 color : COLOR; float2 uv : TEXCOORD; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct TexturedTransparentVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float3 color : COLOR; float2 uv : TEXCOORD; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint flags : FLAGS; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
 TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -97,7 +103,7 @@ TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, ui
     out.material = tint.a;
     out.uv = texture_coordinates[i];
     out.opacity = instance.more.x;
-    out.character = character_instance(instance);
+    out.flags = instance_flags(instance);
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
     return out;
@@ -105,7 +111,7 @@ TexturedTransparentVertex textured_transparent_vs(uint i : SV_VulkanVertexID, ui
 
 [shader("fragment")]
 float4 textured_transparent_fs(TexturedTransparentVertex in) : SV_Target {
-    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), in.character != 0);
+    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), is_character(in.flags));
     float4 lit = float4(lit_color(surface, open_sky_over(surface.normal)), 1);
     return fogged(with_instance_light(lit, instance_light(in.position, in.emissive, in.flash)), in.position) * in.opacity;
 }
@@ -171,7 +177,7 @@ float4 decal_blend_fs(DecalVertex in) : SV_Target {
     return decal_overlay(in);
 }
 
-struct GlassV { float4 at : SV_Position; float3 p : POSITION; nointerpolation float3 n : NORMAL; nointerpolation float opacity : OPACITY; nointerpolation uint character : CHARACTER; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct GlassV { float4 at : SV_Position; float3 p : POSITION; nointerpolation float3 n : NORMAL; nointerpolation float opacity : OPACITY; nointerpolation uint flags : FLAGS; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 
 [shader("vertex")]
 GlassV glass_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -183,7 +189,7 @@ GlassV glass_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
     o.p = placed_point(s, uint(pane.b.w), corner, o.n);
     o.at = to_clip(o.p);
     o.opacity = s.more.x * share_of(pane.a.w, s.f);
-    o.character = character_instance(s);
+    o.flags = instance_flags(s);
     o.emissive = emissive_light(s);
     o.flash = flash_color(s);
     return o;
@@ -196,7 +202,7 @@ float4 glass_fs(GlassV in) : SV_Target {
     float3 to_eye = direction_to_eye(in.p), n = dot(in.n, to_eye) < 0 ? -in.n : in.n;
     float mirrored = fresnel(saturate(dot(n, to_eye)));
     float3 c = sky_with_sun(reflect(-to_eye, n), SUN_DISC_IN_GLASS);
-    float4 glass = float4(c * mirrored + lamps_in_glass(in.p, n, to_eye, in.character != 0), mirrored + GLASS_ABSORPTION * (1 - mirrored)) * air_kept(in.p);
+    float4 glass = float4(c * mirrored + lamps_in_glass(in.p, n, to_eye, is_character(in.flags)), mirrored + GLASS_ABSORPTION * (1 - mirrored)) * air_kept(in.p);
     return fogged(with_instance_light(glass, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 
@@ -204,8 +210,11 @@ float4 glass_fs(GlassV in) : SV_Target {
 #include "flat_renderer_histogram.slang"
 #include "flat_renderer_antialiasing.slang"
 #include "flat_renderer_mirror.slang"
+#include "flat_renderer_cutout.slang"
 #include "flat_renderer_motion_blur.slang"
 #include "flat_renderer_depth_of_field.slang"
 #include "flat_renderer_halo.slang"
 #include "flat_renderer_bloom.slang"
 #include "flat_renderer_film.slang"
+#include "flat_renderer_fxaa.slang"
+#include "flat_renderer_debug_views.slang"
