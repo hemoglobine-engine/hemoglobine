@@ -4,8 +4,11 @@
 // Normal alpha carries leaf transmission, normally zero. Both the plain and material
 // passes have this floating-point target. Reserve negative values for characters,
 // mapping [0,1] to [-1,-2] so zero transmission is unambiguous (also character_renderer.metal).
+// The eight bits of surface flags are occupied. A glowing character
+// uses -3, outside the transmission range, and transmits no leaf light.
+static const float GLOWING_CHARACTER_ALPHA = -3;
 [ForceInline] float normal_alpha(bool is_character, float transmission = 0) { return is_character ? -1 - transmission : transmission; }
-[ForceInline] float leaf_transmission(float alpha) { return alpha < 0 ? -1 - alpha : alpha; }
+[ForceInline] float leaf_transmission(float alpha) { return alpha == GLOWING_CHARACTER_ALPHA ? 0 : (alpha < 0 ? -1 - alpha : alpha); }
 
 // `material` holds the occlusion, the roughness, the metallic part and the flags, and `motion` is what `screen_motion` gives. A flag says that something of it is set.
 // Without a flag everything is as in the first two targets: the light takes the shine from the alpha of `tint`, and the point has moved only because the camera has. The cleared targets say the same, for people, who write only the first two. `SURFACE_STANDS_STILL` says that surely nothing but the camera has moved. People never have it, so the antialiasing knows them.
@@ -25,6 +28,10 @@ static const uint SURFACE_NO_WATER_MIRROR = 64;
 // The instance of a model takes the wear of open faces, see flat_renderer_wear.slang.
 static const uint SURFACE_TAKES_WEAR = 128;
 
+// A glowing skin has fixed optics. Its optics target stores light as
+// three shares and one power of two (character_renderer.metal).
+[ForceInline] float3 shared_exponent_light(float4 stored) { return stored.rgb * exp2(round(stored.a * 255) - 128); }
+
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
 
@@ -40,12 +47,13 @@ static const float4 DEFAULT_OPTICS = float4(REFLECTANCE_OF_GLASS, REFLECTANCE_OF
 }
 
 // A legacy pixel uses the old shine and glow encoding and ignores optics.
-struct SurfacePoint { float3 position, normal, color; float occlusion, roughness, metallic, glow; float4 optics; bool has_material, is_character; };
+// `glow` is a share of `color`, and `emission` is a light of its own.
+struct SurfacePoint { float3 position, normal, color; float occlusion, roughness, metallic, glow; float4 optics; bool has_material, is_character; float3 emission; };
 
 // The alpha of `tint` is a shine below 128 and a glow from there on.
 [ForceInline] SurfacePoint surface_point(float3 position, float3 normal, float4 tint, bool is_character = false) {
     float kind = round(tint.a * 255);
-    return { position, normal, to_linear(tint.rgb), 1, kind < 128 ? 1 - kind / 127 : 1, 0, kind < 128 ? 0 : (kind - 128) / 127, DEFAULT_OPTICS, false, is_character };
+    return { position, normal, to_linear(tint.rgb), 1, kind < 128 ? 1 - kind / 127 : 1, 0, kind < 128 ? 0 : (kind - 128) / 127, DEFAULT_OPTICS, false, is_character, float3(0) };
 }
 
 // The numbers follow the pass `Lighting` in modules/rendering/flat_renderer/frame_passes.blood. Texture 3 is the light of the sky, in flat_renderer_ambient.slang.
@@ -72,7 +80,9 @@ struct SurfacePoint { float3 position, normal, color; float occlusion, roughness
     surface.roughness = material.g;
     surface.metallic = material.b;
     float4 optics = surface_optics[place];
-    surface.optics = (flags & SURFACE_GROUND) != 0 ? DEFAULT_OPTICS : float4(optics.rgb * optics.rgb, optics.a);
+    bool glows = surface.is_character && surface_normal[place].w == GLOWING_CHARACTER_ALPHA;
+    surface.optics = glows || (flags & SURFACE_GROUND) != 0 ? DEFAULT_OPTICS : float4(optics.rgb * optics.rgb, optics.a);
+    if (glows) surface.emission = shared_exponent_light(optics);
     surface.has_material = true;
     return surface;
 }

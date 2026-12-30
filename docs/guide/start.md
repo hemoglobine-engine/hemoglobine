@@ -183,9 +183,19 @@ Review and confirmation both decode the textures the model will use. Embedded ma
 4. For the comparison use a biped with engine names or common humanoid names such as Hips, Head, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg and LeftFoot with matching right limbs. A Mixamo namespace is fine. Missing matches leave the source playable and the panel names the missing joint. A file with no skin makes a static model only.
 5. Use **Import settings…** to correct units or the up axis. Linked changes replace the character at its original path and reset the preview. A failed import keeps the previous files. A previously skinned source needs its skin on every save. Give a static replacement a new name.
 
+The panel also lists the materials of the character by name. Choose one, and a second copy of the character takes the right side. Change its **Base colour**, **Glow colour**, **Metal** and **Roughness**, and only the parts with this material change on this copy. The note below says how many parts these are. Choose the name again to bring back the engine humanoid. The panel saves nothing. In a game the same change is one call:
+
+```blood
+let armour = skin.dress()
+let parts = armour.set_material("steel", character_mesh.MaterialValues { base_color: math.Vec3.new(0.6, 0.05, 0.05), metallic: 1.0, roughness: 0.3 })
+renderer.characters.push(character_renderer.CharacterInstance { model, matrices, materials: armour.values() })
+```
+
+`set_material` sets all four values of every part whose material has exactly this name, and gives back the number of these parts. An unknown name gives 0 and changes nothing. Keep one `Dress` for each copy that looks different. A copy without `materials` looks as the file says.
+
 To place the character in a level, select its `.character` file, choose **Level kind…** and give the kind a name. Drag the file onto the scene, select the new object and write the name of a clip into **Clip** in the Object panel. An empty field gives the rest pose. If the file has no such clip, **Problems** names the object and lists the clips. The list is right again as soon as the file has the clip.
 
-The character pass requires Metal. It draws material base colours and the strongest four weights per vertex. Textures, subdivision and distance detail settings apply to the static model. The character keeps named position shapes for future use. Shape animation, constraints, animated scale and separate rigid accessories are outside the skeletal preview. Bake constraints to bones before export. See [the runtime format and calls](../model_format.md#imported-characters).
+The character pass requires Metal. It draws the base colour, glow, metal and roughness of each material and the strongest four weights per vertex. Textures, subdivision and distance detail settings apply to the static model. The character keeps named position shapes for future use. Shape animation, constraints, animated scale and separate rigid accessories are outside the skeletal preview. Bake constraints to bones before export. See [the runtime format and calls](../model_format.md#imported-characters).
 
 ### Keep a model linked to Blender
 

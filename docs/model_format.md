@@ -75,13 +75,23 @@ After the regular level data, a refined body has an `SDLT` tag. For each level i
 
 ## Imported characters
 
-For a [glTF skin](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#skins), `tools/models.sh` also builds a standalone `.character` file. Source FBX files pass through the same GLB in the editor. The character file starts with `BCH1`, a little-endian u32 JSON length and that many UTF-8 bytes. The header counts bytes, vertices and indices, lists base colours, and maps each palette slot to a rig node and a three-by-four inverse bind matrix in column order. The bind includes conversion from the packed position cube into the original mesh space and the joint's accumulated uniform scale. The skin node's transform does not act on a skinned point.
+For a [glTF skin](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#skins), `tools/models.sh` also builds a standalone `.character` file. Source FBX files pass through the same GLB in the editor. The character file starts with `BCH1`, a little-endian u32 JSON length and that many UTF-8 bytes. The header counts bytes, vertices and indices, lists the materials, and maps each palette slot to a rig node and a three-by-four inverse bind matrix in column order. The bind includes conversion from the packed position cube into the original mesh space and the joint's accumulated uniform scale. The skin node's transform does not act on a skinned point.
 
 After the header come the following blocks in order.
 
 - A complete BDC2 rig of `rig_bytes` bytes with parents before children, including non-joint ancestors. Its scene root changes glTF axes to the engine frame. Translation and rotation channels are baked from STEP, LINEAR and CUBICSPLINE samplers at 60 Hz or higher (WORK-5), including the end key. Playback interpolates between baked samples. A STEP channel whose value changes also keeps its original keys, see below.
-- One level in the layout read by `body_measure.SkinnedBody.decode`. The first byte of each four-byte tint is the colour index. Each vertex uses at most four of 256 palette slots. Weights sum to 255. The shader shares its position and normal packing with the human body.
+- One level in the layout read by `body_measure.SkinnedBody.decode`. The first byte of each four-byte tint is the place of its material in `materials`. Each vertex uses at most four of 256 palette slots. Weights sum to 255. The shader shares its position and normal packing with the human body.
 - For each named shape range, one little-endian float triple per vertex in the range. Deltas use mesh coordinates. Loading divides by the header's `unit` to give packed-space deltas. Multiple primitives can contribute ranges to the same shape.
+
+### Materials
+
+`materials` in the header has one row for each material that a part of the skin uses, for example `{"name": "steel", "parts": 1, "base_color": [0.06, 0.1, 0.18], "emission": [0, 0, 0], "metallic": 0, "roughness": 0.4}`. These are the name and the factors of the glTF material. The colours are linear light, and `emission` is `emissiveFactor` times the strength of `KHR_materials_emissive_strength`. `parts` counts the primitives with this material. The names need not differ, and a material without one has an empty name. `tools/gltf_character.py` takes over no pictures of a skin.
+
+`colors` repeats the base colours for an engine from before `materials`. A file from before it has only `colors`. It still loads, its tint counts in `colors`, and it looks as it did, but nothing in it has a name to override.
+
+`character_mesh.Imported.from_parts(name, header, rig, blocks)` makes the same character from a header, a rig and the blocks after it that were built in memory. `Imported.load` reads the three from a file and calls it.
+
+`skin.dress()` gives the materials of one copy. `Dress.set_material(name, values)` sets the four values of every part whose material has exactly this name and gives back their number. `Dress.values()` goes into `CharacterInstance.materials`.
 
 ### Step keys
 
