@@ -1,0 +1,119 @@
+namespace check_scenes
+
+priv const PERSON_DECIDES: str = "A person accepts it or takes it back, on the page Problems of the editor."
+
+// What --repair did with the levels of one folder or file, or would do. `left` are the faults that the files have after it, and `report` is the check of the files as they are now.
+// `notes` say what a running game has to do with it, and `problems` why a level was not repaired.
+@derive(std.Json) struct RepairRun { repairs: Vec<scene_checks.RepairPlan> = [], notes: Vec<str> = [], problems: Vec<str> = [], left: Vec<scene_checks.Finding> = [], report: scene_checks.Report }
+
+@derive(std.Json) priv struct RepairReply { is_saved: bool }
+
+// Plans a repair for each level with a fault that can be repaired, and makes it unless the run is dry. Both ways refuse for the same reasons, because they part only at the last step.
+fn repair_levels(mut checker: scene_checks.Checker, report: scene_checks.Report, is_dry: bool) -> RepairRun needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let run = RepairRun { report: report.clone() }
+    let changed: Vec<str> = []
+    for level in report.levels {
+        if !report.findings.any({ finding => finding.is_fault() && finding.level == level && finding.repair.len() > 0 }) { continue }
+        if run.repair(mut checker, level, is_dry) is .Some(reason) {
+            run.problems.push("nothing was changed in $level: $reason")
+            continue
+        }
+        let last: view scene_checks.RepairPlan = run.repairs[run.repairs.len() - 1]
+        if last.plan.changes_file { changed.push(level.clone()) }
+    }
+    // A level that is not changed keeps its faults, and the plan names those that the others keep.
+    run.left = [fault.clone() for fault in report.faults() if !changed.contains(fault.level)]
+    for repair in run.repairs { repair.explain(mut run.left) }
+    for repair in run.repairs { if repair.plan.changes_file { for fault in repair.left { run.left.push(fault.clone()) } } }
+    run
+}
+
+// Says why the level was not repaired, or nothing. A running game that holds the level is asked first, because it may hold changes that no file has.
+priv fn RepairRun.repair(mut run: RepairRun, mut checker: scene_checks.Checker, level: str, is_dry: bool) -> Option<str> needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let path = (try { std.sys.Fs.resolve(level)? }).ok() ?? level.clone()
+    let found: Option<level_commands.RunningLevel> = .None
+    match move level_commands.find_running_level(path) {
+        .Ok(game) => { found = move game }
+        .Err(reason) => return .Some(move reason)
+    }
+    if move found is .Some(game) {
+        let problem = run.repair_in_game(mut checker, level, mut game, is_dry)
+        game.close()
+        return problem
+    }
+    let text = match read_level(path) { .Ok(bytes) => bytes.clone(), .Err(reason) => return .Some(reason.clone()) }
+    let (repair, after) = checker.plan_repair(path_in(checker.folder, level), text)
+    if repair.plan.changes_file {
+        if record_refusal(path) is .Some(reason) { return .Some(reason) }
+        if !is_dry {
+            let is_saved = saved_files.save_if_current(path, std.bytes.of_str(after), text) catch { std.sys.IoError { kind, path: place } => return .Some("$place: ${kind.message()}") }
+            if !is_saved { return .Some("somebody else has changed the file in this moment. Start the repair again") }
+            repair.plan.is_saved = true
+        }
+    }
+    run.repairs.push(move repair)
+    .None
+}
+
+// The game makes the changes itself, as one step of `undo`, and nobody writes the file behind its back.
+priv fn RepairRun.repair_in_game(mut run: RepairRun, mut checker: scene_checks.Checker, level: str, mut game: level_commands.RunningLevel, is_dry: bool) -> Option<str> needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+    let name = "${game.title} (process ${game.process})"
+    let text = if game.text is .Some(known) { known.clone() } else { match read_level(level) { .Ok(bytes) => bytes.clone(), .Err(reason) => return .Some(reason.clone()) } }
+    let (repair, _) = checker.plan_repair(path_in(checker.folder, level), text, game.locked)
+    if repair.plan.changes_file {
+        let commands = match game.change("commands", "{}") { .Ok(answer) => (try { std.json.decode<Vec<harness.CommandInfo>>(answer)? }).ok() ?? [], .Err(reason) => return .Some("$name: $reason") }
+        if !commands.any({ info => info.name == level_commands.REPAIR_COMMAND }) { return .Some("$name edits this level, and its build is older than this command. Start the game again") }
+        // The game does the dry run too, because only it knows what a person has locked and if somebody else has written its file.
+        let is_saved = match game.change(level_commands.REPAIR_COMMAND, "{\"changes\":${std.json.encode(repair.plan.changes)},\"is_dry\":$is_dry}") {
+            .Ok(answer) => if (try { std.json.decode<RepairReply>(answer)? }).ok() is .Some(reply) { reply.is_saved } else { false }
+            .Err(reason) => return .Some("$name: $reason")
+        }
+        // It saves only when it holds no other changes, so with them the file stays as it is. After a dry run nothing is saved.
+        let saves = if is_dry { game.is_saved } else { is_saved }
+        repair.plan.changes_file = saves
+        repair.plan.is_saved = is_saved
+        let others = if saves { "" } else { ". It holds other changes that are not saved, so ${if is_dry { "it would not save these either" } else { "these are not saved either" }}" }
+        run.notes.push(if is_dry { "$name edits $level and would make the changes$others" } else { "$name edits $level and has made the changes. One undo takes them all back$others" })
+    } else if !game.is_saved { run.notes.push("$name edits $level and holds changes that are not saved. The repair counts with them") }
+    run.repairs.push(move repair)
+    .None
+}
+
+priv fn read_level(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+    .Ok(std.text.from_utf8_lossy(bytes))
+}
+
+// Why nobody but a person changes this file now, or nothing. In a project with a record a change from outside waits for the answer of a person.
+priv fn record_refusal(path: str) -> Option<str> needs { std.sys.Fs } {
+    let root = folder_of(path)
+    while root != "." && root != "/" {
+        if saved_files.has_record(root) {
+            let inner = "${path[root.len() + 1..]}"
+            let difference = saved_files.difference_of(root, inner)?
+            return .Some("${saved_files.OutsideChange { path: inner, difference }.line()}. $PERSON_DECIDES")
+        }
+        root = folder_of(root)
+    }
+    .None
+}
+
+// The check after the real run names what is left.
+fn RepairRun.take_report(mut run: RepairRun, move report: scene_checks.Report) {
+    for repair in run.repairs { repair.explain(mut report.findings) }
+    run.left = report.faults()
+    run.report = move report
+}
+
+// The changes first, then what is left. Only the plan names what is left in a game that has not saved its level.
+fn print_run(run: RepairRun, is_dry: bool, shows_passed: bool) needs { std.sys.Stdio } {
+    for repair in run.repairs {
+        let lines = if repair.plan.changes_file || repair.plan.changes.len() == 0 { repair.plan.lines() } else { repair.lines() }
+        for line in lines { print_line(line) }
+    }
+    for note in run.notes { print_line("note  $note") }
+    for problem in run.problems { print_line("STOP  $problem") }
+    if !is_dry { return print_report(run.report, shows_passed) }
+    for fault in run.left { print_line(fault.line()) }
+    print_line("dry run: ${count_of(run.report.levels.len(), "level")}, ${count_of(run.report.faults().len(), "fault")} now, ${run.left.len()} after the repair")
+}

@@ -1,0 +1,95 @@
+namespace model_renderer
+
+// A model that is built from the ground up. Everything below `height` looks finished. That is a height in the world, in metres.
+// A band of `band_width` metres on the cut glows in `band_color`, brightest at the cut. `darkness`, from 0 to 1, darkens the surface above the cut, and above the band lines in `grid_color` lie `grid_spacing` metres apart.
+// `strength` is the light of the band and the grid, on the scale of `ModelInstance.emissive_strength`. White paper in the sun has about 3 there, and SANG adds these colours to a picture where it has 1.
+// A height above the model ends the effect. The other numbers and the colours have no source.
+@derive(Copy, Eq) pub struct Rebuild {
+    pub height: f32
+    pub band_width: f32 = 0.3
+    pub band_color: Tint = Tint.from_hex(0x4dd9ff)
+    pub grid_color: Tint = Tint.from_hex(0x2673ff)
+    pub grid_spacing: f32 = 0.5
+    pub darkness: f32 = 0.9
+    pub strength: f32 = 3.0
+}
+
+// SANG (MIT, sang/gpu_wgsl_geometry.blood, `apply_instance_fx`) takes no band and no spacing below this.
+priv const MIN_REBUILD_SIZE: f32 = 0.01
+
+// Free in each pass that draws models. Only the shadows near the camera have it, in a pass of their own.
+priv const REBUILD_SLOT: u64 = 28
+// Float 18 of a row with this bit holds the number of its instance in the lower 24 bits. The other rows have the colour of their own light there, and `RebuildData.own_light` keeps it for this one.
+priv const REBUILD_BIT: u32 = 1 << 29
+priv const REBUILD_NUMBER: u32 = EDGE_BAND_BIT - 1
+
+// The colours are those of a screen. The last number of `band` is the height of the cut, and that of `grid` counts the lines in one metre.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+pub struct RebuildData {
+    pub band: simd<f32, 4>
+    pub grid: simd<f32, 4>
+    pub band_width: f32
+    pub darkness: f32
+    pub strength: f32
+    pub own_light: u32
+}
+
+// The place of an instance in `rebuilds` is the number of its slot, so its row stays the same while the cut moves.
+@derive(Copy) struct RebuildingInstance { number: u64, data: RebuildData }
+
+pub fn rebuild_shader_header() -> platform.ShaderHeader {
+    let bits = "static const uint INSTANCE_REBUILDS = $REBUILD_BIT, REBUILD_NUMBER = $REBUILD_NUMBER;"
+    platform.ShaderHeader { shader: "model_rebuild", slang: "$bits\n${platform.shader_struct<RebuildData>()}\n${platform.slang_buffer("RebuildData", "rebuilds", REBUILD_SLOT)}\n" }
+}
+
+fn Rebuild.shader_data(rebuild: Rebuild, own_light: Tint) -> RebuildData {
+    let (band_red, band_green, band_blue) = rebuild.band_color.channels()
+    let (grid_red, grid_green, grid_blue) = rebuild.grid_color.channels()
+    RebuildData {
+        band: platform.float4(band_red, band_green, band_blue, rebuild.height)
+        grid: platform.float4(grid_red, grid_green, grid_blue, 1.0 / std.f32.max(rebuild.grid_spacing, MIN_REBUILD_SIZE))
+        band_width: std.f32.max(rebuild.band_width, MIN_REBUILD_SIZE), darkness: std.f32.clamp(rebuild.darkness, 0.0, 1.0), strength: std.f32.max(rebuild.strength, 0.0), own_light: own_light.pack()
+    }
+}
+
+// Tells if a part of the model stands above the cut. `top` is the highest point of its box.
+fn ModelInstance.is_rebuilding(instance: ModelInstance, top: f32) -> bool { if instance.rebuild is .Some(rebuild) { rebuild.height < top } else { false } }
+
+fn mark_rebuilding(mut row: [f32], number: u64) {
+    row[OWN_LIGHT_FLOAT] = std.f32.from_bits((row[OWN_LIGHT_FLOAT].to_bits() & ~REBUILD_NUMBER) | REBUILD_BIT | number.to_u32())
+}
+
+fn Renderer.collect_rebuilding(mut renderer: Renderer, instances: Instances) {
+    renderer.rebuilding.clear()
+    for number in 0..renderer.blocks.len() {
+        let rest = renderer.blocks[number].drawn & renderer.blocks[number].bits.rebuilding
+        while rest != 0 {
+            let index = number * ROWS_PER_BLOCK + rest.trailing_zeros()
+            rest &= rest - 1
+            let instance: view ModelInstance = instances.slots[index].instance
+            let .Some(rebuild) = instance.rebuild else { continue }
+            renderer.rebuilding.push(RebuildingInstance { number: index, data: rebuild.shader_data(instance.emissive_color) })
+        }
+    }
+}
+
+// Writes only the places that a shader reads.
+fn Renderer.write_rebuilding(mut renderer: Renderer) needs { platform.Rt } {
+    if renderer.rebuilding.is_empty() { return }
+    let size = platform.shader_size<RebuildData>()
+    let last = renderer.rebuilding[renderer.rebuilding.len() - 1].number
+    let buffer = renderer.rebuild_buffers.next_buffer((last + 1) * size)
+    for own in renderer.rebuilding { buffer.write_values(own.number * size, [own.data]) }
+}
+
+fn Renderer.bind_rebuilding(renderer: Renderer, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_vertex_buffer(REBUILD_SLOT, renderer.rebuild_buffers.current_buffer(), 0)
+    pass.set_fragment_buffer(REBUILD_SLOT, renderer.rebuild_buffers.current_buffer(), 0)
+}
+
+// As `update`, for a game that moves the cut in each frame. The tree of still surfaces holds no effect, so it stays as it is.
+pub fn Instances.set_rebuild(mut instances: Instances, handle: InstanceHandle, rebuild: Option<Rebuild>) {
+    assert instances.contains(handle)
+    instances.slots[handle.index].instance.rebuild = rebuild
+    instances.note_change(handle.index)
+}

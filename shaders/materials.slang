@@ -79,6 +79,15 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
     return is_behind ? -bumped : bumped;
 }
 
+// `lost` is the roughness that the lost bumps give a mirror, see modules/rendering/model_renderer/lost_bumps.blood. The rule of Toksvig for a material with a roughness of its own is then symmetric in both.
+[ForceInline] float rougher(float roughness, float lost) {
+    if (lost <= 0) return roughness;
+    float own = roughness * roughness, more = lost * lost;
+    own *= own;
+    more *= more;
+    return sqrt(sqrt(saturate(1 - (1 - own) * (1 - more) / max(1 - own * more, 1e-6))));
+}
+
 // In this order.
 [ForceInline] float3 occlusion_roughness_metal(float4 uv) {
     float3 numbers = float3(1, material_data.roughness, material_data.metallic);
@@ -87,6 +96,7 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
         numbers.yz *= texel.gb;
         if ((material_data.flags & MATERIAL_JOINS_OCCLUSION) != 0) numbers.x = texel.r;
     }
+    if ((material_data.flags & MATERIAL_HAS_LOST_BUMPS) != 0) numbers.y = rougher(numbers.y, sample_map(lost_bumps_map, NORMAL_MAP, place_on_map(NORMAL_MAP, uv)).r);
     if (has_map(OCCLUSION_MAP)) numbers.x = sample_map(occlusion_map, OCCLUSION_MAP, place_on_map(OCCLUSION_MAP, uv)).r;
     numbers.x = 1 + material_data.occlusion_strength * (numbers.x - 1);
     return numbers;
@@ -96,6 +106,25 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
 [ForceInline] float3 emission_of(float4 uv) {
     float3 emission = material_data.emission_cutoff.rgb;
     return has_map(EMISSION_MAP) ? emission * sample_map(emission_map, EMISSION_MAP, place_on_map(EMISSION_MAP, uv)).rgb : emission;
+}
+
+// The share of the emission that shows now at a place in the world. The rhythm follows the clock of the scene, and the phase shifts it.
+// SANG (MIT, sang/gpu_wgsl_geometry.blood, `skin_glow_emissive`). Breathe goes from 0.4 to 1 and takes 2 pi / 2.4 = 2.6 s. Flow sends a band from 0.18 to 1 through the model. Overdrive flickers by 0.32.
+[ForceInline] float glow_share(float3 position) {
+    uint mode = uint(material_data.glow.x);
+    float phase = material_data.glow.y;
+    if (mode == GLOW_BREATHE) return 0.70 + 0.30 * sin(view.time * 2.4 + phase);
+    if (mode == GLOW_FLOW) {
+        float band = 0.5 + 0.5 * sin(dot(position, float3(1.4, 4.6, 1.0)) - view.time * 3.6 + phase);
+        return 0.18 + 0.82 * band * band;
+    }
+    return 1.0 + 0.32 * sin(view.time * 24.0 + phase);
+}
+
+// A steady material keeps the bits of its emission.
+[ForceInline] float3 moving_emission(float4 uv, float3 position) {
+    float3 emission = emission_of(uv);
+    return uint(material_data.glow.x) == GLOW_STEADY ? emission : emission * glow_share(position);
 }
 
 [ForceInline] float transmission_of(float4 uv) {

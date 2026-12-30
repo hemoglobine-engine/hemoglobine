@@ -67,13 +67,25 @@ float4 film_table_fs(Full in) : SV_Target {
     return lerp(sample_linear(film_table, uv).rgb, sample_linear(film_table, uv + float2(1.0 / FILM_TABLE_SIZE, 0)).rgb, place.b - layer);
 }
 
+// The light in the size of the output, with the filter that the game chose.
+[ForceInline] float3 upscaled_light(float2 uv, float2 size) {
+    if (film.upscale_filter != UPSCALE_SOFT && film.upscale_filter != UPSCALE_SHARPENED) return grown(lit_picture, uv);
+    float3 soft = sample_linear(lit_picture, uv).rgb;
+    if (film.upscale_filter == UPSCALE_SOFT) return soft;
+    // The neighbours lie one pixel of the smaller picture away. The two shares are those of 96Ems, "SANG", gpu_wgsl_post.blood, `fs_downsample_sharp`. The light has no upper limit here, because the exposure and the curve of the film come later.
+    float2 texel = 1 / size;
+    float3 neighbours = sample_linear(lit_picture, uv + float2(0, -texel.y)).rgb + sample_linear(lit_picture, uv + float2(0, texel.y)).rgb
+                      + sample_linear(lit_picture, uv + float2(-texel.x, 0)).rgb + sample_linear(lit_picture, uv + float2(texel.x, 0)).rgb;
+    return max(soft * 1.36 - neighbours * 0.09, 0.0);
+}
+
 // The light that falls on the film.
 [ForceInline] float3 exposed_light(float2 pixel) {
     float2 uv = pixel * output_size.zw;
     uint width, height;
     // After the antialiasing the picture can be larger than the targets of the surfaces.
     lit_picture.GetDimensions(width, height);
-    float3 c = all(output_size.xy == float2(width, height)) ? lit_picture[uint2(pixel)].rgb : grown(lit_picture, uv);
+    float3 c = all(output_size.xy == float2(width, height)) ? lit_picture[uint2(pixel)].rgb : upscaled_light(uv, float2(width, height));
     c = lerp(c, sample_linear(spread_picture, uv).rgb, settings.spread_share) * settings.exposure * measured_exposure[uint2(0)].r;
     if (film.vignette > 0) {
         // The light falls with the fourth power of the cosine of its angle. A corner lies at the square root of 2, for each shape of the picture (Epic Games, "Unreal Engine" 4, PostProcessCommon.ush, `ComputeVignetteMask`).
@@ -105,7 +117,11 @@ static const float DITHER_RANKS[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 
 
 [ForceInline] float4 on_screen(float3 color, float2 pixel) {
     color = with_grain(color, pixel);
-    return float4(film.color_levels > 0 ? in_levels(color, pixel) : color + (hash21(pixel) - 0.5) / 255, 1);
+    if (film.color_levels > 0) return float4(in_levels(color, pixel), 1);
+    // Sum two centred uniforms. Use the grain's decorrelation offset but
+    // stay on the output pixel grid, independent of the film clock.
+    float noise = (hash21(pixel) - 0.5) + (hash21(pixel + float2(47, 113)) - 0.5);
+    return float4(color + noise * (film.dither_strength / 255), 1);
 }
 
 [ForceInline] float3 direct_curve(float3 light) { return film.tone_curve == TONE_CURVE_SOFT_TOE ? soft_toe(light) : fits(light); }
@@ -120,13 +136,18 @@ float4 show_graded_fs(Full in) : SV_Target { return on_screen(in_film_table(expo
 // Exposed light still distinguishes intensities that the SDR shoulder merges.
 // Reinhard on the excess above paper, scaled to the available extra range:
 // at zero excess the gain is one, at infinity it tends to headroom.
-[ForceInline] float4 linear_output(float3 light, float3 color, float2 pixel) {
-    float3 base = to_linear(saturate(on_screen(color, pixel).rgb));
+[ForceInline] float highlight_gain(float3 light) {
     float room = film.display.y - 1;
     float excess = max(max(light.r, max(light.g, light.b)) - 1, 0.0);
-    float gain = room > 0 ? 1 + room * (excess / (room + excess)) : 1;
+    return room > 0 ? 1 + room * (excess / (room + excess)) : 1;
+}
+
+[ForceInline] float4 linear_color(float3 color, float gain, float2 pixel) {
+    float3 base = to_linear(saturate(on_screen(color, pixel).rgb));
     return float4(base * gain * film.display.x, 1);
 }
+
+[ForceInline] float4 linear_output(float3 light, float3 color, float2 pixel) { return linear_color(color, highlight_gain(light), pixel); }
 
 [shader("fragment")]
 float4 show_linear_fs(Full in) : SV_Target {
@@ -138,6 +159,28 @@ float4 show_linear_fs(Full in) : SV_Target {
 float4 show_graded_linear_fs(Full in) : SV_Target {
     float3 light = exposed_light(in.at.xy);
     return linear_output(light, in_film_table(light), in.at.xy);
+}
+
+// With FXAA the last step has two halves. The first gives the colours without noise, and the gain of an HDR screen in the alpha. The second adds the noise to the picture with smooth edges, which stands in the place of the light.
+[shader("fragment")]
+float4 film_colors_fs(Full in) : SV_Target {
+    float3 light = exposed_light(in.at.xy);
+    return float4(to_srgb(direct_curve(light)), highlight_gain(light));
+}
+
+[shader("fragment")]
+float4 film_graded_colors_fs(Full in) : SV_Target {
+    float3 light = exposed_light(in.at.xy);
+    return float4(in_film_table(light), highlight_gain(light));
+}
+
+[shader("fragment")]
+float4 film_noise_fs(Full in) : SV_Target { return on_screen(lit_picture[uint2(in.at.xy)].rgb, in.at.xy); }
+
+[shader("fragment")]
+float4 film_noise_linear_fs(Full in) : SV_Target {
+    float4 color = lit_picture[uint2(in.at.xy)];
+    return linear_color(color.rgb, color.a, in.at.xy);
 }
 
 // A linear inspection target uses 1 for paper. The uncompressed original

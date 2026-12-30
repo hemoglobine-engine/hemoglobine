@@ -5,6 +5,9 @@ priv const BOX_TRIANGLES: u64 = 12
 priv const CYLINDER_TRIANGLES: u64 = 252
 priv const BALL_TRIANGLES: u64 = 4096
 priv const LARGEST_NUMBER: f32 = 100_000.0
+priv const MOST_PUSHES: u64 = 24
+// What a repair leaves between two things that stood in each other.
+priv const REPAIR_GAP: f32 = 0.01
 
 // An object of a level as boxes and triangles. `look` is the index of its kind.
 struct Thing {
@@ -20,6 +23,7 @@ struct Thing {
     // The box around each part.
     boxes: Vec<math.Aabb>
     is_mesh: bool
+    is_character: bool = false
     triangle_count: u64
     page_height: Option<f32> = .None
 }
@@ -64,6 +68,15 @@ fn new_model_thing(object: levels.LevelObject<str, std.json.Value>, look: u64, m
     }
 }
 
+// A character moves, so it counts as the box around its rest pose.
+fn new_character_thing(object: levels.LevelObject<str, std.json.Value>, look: u64, mesh: ModelMesh) -> Thing {
+    let size = mesh.bounds.max.sub(mesh.bounds.min).mul(object.scale)
+    let turn = object.orientation()
+    let (x, y, z) = (turn.mul_vec3(math.Vec3.X.scale(size.x * 0.5)), turn.mul_vec3(math.Vec3.Y.scale(size.y * 0.5)), turn.mul_vec3(math.Vec3.Z.scale(size.z * 0.5)))
+    let part = Part { kind: .Box, center: object.position.add(turn.mul_vec3(mesh.bounds.center().mul(object.scale))), x, y, z }
+    Thing { id: object.id.number, name: object_name(object), look, position: object.position, turn, scale: object.scale, size, bounds: part.bounds(), parts: [part], boxes: [part.bounds()], is_mesh: false, is_character: true, triangle_count: mesh.triangle_count }
+}
+
 fn Thing.is_upright(thing: Thing) -> bool { thing.turn.mul_vec3(math.Vec3.Y).y > 0.9999 }
 
 priv fn overlap_in_ground(first: math.Aabb, second: math.Aabb) -> bool { first.min.x <= second.max.x && second.min.x <= first.max.x && first.min.z <= second.max.z && second.min.z <= first.max.z }
@@ -88,6 +101,79 @@ priv fn Thing.parts_near(thing: Thing, area: math.Aabb) -> Vec<(Part, math.Aabb)
     let near: Vec<(Part, math.Aabb)> = []
     for i in 0..thing.parts.len() { if thing.boxes[i].intersects(area) { near.push((thing.parts[i], thing.boxes[i])) } }
     near
+}
+
+priv fn moved_box(box: math.Aabb, offset: math.Vec3) -> math.Aabb { math.Aabb.new(box.min.add(offset), box.max.add(offset)) }
+
+// How far a thing goes along a direction until it stands free of another one, or nothing when that is no shorter than `limit`.
+priv fn Thing.free_way(still: Thing, moving: Thing, direction: math.Vec3, limit: f32, skin: f32) -> Option<f32> {
+    let way: f32 = 0.0
+    for _ in 0..MOST_PUSHES {
+        let offset = direction.scale(way)
+        let near = still.parts_near(moved_box(moving.bounds, offset))
+        let next = way
+        for i in 0..moving.parts.len() {
+            let box = moved_box(moving.boxes[i], offset)
+            if !box.intersects(still.bounds) { continue }
+            for (part, bounds) in near {
+                // Most parts end before the one that counts, and that is cheap to know.
+                if !box.intersects(bounds) || longest_exit(part, moving.parts[i], direction) <= next { continue }
+                next = exit_distance(part, moving.parts[i], direction, next, limit, skin)
+                if next >= limit { return .None }
+            }
+        }
+        if next <= way { return .Some(way) }
+        way = next
+    }
+    .None
+}
+
+priv fn Thing.shortest_way(large: Thing, small: Thing, directions: [math.Vec3], skin: f32) -> Option<(math.Vec3, f32)> {
+    let best: Option<(math.Vec3, f32)> = .None
+    let shortest = std.f32.INFINITY
+    for direction in directions { if large.free_way(small, direction, shortest, skin) is .Some(way) {
+        shortest = way
+        best = .Some((direction, way))
+    } }
+    best
+}
+
+// Two boxes part along one of their sides, and two round things along the line between their middles.
+priv fn Thing.level_directions(large: Thing, small: Thing, found: Overlap) -> Vec<math.Vec3> {
+    let directions: Vec<math.Vec3> = []
+    for side in [found.direction, small.bounds.center().sub(large.bounds.center()), large.turn.mul_vec3(math.Vec3.X), large.turn.mul_vec3(math.Vec3.Z), small.turn.mul_vec3(math.Vec3.X), small.turn.mul_vec3(math.Vec3.Z)] {
+        let flat = math.Vec3.new(side.x, 0.0, side.z).normalize_or_zero()
+        if flat == math.Vec3.ZERO || directions.any({ known => known.dot(flat).abs() > 0.9999 }) { continue }
+        directions.push(flat)
+        directions.push(flat.neg())
+    }
+    directions
+}
+
+// The way on which the smaller thing leaves the larger one. What has sunk into the thing below it goes up until it stands on it. Anything else goes level, by the shortest way and a gap.
+// `ground` is the height of the ground under the smaller one.
+fn Thing.way_out(large: Thing, small: Thing, found: Overlap, ground: f32, skin: f32) -> Option<math.Vec3> {
+    let sides = large.level_directions(small, found)
+    // A short way at the start ends the search along the others early.
+    let lies = found.direction.y.abs() > STANDING_SHARE
+    let directions: Vec<math.Vec3> = if lies { [math.Vec3.Y] } else { [] }
+    for side in sides { directions.push(side) }
+    if !lies { directions.push(math.Vec3.Y) }
+    let (direction, way) = large.shortest_way(small, directions, skin)?
+    if direction != math.Vec3.Y { return .Some(direction.scale(way + skin + REPAIR_GAP)) }
+    // With a shorter way down that ends above the ground it hangs from below in the other thing, as a lamp in a ceiling, and has no floor there.
+    let hangs = if large.free_way(small, math.Vec3.NEG_Y, way, skin) is .Some(down) { small.bounds.min.y - down > ground } else { false }
+    if !hangs { return .Some(math.Vec3.Y.scale(way + skin)) }
+    let (side, distance) = large.shortest_way(small, sides, skin)?
+    .Some(side.scale(distance + skin + REPAIR_GAP))
+}
+
+// How far the larger thing goes up until it stands on the smaller one, or nothing when the smaller one does not carry it or `limit` is shorter.
+fn Thing.rise_from(large: Thing, small: Thing, ground: f32, limit: f32, skin: f32) -> Option<f32> {
+    let middle = large.bounds.center()
+    let is_above = large.bounds.min.y > small.bounds.min.y + skin && middle.x >= small.bounds.min.x && middle.x <= small.bounds.max.x && middle.z >= small.bounds.min.z && middle.z <= small.bounds.max.z
+    if !is_above || small.bounds.min.y - ground > skin { return .None }
+    .Some(small.free_way(large, math.Vec3.Y, limit, skin)? + skin)
 }
 
 // Each pair of objects of which one lies over, under or in the other.

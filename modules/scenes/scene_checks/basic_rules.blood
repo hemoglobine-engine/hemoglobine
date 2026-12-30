@@ -2,16 +2,22 @@ namespace scene_checks
 
 priv const SMALLEST_SCALE: f32 = 0.001
 priv const LARGEST_SCALE: f32 = 1000.0
+// From the rule suspicious_scale of SANG. A model outside of these was probably made in another unit.
+priv const SMALLEST_MODEL_SCALE: f32 = 0.1
+priv const LARGEST_MODEL_SCALE: f32 = 10.0
 priv const TWIN_DISTANCE: f32 = 0.01
 priv const TWIN_TURN: f32 = 0.9999
 // Rounding in a file moves a side by less than this.
 priv const FIELD_TOLERANCE: f32 = 0.01
+// From the rule light_without_fixture of SANG.
+priv const FIXTURE_DISTANCE: f32 = 2.0
 priv const NUMBER_KEYS: [str; 7] = ["position", "rotation", "scale", "size", "radius", "height", "heading"]
 
 // A level file that is being checked, with its text as JSON.
 struct Subject { path: str, name: str, value: std.json.Value, level: levels.Level<str, std.json.Value>, problems: Vec<levels.LevelProblem> }
 
-struct ModelFile { mesh: Option<ModelMesh>, problem: str }
+// Only a character has clips.
+struct ModelFile { mesh: Option<ModelMesh>, problem: str, clips: Vec<str> = [] }
 
 fn Subject.new(path: str, move value: std.json.Value) -> Subject needs { std.sys.Fs } {
     let problems: Vec<levels.LevelProblem> = []
@@ -51,7 +57,7 @@ fn Subject.arrange(mut subject: Subject, table: levels.KindTable, rules: RuleSet
     run.count = [object.id for object in subject.level.objects if object.relations.is_some()].len()
     if run.count == 0 && !subject.level.has_parents() { return }
     let bounds: Map<str, math.Aabb> = Map.new()
-    for look in table.looks { if look.body is .Model(file) { if model_files.get_view(join_path(folder, file)) is .Some(model) { if model.mesh is .Some(mesh) { bounds.insert(file.clone(), mesh.bounds) } } } }
+    for look in table.looks { if model_files.get_view(join_path(folder, look.file())) is .Some(model) { if model.mesh is .Some(mesh) { bounds.insert(look.file(), mesh.bounds) } } }
     subject.level.layout = levels.Layout.new(table, rules.walker, { file => bounds.get_cloned(file) })
     for fault in subject.level.arrange() {
         let name = subject.level.object_name(fault.id)
@@ -86,6 +92,57 @@ fn Subject.check_numbers(subject: Subject, mut findings: Vec<Finding>) {
     rows.finish(mut findings)
     run.finish(mut findings)
 }
+
+// The things of a prefab are in the level too, with the clip that their instance gives them.
+fn Subject.check_clips(subject: Subject, table: levels.KindTable, model_files: Map<str, ModelFile>, folder: str, mut findings: Vec<Finding>) {
+    let run = subject.begin("clip", "characters with a known clip")
+    for object in subject.level.objects {
+        if object.clip == "" { continue }
+        let .Some(index) = table.find(object.kind) else { continue }
+        let (name, file) = (object_name(object), table.looks[index].file())
+        let clips: Vec<str> = []
+        if file != "" {
+            // A file that nobody can read is a fault of the rule `model`.
+            let .Some(model) = model_files.get_view(join_path(folder, file)) else { continue }
+            if model.mesh.is_none() { continue }
+            clips = model.clips.clone()
+        }
+        run.count += 1
+        if character_mesh.find_clip_name(clips, object.clip).is_some() { continue }
+        let text = if file == "" { "$name names the clip ${object.clip}, but its kind ${object.kind} is a plain shape without a model" } else if clips.len() == 0 { "$name names the clip ${object.clip}, but the model $file has no clips" } else { "$name names the clip ${object.clip}, which the model $file does not have. Its clips: ${std.text.join(clips, ", ")}" }
+        run.fail_with(name, .Some(object.id.number), object.clip, .None, text)
+        run.mend_with(subject.plan_clip(object.id.number))
+    }
+    if run.count > 0 { run.finish(mut findings) }
+}
+
+// Games stretch plain shapes on purpose, so only models count, each with its final scale in the level.
+fn Subject.check_scales(subject: Subject, table: levels.KindTable, mut findings: Vec<Finding>) {
+    let run = subject.begin("scale", "placed models")
+    for object in subject.level.objects {
+        let .Some(index) = table.find(object.kind) else { continue }
+        if table.looks[index].body is .Shape { .. } { continue }
+        run.count += 1
+        let worst: Option<(str, Measure)> = .None
+        for (side, factor) in [("width", object.scale.x), ("height", object.scale.y), ("depth", object.scale.z)] {
+            // `number` names these.
+            if !(factor >= SMALLEST_SCALE && factor <= LARGEST_SCALE) { continue }
+            // The product of two scales can miss a limit by its last digit.
+            let measured = rounded(factor).to_f32()
+            let measure = if measured < 1.0 { at_least(measured, SMALLEST_MODEL_SCALE) } else { at_most(measured, LARGEST_MODEL_SCALE) }
+            if measure.passes() { continue }
+            if worst is .Some((_, known)) { if known.times_off() >= measure.times_off() { continue } }
+            worst = .Some(("$side", measure))
+        }
+        let .Some((side, measure)) = worst else { continue }
+        let name = object_name(object)
+        run.fail_with(name, .Some(object.id.number), "", .Some(measure), "$name has the scale ${rounded(measure.measured)} in its $side, and a model needs ${if measure.limit == .AtLeast { "at least" } else { "at most" }} ${rounded(measure.allowed)}. Change the model instead")
+        run.mend_with(subject.plan_scale(object.id.number))
+    }
+    run.finish(mut findings)
+}
+
+priv fn Measure.times_off(measure: Measure) -> f32 { if measure.limit == .AtLeast { measure.allowed / measure.measured } else { measure.measured / measure.allowed } }
 
 priv fn limit_words(measure: Measure) -> str { if measure.limit == .AtLeast { "it needs at least ${rounded(measure.allowed)}" } else { "it can be at most ${rounded(measure.allowed)}" } }
 
@@ -160,6 +217,17 @@ fn Subject.build_scene(subject: Subject, table: levels.KindTable, model_files: M
                     meshes.fail_with(name, id, "", .None, "$name needs the model $file: ${model.problem}")
                 }
             }
+            .Character { file } => {
+                let path = join_path(folder, file)
+                let .Some(model) = model_files.get_view(path) else { continue }
+                if model.mesh is .Some(mesh) {
+                    meshes.count += 1
+                    scene.things.push(new_character_thing(object, index, mesh))
+                } else {
+                    meshes.file = path.clone()
+                    meshes.fail_with(name, id, "", .None, "$name needs the character $file: ${model.problem}")
+                }
+            }
         }
     }
     kinds.finish(mut findings)
@@ -194,7 +262,8 @@ fn Subject.check_places(subject: Subject, scene: Scene, table: levels.KindTable,
         if is_twin(large, small) {
             let distance = large.position.distance(small.position)
             twins.fail_with(small.name, .Some(small.id), large.name, .Some(at_least(distance, TWIN_DISTANCE)), "${small.name} stands at the same place as ${large.name}: ${meters(distance)} apart, and at least ${meters(TWIN_DISTANCE)} is needed")
-        } else { check_overlap(large, small, table, rules, mut overlaps) }
+            twins.mend_with(Repair { stays: "remove one of the two or move it" })
+        } else { subject.check_overlap(large, small, if table.field.is_some() { scene.ground_under(small) } else { -std.f32.INFINITY }, table, rules, mut overlaps) }
         if table.field.is_none() { continue }
         for (upper, lower) in [(first, second), (second, first)] {
             let best = scene.things[upper].fall_onto(scene.things[lower], falls[upper].0, rules.overlap_tolerance)
@@ -218,7 +287,7 @@ priv fn is_twin(first: Thing, second: Thing) -> bool {
     first.look == second.look && first.position.distance(second.position) < TWIN_DISTANCE && first.scale.distance(second.scale) < TWIN_DISTANCE && first.turn.dot(second.turn).abs() > TWIN_TURN
 }
 
-priv fn check_overlap(large: Thing, small: Thing, table: levels.KindTable, rules: RuleSet, mut run: RuleRun) {
+priv fn Subject.check_overlap(subject: Subject, large: Thing, small: Thing, ground: f32, table: levels.KindTable, rules: RuleSet, mut run: RuleRun) {
     let found = large.overlap_with(small)
     if found.depth <= 0.0 { return }
     let measure = at_most(found.depth, rules.overlap_tolerance)
@@ -229,10 +298,13 @@ priv fn check_overlap(large: Thing, small: Thing, table: levels.KindTable, rules
     if can_join(table.looks[large.look], table.looks[small.look]) {
         // Walls meet at corners. Two in one line that run into each other are a fault.
         let joint = at_most(shared_length(large, small), std.f32.max(large.thickness(), small.thickness()) + rules.overlap_tolerance)
-        if !joint.passes() { run.fail_with(small.name, .Some(small.id), large.name, .Some(joint), "${small.name} runs ${meters(joint.measured)} along inside of ${large.name}, and a joint can have ${meters(joint.allowed)}") }
+        if joint.passes() { return }
+        run.fail_with(small.name, .Some(small.id), large.name, .Some(joint), "${small.name} runs ${meters(joint.measured)} along inside of ${large.name}, and a joint can have ${meters(joint.allowed)}")
+        run.mend_with(Repair { stays: "shorten one of the two" })
         return
     }
     run.fail_with(small.name, .Some(small.id), large.name, .Some(measure), "${small.name} stands ${meters(measure.measured)} deep in ${large.name}, and ${meters(measure.allowed)} is allowed")
+    run.mend_with(subject.plan_way_out(large, small, found, ground, rules.overlap_tolerance))
 }
 
 priv fn can_join(look: levels.KindLook, other: levels.KindLook) -> bool { look.may_join.any({ name => name == other.name }) || other.may_join.any({ name => name == look.name }) }
@@ -247,12 +319,61 @@ priv fn Subject.check_ground(subject: Subject, scene: Scene, table: levels.KindT
         floats.count += 1
         sinks.count += 1
         let gap = at_most(std.f32.max(falls[i].0, 0.0), look.may_hover + rules.gap_tolerance)
-        if !gap.passes() { floats.fail_with(thing.name, .Some(thing.id), below, .Some(gap), "${thing.name} hangs ${meters(gap.measured)} above $below, and ${meters(gap.allowed)} is allowed") } else if gap.measured > 0.001 { floats.pass(thing.name, thing.id, "", gap) }
+        if !gap.passes() {
+            floats.fail_with(thing.name, .Some(thing.id), below, .Some(gap), "${thing.name} hangs ${meters(gap.measured)} above $below, and ${meters(gap.allowed)} is allowed")
+            floats.mend_with(subject.plan_move(thing.id, math.Vec3.new(0.0, look.may_hover - gap.measured, 0.0)))
+        } else if gap.measured > 0.001 { floats.pass(thing.name, thing.id, "", gap) }
         let depth = at_most(std.f32.max(scene.ground_under(thing) - thing.bounds.min.y, 0.0), look.may_sink + rules.gap_tolerance)
-        if !depth.passes() { sinks.fail_with(thing.name, .Some(thing.id), "the ground", .Some(depth), "${thing.name} stands ${meters(depth.measured)} deep in the ground, and ${meters(depth.allowed)} is allowed") } else if depth.measured > 0.001 { sinks.pass(thing.name, thing.id, "", depth) }
+        if !depth.passes() {
+            sinks.fail_with(thing.name, .Some(thing.id), "the ground", .Some(depth), "${thing.name} stands ${meters(depth.measured)} deep in the ground, and ${meters(depth.allowed)} is allowed")
+            sinks.mend_with(subject.plan_move(thing.id, math.Vec3.new(0.0, depth.measured - look.may_sink, 0.0)))
+        } else if depth.measured > 0.001 { sinks.pass(thing.name, thing.id, "", depth) }
     }
     floats.finish(mut findings)
     sinks.finish(mut findings)
+}
+
+// A lamp shines from a model that a player sees. Plain shapes cannot glow in a level, so they do not count.
+fn Subject.check_fixtures(subject: Subject, scene: Scene, mut findings: Vec<Finding>) {
+    let run = subject.begin("fixture", "lamps")
+    for group in subject.level.groups {
+        if !(group.fixture is .Some(.Lamp(_))) { continue }
+        run.count += 1
+        let name = "${if group.name == "" { "Lamp" } else { group.name.clone() }} ${group.id.number}"
+        let (nearest, distance) = ("", std.f32.INFINITY)
+        for thing in scene.things {
+            if !(thing.is_mesh || thing.is_character) { continue }
+            let found = distance_to_box(thing.bounds, group.position)
+            if found < distance { nearest = thing.name.clone(); distance = found }
+        }
+        if nearest == "" {
+            run.fail_with(name, .Some(group.id.number), "", .None, "$name shines from empty air: the level has no model, and one within ${meters(FIXTURE_DISTANCE)} is needed")
+            continue
+        }
+        let measure = at_most(distance, FIXTURE_DISTANCE)
+        if measure.passes() { run.pass(name, group.id.number, nearest, measure) } else { run.fail_with(name, .Some(group.id.number), nearest, .Some(measure), "$name shines from empty air: the nearest model is $nearest, ${meters(distance)} away, and ${meters(FIXTURE_DISTANCE)} is allowed") }
+    }
+    run.finish(mut findings)
+}
+
+// Counts the models at full detail. The things of a prefab count once for each of its instances, and layers that are not loaded do not count.
+fn Subject.check_budget(subject: Subject, scene: Scene, rules: RuleSet, mut findings: Vec<Finding>) {
+    let (most_triangles, most_lamps) = rules.budget_of(subject.name)
+    let (triangles, lamps): (u64, u64) = (0, 0)
+    for thing in scene.things { if thing.is_mesh || thing.is_character { triangles += thing.triangle_count } }
+    for group in subject.level.groups { if group.fixture is .Some(.Lamp(_)) { lamps += 1 } }
+    for (rule, count, most, what) in [(TRIANGLE_RULE, triangles, most_triangles, "triangles in its models"), (LAMP_RULE, lamps, most_lamps, "lamps")] {
+        let finding = Finding { rule: "$rule", passed: count <= most, file: subject.path.clone(), level: subject.path.clone(), measured: .Some(count.to_f64()), limit: .AtMost, allowed: .Some(most.to_f64()), text: "${subject.name} has $count $what, and its budget is $most" }
+        // No single thing is at fault.
+        if !finding.passed { finding.object = subject.name.clone() }
+        findings.push(move finding)
+    }
+}
+
+// From a point to the nearest side of the box, and 0 inside of it.
+priv fn distance_to_box(box: math.Aabb, point: math.Vec3) -> f32 {
+    let (low, high) = (box.min.sub(point), point.sub(box.max))
+    math.Vec3.new(std.f32.max(std.f32.max(low.x, high.x), 0.0), std.f32.max(std.f32.max(low.y, high.y), 0.0), std.f32.max(std.f32.max(low.z, high.z), 0.0)).length()
 }
 
 priv fn Subject.check_field(subject: Subject, scene: Scene, field: levels.Field, mut findings: Vec<Finding>) {
@@ -265,7 +386,9 @@ priv fn Subject.check_field(subject: Subject, scene: Scene, field: levels.Field,
         run.count += 1
         let outside = std.f32.max(std.f32.max(field.min.x - min.x, max.x - field.max.x), std.f32.max(field.min.y - min.z, max.z - field.max.y))
         let measure = at_most(std.f32.max(outside, 0.0), FIELD_TOLERANCE)
-        if !measure.passes() { run.fail_with(name, .Some(id), "", .Some(measure), "$name reaches ${meters(outside)} out of the field, and ${meters(FIELD_TOLERANCE)} is allowed") }
+        if measure.passes() { continue }
+        run.fail_with(name, .Some(id), "", .Some(measure), "$name reaches ${meters(outside)} out of the field, and ${meters(FIELD_TOLERANCE)} is allowed")
+        run.mend_with(subject.plan_inside(id, min, max, field))
     }
     run.finish(mut findings)
 }

@@ -1,0 +1,285 @@
+namespace effects
+
+// Boxes for the eye alone: chips and splinters that fall, tumble, bounce and slide on the ground and on fixed scenery, come to rest and fade.
+// A step only asks the world. The pieces never touch each other, a character or a physical body.
+// Limits and times come from sang/debris.blood of SANG (github.com/96Ems/SANG, MIT).
+// SANG gives one impulse after the other, and small cubes then froze on an edge. So the impulses of a step add up here as they do in `rigid_bodies`.
+
+pub const MAX_DEBRIS: u64 = 128
+pub const DEBRIS_LIFETIME: f32 = 6.0
+pub const DEBRIS_FADE_TIME: f32 = 1.5
+// The ground and the fixed scenery.
+pub const DEBRIS_LAYERS: u32 = interfaces.GROUND_LAYER | interfaces.SOLID_LAYER
+
+priv const GRAVITY: f32 = 9.81
+priv const FIRST_SPIN: f32 = 5.0
+priv const BOUNCINESS: f32 = 0.22
+priv const MIN_BOUNCE_SPEED: f32 = 0.8
+priv const FRICTION: f32 = 0.55
+// Each corner is a small sphere, so it feels a surface before it is inside.
+priv const CORNER_RADIUS: f32 = 0.01
+priv const ALLOWED_OVERLAP: f32 = 0.004
+priv const MAX_CORRECTION: f32 = 0.02
+priv const CORRECTION_SHARE: f32 = 0.3
+priv const SUBSTEP_TRAVEL: f32 = 0.04
+priv const MAX_SUBSTEPS: u64 = 8
+priv const REST_SPEED: f32 = 0.05
+priv const REST_SPIN: f32 = 0.25
+priv const REST_OVERLAP: f32 = 0.012
+// Three corners carry a piece that stands by itself.
+priv const REST_CORNERS: u64 = 3
+// The manual of Box2D 2.4 suggests 8 rounds for the speeds.
+priv const SOLVER_ROUNDS: u64 = 8
+// These three are those of `rigid_bodies`: `Config.max_angular_speed`, `Config.seam_height` and `SIDE_NORMAL_LIMIT`.
+priv const MAX_SPIN: f32 = 50.0
+priv const SEAM_HEIGHT: f32 = 0.02
+priv const SIDE_NORMAL_LIMIT: f32 = 0.5
+priv const MIN_SLIDE_SPEED: f32 = 1.0e-4
+// Keeps the spin of a needle finite. SANG guards its inertia with the same number.
+priv const MIN_SQUARE: f32 = 1.0e-6
+
+// `size` is the whole box. `seed` gives the first spin. `kind` is the number of a look that the game keeps for its pieces.
+@derive(Copy) pub struct DebrisThrow {
+    pub size: math.Vec3
+    pub position: math.Vec3
+    pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub seed: u64 = 0
+    pub lifetime: f32 = DEBRIS_LIFETIME
+    pub kind: u64 = 0
+}
+
+@derive(Copy) pub struct DebrisPiece {
+    // The number of the throw. No other piece of this `Debris` ever has it.
+    pub number: u64
+    pub kind: u64
+    pub size: math.Vec3
+    pub position: math.Vec3
+    pub rotation: math.Quat
+    pub velocity: math.Vec3
+    pub spin: math.Vec3
+    pub age: f32 = 0.0
+    pub lifetime: f32
+    // A step only adds to the age of a piece at rest.
+    pub is_resting: bool = false
+    priv previous_position: math.Vec3
+    priv previous_rotation: math.Quat
+}
+
+// A corner on a surface. The impulses are those of a piece of 1 kg, because nothing else feels them.
+@derive(Copy) priv struct DebrisContact {
+    corner: u64
+    arm: math.Vec3
+    normal: math.Vec3
+    gap: f32
+    target_speed: f32
+    push: f32 = 0.0
+    drag: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+// A piece keeps its place in the list as long as it lives.
+pub struct Debris {
+    pub places: Vec<Option<DebrisPiece>>
+    pub thrown_count: u64 = 0
+    priv hits: Vec<interfaces.WorldHit> = []
+    priv contacts: Vec<DebrisContact> = []
+}
+
+pub fn Debris.new() -> Debris { Debris { places: Vec.from_fn(MAX_DEBRIS, { _ => Option<DebrisPiece>.None }) } }
+
+pub fn Debris.count(debris: Debris) -> u64 {
+    let count: u64 = 0
+    for place in debris.places { if place.is_some() { count += 1 } }
+    count
+}
+
+pub fn Debris.resting_count(debris: Debris) -> u64 {
+    let count: u64 = 0
+    for place in debris.places { if place is .Some(piece) { if piece.is_resting { count += 1 } } }
+    count
+}
+
+// Takes a free place, or that of the oldest piece when all are taken.
+pub fn Debris.throw(mut debris: Debris, thrown: DebrisThrow) {
+    let stream = rand.CellRandom.new((thrown.seed & 0xffff_ffff).to_u32(), (thrown.seed >> 32).to_u32(), 0, 0)
+    let spin_x = stream.range(-FIRST_SPIN, FIRST_SPIN)
+    let spin_y = stream.range(-FIRST_SPIN, FIRST_SPIN)
+    let spin_z = stream.range(-FIRST_SPIN, FIRST_SPIN)
+    let rotation = thrown.rotation.normalize_or_identity()
+    let place = debris.next_place()
+    debris.places[place] = .Some(DebrisPiece {
+        number: debris.thrown_count, kind: thrown.kind, size: thrown.size, position: thrown.position, rotation, velocity: thrown.velocity
+        spin: math.Vec3.new(spin_x, spin_y, spin_z), lifetime: thrown.lifetime, previous_position: thrown.position, previous_rotation: rotation
+    })
+    debris.thrown_count += 1
+}
+
+priv fn Debris.next_place(debris: Debris) -> u64 {
+    let oldest: u64 = 0
+    let lowest = std.u64.MAX
+    for i in 0..debris.places.len() {
+        let place = debris.places[i]
+        let .Some(piece) = place else { return i }
+        if piece.number < lowest {
+            oldest = i
+            lowest = piece.number
+        }
+    }
+    oldest
+}
+
+// One fixed step. The same throws before the same steps always give the same motion.
+// Give it the world that holds the ground and the fixed scenery, for example a `static_world.StaticWorld`. `mask` picks the layers in it that stop a piece.
+pub fn Debris.step<W: interfaces.WorldQueries>(mut debris: Debris, world: W, seconds: f32, mask: u32 = DEBRIS_LAYERS) {
+    for i in 0..debris.places.len() {
+        let place = debris.places[i]
+        let .Some(held) = place else { continue }
+        let piece = held
+        piece.age += seconds
+        if piece.age >= piece.lifetime {
+            debris.places[i] = .None
+            continue
+        }
+        piece.previous_position = piece.position
+        piece.previous_rotation = piece.rotation
+        if !piece.is_resting { debris.move_piece(mut piece, world, seconds, mask) }
+        debris.places[i] = .Some(piece)
+    }
+}
+
+priv fn Debris.move_piece<W: interfaces.WorldQueries>(mut debris: Debris, mut piece: DebrisPiece, world: W, seconds: f32, mask: u32) {
+    let reach = piece.size.length() * 0.5
+    let fastest = piece.velocity.length() + piece.spin.length() * reach
+    let substeps = std.num.min((fastest * seconds / SUBSTEP_TRAVEL).to_u64(), MAX_SUBSTEPS - 1) + 1
+    let dt = seconds / substeps.to_f32()
+    for _ in 0..substeps {
+        piece.velocity.y -= GRAVITY * dt
+        debris.find_contacts(piece, world, dt, mask)
+        debris.solve_contacts(mut piece)
+        let spin = piece.spin.length()
+        if spin > MAX_SPIN { piece.spin = piece.spin.scale(MAX_SPIN / spin) }
+        let shift = debris.push_out()
+        piece.position = piece.position.add(piece.velocity.scale(dt)).add(shift)
+        piece.rotation = piece.rotation.integrate(piece.spin, dt).normalize_or_identity()
+        if debris.carries(piece) {
+            piece.is_resting = true
+            piece.velocity = math.Vec3.ZERO
+            piece.spin = math.Vec3.ZERO
+            return
+        }
+    }
+}
+
+priv fn Debris.find_contacts<W: interfaces.WorldQueries>(mut debris: Debris, piece: DebrisPiece, world: W, dt: f32, mask: u32) {
+    debris.contacts.clear()
+    // Far from everything, one question answers for all eight corners.
+    let whole = interfaces.QueryShape.Sphere(piece.size.length() * 0.5 + CORNER_RADIUS)
+    interfaces.WorldQueries.find_overlaps(world, whole, piece.position, mask, mut debris.hits)
+    if debris.hits.is_empty() { return }
+    let half = piece.size.scale(0.5)
+    for corner in 0u64..8 {
+        let x = if (corner & 1) == 0 { -half.x } else { half.x }
+        let y = if (corner & 2) == 0 { -half.y } else { half.y }
+        let z = if (corner & 4) == 0 { -half.z } else { half.z }
+        let arm = piece.rotation.mul_vec3(math.Vec3.new(x, y, z))
+        let at = piece.position.add(arm)
+        interfaces.WorldQueries.find_overlaps(world, interfaces.QueryShape.Sphere(CORNER_RADIUS), at, mask, mut debris.hits)
+        let speed = piece.velocity.add(piece.spin.cross(arm))
+        for k in 0..debris.hits.len() {
+            let hit = debris.hits[k]
+            let (normal, gap) = surface_at(world, at, hit, mask)
+            let toward = speed.dot(normal)
+            // A corner that is not down yet may still go the rest of the way in this step.
+            let rest_of_way = if gap > 0.0 { -gap / dt } else { 0.0 }
+            let target_speed = if toward < -MIN_BOUNCE_SPEED { -BOUNCINESS * toward } else { rest_of_way }
+            debris.contacts.push(DebrisContact { corner, arm, normal, gap, target_speed })
+        }
+    }
+}
+
+// The side of a floor slab can be nearer to a corner than its top, and would stop a piece at the seam of two slabs. There the top counts.
+priv fn surface_at<W: interfaces.WorldQueries>(world: W, at: math.Vec3, hit: interfaces.WorldHit, mask: u32) -> (math.Vec3, f32) {
+    let gap = hit.distance + CORNER_RADIUS
+    if hit.normal.y.abs() > SIDE_NORMAL_LIMIT { return (hit.normal, gap) }
+    let inside = hit.point.sub(hit.normal.scale(CORNER_RADIUS))
+    let from = math.Vec3.new(inside.x, at.y + SEAM_HEIGHT, inside.z)
+    let .Some(top) = interfaces.WorldQueries.find_ground(world, from, SEAM_HEIGHT + CORNER_RADIUS, mask) else { return (hit.normal, gap) }
+    if top.id != hit.id { return (hit.normal, gap) }
+    (top.normal, (at.y - top.point.y) * top.normal.y)
+}
+
+// How much an impulse at the end of an arm turns a solid box of 1 kg.
+priv fn DebrisPiece.spin_from(piece: DebrisPiece, twist: math.Vec3) -> math.Vec3 {
+    let square = piece.size.mul(piece.size)
+    let own = piece.rotation.conjugate().mul_vec3(twist)
+    let x = own.x * 12.0 / std.f32.max(square.y + square.z, MIN_SQUARE)
+    let y = own.y * 12.0 / std.f32.max(square.x + square.z, MIN_SQUARE)
+    let z = own.z * 12.0 / std.f32.max(square.x + square.y, MIN_SQUARE)
+    piece.rotation.mul_vec3(math.Vec3.new(x, y, z))
+}
+
+priv fn DebrisPiece.take_impulse(mut piece: DebrisPiece, arm: math.Vec3, impulse: math.Vec3) {
+    piece.velocity = piece.velocity.add(impulse)
+    piece.spin = piece.spin.add(piece.spin_from(arm.cross(impulse)))
+}
+
+// The impulse along a direction that changes the speed of a corner by 1.
+priv fn DebrisPiece.impulse_per_speed(piece: DebrisPiece, arm: math.Vec3, direction: math.Vec3) -> f32 {
+    let twist = arm.cross(direction)
+    1.0 / (1.0 + twist.dot(piece.spin_from(twist)))
+}
+
+// The push of a contact never pulls, and its friction stays below its share of the push. Both limits hold for the sum of all rounds.
+priv fn Debris.solve_contacts(mut debris: Debris, mut piece: DebrisPiece) {
+    for _ in 0..SOLVER_ROUNDS {
+        for i in 0..debris.contacts.len() {
+            let contact = debris.contacts[i]
+            let arm = contact.arm
+            let away = piece.velocity.add(piece.spin.cross(arm)).dot(contact.normal)
+            let push = std.f32.max(contact.push + (contact.target_speed - away) * piece.impulse_per_speed(arm, contact.normal), 0.0)
+            piece.take_impulse(arm, contact.normal.scale(push - contact.push))
+            debris.contacts[i].push = push
+            let speed = piece.velocity.add(piece.spin.cross(arm))
+            let slide = speed.sub(contact.normal.scale(speed.dot(contact.normal)))
+            let slide_speed = slide.length()
+            if slide_speed <= MIN_SLIDE_SPEED { continue }
+            let per_speed = piece.impulse_per_speed(arm, slide.scale(1.0 / slide_speed))
+            let drag = contact.drag.sub(slide.scale(per_speed))
+            let limit = FRICTION * push
+            let strength = drag.length()
+            if strength > limit { drag = drag.scale(limit / strength) }
+            piece.take_impulse(arm, drag.sub(contact.drag))
+            debris.contacts[i].drag = drag
+        }
+    }
+}
+
+// Moves the piece out of what it has entered, a share in each step. A contact counts what those before it have moved already.
+priv fn Debris.push_out(debris: Debris) -> math.Vec3 {
+    let shift = math.Vec3.ZERO
+    for contact in debris.contacts {
+        let depth = -contact.gap - shift.dot(contact.normal) - ALLOWED_OVERLAP
+        if depth > 0.0 { shift = shift.add(contact.normal.scale(std.f32.min(depth, MAX_CORRECTION) * CORRECTION_SHARE)) }
+    }
+    shift
+}
+
+priv fn Debris.carries(debris: Debris, piece: DebrisPiece) -> bool {
+    if piece.velocity.length() >= REST_SPEED || piece.spin.length() >= REST_SPIN { return false }
+    let corners: u64 = 0
+    // Without a push from below, a tile that lies flat against a wall would stay in the air.
+    let is_lifted = false
+    for contact in debris.contacts {
+        if -contact.gap > REST_OVERLAP { return false }
+        if contact.push <= 0.0 { continue }
+        corners |= 1u64 << contact.corner
+        if contact.normal.y > SIDE_NORMAL_LIMIT { is_lifted = true }
+    }
+    is_lifted && corners.popcount() >= REST_CORNERS
+}
+
+// Where the piece is between its last two steps. 1 is the last one.
+pub fn DebrisPiece.position_at(piece: DebrisPiece, fraction: f32) -> math.Vec3 { piece.previous_position.lerp(piece.position, fraction) }
+pub fn DebrisPiece.rotation_at(piece: DebrisPiece, fraction: f32) -> math.Quat { piece.previous_rotation.nlerp(piece.rotation, fraction) }
+
+pub fn DebrisPiece.opacity(piece: DebrisPiece) -> f32 { std.f32.clamp((piece.lifetime - piece.age) / DEBRIS_FADE_TIME, 0.0, 1.0) }

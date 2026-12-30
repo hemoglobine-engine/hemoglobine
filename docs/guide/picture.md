@@ -209,6 +209,105 @@ app.renderer.instances.update(hovered) { mut instance => instance.outline = .Som
 - A frame without an outline costs nothing, and a frame without a flash and without emissive light costs nothing.
 - `samples/tactics` has outlines and a flash, and the lanterns of `samples/short_story` give light.
 
+### See the player behind a house
+
+A model that a game marks can open around a point and along a way. Everything else stays whole. Call `load_cutout` once, mark the models, and set `cutout` before `begin_scene_pass` in each frame.
+
+```blood
+app.renderer.load_cutout(app.shaders)?
+app.renderer.instances.update(house) { mut instance => instance.opens = .Building }
+app.renderer.instances.update(table) { mut instance => instance.opens = .Prop }
+let _ = app.renderer.model_draws.set_material_opens(house_model, "floor", false)
+
+app.renderer.cutout = .Some(model_renderer.Cutout { focus: middle_of_body, ground_height: feet.y, radius: 180.0, edge_width: 60.0 })
+```
+
+- `radius` and `edge_width` are pixels of the window. `radius` lies at the middle of the edge. Take them from `View.pixels_per_meter` if the opening must grow with the body.
+- Only what stands between the camera and `focus` opens. What lies on the ground at `ground_height` stays, and so does everything lower.
+- The surface gets darker toward the edge, down to half of its brightness. The edge has no grain, and it needs no temporal smoothing.
+- An opened model keeps its whole shadow. Still water, room captures and probes also show it whole.
+- A character, a model with a pose and a model with `is_moving` never open, whatever `opens` says.
+- `set_material_opens` works by the name of a material in the model. A model without materials opens as one surface.
+
+A parallel view can also keep a way free. `CutoutPath.along` paints it from points on the ground.
+
+```blood
+let way = model_renderer.CutoutPath.along(points, half_width, edge_width, ground_height, height, prop_height)
+app.renderer.set_cutout_path(.Some(move way))
+```
+
+- The way opens what hides it from the ground up to `height` metres. It needs a `cutout` in the frame. With a `radius` of 0 only the way opens.
+- A `.Prop` stays whole below `prop_height`, so a table on the way keeps its legs. The round opening treats a prop like a building.
+- The way and the round opening add up, so both have one outline.
+- In a perspective view the way opens nothing. A game with its own shapes fills `CutoutPath.field` itself.
+
+For scenery that must not open, set `app.renderer.hidden_ring` to a `flat_renderer.HiddenRing` around the middle of the body. The thin oval appears only while something hides that point, and only in front of what hides it. Where the wall has opened, there is no ring.
+
+`model_draws.opened_count()` says how many models opened in the last frame. Only these take the longer shader. A frame without `cutout` costs nothing.
+
+In Room, start `--third --at 0.7,-3.6 --yaw 0 --pitch -12 --far 9 --shot house.png` with and without `--cutout`, `--ring` and `--whole-material NAME`. `--isometric 5 --cutout-path` shows the way around the house. In the editor, open the command `cutout` of the running game, choose what opens, and then choose **Isometric**.
+
+## Scan of hidden characters
+
+A scan shows the parts of a character that something else hides, as a grid with a bright rim and one line that sweeps down the picture. What is visible keeps its look. Turn the scan on for the whole picture and for each character:
+
+```blood
+app.renderer.instances.update(guard) { mut instance => instance.scan = .Some(model_renderer.Scan { opacity: 0.8, density: 2.0 }) }
+app.renderer.characters[player].scan = .Some(model_renderer.Scan {})
+let settings = flat_renderer.RenderSettings { scan: .Some(flat_renderer.ScanFill { color: math.Vec3.new(0.2, 0.9, 1.0) }) }
+```
+
+- `Scan` belongs to one character: `opacity` from 0 to 1, and `density` for its grid. A density of 2 has lines twice as close.
+- `ScanFill` holds for all scanned characters: `color`, `grid_spacing` in window pixels, `speed` in sweeps per second, and `rim` for the brightness of the edge of the body.
+- The grid stands still on the screen while the character moves. The line follows the time of the scene, so it stops when the game stops.
+- A character does not count as hidden by itself, for example an arm behind the own chest. Everything with the same `owner_id` is one character, so give a held weapon the same `owner_id` and a scan too. Another character in front does count.
+- Without `RenderSettings.scan`, or without a scanned character in the view, the scan runs no pass and makes no texture.
+- An object thinner than about three pixels of the scene hides nothing for the scan.
+- Try `samples/room` with `--scan`, and `samples/animation` with `--scan` for `character_renderer`.
+
+### A building that appears from the ground up
+
+`ModelInstance.rebuild` cuts one instance at a height in the world. Below the cut the model looks finished. On the cut lies a glowing band, and above the band the model is a dark body with a glowing grid. Nothing becomes transparent.
+
+```blood
+let share = build_seconds / BUILD_TIME
+app.renderer.instances.set_rebuild(house, .Some(model_renderer.Rebuild { height: ground + (house_height + 0.1) * share }))
+```
+
+- `height` is the only number that a game must give. Move it from the foot of the model to a little above its top. Above the top the effect ends, and the picture is the same as without it.
+- `band_width` and `band_color` are for the band, which is brightest at the cut. `grid_spacing` and `grid_color` are for the lines. The light of the grid swings between 50 and 100 percent.
+- `darkness` from 0 to 1 says how dark the surface above the cut is, also under the band, so the band keeps its colour. It also dims what the instance and its materials give off there.
+- `strength` is the light of the band and the grid, on the scale of `emissive_strength`.
+- The effect works for each model of `model_renderer`, with textures, materials, masks and glass. Glass above the cut stays glass and gets the grid. Other instances of the same model stay as they are.
+- `Instances.set_rebuild` is for a cut that moves in each frame. `Instances.update` works too, but it counts as a change of the still world, which makes diffuse probes start again.
+- The shadow is that of the whole model.
+- In the editor, choose an object and drag **Cut height** in the Object tab. An agent gives `set_object` a `rebuild_height`.
+- `samples/outpost/run.sh --rebuild` builds its houses in this way.
+
+### A material that glows by itself
+
+One material of a model can breathe, flow or flicker without further calls, for example a rune, a screen or a power core.
+
+```blood
+let refused = app.renderer.set_material_glow(gate, "rune", models.MaterialGlow { color: math.Vec3.new(0.1, 0.6, 1.0), mode: .Breathe, phase: 1.5 })
+```
+
+| Mode | Brightness of the set colour |
+|---|---|
+| `Steady` | Always 100 percent |
+| `Breathe` | Between 40 and 100 percent, once in 2.6 seconds |
+| `Flow` | A bright band moves through the model, between 18 and 100 percent |
+| `Overdrive` | A quick flicker between 68 and 132 percent |
+
+- The material is named as in the source file of the model. All instances of the model show the glow, and the other materials stay as they are.
+- `color` is linear and takes the place of the emission in the file. `RenderSettings.glow_strength` multiplies it, and an emission texture still does too.
+- `phase` shifts the rhythm by an angle in radians, so two materials with one mode need not move together. The clock is that of the view.
+- The answer is `.None`, or the reason of a refusal. An unknown material, a negative colour and a number that is not finite are refused and change nothing. `models.GlowMode.from_name` gives `.None` for an unknown name.
+- Call it when the glow changes, not in each frame.
+- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The Material panel sets both beside the emission, and its sphere shows the movement. To preview a saved material through the editor session, use `do` with action `show`, name `material` and the project-relative path in `text`. Opening the preview preserves unsaved edits and never writes the file.
+- Diffuse probes take the full colour without the movement when they are built.
+- `samples/flooded_ruin/run.sh --measure --glow` shows each mode on its flame model.
+
 ## Lamps
 
 ```blood
@@ -334,9 +433,11 @@ let render_settings = flat_renderer.RenderSettings {
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
+- `fxaa` smooths the edges of the finished picture. It needs no earlier frame, so it also works in a single picture, and in a window while `app.renderer.antialiasing.is_enabled` is false. Set `fxaa.is_enabled` to true. `fxaa.set_edge_threshold(value)` says how strong an edge must be and starts at 0.05. `fxaa.set_softening(value)` says how much fine detail is softened and starts at 0.25. Both accept 0 to 1 and return false without a change otherwise. Grain, noise, outlines and the interface come after it and stay sharp. The Speed tab lists its passes as `film colors` and `fxaa`. Compare both looks in a running game with `set_picture` and `{"fxaa":true}`.
 - `film` changes the colours: `temperature` and `tint`, `contrast`, then `gain`, `lift` and `gamma` for red, green and blue, and `saturation`. `tone_curve` is `.Neutral`, `.Agx`, `.Aces` or `.SoftToe`. Use `.SoftToe` to reveal colour in deep shadows while keeping bright surfaces close to their original brightness.
 - `vignette` makes the corners darker, and `grain` adds the noise of a film. Both go from 0 to 1.
-- `color_levels` gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
+- `dither` adds fixed triangular noise to hide bands in smooth skies on SDR and HDR screens. It starts on at one display step. `film.set_dither_strength(value)` accepts 0 to 4 and returns false without changing the strength otherwise. Switch `film.dither` off to keep the strength for later. Try `set_picture` with `{"dither":true,"dither_strength":1}` in a running game. Each call replaces the session overrides, and `{}` restores the game settings.
+- `color_levels` replaces that noise with the ordered pattern. It gives red, green and blue that many steps each, from 2 to 256, for a picture with few colours. `ordered_dither` from 0 to 1 mixes neighbours in a fixed pattern, so that the steps do not show as bands. `samples/flooded_ruin` has 32 levels.
 
 A person can also grade the colours in another program, on a picture of the game, and save a table. `load_color_table` reads a .cube file with a 3D table:
 
@@ -369,6 +470,7 @@ Each such request replaces the file with the full frame before cropping, in rows
 The frames of a window are joined with the ones before them (temporal antialiasing). So edges are smooth, and a picture that `dynamic_resolution` draws with fewer pixels gets sharp again after some frames.
 
 - It is on. `app.renderer.antialiasing.is_enabled = false` turns it off.
+- `upscale_filter` in the `RenderSettings` chooses how a picture with fewer pixels grows to the full size without this joining. `.SmoothCurve` is the default and weighs the 12 nearest pixels with a sharp curve. `.Soft` blends the 4 nearest ones. `.Sharpened` strengthens the soft picture against its 4 neighbours. The choice shows in single pictures, such as those of `look` and `shot`, and in a window while the joining is off. The joining already gives a picture in full size, so the filter has nothing to do there. At full size all three give the same picture. The interface always has the full size of the window. Try `set_picture` with `{"upscale_filter":"Soft"}` while the game runs. It needs no restart.
 - The renderer checks for cuts before updating motion, ambient occlusion and fog, including when antialiasing is off. A change of output size, near plane, time moving backwards, a gap of at least a quarter second, a large turn or a jump of at least five metres starts fresh history. A normal scene scale adjustment keeps the joined picture. Call `app.renderer.reset_history()` for smaller teleports and scene switches. Quality changes and successful shader reloads do this automatically.
 - `App.draw`, `Renderer.draw`, the pictures of `look` and the order `shot` of a script draw one complete picture without it. The order `film` shows it as a window does.
 - A thing that `App.begin_surface_pass` draws needs `surface_output` or `moving_surface_output`. Without them it counts as a person: its edges flicker a little, because nobody knows how it moves.
@@ -502,6 +604,56 @@ Upload and draw as for sprites, with `app.renderer.soft_depth()`. Between two po
 
 One frame takes 4096 points for each blend mode. A trail with fewer than two points, an invalid number or more points than the mode has left is refused whole. `particles.ribbons.counts.refused` counts the refusals. Publish it to see it in the editor, as Room does with `ribbon_trails_refused`. In Room, try `--shot trails.png --at -0.6,1.9 --yaw 0 --pitch -50 --trails`.
 
+### Marked areas on the ground
+
+`effects_view.GroundAreas` shows where and when an attack will land. An area is a disc, a ring, a cone, a line or a burn mark that fills up.
+
+```blood
+let config = application.AppConfig { title, shader_dirs, font, shader_files: ["ground_areas"], shader_headers: [effects_view.area_shader_header()] }
+let areas = effects_view.GroundAreas.new(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT)?
+```
+
+In each frame, after `begin_scene_pass`:
+
+```blood
+areas.clear()
+let area = effects.GroundArea { shape: .Cone, center, half_size: math.Vec2.new(2.0, 1.2), turn, color: math.Vec3.new(1.0, 0.2, 0.04), opacity: 0.7, fill, slope: ground.slope(at) }
+let accepted = areas.add([area], .Cover)
+areas.upload()
+areas.draw(scene_pass.pass, app.renderer.view, app.renderer.normal_texture())
+```
+
+- `half_size` is half the length and half the width. The length runs along +X, and `turn` is in radians around +Y. The tip of a cone and the start of a line are at the low end of the length.
+- `fill` goes from 0 to 1. A disc and a burn mark fill from the centre, a ring fills around, and a cone and a line fill from their start.
+- `slope` is how far the ground rises for each metre along world X and world Z, as `interfaces.Terrain.slope` gives it. For a normal `n` it is `math.Vec2.new(-n.x / n.y, -n.z / n.y)`.
+- An area is one flat piece, and it lies 0.2 percent of the distance to the camera in front of the ground. On uneven ground, place `center` a few centimetres higher.
+- Solid things in front hide an area. Set `shows_hidden` of the `GroundAreas` to show each area with `see_through` at half strength through fixed scenery, but not through a character. For a figure made of models, set `ModelInstance.is_character`.
+- One frame takes 1024 areas in each blend mode. A larger batch or an invalid area refuses the whole batch. `areas.counts.refused` counts these batches across frames.
+- `samples/tactics/run.sh --telegraphs` shows the five shapes on a board, and `samples/hills/run.sh --areas` shows them on a slope.
+
+### Debris boxes
+
+`effects.Debris` holds chips, splinters and other small boxes that a hit throws. They tumble, bounce and slide on the ground and on fixed scenery, come to rest and fade. They never hit each other, a character or a physical body.
+
+```blood
+let debris = effects.Debris.new()
+let debris_models = effects_view.DebrisModels.new()
+let looks = [effects_view.DebrisLook { model: shapes.box, tint: model_renderer.Tint.from_hex(0xb2604f) }]
+
+debris.throw(effects.DebrisThrow { size: math.Vec3.new(0.1, 0.08, 0.07), position, rotation, velocity, seed: 17 })
+debris.step(world, app.steps.seconds)
+debris_models.update(debris, looks, mut app.renderer.instances, app.steps.fraction)
+```
+
+- Call `step` in each fixed step and `update` in each frame. Pass a `world` that answers `interfaces.WorldQueries` for the ground and fixed scenery only, such as `static_world.StaticWorld`. The last argument of `step` picks the layers that stop a piece. Moving bodies can share those layers, so keep them out of this query.
+- `seed` gives the first spin. The same throws and seeds before the same steps give the same motion in every run.
+- `kind` picks an entry of `looks`: a model with its material, and a tint. The model fills a cube of 1 m around its origin, and `size` stretches it.
+- A piece lives for 6 seconds, or for its `lifetime`. It fades in the last 1.5 seconds and casts no shadow then.
+- One `Debris` holds 128 pieces. When all places are taken, a new piece takes that of the oldest.
+- A piece at rest has `is_resting`. It costs no question to the world and no motion until its end.
+- The world must not lose the floor below a piece at rest: the piece would stay where it is.
+- `samples/crates/run.sh --debris` throws pieces at a wall, at the floor and through a stack of crates.
+
 ### Volumetric fog
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
@@ -587,6 +739,34 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - `turbulence` is the speed in metres per second of a curl-noise air flow, and `eddy_size` the size of one swirl in metres. `particles.set_wind(wind)` sets the air velocity for the whole pool. A mote follows the air only through its `drag`.
 - A burst with `turbulence` 0 in a pool without wind moves as before.
 - Set `ribbon` on a burst for tapered, glowing strips that follow the velocity. `particles.restart(seed)` clears the pool and restarts its random sequence.
+
+### Light patterns for a character or a place
+
+`effects` has ready patterns of [sprites](#procedural-sprites) for wings, a crown, sparks around a head or a light that runs along a line. A pattern keeps no state. The same seconds, seed and settings give the same sprites on every run.
+
+```blood
+let budget = effects.SpriteBudget { left: 256 }
+let head = skeleton.site_at(visible_pose, crown).p
+let orbit = effects.Orbit { count: 12, radius: 0.3, speed: 1.6, sprite_radius: 0.05, look: effects.AuraLook { shape: .Halo, color: math.Vec3.new(1.0, 2.5, 6.0) } }
+let sprites: Vec<effects.Sprite> = []
+let got = orbit.emit(head, seconds, mut budget, mut sprites)
+let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
+```
+
+| Pattern | What it shows |
+|---|---|
+| `PathPulse` | A light that runs along a list of points, brighter at its head than at its tail |
+| `Orbit` | Sprites on a level circle around a point |
+| `FallingShards` | Shards that break off a point, drift to the side, fall faster and fade out, again and again |
+| `RayFan` | Thin rays from one point between two angles, which beat gently |
+
+- Make one `SpriteBudget` for each frame and give it to all patterns. Each sprite, ring or line costs one. The first caller is served first. `emit` returns how many the pattern got, including zero when the budget is empty.
+- An orbit that gets fewer sprites spreads them over the whole circle, and a fan spreads its rays over the whole angle.
+- For a point on a character, `crown` is `skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
+- Two seeds start at different places of the same movement.
+- Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
+- `effects.ground_ring` and `effects.ground_line` each return an `effects.GroundArea`. Call `area.emit(mut budget, mut areas)` to draw from the same budget, then submit the areas to `effects_view.GroundAreas`. Its own batch limit still applies.
+- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. With `--aura ring,line,orbit --aura-budget 1`, only the ring gets a place. The sample publishes the requested and granted counts for every part as `aura_sprites`. Fixed picture views pull back to show the wing tips and the ground line. Use `--aura-budget 0` for the same framing with no effects.
 
 ### Fire
 
@@ -681,10 +861,11 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | glTF input | Shared file fields | Stored data and renderer behavior |
 |---|---|---|
 | Base colour factor and texture | `color`, `opacity`, `base_color_map` | Linear factor times sRGB BC7 colour. Masked and blended maps retain alpha. Shared colours use sRGB hex |
-| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance |
+| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance. A shared file with a normal map and no `metallic_roughness_map` gets that variance [from the normal map](../model_format.md#textures) |
 | Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
 | Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
 | Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |
+| None | `glow_mode`, `glow_phase` | [How the emission moves](#a-material-that-glows-by-itself): `steady`, `breathe`, `flow` or `overdrive`, and a shift in radians |
 | Alpha and face visibility | `alpha_mode`, `alpha_cutoff`, `double_sided` | Opaque, mask or blend. A positive transmission switches to the glass pass |
 | Transmission | `transmission`, `transmission_map` | Factor times linear BC4 red. Default zero |
 | Index of refraction and specular factors | `ior`, `specular`, `specular_color` | Defaults 1.5, 1 and white. Shared colours use sRGB hex |
@@ -967,6 +1148,23 @@ Low and Medium use a fixed sun shadow edge and four comparisons for zero-radius 
 Without real materials in the frame, each preset takes a light shader that leaves them out. The picture stays the same, and the renderer chooses it by itself.
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Debug views
+
+A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
+
+| View | What it shows |
+|---|---|
+| Surface direction | The direction in the world as red, green and blue for x, y and z. A byte of 0 is −1 and 255 is 1. |
+| Base colour | The colour of the surface before any light, with its decals. |
+| Depth | The distance from the camera. Near is dark. White is the end of the last shadow cascade, the `far_distance` of the fourth entry in `cascades` that `describe` answers under `lighting`: a camera with a perspective has no far end. No source for that choice. |
+| Isometric depth | Distance along the view, with white at the far plane of the isometric camera. A perspective camera uses the minimum isometric range (63.95 m with the default near plane). |
+| Glow | The light that materials, instances and vertices give themselves, at a quarter of its strength and without the air before them. |
+| Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
+| Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
+| Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+
+Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
 
 ### Bounced light
 

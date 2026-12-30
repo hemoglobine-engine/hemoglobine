@@ -10,7 +10,31 @@ tools/editor.sh
 
 `tools/editor.sh --app` makes `out/Hemoglobine Editor.app`, which opens from Finder. The app begins with the start screen: the recent projects, the samples of the engine, "Open…" (⌘O) and "New project" (⌘N). "New project" asks for a name and a location. "Choose…" opens a folder dialog. "Create" makes the game, opens it and starts it. The button with four squares beside the name of the project, or ⇧⌘O, goes back to the start screen.
 
-Only a person makes a game. An agent has no tool for it: it works on the project that the person has open, and `open_folder` of the MCP server follows them there.
+From a terminal one command does the same, with the same steps and the same template:
+
+```zsh
+tools/new_project.sh "My Game"                                        # beside this engine, in the folder my_game
+tools/new_project.sh "My Game" ~/games/my_game                        # in this folder, which must not exist yet
+tools/new_project.sh "My Game" --level ../old_game/level.json         # begins with a copy of this level
+tools/new_project.sh "My Game" --json                                 # the answer as one JSON object
+```
+
+It names each step, and at the end the folder and the commands that build and start the game. `--package` gives the package another name than the one that comes from the title.
+
+`--level` takes the `level.json` or a `*.level.json` of a project. Its kinds, checks, prefabs, models, materials, textures, sounds, ground and timeline come along, and so do the levels behind its doors. Files with a licence or a source, such as `LICENSE.txt` or `SOURCES.md`, come from the folders of these files, and from the folder that a model was imported from. The answer names them, or says that there are none. The rules and the numbers are those of the template. A level with another name than `level.json` keeps it, and `levels.json` makes it the first one.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The project is there |
+| 1 | A step failed |
+| 2 | Wrong use: an unknown option, no name, a name or level that cannot be used, or a folder inside of the engine or of the project around it |
+| 3 | The name belongs to a part of the engine |
+| 4 | The folder is there already. It stays as it is |
+| 129, 130, 143 | The terminal was closed, ctrl-C, SIGTERM |
+
+The game grows in a hidden folder `.work-…` beside its place, and gets its place when it is whole. A run that fails or is stopped takes that folder away. After `kill -9` it stays and can be deleted.
+
+An agent has the tool `new_game` for the same work. It makes a game only when the person wants one. The person opens it in the editor, and `open_folder` of the MCP server follows them there.
 
 The new game has its own Git repository with the engine at its last commit as a submodule in `engine/`, the project template files, a font in `assets/fonts`, a `package.lock` that Blood makes, `.mcp.json` and the skills of the engine. Changes of the engine that are not committed are not in the game, and the editor says so. If the last commit of the engine has no editor and no agent tools yet, no game is made: commit the engine first.
 
@@ -47,7 +71,7 @@ Terrain, Level, Animation, Dialogue and Code use their own histories and limits.
 
 ### New project files
 
-The editor uses [the project template](../../templates/new_game/) to create an empty level with a `PlayerStart` point. You can move and jump immediately. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
+The editor and `tools/new_project.sh` use [the project template](../../templates/new_game/) to create an empty level with a `PlayerStart` point. You can move and jump immediately. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
 
 | Project file | What it holds |
 |---|---|
@@ -159,6 +183,8 @@ Review and confirmation both decode the textures the model will use. Embedded ma
 4. For the comparison use a biped with engine names or common humanoid names such as Hips, Head, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg and LeftFoot with matching right limbs. A Mixamo namespace is fine. Missing matches leave the source playable and the panel names the missing joint. A file with no skin makes a static model only.
 5. Use **Import settings…** to correct units or the up axis. Linked changes replace the character at its original path and reset the preview. A failed import keeps the previous files. A previously skinned source needs its skin on every save. Give a static replacement a new name.
 
+To place the character in a level, select its `.character` file, choose **Level kind…** and give the kind a name. Drag the file onto the scene, select the new object and write the name of a clip into **Clip** in the Object panel. An empty field gives the rest pose. If the file has no such clip, **Problems** names the object and lists the clips. The list is right again as soon as the file has the clip.
+
 The character pass requires Metal. It draws material base colours and the strongest four weights per vertex. Textures, subdivision and distance detail settings apply to the static model. The character keeps named position shapes for future use. Shape animation, constraints, animated scale and separate rigid accessories are outside the skeletal preview. Bake constraints to bones before export. See [the runtime format and calls](../model_format.md#imported-characters).
 
 ### Keep a model linked to Blender
@@ -192,7 +218,17 @@ A camera key has an eye, an aim, a field of view and a path. **Curved** glides t
 
 **Shake strength** moves the eye by up to that many meters along each axis and the aim by 35 percent of the same movement. **Shake speed** gives the swings per second. Both ease to the next key inside a shot. The shake depends only on the keys and the time, so each playback shows the same camera. The player option **Camera shake** scales it.
 
+A **Character** key moves an imported character of the level: its place on the ground, turn, size, clip, start time in the clip and crossfade. Place, turn and size glide to the next key. An empty clip goes on with the one before, and during a crossfade the old clip keeps moving until it is gone. **Stride length** is the way that one loop of the clip covers. With it the steps follow the distance, and a foot on the ground stays where it is. Zero plays the clip in real time.
+
+**Look at selection** makes the character follow a level item with its gaze, also while the item moves. **Look in a direction** takes a yaw that counts like **Turn**, so the same number looks straight ahead, and a pitch above the horizon. The eyes take a small turn alone, then the head, the chest, and last the hips and feet. Hips and feet turn only while the character stands. A rig without eye bones looks with the head. Planted feet and the gaze need a body with two legs and known bone names. The log names what a body cannot do. If a character or a clip is missing, **Play** and **Save** name the key, the clip and the clips that the file has.
+
+**Contact sheet** asks the running game of the project for six pictures of the saved cutscene, taken from the middles of six equal parts, and shows each with its time below it. Save the timeline first. The game goes on where it was.
+
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
+
+A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before **Play** and **Save**.
+
+A **Subtitle** key has a text and a duration, and its bar in the lane is as long as the line stays. The game draws the line low in the picture and above the sound captions, with the text size and the subtitle background that the player chose. A line without a text or a duration, a line that ends after the timeline and two lines that overlap are refused, and the message quotes them.
 
 Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
 
@@ -450,7 +486,7 @@ These values belong to the state:
 | Part | Room | Crates |
 |---|---|---|
 | Clock | Step count and pause sign | Step count and pause sign |
-| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, date and hour | Thrown balls and their count, health and stage of the wall |
+| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, keys that wait for a step, date and hour | Thrown balls and their count, clicks and keys that wait for a step, health and stage of the wall |
 | Character | Place, speed, facing, ground, slide, jump timers and path | The same |
 | Bodies | None. The door and the furniture are fixed solids | Every body, joint, contact and sensor visit, the pieces and bonds of the wall, and the nodes of the net. With `--course` also the bodies of the course |
 | Random numbers | The room, the conversations, the water fight and the shuffled songs | None |
@@ -460,10 +496,105 @@ These values stay out:
 
 - The debug displays: the frame counter, the profiler, `--develop`, and the switches for physics traces and solver timings.
 - Picture settings: resolution, quality, accessibility options and the size of the window.
-- Values that serve only the picture: the previous poses between two steps, sparks, camera smoothing, notices and open sounds.
+- Values that serve only the picture: the previous poses between two steps, the phase and weight of a stride, sparks, camera smoothing, notices and open sounds.
 - Values that each step computes again before it reads them, such as the bounds and pairs of the bodies.
 
-A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `Controller`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+
+### Compare two runs step by step
+
+Room, Crates and Driving write one number for each fixed step with `--fingerprints FILE`:
+
+```sh
+samples/crates/run.sh --script "wait 1; keys D 2; wait 1" --fingerprints out/first.txt
+samples/crates/run.sh --script "wait 1; keys D 2; wait 1" --fingerprints out/second.txt
+cmp samples/crates/out/first.txt samples/crates/out/second.txt
+```
+
+A line holds the count of the step, which begins at 1, and its fingerprint in 16 hexadecimal digits. A frame that plays several steps writes a line for each of them. A fingerprint mixes the state after the step, the count of the step and the fingerprint before it. The chain begins with the start number of the random numbers. When one step differs, that line and the lines after it differ.
+
+This command names the first step at which two runs part, and it starts no game:
+
+```sh
+blood build first_divergence.main -o out/first_divergence
+out/first_divergence samples/crates/out/first.txt samples/crates/out/second.txt
+```
+
+It prints `No difference in 240 steps.` or `The runs differ first at step 100.` When one run stopped earlier and all shared steps agree, it names the first step that the shorter run lacks. The step numbers are those of the lists. The exit status is 0 without a difference, 1 with one and 2 when a list does not read.
+
+The same start number, inputs and starting state give the same list on the same build and Mac. Another build or another Mac can give another list.
+
+In a game of your own, compute one number from the state of the rules with `checksum.StateHash`. Take `CharacterBody.fingerprint` for a figure and `RigidBodies.checksum` for the bodies. A `StateHash` is also an `interfaces.StateSink`, so `RigidBodies.visit_state` can add sleep and impulses, which the checksum leaves out. Include the random numbers, and leave out what only the picture uses. Call `add` of a `replay.Fingerprints` after each fixed step, and `save` at the end:
+
+```blood
+let fingerprints = replay.Fingerprints.from_arguments(seed)
+for _ in 0..app.steps.count {
+    rules.step(app.steps.seconds)
+    if fingerprints.enabled() { fingerprints.add(rules.state_number()) }
+}
+```
+
+`samples/crates/fingerprint.blood` shows the number of a whole game. Values that change with the length of a frame, such as a camera that turns, belong to the input of a step and not to its state.
+
+### Record a run and play it again
+
+Room and Crates write their input into a small file and play it later:
+
+```sh
+samples/room/run.sh --record out/walk.replay
+samples/room/run.sh --play out/walk.replay
+samples/room/run.sh --play out/walk.replay --script "wait 3600" --fingerprints out/walk.txt
+```
+
+A replay starts from the fresh game, so begin a recording with it too and give both runs the same `--hour`. It plays in a window, or without one beside a long `--script`, and ends after its last step. The keys and the mouse do nothing meanwhile.
+
+The file holds the start number of the random numbers and one input number of 32 bits for each fixed step. A script, a bot and a person go through the same `replay.InputTape`. The game moves by the number that `next` returns, also in a live run, so the replay takes the same path. The game decides what a number means: `samples/room/step_input.blood` keeps the walking direction, the look direction and the pressed action in it, and `samples/crates/step_input.blood` the walking direction, and the direction of a throw or the place of an explosion.
+
+A replay holds steps and no screens. A screen that changes nothing, such as the map or the menu, leaves no trace in it. The recording ends at the last step before the state changes in another way, and the program says so at the end: things moved in the backpack, a note, a talk, a night on the sofa, the water fight, a radio that plays behind a screen, a new game or a loaded save.
+
+The engine refuses a file that is foreign, cut, of the wrong size, damaged or of an unknown version, and a file larger than 64 MiB. It names the reason and starts no run. A failed write leaves the older file as it was.
+
+While a recording runs, a file with the ending `.part` beside it takes each input number before its step is played. A complete recording removes that file. After a crash it stays, and its last number belongs to the step that crashed. The next recording with the same path keeps it as `walk.replay.1.part` and says so at the end.
+
+### Shorten a replay that fails
+
+This command shortens a replay as long as the game fails in the same way:
+
+```sh
+blood build minimize_replay.main -o out/minimize_replay
+cd samples/crates
+../../out/minimize_replay out/long.replay out/short.replay --failure "The wall broke" -- out/crates
+```
+
+The words after `--` start the game. The failure is a text that the game prints as an error. With `--crash` instead, it is the crash in which the replay ends, and the first file can be the `.part` file of a crashed recording.
+
+1. The command finds the failing step and saves the replay up to it in `out/short.replay.cut`.
+2. It takes out connected pieces, halves first and single steps at the end. The order of the rest and the start number stay.
+3. It prints the number of steps before and after, and writes the short replay.
+
+Each attempt is a run of its own without a window, so a crash ends only that attempt. It counts only with the same failure, the same exit status and the same place of the crash. The place is the function and the expression of a trap, or the signal and the functions of its backtrace. At the end no single step can go without the failure. A shorter replay can still exist. `--jobs N` plays N attempts at the same time, and `--seconds N` stops an attempt that takes too long. Such an attempt is played once more alone. If it takes too long again, the command says so, writes the shortest replay so far and ends with status 3.
+
+The game must play `--play` and `--script`, and its runs must repeat exactly. In a game of your own, print a line when the event happens, as Crates does for its wall. `replay.Minimizer` holds the search for a tool of your own.
+
+### Let a bot cross a level
+
+A bot shows whether a player gets to a place, and leaves a recording of its way:
+
+```sh
+samples/room/run.sh --bot 4.5,4.6 --record out/way.replay --script "wait 600"
+```
+
+It opens the door of Room, plans a way to X 4.5 and Z 4.6 around the walls and the furniture, and walks it. At the end it prints one of three results, its place and the number of its steps:
+
+- `reached`: it stands at the goal, within the radius of its body.
+- `stuck`: 45 steps brought it less than 5 cm forward.
+- `no path`: no way leads to the goal. The bot says so before it walks, and goes to the nearest place that it can reach.
+
+A run that ends before the bot has a result, for example because its script is too short, prints the place of the bot and ends with status 1.
+
+With `--bot-shuts-door` the door falls shut after the bot has planned its way. `--play out/way.replay` brings the figure to the same place without the bot. Without `--script` the run has a window.
+
+In a game of your own, make the tiles with `build_tiles` of a `static_world` view and give them to `pathfinding.WalkBot.plan`. Call `step` with the place of the body before each fixed step. It answers 0 for standing still, or 1 to 8 for a direction of `pathfinding.walk_direction`. Turn that into the input number of the game, as `samples/room/level_bot.blood` does, so the bot moves the body as a player does.
 
 ## Tools for development
 
@@ -471,8 +602,9 @@ A game of your own calls `app.write_state(config, { mut file => game.visit_state
 - In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
 - End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
-- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own. The tab Speed of the editor [records the P50, P95 and P99](../harness.md#percentiles-of-processor-times) of each part on the CPU.
 - Choose **Speed → Measure**, then drag over the graph. **Lost game time** gives the selected frame’s discarded game time in nanoseconds. In a harness `profile` with `history`, read `frames[].game_time`. For each frame, `carried_ns + elapsed_ns = steps × step_ns + kept_ns + dropped_ns`. Elapsed game time includes clock scaling and excludes pauses, loading and suspended intervals. When more whole steps are due than the frame limit, the clock discards the entire excess, including the fractional step.
+- `tools/check_clock.sh` checks one rule of the engine: a held clock plays only the steps that somebody asks for. Run it in **Terminal**, from a sample as `../../tools/check_clock.sh` and from your own project as `engine/tools/check_clock.sh`. It visits every state that pause, resume, hold, let go, step and frame can reach, then compares each action with the engine’s clock. **PROVEN** gives the number of states. **BROKEN** gives the actions that lead to the fault. `--limit 5` stops after five states and says **STOPPED EARLY**, which is no proof. `--planted-fault` shows a broken copy of the rule.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
