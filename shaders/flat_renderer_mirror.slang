@@ -64,7 +64,7 @@ float4 textured_mirror_fs(TexturedTransparentVertex in) : SV_Target {
 [shader("fragment")]
 float4 material_mirror_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
     BlendedPoint point = blended_point(in, is_behind);
-    float4 color = mirrored_light(point.surface, in.emissive + material_light(in.uv));
+    float4 color = mirrored_light(point.surface, in.emissive + material_light(in.uv, in.position));
     if (point.is_cut) discard;
     return color;
 }
