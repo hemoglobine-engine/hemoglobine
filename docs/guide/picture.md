@@ -52,7 +52,7 @@ A game can pass `camera.Camera.isometric(target, turn, half_height)` to `app.beg
 
 The default lens remains perspective. In the harness, pass a positive `ortho_half_height`, a `target` and an optional `turn` to `set_camera` for isometry. Use `free` to release it. The frame event and `describe` report `ortho_half_height`. The editor actions are `isometric`, `turn_left` and `turn_right`.
 
-Near and far enclose the centre symmetrically. Eye clearance is the greater of 32 metres and twice the half height (no source for this margin). Geometry beyond that depth range clips. The preview keeps directional shadows and GPU occlusion culling. It omits perspective screen reflections, the planar water mirror, ambient occlusion and contact shadows, lens and motion blur, distance mist, volume fog and lamp glow. The game keeps its settings when you switch back. Content streamed around a player still depends on what the game has loaded.
+Near and far enclose the centre symmetrically. Eye clearance is the greater of 32 metres and twice the half height (no source for this margin). Geometry beyond that depth range clips. The preview keeps directional shadows and GPU occlusion culling. It omits perspective screen reflections, the planar water mirror, ambient occlusion and contact shadows, lens and motion blur, distance mist, volume fog and lamp glow. [Fog along the ground](#fog-in-an-isometric-view) takes the place of mist and volume fog. The game keeps its settings when you switch back. Content streamed around a player still depends on what the game has loaded.
 
 ## Models and instances
 
@@ -149,6 +149,25 @@ if batch.to_model("yard") is .Some(model) {
 - Many copies of one ready shape need no batch, because the renderer draws all instances of a model together. A batch helps when the pieces differ.
 - `camera_draw_steps` of `describe.visibility` counts the draw steps of the camera: one for each material of each visible model and level of detail.
 - `samples/outpost/run.sh --surfaces batch` shows a yard that is built this way.
+
+A large area costs less as tiles, because the renderer skips each model outside of the view:
+
+```blood
+let cut = batch.to_tiles("yard", math.Vec2.new(-32.0, -32.0), 16.0, 4)
+let tiles: Vec<models.Model> = []
+for tile in move cut {
+    let models.SurfaceTile { model, .. } = move tile
+    tiles.push(move model)
+}
+for handle in app.renderer.load_models("yard", move tiles)? { let _ = app.renderer.instances.add(model_renderer.ModelInstance { model: handle, position: math.Vec3.ZERO }) }
+```
+
+- `to_tiles` takes the corner with the smallest x and z, the side of a tile in metres and the number of tiles along each side. Load all models of the tiles as one group and give each an instance at 0.
+- The middle of a triangle chooses its tile. A triangle outside of the area goes to the nearest tile, so nothing gets lost. A tile without triangles is left out.
+- Each `SurfaceTile` has its `column`, `row`, `triangle_count` and `model`.
+- The materials draw by their average height in the whole batch, the highest first, in the model of `to_model` and in each tile. So the picture is the same with and without tiles.
+- `camera_triangles` of `describe.visibility` counts the triangles that the camera draws. It falls when the camera looks away from tiles.
+- `samples/outpost/run.sh --surfaces tiles` shows the yard in tiles.
 
 ## A picture of a model for a button
 
@@ -512,6 +531,25 @@ let render_settings = flat_renderer.RenderSettings { edge_wear: 1.0, joint_grime
 - A band that is narrower than half a pixel is not drawn. At a picture height of 1000 pixels and a lens of 60 degrees the edge band ends about 5.5 m from the eye and the joint band about 35 m.
 - The preset Low turns both bands off.
 
+## Wear on open faces
+
+Plain walls, floors and metal parts can look used without a texture and without texture coordinates. The renderer makes three patterns and one large pattern of dirt on the graphics card, once, before its first frame. It lays them over still models by their place in the world. Walls show pores, uneven tone and a few cracks. A material with more than 0.35 of metal shows grain, dents and tarnish. An upward face shows the grit and the cracks of a ground. Walls also get vertical streaks of rain, and dirt at their foot up to about 1.6 m above the ground.
+
+```blood
+let wall = app.renderer.instances.add(model_renderer.ModelInstance { model, position, wear: true })
+let render_settings = flat_renderer.RenderSettings { wear_color: 1.0, wear_roughness: 1.0, wear_relief: 1.0 }
+```
+
+- `wear` of an instance says that its solid surfaces take the wear. It is false unless the game sets it. The pattern stands still in the world, so an instance with `is_moving`, with a pose or with `is_character` takes none. Leave `wear` away from a model that the game moves in another way, such as a door, or the pattern slides over it.
+- `wear_color`, `wear_roughness` and `wear_relief` are the strengths for the whole picture. Colour and roughness go from 0 to 1 and relief from 0 to 2. At 0 a part is off. All are 0 unless the game sets them, and then the picture is the same as without the wear.
+- `wear_size` is the size of a pattern in metres, 1.5 without another number. A pore is a hundredth of it, 15 mm, which air voids of concrete usually do not exceed (ACI 309.2R-98). The dirt is six times as large, and it shifts the pattern from place to place so that no crack comes back after each repeat.
+- The pattern knows metal, upward faces and everything else, and no wood. Leave `wear` away from wooden things and from lawns, or they get the pores and cracks of concrete.
+- Each face takes the pattern from the side that it looks to most. On a curved body with few polygons the pattern ends at a seam between two faces, so leave `wear` away from small round things.
+- `ground_height` says where the walls stand. A rules game takes the height of its field.
+- A game with levels needs no code. Each kind of `kinds.json` takes the wear unless its row says `"wear": false`. The `light` table of a level file holds `"wear_size"`, `"wear_color"`, `"wear_roughness"` and `"wear_relief"`.
+- In the editor the Light panel has the four sliders below Joint grime. Keep in level writes them into the level.
+- Formulas and numbers are those of [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L602).
+
 What the bands do not do:
 
 - An edge band shows where both faces are in the picture, and where a face ends against something farther away. In the second case it has half its strength and no turned normal.
@@ -666,6 +704,21 @@ Rules games gather visible fog groups automatically. In a custom loop, submit th
 
 With no global volume, a nonempty set requests a grid with zero background extinction and the default 120 m range. With global fog, placements share its depth range, lights and phase function. Local density is independent of the height profile. Low keeps only the existing distance mist fallback for global fog.
 
+### Fog in an isometric view
+
+An isometric picture has no perspective, so the distance from the camera says nothing about what is far away. When the level or the game has a fog, this view measures it along the ground from one point. The air is clear up to `start` metres around that point and thickens to its full strength at `end` metres. Density, colour and scale height are those of the volume fog. The other settings of the volume, placed fog volumes and weather mist do nothing here. The fog looks the same on every preset.
+
+```blood
+render_settings.volume_fog = .Some(volumetric_fog.Settings { density: 0.05 })
+render_settings.ground_fog = flat_renderer.GroundFog { start: 6.0, end: 20.0, focus: .Some(marker) }
+```
+
+- Without `focus` the point is the `focus_point` of the scene. Rules games pass the feet of the player, or the middle of the level when it has no player. The clear circle moves with that point in the same frame. Zooming, panning and turning the camera change no fog.
+- At and below `base_height` the fog is half as strong again. That part falls to about 37% at one scale height above, so high places stand clearer than low ground.
+- For density ρ and a distance d along the ground, a surface keeps the share exp(−ρ · min(max(d − start, 0), end − start) · (1 + h/2)) of its light. h is 1 up to the base height and exp(−(y − base) / scale height) above it. The formula follows [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L97), with the density per metre that the other fog of the engine has.
+- Where nothing stands, the fog lies at the height of the point, so the clear circle goes on behind the end of a floor without an edge. Give the ground below a player as `focus`, not the middle of the body.
+- The perspective view ignores `ground_fog` and keeps its volume.
+
 ### Reflections
 
 Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays against visible opaque depth. Their hits read the mip levels of this frame’s light. The profiler separates `reflection levels` and `reflections`. A hit fades at the screen boundary, distance limit and roughness limit. The remaining reflection comes from the room containing the receiver, then from the sky. Without a room capture the sky is still available.
@@ -689,6 +742,52 @@ A game with existing maps can call `renderer.set_room_probes(frame, probes)?` be
 - `distance` sets the maximum ray length in metres. Zero keeps only local and sky probes.
 - `steps` bounds screen samples from 1 to 128, plus five refinements at a crossing. `thickness` must be positive and rejects hits too far behind the opaque surface.
 - `max_roughness` sets the upper limit for screen rays, above zero and at most one. Rough surfaces can still use the filtered cube.
+
+### Horizon glow
+
+One coloured band just above the horizon gives metal, glass and wet ground a neon glow from one side. Only reflections and the light on real materials get it. The sky behind the scene stays as it is, and a surface without a real material does not change.
+
+```blood
+render_settings.horizon_band = .Some(flat_renderer.HorizonBand {
+    color: math.Vec3.new(1.0, 0.1, 0.6), direction: flat_renderer.HorizonBand.toward(90.0), strength: 2.0, sharpness: 6.0
+})
+```
+
+- `color` is linear, and `strength` is the brightness. Both can change while the game runs. The light follows over five frames.
+- `direction` is any way on the map, x to the east and y to the south. `HorizonBand.toward` takes degrees from north over east.
+- A higher `sharpness` makes the band narrower from left to right. A rougher metal shows it wider and dimmer, and a matt surface that faces it takes a faint tint.
+- `.None` turns it off.
+
+A negative colour, strength or sharpness, or a band without a direction, is refused. The last valid band stays, and `app.renderer.surroundings_refusal()` says why. `HorizonBand.problem` asks the same before.
+
+In the editor, turn **Light → Horizon glow** on and move **Direction** to see the glow walk over the metal. **Keep in level** stores it with the other light choices as `light.horizon_band`. A rules game uses it at once. A custom game passes its settings through `application.with_surroundings(settings, level.light)`. The harness takes the same record as `horizon_band` of `set_rendering`.
+
+The formula comes from [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L61). SANG widens the band for each roughness with numbers of its own. Here the filter that already blurs the sky for each roughness does it.
+
+### Night city in reflections
+
+A generated skyline with lit windows stands around the horizon in reflections and in the light on real materials, so metal, glass and wet streets reflect a city that nobody has to build. The sky behind the scene never shows it, and a surface without a real material does not change.
+
+```blood
+let city = flat_renderer.City { seed: 7, windows: 1.0 }
+let refusal = city.cards.add(flat_renderer.LightCard { direction: math.Vec3.new(0.4, 0.5, -1.0), half_width: 0.3, half_height: 0.08, color: math.Vec3.new(4.0, 0.6, 2.4) })
+render_settings.city = .Some(city)
+```
+
+- `skyline` is the height of the tallest blocks in radians, 0.18 as the ready value. 0 gives an open horizon.
+- `windows` is the brightness of a lit window. `window_color` is the common colour and `rare_window_color` the other one, both linear.
+- `seed` picks the city. The same seed gives the same city, byte for byte.
+- `cards.add` adds a light card: a glowing rectangle with a direction, half a width and half a height in radians, and a linear colour. It returns the reason when it refuses a card. A city holds up to 24, and card 25 is refused.
+- `reflection_height` matters in an isometric view alone. There all rays are parallel, so a flat floor would mirror one point. The reflections lie on a ceiling at this height, 14 m as the ready value, and slide over the floor as it moves. A lower ceiling makes them slide faster. The place repeats after 80 m.
+- `.None` turns the city off.
+
+Polished metal shows single windows. The filter that blurs the sky for each roughness blurs the city too, so rough metal and matt surfaces take a soft glow. The engine draws the city again only when its description or the colours of the sky change. Clouds, wind and the camera leave it alone. `app.renderer.surroundings_status().city_count` counts how often. A wrong city is refused as a wrong [glow](#horizon-glow) is.
+
+In the editor, turn **Light → Night city in reflections** on and move **Seed** to see another skyline in the running game. **Keep in level** stores it as `light.city`, and the harness takes the same record as `city` of `set_rendering`. There the skyline is in degrees.
+
+A level can hold the light cards itself, see [Light cards in a level](world.md#light-cards-in-a-level).
+
+The skyline, the windows and the cards follow [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L492).
 
 ### GPU particles
 
@@ -1088,6 +1187,25 @@ The renderer estimates hollows from the difference between the smoothed and inte
 
 `App.set_weather` uses the weather clock for the lake-style rings. Custom loops using `weather_view.render_settings_in` get the view clock unless they set `ripple_seconds`. Pass the game's base settings each frame. With `custom_materials` enabled, pools request screen reflections if the game hasn't supplied its own. Low, Medium and orthographic views skip screen traces. The sky supplies reflections where a trace is unavailable. Landscape fragments marked `SURFACE_GROUND` store height, flatness, curvature and paint in the optics target. Lighting and reflections read the same water normal.
 
+### Puddles, lanes and slabs on a flat floor
+
+A flat floor holds water where the entry `ground` of its level says so. The entry also names one lane where people walk, and the size of the paving slabs. When the level opens, the engine makes one map of the ground from it, seen from above. The same entry with the same seed gives the same map.
+
+```json
+"ground": {"min": [-12, -12], "max": [12, 12], "height": 0, "slab": 1.3, "seed": 7,
+  "puddles": [{"at": [-3.5, 4], "radius": [2.6, 2.6], "depth": 0.68, "falloff": 0.77}],
+  "lane": {"from": [-12, 1], "to": [12, 1], "width": 4}}
+```
+
+- All lengths are in metres, and a place is `[x, z]`. `height` says where the floor lies. The map covers level faces up to 0.3 m above it, so walls, tables and roofs stay as they are. Only an instance with `wear` takes it, see [Wear on open faces](#wear-on-open-faces). The strengths of the wear can be 0.
+- The wetness of the level fills the puddles. At 0 there is no water, and puddles begin to stand between 0.15 and 0.3. At 1 a puddle reaches its whole size, and a few hollows between the puddles shine too. Rain draws rings, and the scene shows in the water, as on [landscape](#puddles-and-wet-materials). What a roof covers stays dry.
+- The lane is lighter and smoother than the ground beside it. Its wear is strongest in the middle and ends at half of `width`.
+- `slab` is the side of a slab. Dirt lies along the joints, and a joint has the grime of the [joint band](#edge-bands), whatever its strength. Each slab has a tone of its own. 0 leaves the floor whole.
+- In the editor, press the drop beside the search field of the **Level** panel. The panel shows the map as a flat picture. Drag a puddle on it, or change the numbers below, and the running game follows. **Keep in level** makes one undo step of it, and Save writes the file.
+- A game keeps places dry with `app.renderer.set_dry_zones([flat_renderer.DryZone { center, radius: 2.0 }])`. With an `inner_radius` a zone is a ring, and water stays in its middle. Up to 32 zones count. They stay until the next call, and a game can move them in every frame.
+- A rules game needs no code. A game with a loop of its own calls `app.show_ground(level.ground)` in each frame, and `app.renderer.set_ground_map` takes a map from any other source.
+- Formulas and numbers are those of [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L631).
+
 ### Rain and shelter
 
 In **Weather**, start **Storm**, then **Hold** the game. Under **Rain preview**, choose **Streaks** to see the nearby drops, **Sheets** for the distant grey curtains or **Splashes** for incoming drops and the spray at contact. Compare **All** with **Hidden** to check an interior. The sky, wind, fog and surface wetness stay the same when you switch views. Counts show submitted streaks, sheet planes and burst sites before clipping. **Return to game weather** clears the selection. The level never stores this view.
@@ -1167,6 +1285,64 @@ Without real materials in the frame, each preset takes a light shader that leave
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
 
+### Stored lamp light
+
+A level with many still lamps can store their light once and then show it at one small, steady cost per pixel, however many lamps there are. The box holds direct lamp light with blocked paths. Bounced light comes from the probes below, which still count the stored lamps.
+
+Select a point lamp in **Light → Level lamps** and choose a group from **0** to **3** instead of **Live**. Save the level. `rules_game` stores the light of all marked lamps when the level loads and after each finished edit, and writes the count and the milliseconds into the log. **Stored light** and **Live lamps** above the list switch the picture between both, and **Keep in level** saves the choice as `light.stored_lamps`. A lamp in the level file carries `"stored_group": 0`. Spots, rectangles, discs, lamps for characters only, lamps that flicker and lamps with a **Light** track on the timeline stay live.
+
+In a game of your own, mark the lamps and make one call after the level is built. Add dynamic lamps of the next frame before the call, and call `lights.clear_stored()` when the game changes to another level, so that its groups begin with their own colours:
+
+```blood
+renderer.lights.add_static("garland", lighting.Light { position, direction, range: 4.0, cone_angle: 0.0, color, stored_group: .Some(0) })
+let area = math.Aabb { min: math.Vec3.new(-5.0, -0.2, -4.0), max: math.Vec3.new(5.0, 3.0, 4.0) }
+let report = renderer.lights.store_lamps(renderer.gpu, area, world.boxes_in(area, .Some(WALL_LAYER)))?
+```
+
+- `area` is the box of space. It has 128 by 128 cells on the ground and 12 layers in its height, so keep it as low as the rooms are. A place outside gets no light from the stored lamps.
+- The boxes block the light. `StaticWorld.boxes_in` takes them from the solids of a level. Give the walls and floors a layer of their own and pass it: the box of a table would throw the shadow of a block. `rules_game` takes plain boxes and models with a flat box, such as walls, floors and doors. A wall must be thicker than half a cell to keep its two sides apart. Furniture and people throw no shadow in the stored light, so leave a lamp live that hangs over a table. A box around a lamp counts as its shade and does not block it.
+- Up to 256 lamps and 512 boxes take part. Further lamps stay live, and the widest boxes come first. `report` holds the counts and the milliseconds on the graphics card.
+- All lamps of a group share one colour, the mean of their own. `lights.set_lamp_group(0, .Some(color), brightness)` changes it in the next frame without storing again, so a game can pulse a group. `.None` in place of the colour gives the lamps their own back.
+- People and other moving things take the light of the place where they are.
+- Metal shows one soft highlight at each point, from the direction of most of the light. Another smooth surface, such as varnish, keeps only a part of it, because one wide highlight would look like fog. The highlights of the four groups share this one direction, so a group that is dark still turns them.
+- `RenderSettings.stored_lamps = false` shows the same lamps live. When a stored lamp moves, changes or goes off alone, the box no longer fits and all lamps are live until the next `store_lamps`. To switch stored lamps, change the brightness of their group.
+- Fog, `lamp_glow` and panes of glass take only live lamps.
+
+Room with `--stored-lamps` stores its 110 lamps. O switches to live lamps, and K changes the colour of the garlands. The harness `rendering` response holds the report as `stored_lamps`, and `set_lamp_group` changes a group of the running game.
+
+### The simple path
+
+A small or plain game can draw its whole scene in one step, for a weak graphics card. The full renderer first stores all surfaces and then lights them. The simple path colours each surface while it draws it, straight into the picture.
+
+Call `app.renderer.set_render_path(.Simple)` between two frames, before setting the view, and `.Full` to go back. Read it with `render_path()`. It is also the field `path` of `GraphicsQuality`, so `HEMOGLOBINE_GRAPHICS_QUALITY='{"path":"Simple"}'` starts any game with it. A change of the preset with `set_quality` keeps the path. In the editor, choose **Simple path** in **Light → Quality** while the game runs.
+
+The simple path draws all solid models and the characters in one pass. It has these parts:
+
+- One light from the direction of the sun or the moon, and an even base light of 30 percent. Both are white and have the same strength at each hour.
+- The colours, tints and colour textures of the models, vertex colours, masks with holes, and poses.
+- Glowing parts, the `emissive` light of an instance and its flash. A glow does not light other things.
+- A plain highlight on metal, for a model with materials.
+- The colour of the sky overhead, at this time of day, behind everything.
+
+It leaves out:
+
+- All shadows: of the sun, of lamps, of the sky, near contacts, and round shadows below figures.
+- Lamps, area lights, bounced light and the light of the surroundings.
+- The sky with its clouds, stars, sun and moon. Mist, volume fog and fog of war.
+- The halo, bloom, the glow of lamps, reflections and mirrors.
+- The exposure, the film with its tone curve and colour table, depth of field and motion blur.
+- Antialiasing. Edges stay hard.
+- Glass and other transparent surfaces, decals, worn edges, surface wear, grime and the ground map.
+- Outlines, scans, cutaways, the ring around a hidden player and the rebuilding grid. Solid models stay whole.
+- Normal maps, occlusion maps and light through skin or wax.
+- All that is no model: terrain, grass, trees, water, particles, rain and snow, lines, and what a game draws itself into the shadow, surface or scene pass. Such a game still runs, but nobody sees these draws.
+
+The picture always has the size of the window. The render scale changes only the level of detail: a lower scale, as from the preset Low, picks coarser models, the same ones as on the full renderer. **Textures** sets the mip bias on both paths. The other quality settings change nothing here.
+
+Text, menus and pictures of single models look the same on both paths. The full renderer keeps its history while the simple path draws. So while the clock of the game stands, the picture after a switch back is the one from before, byte for byte. If something still has moved in the meantime, the next full frame draws all shadow maps again. The check `visible` and the pixel count of a look need the full renderer.
+
+A [debug view](#debug-views) temporarily uses the surfaces of the full renderer. Choose **Finished picture** to see the simple path again.
+
 ### Debug views
 
 A debug view shows one ingredient of the picture alone, so that a surface with a wrong value stands out. In the editor, open **Light → Quality** with a game running and choose from the list below the sliders. A game sets `app.renderer.debug_view = .Roughness`, and `.Finished` brings the normal picture back. The choice lasts for the session and never enters a level. No view has bloom, film, grain, outlines or edge smoothing. The interface stays on top.
@@ -1181,8 +1357,9 @@ A debug view shows one ingredient of the picture alone, so that a surface with a
 | Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
 | Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
 | Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+| Stored lamp light | The diffuse light from the [stored lamps](#stored-lamp-light) multiplied by the surface colour. The sky and places without stored light are black. |
 
-Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
+Depth, isometric depth, shadow map, base colour, stored lamp light and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
 
 ### Bounced light
 

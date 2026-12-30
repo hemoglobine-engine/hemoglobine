@@ -114,9 +114,31 @@ Set **Pool level (world Y, m)** to the surface of the layer you want, then raise
 
 Both strengths start at zero. They affect the whole medium, including fog inside placed shapes. To vary just those shapes, leave Fog on and set global Density to zero. Use Medium or higher to see the volume.
 
+In an [isometric view](picture.md#inspect-a-level-in-isometric-view) the sliders change. The fog lies around the player there, or around the middle of a level without one. **Start (m)** is the edge of the clear circle, and at **End (m)** the fog has its full strength. Both count along the ground. **Base height (world Y, m)** and **Fade height (m)** give low ground more fog than high places. **Distance**, wisps and pooling belong to the perspective view and come back with it. See [the formula](picture.md#fog-in-an-isometric-view).
+
 Watch the game as you move the sliders. Choose **Keep in level** to record all the Light choices in one undo step, then save the level. Switching Fog off keeps its values for next time. **Give the light back to the game** clears all level lighting choices. Games without level editing can still preview the effect.
 
 New projects start with fog on. An older file keeps its original mist or game settings until you choose fog. [Volumetric fog](picture.md#volumetric-fog) explains how to use the saved choice in a custom game.
+
+### Light cards in a level
+
+A light card is a glowing rectangle that only reflections and the light on real materials show. Up to 24 of them stand in the light part of the level file:
+
+```json
+"light": {
+  "cards": [
+    {"name": "Sign", "direction": {"heading": 90, "elevation": 12}, "half_size": {"width": 14, "height": 4}, "color": {"red": 4, "green": 0.6, "blue": 2.4}}
+  ]
+}
+```
+
+- `heading` counts degrees from north over east, and `elevation` up from the horizon. `half_size` is half of the width and of the height in degrees. The colour is linear and can be brighter than 1.
+- A card without a name, a direction, a half size or a colour is refused, and so is a size of zero or less, a name that stands twice, and card 25. The message names the card. `check_levels` finds the same faults without a game.
+- A level with at least one card also shows the skyline of the [night city](picture.md#night-city-in-reflections) with its fixed ready values, unless `light.city` holds other ones. Without cards and city nothing changes.
+
+Open **Light → Light cards**, choose **plus** for a new card, and pick a card in the list to turn, size and colour it. The game shows each change at once, and half a second later it stands in the level as one undo step. The bin removes the chosen card. Save the level to keep them.
+
+A rules game reads the cards by itself, also one with `uses_own_light`. A custom game passes its settings through `application.with_surroundings(settings, level.light)` before it draws.
 
 ### Keep a selection through edits
 
@@ -211,6 +233,8 @@ bodies.wake_area(gone.min, gone.max)
 ## Weather in rules games
 
 The optional top-level field `"weather": {"preset":"storm","seconds":6}` in `level.json` chooses the initial air and the transition time offered by the Weather tab. The preset is `clear` or `storm`. Use a finite time from 0 to 60 seconds. Omit the field to leave existing levels unchanged. The initial preset takes effect immediately, and ground water accumulates as the game steps.
+
+The optional top-level field `"ground"` holds puddles, one walked lane and slabs for a flat floor. [Puddles, lanes and slabs on a flat floor](picture.md#puddles-lanes-and-slabs-on-a-flat-floor) describes it.
 
 In the rules' `show` function use `let _ = shown.change_weather("storm", seconds)` on the `game_rules.Shown` you return. The method returns false for invalid input. The first timed change in a level without weather starts from Clear. Repeating a request lets it continue. Omitting the request leaves the running weather alone. Use a new request to change back. A request changes the round only. The level stores the starting choice, never a snapshot of a running transition.
 
@@ -510,6 +534,26 @@ let ground_type = terrain.kinds.at(x, z)
 - `KindGrid.fill_line(line, half, keep, put, spares, hidden)` paints a line that is `2 * half` metres wide. A new cell is `(old & keep) | put`. A cell with one of the bits of `spares` stays as it is. A cell for which `hidden(x, z)` is true stays too, for example above a tunnel.
 - `road_weights` has one value for each point of the height grid, from 0 beside a road to 1 on it. Use it to mix the colour of the ground.
 - `holes` are the outlines of the tunnel mouths. The ground has no surface there. Give them to `landscape_view`.
+
+## Streets in a block map
+
+```blood
+let blocks = street_grid.BlockMap.new(interfaces.Grid { cols: 40, rows: 24, cell_size: 6.0, origin: math.Vec2.new(-120.0, -72.0) })
+for point in street_points { blocks.open_at(point) }
+
+let sides = blocks.built_sides(col, row)
+if blocks.is_open(col, row) && sides.north { place_front(col, row) }
+let is_street = blocks.open_run(col, row).along_x >= SHORTEST_STREET
+let variants = blocks.variants(5, seed)
+```
+
+- Each cell starts as built. `open_at` opens the cell at a point. A point outside the grid opens nothing, and a cell outside the grid counts as built.
+- North is toward smaller z, and east is toward larger x.
+- `open_run` counts the open cells in a straight line along x and along z, with the cell itself. Multiply it by `cell_size` for metres. A built cell has 0.
+- `variants` has one number below the count for each cell, row by row. The same map size, count and seed give the same numbers. With five or more variants, cells that touch at a side or a corner never share one.
+- `street_grid` does not plan the streets. The game chooses which cells it opens.
+- Save the points and open them again after a load. `BlockMap` has no save of its own.
+- `samples/town_simulation` prints such a map with `--map`.
 
 ## Traffic
 

@@ -29,7 +29,9 @@ priv const DEFAULT_LIGHT: flat_renderer.RenderSettings = flat_renderer.RenderSet
     shown: levels.LevelLight = levels.LevelLight {}
     daylight: Option<flat_renderer.Daylight> = .None
     probes: Option<BounceReading> = .None
+    stored_lamps: Option<lighting.StoredReport> = .None
     clouds: Option<CloudReading> = .None
+    surroundings: Option<flat_renderer.SurroundingsStatus> = .None
     clock: Option<time_of_day.DayClock> = .None
 }
 
@@ -62,11 +64,12 @@ struct LightPanel {
     chosen: levels.LevelLight = levels.LevelLight {}
     live: LightReport = LightReport {}
     scrub: Option<f32> = .None
+    cards: CardList = CardList {}
 }
 
 enum LightMsg { QualityPage, Cloud(CloudEdit), Lamp(LampEdit), Noon, Auto, Display(bool), DebugView(flat_renderer.DebugView), ChooseLamp(u64), LampPage(u64), Solo(u64, bool), Mute(u64, bool), Sky(levels.SkyStyle), Set { name: str, value: f32 }, Follow, Keep, Reset }
 
-fn light_panel() -> Panel { Panel { name: LIGHT, place: .Right, label: { _ => "Light" }, draw: Editor.draw_light, poll: .Some(Editor.poll_light), take: .Some(Editor.take_light), forget_game: .Some(Editor.forget_light) } }
+fn light_panel() -> Panel { Panel { name: LIGHT, place: .Right, label: { _ => "Light" }, draw: Editor.draw_light, poll: .Some(Editor.poll_light), take: .Some(Editor.take_light), forget_game: .Some(Editor.forget_light), tick: .Some(Editor.tick_cards) } }
 
 fn Editor.receive_light(mut editor: Editor, move msg: LightMsg) needs { std.sys.Clock } {
     match move msg {
@@ -117,6 +120,8 @@ fn Editor.receive_light(mut editor: Editor, move msg: LightMsg) needs { std.sys.
         .Set { name, value } => editor.set_light(name, value)
         .Keep => editor.store_light()
         .Reset => {
+            // Before the choices go, the last change of a card becomes the step that it is.
+            let _ = editor.keep_cards()
             editor.panels.light.brush.cancel()
             editor.panels.light.chosen = levels.LevelLight {}
             editor.panels.light.scrub = .None
@@ -126,7 +131,7 @@ fn Editor.receive_light(mut editor: Editor, move msg: LightMsg) needs { std.sys.
     }
 }
 
-priv fn Editor.preview_light(mut editor: Editor) {
+fn Editor.preview_light(mut editor: Editor) {
     let preview = editor.panels.light.chosen
     if editor.panels.light.scrub is .Some(hour) {
         preview.hour = .Some(hour)
@@ -143,9 +148,13 @@ priv fn Editor.set_light(mut editor: Editor, name: str, value: f32) {
     if !value.is_finite() { return editor.refuse("Light needs a finite value.") }
     if name.starts_with("quality_") {
         let .Some(q) = editor.panels.light.live.quality else { return editor.refuse("Connect a game with quality controls first.") }
+        if name == "quality_path" && value != 0.0 && value != 1.0 { return editor.refuse("Choose 0 for Full or 1 for Simple.") }
         if value < 0.0 || value > 5.0 || value.to_u64().to_f32() != value { return editor.refuse("Choose a quality step from 0 to 5.") }
+        if name == "quality_path" && !editor.has_render_path() { return editor.refuse("This game has no simple path. Build it again with this engine.") }
         let step = QUALITY_STEPS[value.to_u64()]
         match name {
+            // A switch, not a step: 0 is the full renderer.
+            "quality_path" => { q.path = if value == 0.0 { .Full } else { .Simple } }
             "quality_preset" => { q.preset = step }
             "quality_lighting" => { q.lighting = step }
             "quality_textures" => { q.textures = step }
@@ -157,9 +166,10 @@ priv fn Editor.set_light(mut editor: Editor, name: str, value: f32) {
         }
         if editor.panels.light.live.quality == .Some(q) { return }
         editor.panels.light.live.quality = .Some(q)
-        editor.ask("set_quality", std.json.encode(q), .Quiet)
+        editor.ask("set_quality", editor.quality_arguments(q), .Quiet)
         return
     }
+    if name.starts_with("card_") { return editor.set_card(name, value) }
     let choice = editor.panels.light.chosen
     let base = editor.panels.light.base_day()
     if name.starts_with("fog_") {
@@ -176,12 +186,28 @@ priv fn Editor.set_light(mut editor: Editor, name: str, value: f32) {
             "fog_wisp_size" => { fog.wisp_size = value }
             "fog_pooling" => { fog.pooling = value }
             "fog_pool_level" => { fog.pool_level = value }
+            // Each end takes the other one along, so a drag never stops at it.
+            "fog_start" => {
+                fog.start = value
+                fog.end = std.f32.max(fog.end, value + levels.FOG_DISTANCE_MIN)
+            }
+            "fog_end" => {
+                fog.end = value
+                fog.start = std.f32.min(fog.start, value - levels.FOG_DISTANCE_MIN)
+            }
+            "fog_base_height" => { fog.base_height = value }
             "fog_red" => { fog.color.red = value }
             "fog_green" => { fog.color.green = value }
             "fog_blue" => { fog.color.blue = value }
             _ => return editor.refuse("Unknown fog control.")
         }
         choice.fog = .Some(fog)
+    } else if name.starts_with("band_") {
+        let .Some(band) = editor.panels.light.changed_band(name, value) else { return editor.refuse("Unknown control of the horizon glow.") }
+        choice.horizon_band = .Some(band)
+    } else if name.starts_with("city_") {
+        let .Some(city) = editor.panels.light.changed_city(name, value) else { return editor.refuse("Unknown control of the city.") }
+        choice.city = .Some(city)
     } else {
         match name {
             "year" | "month" | "day" => {
@@ -221,6 +247,7 @@ priv fn Editor.set_light(mut editor: Editor, name: str, value: f32) {
                 if value < 0.0 || value > 2.0 || value.round() != value { return editor.refuse("Diffuse bounces must be 0, 1 or 2.") }
                 choice.bounces = .Some(value.to_u64())
             }
+            "stored_lamps" => { choice.stored_lamps = .Some(value > 0.0) }
             "cloud_highlights" => { choice.cloud_highlights = .Some(value) }
             "cloud_detail" => { choice.cloud_detail = .Some(value) }
             "high_clouds" => { choice.high_clouds = .Some(value) }
@@ -229,6 +256,10 @@ priv fn Editor.set_light(mut editor: Editor, name: str, value: f32) {
             "snow_cover" => { choice.snow_cover = .Some(value) }
             "edge_wear" => { choice.edge_wear = .Some(value) }
             "joint_grime" => { choice.joint_grime = .Some(value) }
+            "wear_size" => { choice.wear_size = .Some(value) }
+            "wear_color" => { choice.wear_color = .Some(value) }
+            "wear_roughness" => { choice.wear_roughness = .Some(value) }
+            "wear_relief" => { choice.wear_relief = .Some(value) }
             "mist_density" => { choice.mist_density = .Some(value) }
             _ => return editor.refuse("Unknown light control.")
         }
@@ -253,6 +284,10 @@ priv fn Editor.take_light(mut editor: Editor, answer: Answer) {
         else if answer.about == "display" { editor.panels.light.output = (try { std.json.decode<application.DisplayOutput>(answer.text)? }).ok() }
         return
     }
+    if answer.about == "cards" {
+        if answer.is_refusal { editor.say(answer.text) } else { editor.preview_unsaved_light() }
+        return
+    }
     if answer.about == "stored" {
         if answer.is_refusal { editor.say(answer.text) }
         else {
@@ -269,12 +304,19 @@ priv fn Editor.store_light(mut editor: Editor) {
     else { editor.run_level_command("level_light", std.json.encode(editor.panels.light.chosen), .Panel { name: LIGHT, about: "stored" }) }
 }
 
+// The game shows what the level holds, and over it only what the level does not hold yet.
+fn Editor.preview_unsaved_light(mut editor: Editor) {
+    if editor.panels.light.preview().is_some() { editor.preview_light() } else { editor.ask("set_rendering", "{}", .Quiet) }
+}
+
 // Refresh only after a change in the level, including undo and redo. A selection
 // change while dragging a slider must not replace the preview.
 fn Editor.sync_level_light(mut editor: Editor, light: levels.LevelLight) {
     if !editor.has_command("level_light") || editor.panels.light.stored == .Some(light) { return }
+    if editor.panels.light.takes_cards(light) { return editor.preview_unsaved_light() }
     if editor.panels.light.stored.is_some() { editor.ask("set_rendering", "{}", .Quiet) }
     editor.panels.light.stored = .Some(light)
+    editor.panels.light.cards.changed_at = .None
     editor.panels.light.chosen = light
     editor.panels.light.scrub = .None
 }
@@ -298,18 +340,27 @@ priv fn Editor.draw_fog(editor: Editor, mut v: ui.View<Msg>) {
     // Match the Light sliders' 200 steps for density, and the existing
     // terrain increments for metres and colour fractions.
     light_slider(mut v, width, "fog_density", "Density (1/m)", fog.density, 0.0, levels.FOG_DENSITY_MAX, levels.FOG_DENSITY_MAX / 200.0, 3)
-    light_slider(mut v, width, "fog_height", "Height (m)", fog.height, levels.FOG_HEIGHT_MIN, levels.FOG_HEIGHT_MAX, 0.1, 1)
-    light_slider(mut v, width, "fog_distance", "Distance (m)", fog.distance, levels.FOG_DISTANCE_MIN, levels.FOG_DISTANCE_MAX, 1.0, 0)
+    // The camera of the last picture decides, so a game with an isometric camera of its own counts too.
+    let is_isometric = editor.stage.view.cam.orthographic()
+    light_slider(mut v, width, "fog_height", if is_isometric { "Fade height (m)" } else { "Height (m)" }, fog.height, levels.FOG_HEIGHT_MIN, levels.FOG_HEIGHT_MAX, 0.1, 1)
+    if is_isometric {
+        light_slider(mut v, width, "fog_base_height", "Base height (world Y, m)", fog.base_height, -levels.FOG_HEIGHT_MAX, levels.FOG_HEIGHT_MAX, 0.1, 1)
+        // The height range keeps single metres in reach of the pointer. A level file can name an end up to FOG_DISTANCE_MAX. No source.
+        light_slider(mut v, width, "fog_start", "Start (m)", fog.start, 0.0, levels.FOG_HEIGHT_MAX - levels.FOG_DISTANCE_MIN, 0.1, 1)
+        light_slider(mut v, width, "fog_end", "End (m)", fog.end, levels.FOG_DISTANCE_MIN, levels.FOG_HEIGHT_MAX, 0.1, 1)
+    } else { light_slider(mut v, width, "fog_distance", "Distance (m)", fog.distance, levels.FOG_DISTANCE_MIN, levels.FOG_DISTANCE_MAX, 1.0, 0) }
     light_slider(mut v, width, "fog_red", "Red", fog.color.red, 0.0, 1.0, 0.01, 2)
     light_slider(mut v, width, "fog_green", "Green", fog.color.green, 0.0, 1.0, 0.01, 2)
     light_slider(mut v, width, "fog_blue", "Blue", fog.color.blue, 0.0, 1.0, 0.01, 2)
+    // The rest shapes the volume, which an isometric view does not have.
+    if is_isometric { return }
     light_slider(mut v, width, "fog_wisps", "Wind wisps", fog.wisps, 0.0, 1.0, 0.01, 2)
     light_slider(mut v, width, "fog_wisp_size", "Wisp size (m)", fog.wisp_size, levels.FOG_HEIGHT_MIN, levels.FOG_HEIGHT_MAX, 0.1, 1)
     light_slider(mut v, width, "fog_pooling", "Low ground pooling", fog.pooling, 0.0, 1.0, 0.01, 2)
     light_slider(mut v, width, "fog_pool_level", "Pool level (world Y, m)", fog.pool_level, -levels.FOG_HEIGHT_MAX, levels.FOG_HEIGHT_MAX, 0.1, 1)
 }
 
-priv fn light_slider(mut v: ui.View<Msg>, width: f32, name: str, title: str, value: f32, low: f32, high: f32, step: f32, digits: u8, display: str = "", selected: bool = true) {
+fn light_slider(mut v: ui.View<Msg>, width: f32, name: str, title: str, value: f32, low: f32, high: f32, step: f32, digits: u8, display: str = "", selected: bool = true) {
     v.col(name, ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
         v.row("head", ui.Box { h: .Hug }) { mut v =>
             line_of(mut v, "title", title, SMALL_SIZE, if selected { INK } else { QUIET })
@@ -478,7 +529,7 @@ priv fn Editor.draw_light(editor: Editor, mut v: ui.View<Msg>) {
         if editor.has_command("set_quality") { tabs.push(("Quality", quality, Msg.Light(.QualityPage))) }
         tab_row(mut v, "light_page", tabs, true)
         if quality {
-            editor.panels.light.live.draw_quality(mut v, width)
+            editor.panels.light.live.draw_quality(mut v, width, editor.has_render_path())
             editor.panels.light.live.draw_debug_views(mut v)
             return
         }
@@ -490,7 +541,7 @@ priv fn Editor.draw_light(editor: Editor, mut v: ui.View<Msg>) {
     }
     if editor.panels.light.output is .Some(output) { draw_display_output(mut v, output) }
     if editor.has_command("set_quality") && !editor.takes_parameter("set_rendering", "cloud_field") {
-        editor.panels.light.live.draw_quality(mut v, width)
+        editor.panels.light.live.draw_quality(mut v, width, editor.has_render_path())
         editor.panels.light.live.draw_debug_views(mut v)
     }
     editor.panels.light.draw_bounces(mut v)
@@ -504,6 +555,9 @@ priv fn Editor.draw_light(editor: Editor, mut v: ui.View<Msg>) {
     }
     editor.draw_fog(mut v)
     hairline(mut v, "after_fog")
+    editor.draw_band(mut v)
+    editor.draw_city(mut v)
+    editor.draw_cards(mut v)
     heading(mut v, "sky", "Light and weather", 0.0)
     let choice = editor.panels.light.chosen
     let game = editor.panels.light.live.game
@@ -517,6 +571,10 @@ priv fn Editor.draw_light(editor: Editor, mut v: ui.View<Msg>) {
         ("snow_cover", "Snow", 0.0f32, 1.0f32, choice.snow_cover, game.snow_cover, DEFAULT_LIGHT.snow_cover)
         ("edge_wear", "Edge wear", 0.0f32, 1.0f32, choice.edge_wear, game.edge_wear, DEFAULT_LIGHT.edge_wear)
         ("joint_grime", "Joint grime", 0.0f32, 1.0f32, choice.joint_grime, game.joint_grime, DEFAULT_LIGHT.joint_grime)
+        ("wear_size", "Wear size, metres", levels.MIN_WEAR_SIZE, levels.MAX_WEAR_SIZE, choice.wear_size, game.wear_size, DEFAULT_LIGHT.wear_size)
+        ("wear_color", "Wear in colour", 0.0f32, 1.0f32, choice.wear_color, game.wear_color, DEFAULT_LIGHT.wear_color)
+        ("wear_roughness", "Wear in roughness", 0.0f32, 1.0f32, choice.wear_roughness, game.wear_roughness, DEFAULT_LIGHT.wear_roughness)
+        ("wear_relief", "Wear in relief", 0.0f32, 2.0f32, choice.wear_relief, game.wear_relief, DEFAULT_LIGHT.wear_relief)
     ] {
         if name == "exposure" && editor.panels.light.manual() { continue }
         let value = if name == "cloud_cover" { choice.cover(own ?? normal) } else { selected ?? (own ?? normal) }
@@ -524,6 +582,20 @@ priv fn Editor.draw_light(editor: Editor, mut v: ui.View<Msg>) {
     }
     text_button(mut v, "reset", "Give the light back to the game", .Plain, .Light(.Reset), .Fill)
     note(mut v, "hint", if editor.has_command("level_light") { "Preview sky and lighting changes. Keep them together as one undo step, then save the level." } else { "This game previews the light until the game ends." })
+}
+
+// Which light the lamps with a group show, and what storing it took.
+priv fn LightPanel.draw_stored(panel: LightPanel, mut v: ui.View<Msg>) {
+    let .Some(report) = panel.live.stored_lamps else { return }
+    let on = panel.chosen.stored_lamps ?? (panel.live.game.stored_lamps ?? true)
+    tab_row(mut v, "stored_lamps", [
+        ("Stored light", on, Msg.Light(.Set { name: "stored_lamps", value: 1.0 }))
+        ("Live lamps", !on, Msg.Light(.Set { name: "stored_lamps", value: 0.0 }))
+    ], true)
+    note(mut v, "stored_time", "${report.lamps} lamps stored in ${format.decimal(report.milliseconds.to_f32(), 1)} ms, behind ${report.blockers} boxes")
+    if panel.live.quality is .Some(quality) && quality.path == .Simple && panel.live.debug_view == .Some(.Finished) {
+        note(mut v, "stored_simple", "The simple path draws without lamps.")
+    } else if on && !report.is_shown { note(mut v, "stored_stale", "A stored lamp has changed, so all lamps are live.") }
 }
 
 // Use all rows of the completed revision, independent of the Level panel's filter and page.
@@ -537,6 +609,7 @@ priv fn Editor.draw_lamps(editor: Editor, mut v: ui.View<Msg>) {
         symbol_button(mut v, "redo", "arrow.uturn.forward", "Redo", false, level.can_redo, .Level(.Redo), "⇧⌘Z")
     }
     if count == 0 { return note(mut v, "empty", "Add a lamp from the Level panel.") }
+    editor.panels.light.draw_stored(mut v)
     let last = (count - 1) / MAX_ROWS
     let page = std.num.min(last, editor.panels.light.page)
     let first = page * MAX_ROWS
@@ -560,7 +633,7 @@ priv fn Editor.draw_lamps(editor: Editor, mut v: ui.View<Msg>) {
             let selected = editor.panels.level.chosen == .Some(lamps[k])
             let kind = if lamp.is_spot { "Spot" } else { lamp_label(lamp.shape.kind) }
             let status = if row.is_hidden == .Some(true) { "Hidden " } else if row.is_locked == .Some(true) { "Locked " } else { "" }
-            let mix = if lamp.solo && lamp.mute { "Solo · Muted" } else if lamp.solo { "Solo" } else if lamp.mute { "Muted" } else { kind }
+            let mix = if lamp.solo && lamp.mute { "Solo · Muted" } else if lamp.solo { "Solo" } else if lamp.mute { "Muted" } else if lamp.stored_group is .Some(group) { "$kind · Group $group" } else { kind }
             list_row(mut v, row.id, "#${row.id}  ${row.name}", RowLook { symbol: "lightbulb", tint: if lamp.mute { FAINT } else { AMBER }, detail: "$status$mix", is_selected: selected }, .Light(.ChooseLamp(row.id)))
             if selected {
                 let shown = if editor.stage.drag is .Some(drag) && drag.lamp is .Some(active) && active.id == row.id { active.shape } else { lamp }

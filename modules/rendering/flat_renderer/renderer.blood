@@ -1,6 +1,6 @@
 namespace flat_renderer
 
-pub const SHADER_FILES: [str; 13] = ["flat_renderer", "flat_renderer_night", "model_pictures", "model_renderer", "model_visibility", "probe_grid", "character_renderer", "character_pictures", "skylight", "environment_light", "atmosphere_tables", "clouds", "fog_volume"]
+pub const SHADER_FILES: [str; 16] = ["flat_renderer", "flat_renderer_night", "model_pictures", "model_renderer", "model_visibility", "probe_grid", "character_renderer", "character_pictures", "skylight", "environment_light", "atmosphere_tables", "clouds", "fog_volume", "wear_patterns", "stored_light", "simple_path"]
 
 priv const SHARED_SHADERS: [str; 1] = ["camera"]
 priv const MIN_CASTER_TEXELS: f32 = 3.0
@@ -58,6 +58,8 @@ pub struct Renderer {
     pub diffuse: probe_light.Diffuse
     priv near_shadows: NearShadows
     priv light_pipelines: LightPipelines
+    priv wear_patterns: WearPatterns
+    ground: Ground
     priv transparent_pipeline: platform.Pipeline
     priv textured_transparent_pipeline: platform.Pipeline
     priv glass_pipeline: platform.Pipeline
@@ -77,6 +79,7 @@ pub struct Renderer {
     refraction: Refraction = Refraction {}
     mirror: Mirror
     priv particles: Option<effects_view.ParticleStep> = .None
+    simple: SimplePath
     priv probe: Probe = Probe {}
     // The views of the frame, in the order of their lists. It keeps its memory.
     priv model_views: Vec<model_renderer.CullView> = []
@@ -124,8 +127,8 @@ fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
 @derive(Copy) struct DrawLists { camera: u64, cascades: CascadeLists, skylight: SkyLists, lamps: LampLists, emissive: Option<u64>, mirrored: Option<u64>, outlined: Option<u64>, scanned: Option<ScanLists>, opening: Option<u64>, transparent: u64, has_rough_glass: bool, probed: Option<ProbeLists> }
 
 // What the passes of the engine draw. Nothing of it changes after `prepare`, so the workers can record all of them at once.
-// `is_smoothed` says that the antialiasing joins this frame with the ones before it. Without `shutter` the motion is not blurred.
-@derive(Copy) struct FrameData { display: platform.DisplayRange = platform.DisplayRange {}, lists: DrawLists, particles: Option<effects_view.ParticleStep>, sky: skylight.SkyData, lit_air: Option<atmosphere.LitAir>, settings: RenderSettings, is_smoothed: bool, shutter: Option<ShutterData>, debug_view: DebugView }
+// `is_smoothed` says that the antialiasing joins this frame with the ones before it. Without `shutter` the motion is not blurred. Only a frame of the simple path has a `background`.
+@derive(Copy) struct FrameData { display: platform.DisplayRange = platform.DisplayRange {}, lists: DrawLists, particles: Option<effects_view.ParticleStep>, sky: skylight.SkyData, lit_air: Option<atmosphere.LitAir>, settings: RenderSettings, is_smoothed: bool, shutter: Option<ShutterData>, debug_view: DebugView = .Finished, background: Option<math.Vec3> = .None }
 
 // Everything that the engine draws before the picture is lit is recorded already. The passes are open for what the game adds, and each of them is good for one call. There is a shadow pass for each cascade whose map is drawn again in this frame.
 @derive(Copy) pub struct PreparedFrame { priv data: FrameData, priv shadow_passes: [Option<platform.OpenPass>; 4], priv rain_pass: Option<platform.OpenPass>, priv surface_pass: platform.OpenPass, priv outdoor_pass: Option<platform.OpenPass>, priv scene_pass: platform.OpenPass }
@@ -134,6 +137,7 @@ pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> sh
     headers.push(camera.shader_header())
     headers.push(shadows.shader_header())
     headers.push(lighting.shader_header())
+    headers.push(lighting.storing_shader_header())
     headers.push(model_renderer.shader_header())
     headers.push(model_renderer.material_shader_header())
     headers.push(model_renderer.rebuild_shader_header())
@@ -149,8 +153,11 @@ pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> sh
     headers.push(shader_header())
     headers.push(cutout_shader_header())
     headers.push(surroundings_shader_header())
+    headers.push(surrounding_lights_header())
     headers.push(reflection_shader_header())
     headers.push(picture_shader_header())
+    headers.push(wear_shader_header())
+    headers.push(simple_path_shader_header())
     shader_library.Shaders.open(dirs, SHARED_SHADERS, move headers)?
 }
 
@@ -159,6 +166,8 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let diffuse = probe_light.Diffuse.new(gpu, shaders)?
     let near_shadows = NearShadows.new(gpu, library)?
     let light_pipelines = LightPipelines.new(gpu, library)?
+    let wear_patterns = WearPatterns.new(gpu, shaders)?
+    let ground = Ground.new(gpu)
     let mirror = Mirror.new(gpu, library)?
     let transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let textured_transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_transparent_vs", fragment_function: "textured_transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
@@ -185,7 +194,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     })?
     let air = atmosphere.Atmosphere.new(gpu, shaders)?
     let night_pipelines = NightPipelines.new(gpu, shaders)?
-    let lights = lighting.Lights.new(gpu)
+    let lights = lighting.Lights.new(gpu, shaders)?
     let lamp_shadows = LampShadows.new(gpu, library)?
     let shades = shadows.SunShadows.new(gpu)
     let shapes = Shapes.new(mut bodies, gpu)?
@@ -194,13 +203,14 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let finishing = Finishing.new(gpu, library)?
     let debug_view_passes = DebugViewPasses.new(gpu, library)?
     let model_pictures = ModelPictures.new(gpu, shaders)?
+    let simple = SimplePath.new(gpu, shaders, characters)?
     let targets = RenderTargets.new(gpu, 16, 16)
     let graph = render_graph.Graph.new<EnginePass>(gpu, UPLOAD_CHUNK_BYTES)
     Renderer {
         gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, visibility, outdoor, character_draws: characters, decals, fog, ambient_sky: sky, atmosphere: move air, night_pipelines, surroundings, sun_shadows: shades,
-        dynamic_casters: shadows.DynamicCasters.new(), lamp_shadows, diffuse, near_shadows, light_pipelines, mirror, reflections, receiver_pipeline, volume_fog,
+        dynamic_casters: shadows.DynamicCasters.new(), lamp_shadows, diffuse, near_shadows, light_pipelines, wear_patterns, ground, mirror, reflections, receiver_pipeline, volume_fog,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, lamp_glow_pipeline: lamp_glow, material_pipelines, outlines, scan_passes, scene_depth_state, targets
-        shapes, auto_exposure, antialiasing, finishing, debug_view_passes, model_pictures, graph: .Some(move graph)
+        shapes, auto_exposure, antialiasing, finishing, debug_view_passes, model_pictures, simple, graph: .Some(move graph)
     }
 }
 
@@ -256,6 +266,7 @@ pub fn Renderer.set_view(mut renderer: Renderer, camera: camera.Camera, width: u
         renderer.view.render_scale *= std.f32.clamp(extra, 1.0, 1.25)
     }
     renderer.view.set(camera, math.Vec3.ZERO, 1.0, width, height, scale, seconds)
+    renderer.choose_path(camera, width, height, scale, seconds)
 }
 
 pub fn Renderer.shadow_pixels(renderer: Renderer) -> u64 { renderer.sun_shadows.still_maps.w }
@@ -300,13 +311,18 @@ pub fn Renderer.draw(mut renderer: Renderer, frame: platform.Frame, sky: skyligh
 pub fn Renderer.prepare(
     mut renderer: Renderer, frame: platform.Frame, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3, ground_heights: Option<shadows.HeightRange> = .None, follows_last_frame: bool = false
 ) -> PreparedFrame needs { platform.Rt, std.tasks.Tasks } {
-    let options = renderer.graphics.settings(render_settings)
+    let options = renderer.graphics.settings(renderer.ground.wetted(render_settings))
     // A placement needs a grid even in clear air. Never add its density
     // to Low's uniform mist or to the background outside the fixture.
     if options.volume_fog.is_none() && renderer.graphics.resolve(renderer.graphics.fog).budget().volume && renderer.volume_fog.has_regions() {
         options.volume_fog = .Some(volumetric_fog.Settings { density: 0.0 })
     }
     let frame_sky = if options.sun_lux is .Some(lux) { sky.with_sun_lux(lux) } else { sky }
+    // A one-picture debug view is chosen after set_view. It needs the full surfaces, while the game's path stays selected.
+    if renderer.debug_view != .Finished && !renderer.capturing_room { renderer.simple.is_on = false }
+    if renderer.takes_simple_path() { return renderer.prepare_simple(frame, frame_sky, options) }
+    renderer.leave_simple_path()
+    renderer.wear_patterns.make(frame)
     if options.ev100 is .Some(ev) { options.exposure = exposure_at(ev) }
     // These ray marches and lens passes assume a perspective eye. Only change this frame.
     if renderer.view.cam.orthographic() {
@@ -318,6 +334,11 @@ pub fn Renderer.prepare(
         options.mist_density = 0.0
         options.level_mist = math.Vec2.ZERO
         options.lamp_glow = 0.0
+        // One simple fog stays, also on the presets that have no volume.
+        if render_settings.volume_fog is .Some(fog) {
+            options.mist_color = .Some(fog.albedo)
+            options.ground_fog = GroundFog { density: fog.density, scale_height: fog.scale_height, focus: .Some(options.ground_fog.focus ?? focus), ..options.ground_fog }
+        }
     }
     if renderer.edge_band_override is .Some(forced) {
         options.edge_wear = forced.edge_wear
@@ -354,7 +375,7 @@ pub fn Renderer.prepare(
         if renderer.reflection_rect.is_none() { options.reflections = .None }
     }
     renderer.reflections.prepare(renderer.gpu, options.reflections, renderer.targets.light.w, renderer.targets.light.h)
-    let particles = renderer.particles.take()
+    let particles = renderer.take_particles()
     renderer.model_draws.begin_frame_on_workers(renderer.instances, renderer.view, mut renderer.dynamic_casters)
     renderer.character_draws.begin_frame(renderer.characters, renderer.view, mut renderer.dynamic_casters)
     renderer.model_draws.prepare_outlines(renderer.view)
@@ -366,6 +387,7 @@ pub fn Renderer.prepare(
     let scan_owners = model_renderer.ScanOwners.new()
     if options.scan.is_some() { renderer.model_draws.prepare_scans(renderer.instances, mut scan_owners) }
     renderer.update_cascades(frame_sky.sun_direction, focus, ground_heights)
+    renderer.lights.want_stored(options.stored_lamps)
     renderer.update_lamps(focus)
     if !renderer.drawing_local_probe {
         renderer.select_bounces(options.bounces)
@@ -473,6 +495,7 @@ pub fn Renderer.draw_opaque(renderer: Renderer, frame: platform.Frame, prepared:
 // Before prepare, after set_view. A request only affects the next camera.
 pub fn Renderer.begin_outdoor(mut renderer: Renderer) -> str {
     renderer.outdoor.begin()
+    if renderer.simple.is_on { return SIMPLE_PATH_REASON }
     if !renderer.gpu_occlusion { return "disabled" }
     if renderer.targets.depth.samples != 1 { return "multisampled depth" }
     ""
@@ -545,6 +568,8 @@ priv fn Renderer.bind_light_resources(renderer: Renderer, pass: platform.RenderP
     renderer.surroundings.light.bind(pass)
     renderer.fog.bind(pass)
     renderer.volume_fog.bind(pass)
+    renderer.wear_patterns.bind(pass)
+    renderer.ground.bind(pass)
 }
 
 fn Renderer.measured_sky(renderer: Renderer) -> Option<platform.BufferRef> { if renderer.atmosphere.is_on() { .Some(renderer.atmosphere.colors()) } else { .None } }
@@ -569,6 +594,7 @@ pub fn Renderer.draw_output(mut renderer: Renderer, frame: platform.Frame, prepa
     renderer.model_pictures.draw_requested(renderer.gpu, frame, mut renderer.model_draws)
     let data = prepared.data
     data.display = display
+    if data.background.is_some() { return renderer.record_simple(frame, data, to) }
     renderer.record_output(frame, data, to)
 }
 
