@@ -437,6 +437,7 @@ Build the following examples into a separate folder. The third-person game loads
 
 - `samples/studio/run.sh build run_compendium --out FOLDER` computes the clip. The solver, the style and the gaits of the engine take no part in it.
 - `samples/studio/run.sh motion CLIP FILE` writes the joints of any built human clip as `motion.json` for `code/check.py` of the compendium. `CLIP` is a name in `assets/animation/built/` or the path of a `.clip` file. A relative path counts from `samples/studio/`.
+- A motion with bones that switch on purpose, such as the step keys of an imported character, names them in its `motion.json`: `"switches": [{"frame": 31, "joints": ["elbow_l", "wrist_l"]}]`. `frame` is the first frame with the new pose, and `joints` are all joints that the switch moves. `python3 tools/compendium.py motion.json` then takes these jumps out of a copy and runs GATE-10 and GATE-11 of the unchanged `check.py` on it. All other gates read the motion as it is, and every other jump of every joint still fails. The report lists each switch with its size.
 - `samples/studio/run.sh questions CLIP FOLDER` draws the two pictures for its questions: ten moments of one loop with their times.
 - `samples/studio/run.sh rig` prints the rig sheet.
 

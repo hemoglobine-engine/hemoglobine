@@ -251,6 +251,45 @@ def palm_check_input(source, destination):
     print(f"GATE-34 has no solids to measure. Check palm contacts in the full trace with {tool}.")
 
 
+def without_switches(motion):
+    """Take the declared jumps out of a copy. Each joint goes on from its last place at its last speed.
+
+    TIME-4 judges the rest: another joint, or another frame of the same joint, keeps its jump. Places
+    count from the pelvis, as in GATE-11 of check.py, and the pelvis itself counts from the world.
+    """
+    frames = motion["frames"]
+    sizes = []
+    places = {}
+    for joint in BODY:
+        base = [(0, 0, 0) if joint == "pelvis" else f["pelvis"] for f in frames]
+        places[joint] = [[a - b for a, b in zip(f[joint], o)] for f, o in zip(frames, base)]
+    for switch in motion["switches"]:
+        at, joints = switch["frame"], switch["joints"]
+        if type(at) is not int or not 0 < at < len(frames) or not joints or not BODY.issuperset(joints):
+            raise ValueError(f"A switch needs a frame inside the motion and joints of CHECK-2: {switch}")
+        for joint in joints:
+            track = places[joint]
+            speed = [a - b for a, b in zip(track[at - 1], track[at - 2])] if at > 1 else [0, 0, 0]
+            jump = [a - b - v for a, b, v in zip(track[at], track[at - 1], speed)]
+            for place in track[at:]:
+                place[:] = [a - b for a, b in zip(place, jump)]
+            sizes.append((at, joint, math.hypot(*jump) / motion["axes"]["units_per_metre"]))
+    joined = [{joint: [a + b for a, b in zip(places[joint][i], (0, 0, 0) if joint == "pelvis" else places["pelvis"][i])]
+               for joint in BODY} for i in range(len(frames))]
+    return dict(motion, frames=joined), sizes
+
+
+def check_switches(code, path, motion, rows):
+    prepared, sizes = without_switches(motion)
+    copy = path.with_name(f"{path.stem}.switches.json")
+    copy.write_text(json.dumps(prepared, allow_nan=False))
+    jumps = ("GATE-10", "GATE-11")
+    kept = [row for row in rows if row[1] not in jumps]
+    kept.extend([status, gate, f"{text} (outside the declared switches)"] for status, gate, text in check(code, copy, False) if gate in jumps)
+    kept.extend(["MEASURE", "TIME-4", f"declared switch of {joint} at frame {at}, {size * 1000:.1f} mm"] for at, joint, size in sizes)
+    return kept
+
+
 def check_motion(code, path, hands, motion=None):
     if motion is None:
         motion = json.loads(path.read_text())
@@ -266,6 +305,10 @@ def check_motion(code, path, hands, motion=None):
         rows.append(["MEASURE", "GATE-42", "No solid pairs. Checked joint and palm data without optional trunk."])
     else:
         rows = check(code, path, hands)
+    if motion.get("switches"):
+        if hands:
+            raise ValueError("Only a body motion can declare switches")
+        rows = check_switches(code, path, motion, rows)
     if not hands and motion["kind"] == "run":
         rows.append(["MEASURE", "RUN-10", stance_knee(code, path)])
     if not hands and not any(gate == "GATE-14" for _, gate, _ in rows):
