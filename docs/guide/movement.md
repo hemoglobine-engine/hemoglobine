@@ -245,6 +245,15 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
 - A `Contact` holds a hand, a foot or a site at a place in the world. Give the place anew in each step, and the hand follows it. When the place is out of reach, the hand stays behind and no bone gets longer.
 - With `root_motion`, an action moves the body. Read `body.position` after `step`.
 - A `HeldProp` holds a prop with one hand or two. `animations.two_handed_prop` takes the places of the hands from a clip. When the prop of the game has another shape than the one in the clip, give the result and a `grip.Prop` with the shapes to `animations.fit_hold`: it lays both palms on the surface and closes the fingers until they touch. Do that once when the prop is loaded, it takes about 1 ms for each hand. In a step the fingers only take the stored angles. When the next hold has the same `id`, the hands go over to it.
+- A hand that swings into a wall comes out of it along the normal of the wall, and the arm bends after it. Tell the animator the walls with the second method of `Ground`:
+
+  ```blood
+  fn find_walls(level: Level, center: math.Vec3, radius: f32, mut hits: Vec<interfaces.WorldHit>) {
+      interfaces.WorldQueries.find_overlaps(level.world, .Sphere { radius }, center, interfaces.SOLID_LAYER, mut hits)
+  }
+  ```
+
+  Without it no hand is moved, and a hand that touches nothing keeps its pose exactly. `body.output.hand_walls` has one row for each hand: `pushed`, the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. The push changes the picture only: `body.position` and the next step know nothing of it. A hand that a `Contact` holds stays where the contact puts it. `body.keeps_out_of_walls = false` turns the push off and still measures `depth`.
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
