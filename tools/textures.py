@@ -226,9 +226,8 @@ def compress(m, path, model, max_size=0):
         place = metal_roughness or (bumps if material.roughness < 1 else None)
         if place:
             own = occlusion if occlusion and lie_equally(occlusion, place) else None
+            # Where they lie differently, modules/rendering/model_renderer/lost_bumps.blood keeps the lost bumps beside the normal map.
             spread = bumps if bumps and lie_equally(bumps, place) else None
-            if bumps and not spread:
-                m.left_out.add("the lost bumps in the roughness of a material whose maps lie differently")
             made = folder.add(place, NUMBERS, surface, own, metal_roughness, material.roughness if spread else 1.0, spread, material.normal_scale if spread else 1.0)
             metal_roughness = made
             if own:

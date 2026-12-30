@@ -1,0 +1,104 @@
+namespace game_editor
+
+// The recorded times in the tab Speed. The game only stores them. The editor asks for the newer samples and sorts them here, so the percentiles cost the game no time.
+priv const TIMES: str = "times"
+// Half a second at 100 ms for each tick, as the table of the profiler (UPDATE_INTERVAL in modules/app/debug/profiler.blood).
+priv const TIMES_TICKS: u64 = 5
+priv const NAME_WIDTH: f32 = 220.0 // The name column of the averages in speed.blood.
+priv const TIME_WIDTH: f32 = 62.0 // no source
+
+fn Editor.poll_times(mut editor: Editor) {
+    if editor.ticks % TIMES_TICKS != 0 || !editor.has_command("timings") || editor.has_asked_for(SPEED, TIMES) { return }
+    editor.ask_for_panel(SPEED, TIMES, "timings", "{\"since\":${std.json.encode(editor.panels.speed.times.mark())}}")
+}
+
+// The tab asks the game two questions, and `about` says which one this answers.
+fn Editor.take_speed(mut editor: Editor, answer: Answer) { if answer.about == TIMES { editor.take_times(answer) } else { editor.take_profile(answer) } }
+
+priv fn Editor.take_times(mut editor: Editor, answer: Answer) {
+    if answer.is_refusal { return }
+    let .Some(found) = (try { std.json.decode<debug.RecordedTimes>(answer.text)? }).ok() else { return }
+    let times = move found
+    // An export result belongs to its recording. An empty recording's refusal
+    // also stops applying as soon as the first samples arrive.
+    if times.session != editor.panels.speed.times.session || (editor.panels.speed.times.parts.is_empty() && !times.parts.is_empty()) {
+        editor.panels.speed.export_note = ""
+        editor.panels.speed.export_failed = false
+    }
+    times.join(editor.panels.speed.times)
+    editor.panels.speed.times = move times
+}
+
+// The buttons of the recording, at the end of the bar.
+fn Editor.draw_times_buttons(editor: Editor, mut v: ui.View<Msg>) {
+    let panel: view SpeedPanel = editor.panels.speed
+    let can_record = editor.has_command("record_timings")
+    let has_times = !panel.times.parts.is_empty()
+    if can_record {
+        let is_on = panel.times.is_recording
+        text_button(mut v, "record", if is_on { "Stop recording" } else { "Record" }, if is_on { .Strong } else { .Plain }, .Speed(.Record(!is_on)))
+    }
+    if has_times && !panel.shows_times { text_button(mut v, "times", "Recorded times", .Plain, .Speed(.Times)) }
+    if has_times && can_record && panel.shows_times { text_button(mut v, "clear", "Clear recording", .Plain, .Speed(.ClearTimes)) }
+    if has_times && panel.shows_times { text_button(mut v, "export", "Export CSV…", .Plain, .Speed(.Export)) }
+}
+
+// The dialog of macOS holds the program until the person has chosen, so it opens between two turns of the window.
+fn Editor.ask_for_times_file(mut editor: Editor) needs { std.sys.Fs, ui.desktop.Host } {
+    editor.panels.speed.asks_for_file = false
+    if editor.is_headless { return editor.refuse("An editor without a window has no dialog. The action `measure` with name `export` takes the file as text.") }
+    let folder = if editor.project is .Some(index) { editor.projects[index].folder.clone() } else { editor.root.clone() }
+    let options = ui.desktop.SaveFileOptions { title: .Some("Export the recorded times"), prompt: .Some("Export"), directory: .Some(folder), default_name: .Some("timings.csv"), allowed_extensions: ["csv"] }
+    let picked = ui.desktop.save_file(options) catch { error => {
+        editor.refuse("macOS did not open the dialog: ${error}.")
+        return
+    } }
+    if picked is .Some(path) { editor.export_times(path) }
+}
+
+// Writes the samples behind the percentiles that the tab shows now.
+fn Editor.export_times(mut editor: Editor, path: str) needs { std.sys.Fs } {
+    let problem: Option<str> = if editor.panels.speed.times.parts.is_empty() { .Some("Nothing is recorded.") } else { editor.panels.speed.times.write_csv(path) }
+    editor.panels.speed.shows_times = true
+    editor.panels.speed.export_failed = problem.is_some()
+    editor.panels.speed.export_note = if problem is .Some(reason) { reason.clone() } else { "Exported to $path" }
+    if problem is .Some(reason) { editor.refuse(reason) }
+}
+
+// An agent names a file inside of the project. Only a person chooses another place, in the dialog.
+fn Editor.times_file(editor: Editor, path: str) -> Option<str> {
+    let .Some(index) = editor.project else { return .None }
+    if !std.text.lower(path).ends_with(".csv") || path.starts_with("/") || path.contains("\\") || path.contains(":") || path.split("/").any({ part => part == ".." }) { return .None }
+    .Some("${editor.projects[index].folder}/$path")
+}
+
+// Three digits, because many parts take less than a hundredth of a millisecond.
+priv fn precise_ms(ns: u64) -> str { format.decimal((ns.to_f64() * 1.0e-6).to_f32(), 3) }
+
+priv fn draw_times_row(mut v: ui.View<Msg>, name: str, tint: u32, values: [str]) {
+    v.col("name", ui.Box { w: .Fixed { pt: NAME_WIDTH }, h: .Hug }) { mut v => line_of(mut v, "text", name, SMALL_SIZE, tint) }
+    for i in 0..values.len() {
+        v.col_ix(i, ui.Box { w: .Fixed { pt: TIME_WIDTH }, h: .Hug }) { mut v => line_of(mut v, "text", values[i], SMALL_SIZE, tint, ui.FACE_TABULAR_MONO) }
+    }
+}
+
+fn SpeedPanel.draw_times(panel: SpeedPanel, mut v: ui.View<Msg>) {
+    let times: view debug.RecordedTimes = panel.times
+    note(mut v, "about", "Milliseconds of processor time in each frame in which the part ran. Mean, P50, P95 and P99 cover the last ${debug.KEPT_TIMES} samples of a part, and the worst time covers the whole recording.")
+    if panel.export_note != "" {
+        let style = v.style(ui.Style { font: ui.Font.sized(TEXT_SIZE, ui.FACE_REGULAR), color: .Some(color(if panel.export_failed { RED } else { GREEN })), pad: ui.Insets.xy(0.0, 6.0) })
+        v.text("export_note", panel.export_note, style)
+    }
+    if times.parts.is_empty() {
+        note(mut v, "empty", if times.is_recording { "Waiting for the first frame." } else { "Nothing is recorded." })
+        return
+    }
+    v.row("head", ui.Box { h: .Fixed { pt: 19.0 }, gap: 10.0, align: .Center }) { mut v => draw_times_row(mut v, "Part", FAINT, ["Samples", "Mean", "P50", "P95", "P99", "Worst"]) }
+    for i in 0..times.parts.len() {
+        let part: view debug.PartTimes = times.parts[i]
+        let .Some(stats) = part.stats else { continue }
+        v.row_ix(i, ui.Box { h: .Fixed { pt: 19.0 }, gap: 10.0, align: .Center }) { mut v =>
+            draw_times_row(mut v, "${"   ".repeat(part.depth)}${part.name}", if part.depth == 0 { INK } else { QUIET }, ["${part.count}", precise_ms(stats.mean_ns), precise_ms(stats.p50_ns), precise_ms(stats.p95_ns), precise_ms(stats.p99_ns), precise_ms(part.worst_ns)])
+        }
+    }
+}
