@@ -10,7 +10,9 @@ priv fn crawl_speed(assets: str, name: str) -> f64 needs { std.sys.Fs } fails { 
     fail data_tables.make_error("$name: no moving crawl state")
 }
 
-fn compile_crawl(assets: str, rig: armature.Skeleton, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+@derive(std.Json) priv struct CrawlTiming { period: f64, overlap: f64 }
+
+fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let body = compendium_run.Body.of(rig)?
     let gait = body.walk_gait(0.0, table)?
     let skin = FloorSkin.load(assets, body)?
@@ -20,7 +22,14 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, table: str, name: str, fol
     let legs = [body.crawl_leg(mut base, 0), body.crawl_leg(mut base, 1)]
     let widths = [base.global[body.sides[0].hand.to_u64()].p.x, base.global[body.sides[1].hand.to_u64()].p.x]
     gait.set_speed(crawl_speed(assets, name)?)?
-    let (first, stroke) = gait.crawl_stride(legs)?
+    let timing: CrawlTiming = data_tables.load(path)?
+    if timing.period <= 0.0 || timing.overlap < 0.0 || timing.overlap >= timing.period * 0.5 { fail data_tables.make_error("$name: invalid hand transfer") }
+    let (first, push) = compendium_run.crawl_range(legs)?
+    gait.period = timing.period
+    gait.stride = gait.speed * timing.period
+    gait.duty = 0.5 + timing.overlap / timing.period
+    let duty = std.f64.min(gait.duty, push.to_f64() / gait.stride)
+    let stroke = (gait.stride * gait.duty).to_f32()
     std.sys.Stdio.eprintln("FEET-1: stroke $stroke m from $first, stride ${gait.stride} m in ${gait.period} s, speed ${gait.speed} m/s")
     // TIME-1. Resolve the contact boundaries at the highest
     // playback rate in chapter 03. Give the opposite pair
@@ -36,9 +45,12 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, table: str, name: str, fol
         angles: [], roots: [], events: [], held: [], contacts: []
     }
     let period = gait.period.to_f32()
-    clip.contacts.push(animation.Contact { foot: 0, from: 0.0, to: period * gait.duty.to_f32() })
-    clip.contacts.push(animation.Contact { foot: 1, from: 0.0, to: period * (gait.duty - 0.5).to_f32() })
-    clip.contacts.push(animation.Contact { foot: 1, from: period * 0.5, to: period })
+    clip.events.push(animation.Event { name: "hand_r", time: 0.0 })
+    clip.events.push(animation.Event { name: "hand_l", time: period * 0.5 })
+    clip.events.push(animation.Event { name: "palm_off", time: period * gait.duty.to_f32() })
+    clip.contacts.push(animation.Contact { foot: 0, from: 0.0, to: period * duty.to_f32() })
+    if duty > 0.5 { clip.contacts.push(animation.Contact { foot: 1, from: 0.0, to: period * (duty - 0.5).to_f32() }) }
+    clip.contacts.push(animation.Contact { foot: 1, from: period * 0.5, to: period * std.f32.min(1.0, 0.5 + duty.to_f32()) })
     let max_hand = 0.0f32
     let max_toe = 0.0f32
     for frame in 0..=spans {
@@ -55,9 +67,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, table: str, name: str, fol
         }
         let phase = frame.to_f64() / spans.to_f64()
         clip.roots.push(animation.Root { z: -(phase * gait.stride).to_f32() })
-        let prints = [gait.crawl_print(phase, 0), gait.crawl_print(phase, 1)]
-        let pull = gait.crawl_pull(phase)
-        pose.root.z -= pull
+        let prints = [gait.crawl_print(phase, 0, duty), gait.crawl_print(phase, 1, duty)]
         // FEET-2. Solve the planted and travelling feet first.
         let miss = 0.0f32
         for pass in 0..16 {
@@ -66,14 +76,14 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, table: str, name: str, fol
             for i in 0..2 {
                 let (z, up) = prints[i]
                 let leg = body.crawl_leg(mut pose, i, .None, .Some(legs[i].pitch))
-                let _ = leg.at_width(widths[i])
+                leg.at_width(widths[i])
                 let p = std.f64.rem_euclid(phase + i.to_f64() * 0.5, 1.0)
                 let swing = std.f64.clamp((p - gait.duty) / (1.0 - gait.duty), 0.0, 1.0)
-                let print = if swing > 0.0 { first + z - pull } else { first + z }
+                let print = first + z
                 miss = std.f32.max(miss, body.crawl_foot(mut pose, i, leg, print, up))
                 let other = std.f64.rem_euclid(p + 0.5, 1.0)
                 let opposite = std.f64.clamp((other - gait.duty) / (1.0 - gait.duty), 0.0, 1.0)
-                body.fold_crawl_leg(mut pose, i, stroke, swing.to_f32(), 1.0, opposite.to_f32())
+                body.fold_crawl_leg(mut pose, i, push, swing.to_f32(), 1.0, opposite.to_f32())
             }
             let height = skin.lowest(rig, pose, skin.seat).y
             if height.abs() < 0.00001 || pass == 15 { break }
@@ -101,7 +111,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, table: str, name: str, fol
     let inside = compendium_limits(rig, clip)
     let played = Playing.of(clip, 3.0 / clip.step.to_f64())
     let supported = skin.check_recovery(body, played, folder, name)?
-    let locked = check_crawl_contacts(body, played, gait.duty)?
+    let locked = check_crawl_contacts(body, played, duty, gait.duty)?
     let clear = check_leg_skin(assets, body, played, true)?
     (clip.encode(), max_hand <= 0.001 && max_toe <= 0.001 && inside && supported && locked && clear && (overlaps.is_empty() || hip_only))
 }
@@ -141,7 +151,7 @@ priv fn FloorSkin.crawl_palm(skin: FloorSkin, body: compendium_run.Body, gait: c
 // FEET-1, FEET-3, UPPER-1. Replay across the loop seam, comparing
 // the named sole and wrist points in world space with the prints.
 // The 5 mm detection band is only used to audit the authored times.
-priv fn check_crawl_contacts(body: compendium_run.Body, playing: Playing, duty: f64) -> bool needs { std.sys.Stdio } fails { data_tables.DataError } {
+priv fn check_crawl_contacts(body: compendium_run.Body, playing: Playing, duty: f64, palm_duty: f64) -> bool needs { std.sys.Stdio } fails { data_tables.DataError } {
     let rig: view armature.Skeleton = body.rig
     let pose = rig.rest_pose()
     let contact: [Option<(math.Vec3, math.Vec3)>; 2] = [.None, .None]
@@ -158,10 +168,10 @@ priv fn check_crawl_contacts(body: compendium_run.Body, playing: Playing, duty: 
                 let error = std.f64.min(std.f64.abs(p - duty), std.f64.min(p, 1.0 - p))
                 timing = std.f64.max(timing, error)
             }
-            if !down { contact[i] = .None; continue }
+            if p >= palm_duty { contact[i] = .None; continue }
             let hand = pose.global[body.sides[1 - i].hand.to_u64()].p
             if contact[i] is .Some(print) {
-                toe_slip = std.f32.max(toe_slip, print.0.distance(mark))
+                if down { toe_slip = std.f32.max(toe_slip, print.0.distance(mark)) }
                 hand_slip = std.f32.max(hand_slip, print.1.distance(hand))
             } else { contact[i] = .Some((mark, hand)) }
         }
