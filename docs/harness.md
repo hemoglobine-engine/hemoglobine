@@ -21,14 +21,59 @@ The skills in `.claude/skills` say how to work with it: `hemoglobine`, `hemoglob
 What stands in a file needs no running game and no picture. `check_levels` reads the levels of the project and computes what is wrong, in the process of the MCP server:
 
 ```
-FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json)
+FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json) [can be repaired]
 ```
 
-It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. With a `terrain.json` beside the level, float and sink count from the sculpted height under the object. `kinds.json` beside the level says how large each kind is and what it looks like. `rules_game` reads the same file through `levels.KindTable`. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, and `count`. A walker goes over flat ground only.
+It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. A placed model with a scale below 0.1 or above 10 in its width, height or depth is a fault too, also inside of a prefab, where its final scale in the level counts. Plain shapes can have any scale. Each lamp needs a placed model within 2 m, counted from the lamp to the nearest side of the box around the model. Plain shapes do not count, and the sun needs none. A character that names a clip that its file does not have is a fault too, and the fault lists the clips that exist. With a `terrain.json` beside the level, float and sink count from the sculpted height under the object. `kinds.json` beside the level says how large each kind is and what it looks like. `rules_game` reads the same file through `levels.KindTable`. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, `count`, and `budget` for the most triangles and lamps of a level. Without a `budget` a level can have 1,048,576 triangles in its placed models and 1,024 lamps, and each report shows both counts. A walker goes over flat ground only.
 
 An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. Nobody can mark a fault as accepted. It counts until it is mended.
 
-`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
+Each fault says if the engine can repair it or if a person must decide, and why. The tool `repair_levels`, the button **Repair all** on the page Problems and `tools/check_scenes.sh --repair` make the same repair:
+
+| Fault | Repair |
+|---|---|
+| `float`, `sink` | the thing goes straight down or up until it stands |
+| `overlap` | the thing at fault moves sideways by the shortest way, plus 1 cm. One that has sunk into what is below it goes up. When a large thing stands on a smaller one, the large one goes up |
+| `field` | the thing moves back inside of the field |
+| `scale` | the scale becomes 1 |
+| `clip` | the name of the missing clip goes |
+| missing models and kinds, twins, the rules of `rules.json`, budgets, lamps without a fixture | none. A person must decide |
+
+What belongs to a prefab or stands by a relation is not moved, and the answer names it. A repair plans all changes together, saves once and checks again, and it leaves no fault that was not there before. A thing whose own repair does not help keeps its place, and the others are mended. While a fault hides a part of the level, such as a missing model or a prefab that nobody can read, or while a layer is not loaded, no thing is dropped or pushed, because it may stand on what is missing. With `dry_run`, or `--dry-run`, it lists each change with its old and its new value and saves nothing. A running game that edits the level makes the changes itself, so nothing that it has not saved is lost, and one undo takes the whole repair back. It does not save the repair while it holds other changes.
+
+The page Problems shows the change below each fault with a button **Repair**, and **Show changes** lists what **Repair all** would do to a level. Without a running game **Undo** and **Take back** in Problems restore the file as long as nobody else has changed it.
+
+`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one, and 2 when it cannot check. With `--repair` it counts what is left after the repair, and 2 also means that a level could not be repaired. `--repair --dry-run` ends with the code of the real repair. `--json` gives the changes and what is left as data.
+
+`tools/edit_scenes.sh LEVEL.json [--dry-run] [--json] OPERATION [-- OPERATION]...` changes a level from the command line, without the editor and without a running game:
+
+```
+tools/edit_scenes.sh samples/flooded_ruin/level.json --dry-run move 49 0 0 2 -- turn 49 90
+```
+
+| Operation | What it does |
+|---|---|
+| `add ITEM X Y Z [NAME=VALUE]...` | adds a kind of `kinds.json`, a point, an area, a path, a lamp or another fixture at a place, and sets its properties |
+| `remove ID` | takes a thing out of the level, with all that hangs on it, such as the parts of a prefab |
+| `duplicate ID [DX DY DZ]` | makes a copy this far away, or in the east beside the thing |
+| `rename ID NAME` | gives another name. The relations that name a point or an area follow |
+| `move ID DX DY DZ`, `move-to ID X Y Z` | moves by a distance, or to a place |
+| `turn ID DEGREES` | turns around the vertical axis |
+| `resize ID SIZE`, `resize ID X Y Z` | sets the scale. An area has `Width`, `Depth` and `Radius` for `set` |
+| `set ID NAME VALUE`, `clear ID NAME` | gives one property a value, or takes it out of the file again |
+
+ID is a number, a name such as `"Crate 12"`, or `new` for what the last `add` or `duplicate` has made. The operations run in their order, and when one fails the file stays as it was. All rows of other things keep their bytes. The answer lists the operations, each change with its old and its new value, whether the file changed, and the faults that the edit has brought. They do not refuse it. `--json` gives the same as data, also the reason of a refusal, and `--dry-run` lists it and saves nothing. A running game that holds the level makes the change itself, as `repair_levels` does.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done, also for a dry run and for an edit without effect |
+| 1 | it could not save, or a running game does not answer or is older than the command |
+| 2 | wrong use |
+| 3 | there is no such file |
+| 4 | the level is broken |
+| 5 | the edit is refused |
+
+If a running game stops answering after an edit was sent, the JSON refusal reports `changes_file` as `null`. Inspect the file and the game before retrying. A game can use `level_commands.run_validating` to check the proposed level in both modes before a batch edit is saved. Flooded Ruin uses this to keep its required starting point.
 
 `tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
 
@@ -54,7 +99,7 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Left | Above, the scene: the objects of the game, its level if it has one, the animations, and the tab Dialogue with the talks and asides of a dialogue file. Below, the files of the project. Text files open in the centre. Media files open in their usual application |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
 | Right | Agents chat and game activity, object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation. Preview, which plays a talk, belongs to the tab Dialogue |
-| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, the Speed frame history and the Memory history of streamed bytes |
+| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, the Speed frame history with the recorded percentiles, and the Memory history of streamed bytes |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
@@ -84,7 +129,9 @@ While a game started by the editor is open, the editor periodically copies its u
 
 A clip that plays with a second person shows both bodies while the tab Animation is open. `assets/animation_pairs.json` names the two clips of each pair and the place of the second body in the frame of the first: `x` and `z` in metres and `yaw` in degrees. Forward is negative Z, and the left of the body is negative X. `distance` reads one number from another data file and moves the body by `x` and `z` times that number, so the number is typed in one file only. Both clips read the time of the timeline, which is as long as the chosen clip. A loop repeats at its own length, and a clip that plays once holds its last frame. The button Partner on the stage and the key P hide and show the second body, and an agent does the same with the action `animation_partner`.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+The button with the dashed circle and the key W show what the walls of a level push: the ball around each hand, as `grip.hand_ball` measures it from the skeleton. An agent does the same with the action `animation_wall_shapes`, and `wall_shapes` in the answer of `state` gives each shape as two ends and a radius in metres. `samples/animation` publishes `hand_walls` with the overlap of each hand, and with `--track` the joints of each step as `track`. `--through-walls` leaves the hands where the clips put them and only measures, so one build shows the same way before and after.
+
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. `repair` presses Repair all for the level that `name` gives, or Repair for the object in `name`, and refuses while a change from outside waits for a person. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
 Use `open_file` with a path from `files` as `name` to expand a folder or read text. For a compiler jump, pass `open_file` the exact location after a compiler arrow (`--> `) in `problems`. The `code` state reports the file, line count, highlighted line (zero for a file opened without a target) and whether the view is shown. Use `show` with `code` or `game` to switch between source and stage. Only a person can open an external editor.
 
@@ -173,6 +220,8 @@ The optional fog fields `wisps` and `pooling` range from 0 to 1 and default to z
 
 Use `set_quality` to replace the running game's graphics profile. For example, send `{"preset":"Medium","textures":"High","fog":"Extreme"}`. Fields are `preset`, `lighting`, `textures`, `depth`, `fog`, `clouds` and `effects`. Each accepts `Scene`, `Low`, `Medium`, `High`, `Highest` or `Extreme` in that order. Send an empty object to restore Scene. Omitted overrides inherit the preset. Invalid names or values reject the entire update. These settings do not edit the level. The editor action `light` accepts a single name such as `quality_fog` with numeric text from 0 to 5 in the same order.
 
+Use `set_debug_view` with `{"view":"Roughness"}` to show one ingredient of the picture in place of the finished one, and `{"view":"Finished"}` to bring that back. `look` takes the same names as `debug_view` for its own picture alone, so the game and its player go on with what they show. The names are `Finished`, `SurfaceDirection`, `BaseColor`, `Depth`, `IsometricDepth`, `Glow`, `Metal`, `Roughness`, `ShadowMap` and `SunShadow`. `rendering.debug_view` gives the choice of the session. No level keeps it. The editor action `light` takes the name `debug_view` with one of these names as text. See [Debug views](guide/picture.md#debug-views) for what the colours mean.
+
 Read the requested profile in `rendering.quality` and the current depth target dimensions, sun map side and view mip bias in `depth_size`, `shadow_pixels` and `texture_bias` after a frame.
 
 The `rendering` reply includes the game's request in `game`, preview in `changed`, render size in `view` and actual cell counts in `fog_grid` (columns, rows, layers). All three counts are zero when the volume is inactive. The editor action `light` accepts numeric text with `fog_enabled` (0 or 1), `fog_density`, `fog_height`, `fog_distance`, `fog_red`, `fog_green` and `fog_blue` for preview.
@@ -227,7 +276,10 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 | Work | The agent says | The engine |
 |---|---|---|
-| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person put it there |
+| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person, `edit_level` or a repair put it there |
+| Level, `place` with `dry_run` | the same | does all of this and saves nothing. The answer lists each change with its old and its new value, says if the file would change, and gives the same list as JSON. The real call makes exactly these changes, and a call that it would refuse is refused with the same words |
+| Level, `repair_levels` | the level, when the project has several | plans the repair of all simple faults, saves once and checks again. The answer lists each change, also as JSON, and names each fault that is left with the reason. `dry_run` gives the same list and saves nothing |
+| Level, `edit_level` | operations in numbers, such as a move by meters or a turn by degrees, for what no relation says | runs them in their order, all or none, and saves once. The answer lists each operation and each change, also as JSON, and names the new faults. `dry_run` gives the same list and saves nothing. A thing that it moves or turns keeps no relation |
 | Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy without the tests of the person, then runs those tests and checks the level. It replaces the files only when all of it passed, and starts no game |
 | Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict. It tries values from 0.02 to 200, and saves none when a file of the game changed meanwhile |
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
@@ -235,7 +287,7 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 ### Review a terminal agent’s changes
 
-Open **Problems** to see outside changes in one list. **New project** starts a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
+Open **Problems** to see outside changes in one list. **New project**, `tools/new_project.sh` and the tool `new_game` start a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
 
 Choose **Diff** beside a file. Red lines with a minus sign show the recorded text. Green lines with a plus sign show the text on disk. The blue header gives the old and new line ranges. A tab appears as an arrow and a carriage return as ␍. Use the arrows to move between changes and **Source** to open the current location in the code panel. A removed file has no current source.
 
@@ -253,11 +305,11 @@ What an agent cannot do, whichever program it runs in:
 
 | It cannot | Because |
 |---|---|
-| make a game | only New project in the window of the editor does it |
+| make a game in a folder that is there, or inside of the engine or of the open project | `new_game` refuses it. It takes a level only from the open project, and it refuses while a change from outside waits for the person |
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| use the commands that move an object by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent. `edit_level` does the same work in numbers, and `repair_levels` moves a thing to mend a fault that the checks have measured. Both list each change |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents
@@ -298,11 +350,25 @@ A game says with `app.note_unsaved_changes` what would be lost at its end. `quit
 
 A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
 
+## Percentiles of processor times
+
+Send `record_timings` with `{"on":true}` to record how long each processor part of a frame takes. Send `{"on":false}` to stop and `{"clear":true}` to drop what is recorded. A recording that starts again continues with the same samples. While it is off, nothing is stored.
+
+`timings` returns the parts in the order of the tab Speed. `count` is the number of samples of a part since the last clear, with one sample for each frame in which the part ran. `stats` has the mean, P50, P95 and P99 of its last 2,048 samples. Each percentile is the smallest sample that this share of the samples does not exceed, so it is always a measured time. `worst_ns` covers the whole recording, including samples that have left the store. Add `{"samples":true}` for the stored samples, with the oldest first. All times are in nanoseconds.
+
+The game sorts only to answer `timings`. For a clean recording, stop it before you ask. The tab Speed asks with `since` for the newer samples twice a second and computes the same numbers in the editor. Its buttons are Record, Stop recording and Clear recording. The editor action `measure` presses them with the name `record`, `stop` or `clear`.
+
+Export CSV… in the tab Speed asks for a place and writes the samples behind the shown percentiles. The tab then shows the path of the file, or why it could not be written. The editor action `measure` with the name `export` takes a `.csv` file inside of the project as `text`. The game command `export_timings` writes the same table to `out/timings.csv` in the folder of the project and answers with the path.
+
+The columns are `part_number`, `part_name`, `sample_index` and `time_ns`. The parts have the order of the tab and count from 0. Sample 0 is the oldest of its part, and a part has at most 2,048 lines. Two parts can share a name under different parents, so group by `part_number`.
+
 ## Measuring a Mac window
 
 Use `HEMOGLOBINE_HARNESS=window`, `HEMOGLOBINE_QUALITY=high` and `HEMOGLOBINE_FULL_DISPLAY=1` for a full-scale capture. The last setting requests full screen and fixes the main camera at 100% of drawable pixels after preset and menu changes. It leaves the effect budget alone. Wait for the full-screen transition. Script pictures and offscreen windows cannot measure display performance.
 
 The `profile` command with `{"seconds":1,"history":true}` returns up to 180 recent frames. Check `dropped`, each frame's `omitted`, `render.omitted` and `render.direct_views_omitted` before using it. Treat this short history as a diagnostic sample. A full route also needs a presentation trace counting distinct displayed frames. Queue submissions and the harness frame rate cannot establish that count.
+
+The reply also holds `sound`, which counts from the start of the sound and not from the start of the capture. `last_us` is the time that the last block of sound took, `longest_us` the longest time of any block, and `slow_blocks` counts the blocks that took longer to make than they play. `limit_us` is how long the last block plays: a block of 512 samples at 48,000 per second lasts 10,667 microseconds. Without `history` the last line of the report gives the same values. A game without a sound output, such as each game without a window, has no `sound`, and `silence` says why. `sound_buffer` holds `length_us`, the length of the output buffer that the device took, and `gaps`, how often it ran dry since the sound started. It is absent on Windows. In the editor choose **Play in a window of its own**, open that game on the start screen, and press **Measure** in the tab Speed to see the row **Sound**.
 
 - `render` records drawable and scene dimensions, the display's backing size, full-screen flag, refresh rate, rate reduction and worker pool width. Reject any interval in which the scene is absent, the window leaves full screen or scene pixels differ from drawable pixels. Check the drawable against the active display and account for any screen area the system reserves.
 - `view_parts` identifies the thread, view, cull and sort times in nanoseconds. The CPU sums can overlap. Compare `Views elapsed` for wall time. The merge is included in elapsed time. Instance updates include the first row copies. `slot` and `since_frame` identify the last contents of that ring slot. Only `since_frame == 0` indicates fresh storage. Slot zero recurs normally. `row_copies` counts actual copies, including corrections after bone placement.
