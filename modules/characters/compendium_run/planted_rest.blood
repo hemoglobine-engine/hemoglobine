@@ -1,0 +1,173 @@
+namespace compendium_run
+
+@derive(Copy) pub struct RestKey {
+    pub time: f32
+    pub bend: f32 = 0.0, pub side: f32 = 0.0, pub twist: f32 = 0.0, pub weight: f32 = 0.0
+    pub look: Option<math.Vec3> = .None, pub attention: f32 = 0.0
+    pub knee: [bool; 2] = [false; 2]
+    pub elbow: [Option<math.Vec3>; 2] = [Option<math.Vec3>.None; 2]
+}
+
+priv fn RestKey.bow(key: RestKey) -> math.Vec3 {
+    math.Vec3.new(-key.bend, key.twist, key.side).scale(DEGREE.to_f32())
+}
+
+priv fn RestKey.direction(key: RestKey, eye: math.Vec3) -> math.Quat {
+    let .Some(target) = key.look else { return math.Quat.IDENTITY }
+    math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(math.Vec3.NEG_Z, target.sub(eye).normalize_or_zero()), key.attention)
+}
+
+priv fn Body.rest_action(body: Body, mut pose: armature.Pose, keys: [RestKey], seconds: f32, hurt: bool) {
+    if keys.len() < 2 { return }
+    let duration = keys[keys.len() - 1].time
+    if duration <= 0.0 { return }
+    let cycle = if hurt { duration } else { STANDING_SECONDS.to_f32() }
+    let time = std.f32.rem_euclid(seconds, cycle)
+    let at = time * duration / cycle
+    let j = keys.find_index({ key => key.time > at }) ?? keys.len() - 1
+    if j == 0 { return }
+    let a = keys[j - 1]
+    let b = keys[j]
+    let t = std.f32.smoothstep(a.time, b.time, at)
+    let delta = a.bow().lerp(b.bow(), t)
+    let eye = body.rig.site_at(pose, body.rig.eye).p
+    let end = b.time * cycle / duration
+    let glance = std.f32.smoothstep(std.f32.max(end - 0.8, a.time * cycle / duration), end, time)
+    let gaze = a.direction(eye).slerp(b.direction(eye), glance)
+    for (bone, share) in body.spine_shares() {
+        let i = bone.to_u64()
+        pose.local[i] = pose.local[i].mul(armature.from_rotation_vector(delta.scale(share))).normalize_or_identity()
+    }
+    body.rig.globals(mut pose)
+    body.turn_bone(mut pose, body.neck, gaze)
+}
+
+priv fn Body.rest_hand(body: Body, mut pose: armature.Pose, key: RestKey, i: u64, hand: compendium_hand.Hand, clearance: f32) {
+    let .Some(pole) = key.elbow[i] else { return }
+    let side: view Side = body.sides[i]
+    let hip = pose.global[side.thigh.to_u64()].p
+    let knee = pose.global[side.calf.to_u64()].p
+    let along = knee.sub(hip).normalize_or_zero()
+    let out = math.Vec3.new(-SIDES[i].0.to_f32(), 0.0, 0.0)
+    let up = along.cross(out).scale(SIDES[i].0.to_f32()).normalize_or_zero()
+    let length = body.rig.bones[side.hand.to_u64()].end.length()
+    let vertical = std.f32.abs(along.y) > std.f32.abs(along.z)
+    let normal = if vertical { out } else { up.add(out.scale(length / (2.0 * clearance))).normalize_or_zero() }
+    let anchor = if vertical { hip } else if key.knee[i] { knee } else { knee.sub(along.scale(length * 0.5)) }
+    let target = anchor.add(normal.scale(clearance)).sub(along.scale(length * 0.5))
+    let shoulder = to_book(pose.global[side.upper_arm.to_u64()].p)
+    let arm = two_bone(shoulder, to_book(target), body.sheet.upper_arm, body.sheet.forearm, to_book(pole))
+    let upper = arm.middle.sub(shoulder).unit()
+    let lower = arm.end.sub(arm.middle).unit()
+    body.place_arm(mut pose, i, upper, std.f64.atan2(upper.cross(lower).length(), upper.dot(lower)), lower)
+    let contact = compendium_hand.Frame.of(hand.right, to_engine(arm.end), along, normal.scale(-1.0))
+    body.turn_bone(mut pose, side.hand, contact.wrist(hand.rest).q)
+}
+
+priv struct ClearancePair { arm: u64, body: u64, side: u64 }
+
+priv fn Body.rest_pairs(body: Body) -> Vec<ClearancePair> {
+    let pairs: Vec<ClearancePair> = []
+    let rig: view armature.Skeleton = body.rig
+    for i in 0..2 {
+        for a in 0..rig.capsules.len() {
+            let cap = rig.capsules[a]
+            if !rig.under(cap.bone, body.sides[i].upper_arm) { continue }
+            for b in 0..rig.capsules.len() {
+                let other = rig.capsules[b]
+                if body.on_arm(other.bone) || !rig.collides(cap.layer, other.layer) { continue }
+                pairs.push(ClearancePair { arm: a, body: b, side: i })
+            }
+        }
+    }
+    move pairs
+}
+
+priv fn Body.clear_rest(body: Body, mut pose: armature.Pose, key: RestKey, pairs: [ClearancePair], mut angles: Vec<f32>) {
+    let rig: view armature.Skeleton = body.rig
+    for _ in 0..8 {
+        rig.read_angles(pose, mut angles)
+        rig.clamp(mut angles)
+        rig.apply(angles, mut pose)
+        let open = [0.0f32; 2]
+        for pair in pairs {
+            let a = rig.capsules[pair.arm]
+            let b = rig.capsules[pair.body]
+            let i = pair.side
+            let at = pose.global[a.bone.to_u64()]
+            let other = pose.global[b.bone.to_u64()]
+            let gap = capsule_gap(a, at, b, other)
+            let margin = if key.elbow[i].is_none() { CLEAR_OF_BODY } else { CLEAR_OF_BODY * 0.5 }
+            if gap >= margin { continue }
+            let shoulder = pose.global[body.sides[i].upper_arm.to_u64()].p
+            let (s, t) = body_measure.closest_shares(at.point(a.a), at.point(a.b), other.point(b.a), other.point(b.b))
+            let point = at.point(a.a.lerp(a.b, s))
+            let obstacle = other.point(b.a.lerp(b.b, t))
+            let span = point.sub(obstacle)
+            let radius = span.length() - gap + margin
+            let width = std.f32.sqrt(std.f32.max(0.0, radius * radius - span.y * span.y - span.z * span.z))
+            let travel = width + SIDES[i].0.to_f32() * span.x
+            let lever = std.f32.max(shoulder.y - point.y, body.sheet.upper_arm.to_f32())
+            open[i] = std.f32.max(open[i], std.f32.atan2(travel, lever))
+        }
+        if open[0] == 0.0 && open[1] == 0.0 { return }
+        for i in 0..2 {
+            if open[i] == 0.0 { continue }
+            let upper = body.sides[i].upper_arm
+            let world = pose.global[upper.to_u64()].q
+            body.turn_bone(mut pose, upper, math.Quat.from_rotation_z(-SIDES[i].0.to_f32() * open[i]).mul(world))
+        }
+    }
+    rig.read_angles(pose, mut angles)
+    rig.clamp(mut angles)
+}
+
+pub fn Body.plan_rest(body: Body, gait: WalkGait, name: str, eye: Option<f64>, keys: [RestKey], hurt: bool) -> animation.Clip fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let low: Option<LowStance> = if eye is .Some(height) {
+        let fitted = LowStance.fit(body, gait, height)?
+        .Some(LowStance.planted(body, gait, fitted.knee)?)
+    } else { .None }
+    let rest = body.resting_pose(gait, .None)?
+    let hands = [compendium_hand.Hand.of(rig, side.name)? for side in body.sides]
+    let clearance = body.knee_radius().to_f32() + body.palm_radius()?
+    let pairs = body.rest_pairs()
+    let angles = rig.rest_angles()
+    let spans = stride_steps(IDLE_PERIOD)
+    let step = IDLE_PERIOD / spans.to_f64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: step.to_f32()
+        width: rig.dofs.len(), count: spans + 1, angles: Vec.with_capacity(rig.dofs.len() * (spans + 1)), roots: [], held: [], events: [], contacts: []
+    }
+    for i in 0..2 { clip.contacts.push(animation.Contact { foot: i.to_u32(), from: 0.0, to: clip.duration() }) }
+    let stand = Standing {}
+    let key = if keys.is_empty() { RestKey { time: 0.0 } } else { keys[0] }
+    for frame in 0..=spans {
+        if frame == spans { stand = Standing {} }
+        let pose = if low is .Some(stance) {
+            let sample = LowFrame { feet: low_pair(body.sheet), drift: Point { x: stand.drift(gait.width).x } }
+            stance.roll(body, mut sample)
+            stance.moving(body, sample)
+        } else {
+            let load: Option<f64> = if hurt && key.weight > 0.0 { .Some(key.weight.to_f64()) } else { .None }
+            let legs = stand.targets(body, gait, hurt, load)?
+            body.pose(legs)
+        }
+        if low.is_none() { body.rest_action(mut pose, keys, (frame.to_f64() * step).to_f32(), hurt) }
+        for i in 0..2 {
+            let side: view Side = body.sides[i]
+            if key.elbow[i].is_some() {
+                body.rest_hand(mut pose, key, i, hands[i], clearance)
+            } else {
+                pose.local[side.lower_arm.to_u64()] = rest.local[side.lower_arm.to_u64()]
+                body.turn_bone(mut pose, side.upper_arm, rest.global[side.upper_arm.to_u64()].q)
+            }
+        }
+        stand.breathe(body, mut pose)?
+        body.clear_rest(mut pose, key, pairs, mut angles)
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+        stand.advance(step)
+    }
+    move clip
+}
