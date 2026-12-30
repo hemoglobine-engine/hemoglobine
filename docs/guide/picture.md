@@ -124,6 +124,32 @@ let _ = app.renderer.instances.add(wall)
 - The plane is flat and shows only its upper side.
 - `axis_scale` works for each model and comes on top of `scale`.
 
+## Many surfaces in one model
+
+A game that builds thousands of simple surfaces while it runs collects them in a `models.SurfaceBatch` and loads one model:
+
+```blood
+let batch = models.SurfaceBatch.new()
+let stone = batch.add_material("stone", math.Vec3.new(0.42, 0.40, 0.36), 0.9)
+let paint = batch.add_material("road paint", math.Vec3.new(0.72, 0.70, 0.62), 0.7)
+batch.add_box(stone, math.Vec3.new(0.0, 0.5, -4.0), math.Vec3.new(8.0, 1.0, 0.4))
+batch.add_dashes(paint, math.Vec3.new(-20.0, 0.02, 3.0), math.Vec3.new(20.0, 0.02, 3.0), 0.12, 2.0, 1.5, 0.6, 7)
+if batch.to_model("yard") is .Some(model) {
+    let handles = app.renderer.load_models("yard", [model])?
+    let _ = app.renderer.instances.add(model_renderer.ModelInstance { model: handles[0], position: math.Vec3.ZERO })
+}
+```
+
+- `add_material` takes a name, a linear colour, the roughness, the share of metal and the glow, and gives the number for the shapes. All shapes of one material become one part of the model.
+- The shapes are `add_rectangle`, `add_box`, `add_beam`, `add_disc`, `add_ring`, `add_cylinder`, `add_patch` for a puddle or a stain, and `add_dashes` for road paint. A rectangle, a disc, a ring, a patch and a dash show only their upper side.
+- A shape without an area or with an unknown material adds nothing.
+- `corner_count` and `triangle_count` say how large the model will be, before it is loaded. The same calls give the same model, byte for byte.
+- The model is like one from a file: it takes light, casts a shadow and shows in reflections. It has one level of detail.
+- Give each kind of flat surface a height of its own. Two of them at the same height flicker.
+- Many copies of one ready shape need no batch, because the renderer draws all instances of a model together. A batch helps when the pieces differ.
+- `camera_draw_steps` of `describe.visibility` counts the draw steps of the camera: one for each material of each visible model and level of detail.
+- `samples/outpost/run.sh --surfaces batch` shows a yard that is built this way.
+
 ## A picture of a model for a button
 
 `model_picture` draws one model into a picture for a build menu, an inventory or a shop:

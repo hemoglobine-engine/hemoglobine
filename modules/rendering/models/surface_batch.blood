@@ -1,0 +1,312 @@
+namespace models
+
+// Collects simple surfaces while a game runs, and makes one model of them with one part for each material. It knows no clock and no generator of its own, so the same calls give the same model, byte for byte.
+
+// All corners lie on this grid. A 32-bit number holds 24 bits, so up to 4096 m from the middle of the world the difference between two corners is exact. A surface then stands at exactly the same place, whichever model holds it.
+priv const STEPS_PER_METER: f32 = 4096.0
+// A patch keeps at least the rest of its radius, and a dash that is worn to the end keeps at least the rest of its length.
+priv const PATCH_IRREGULARITY: f32 = 0.45
+priv const SHORTER_SHARE: f32 = 0.5
+// So many dashes are gone where the paint is worn to the end.
+priv const LOST_SHARE: f32 = 0.35
+// As many as the middle level of the ready cylinder in `flat_renderer`.
+pub const ROUND_SEGMENTS: u64 = 24
+
+// The surfaces of one material.
+struct SurfacePart { material: Material, positions: Vec<math.Vec3> = [], normals: Vec<math.Vec3> = [], indices: Vec<u32> = [] }
+
+pub struct SurfaceBatch { parts: Vec<SurfacePart> = [] }
+
+pub fn SurfaceBatch.new() -> SurfaceBatch { SurfaceBatch {} }
+
+// Gives the number that the shapes ask for. The colours are linear, and the emission can be larger than 1, as in `Material`. A name that is there already keeps its number and its surfaces, and gets the new look.
+pub fn SurfaceBatch.add_material(mut batch: SurfaceBatch, name: str, color: math.Vec3, roughness: f32 = 1.0, metallic: f32 = 0.0, emission: math.Vec3 = math.Vec3.ZERO) -> u64 {
+    let material = Material {
+        name: name.clone(), base_color: [color.x, color.y, color.z, 1.0], metallic: std.f32.clamp(metallic, 0.0, 1.0), roughness: std.f32.clamp(roughness, 0.0, 1.0), emission
+    }
+    let known = batch.parts.find_index({ part => part.material.name == name })
+    if known is .Some(number) { batch.parts[number].material = move material } else { batch.parts.push(SurfacePart { material: move material }) }
+    known ?? (batch.parts.len() - 1)
+}
+
+// `position` is the middle of each shape and `size` its size in metres, as for the ready shapes. A shape without an area adds nothing, and neither does a shape with a material that the batch does not know.
+
+// It lies flat and shows its upper side. `size` goes along x and z.
+pub fn SurfaceBatch.add_rectangle(mut batch: SurfaceBatch, material: u64, position: math.Vec3, size: math.Vec2, rotation: math.Quat = math.Quat.IDENTITY) {
+    if material >= batch.parts.len() || !(size.x > 0.0 && size.y > 0.0) { return }
+    batch.parts[material].add_rectangle(position, rotation.mul_vec3(math.Vec3.X).scale(size.x * 0.5), rotation.mul_vec3(math.Vec3.Z).scale(size.y * 0.5))
+}
+
+pub fn SurfaceBatch.add_box(mut batch: SurfaceBatch, material: u64, position: math.Vec3, size: math.Vec3, rotation: math.Quat = math.Quat.IDENTITY) {
+    if material >= batch.parts.len() || !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0) { return }
+    batch.parts[material].add_box(position, rotation.mul_vec3(math.Vec3.X).scale(size.x * 0.5), rotation.mul_vec3(math.Vec3.Y).scale(size.y * 0.5), rotation.mul_vec3(math.Vec3.Z).scale(size.z * 0.5))
+}
+
+// A straight beam with a square section, such as a rail, a pipe or a strut. Two of its sides stand upright, unless the beam does.
+pub fn SurfaceBatch.add_beam(mut batch: SurfaceBatch, material: u64, start: math.Vec3, end: math.Vec3, width: f32) {
+    if material >= batch.parts.len() || !(width > 0.0) { return }
+    let along = end.sub(start).scale(0.5)
+    let direction = along.normalize_or_zero()
+    let upright = if direction.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }
+    let side = direction.cross(upright).normalize_or_zero().scale(width * 0.5)
+    batch.parts[material].add_box(start.add(along), along, side.cross(direction), side)
+}
+
+// It lies flat and shows its upper side, as a ring and a patch do.
+pub fn SurfaceBatch.add_disc(mut batch: SurfaceBatch, material: u64, position: math.Vec3, radius: f32, segments: u64 = ROUND_SEGMENTS) {
+    if material >= batch.parts.len() || !(radius > 0.0) { return }
+    batch.parts[material].add_fan(position, math.Vec2.new(radius, radius), 0, 0.0, segments)
+}
+
+pub fn SurfaceBatch.add_ring(mut batch: SurfaceBatch, material: u64, position: math.Vec3, inner_radius: f32, outer_radius: f32, segments: u64 = ROUND_SEGMENTS) {
+    if material >= batch.parts.len() || !(inner_radius >= 0.0 && outer_radius > inner_radius) { return }
+    batch.parts[material].add_ring(position, inner_radius, outer_radius, segments)
+}
+
+pub fn SurfaceBatch.add_cylinder(mut batch: SurfaceBatch, material: u64, position: math.Vec3, radius: f32, height: f32, segments: u64 = ROUND_SEGMENTS) {
+    if material >= batch.parts.len() || !(radius > 0.0 && height > 0.0) { return }
+    batch.parts[material].add_cylinder(position, radius, height, segments)
+}
+
+// An irregular flat patch, such as a puddle or a stain. It never reaches over `radii`, and each `seed` gives another outline.
+pub fn SurfaceBatch.add_patch(mut batch: SurfaceBatch, material: u64, position: math.Vec3, radii: math.Vec2, seed: u32, segments: u64 = ROUND_SEGMENTS) {
+    if material >= batch.parts.len() || !(radii.x > 0.0 && radii.y > 0.0) { return }
+    batch.parts[material].add_fan(position, radii, seed, PATCH_IRREGULARITY, segments)
+}
+
+// A dashed line, such as road paint. With a `wear` of 0 all dashes are whole. Up to 1 more and more of them are short or gone, and each `seed` wears others.
+pub fn SurfaceBatch.add_dashes(mut batch: SurfaceBatch, material: u64, start: math.Vec3, end: math.Vec3, width: f32, dash: f32, gap: f32, wear: f32 = 0.0, seed: u32 = 0) {
+    let period = dash + gap
+    let length = end.sub(start).length()
+    // A dash that is shorter than a step of the grid has no area.
+    if material >= batch.parts.len() || !(width > 0.0 && gap >= 0.0 && dash * STEPS_PER_METER >= 1.0) || !period.is_finite() || !length.is_finite() { return }
+    let direction = end.sub(start).normalize_or_zero()
+    let side = math.Vec3.Y.cross(direction).normalize_or_zero().scale(width * 0.5)
+    let worn = std.f32.clamp(wear, 0.0, 1.0)
+    for i in 0..(length / period).ceil().to_u64() {
+        let chance = rand.CellRandom.new(seed, i.to_u32(), 0, 0)
+        let is_lost = chance.next() < worn * LOST_SHARE
+        let first = i.to_f32() * period
+        let kept = std.f32.min(dash, length - first) * (1.0 - worn * SHORTER_SHARE * chance.next())
+        if is_lost || !(kept > 0.0) { continue }
+        batch.parts[material].add_rectangle(start.add(direction.scale(first + kept * 0.5)), side, direction.scale(kept * 0.5))
+    }
+}
+
+// What the finished model will hold. Both are ready before anything goes to the graphics card.
+pub fn SurfaceBatch.corner_count(batch: SurfaceBatch) -> u64 {
+    let count: u64 = 0
+    for part in batch.parts { count += part.positions.len() }
+    count
+}
+
+pub fn SurfaceBatch.triangle_count(batch: SurfaceBatch) -> u64 {
+    let count: u64 = 0
+    for part in batch.parts { count += part.indices.len() / 3 }
+    count
+}
+
+// One model for `load_models`, with a part for each material that has a surface. The corners keep their places in the world, so an instance at 0 shows them there. A batch without a surface gives no model.
+pub fn SurfaceBatch.to_model(batch: SurfaceBatch, name: str) -> Option<Model> { build_surface_model(name, batch.parts) }
+
+priv fn to_step(value: f32) -> f32 { std.f32.round(value * STEPS_PER_METER) / STEPS_PER_METER }
+
+priv fn to_grid(position: math.Vec3) -> math.Vec3 { math.Vec3.new(to_step(position.x), to_step(position.y), to_step(position.z)) }
+
+priv fn SurfacePart.add_corner(mut part: SurfacePart, position: math.Vec3, normal: math.Vec3) -> u32 {
+    part.positions.push(to_grid(position))
+    part.normals.push(normal)
+    (part.positions.len() - 1).to_u32()
+}
+
+// The corners turn counterclockwise, seen from the front. The file format has them clockwise.
+priv fn SurfacePart.add_triangle(mut part: SurfacePart, a: u32, b: u32, c: u32) {
+    let first = part.positions[a.to_u64()]
+    let across = part.positions[b.to_u64()].sub(first).cross(part.positions[c.to_u64()].sub(first))
+    if !(across.length_sq() > 0.0) { return }
+    for index in [a, c, b] { part.indices.push(index) }
+}
+
+// Ends the shape that began with these two. If it has no area, or a corner that is no real place, nothing of it stays.
+priv fn SurfacePart.end_shape(mut part: SurfacePart, first_corner: u64, first_index: u64) {
+    let is_whole = part.indices.len() > first_index
+    for i in first_corner..part.positions.len() {
+        let position = part.positions[i]
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() { is_whole = false }
+    }
+    if is_whole { return }
+    part.positions.truncate(first_corner)
+    part.normals.truncate(first_corner)
+    part.indices.truncate(first_index)
+}
+
+// `u` and `v` are halves of its sides, and the front is where `u` turns counterclockwise to `v`.
+priv fn SurfacePart.add_face(mut part: SurfacePart, middle: math.Vec3, u: math.Vec3, v: math.Vec3) {
+    let normal = u.cross(v).normalize_or_zero()
+    let a = part.add_corner(middle.sub(u).sub(v), normal)
+    let b = part.add_corner(middle.add(u).sub(v), normal)
+    let c = part.add_corner(middle.add(u).add(v), normal)
+    let d = part.add_corner(middle.sub(u).add(v), normal)
+    part.add_triangle(a, b, c)
+    part.add_triangle(a, c, d)
+}
+
+// `x` and `z` are halves of its sides.
+priv fn SurfacePart.add_rectangle(mut part: SurfacePart, middle: math.Vec3, x: math.Vec3, z: math.Vec3) {
+    let (first_corner, first_index) = (part.positions.len(), part.indices.len())
+    part.add_face(middle, z, x)
+    part.end_shape(first_corner, first_index)
+}
+
+// All six sides, because a mirror and a shadow show the lower one too.
+priv fn SurfacePart.add_box(mut part: SurfacePart, middle: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3) {
+    let (first_corner, first_index) = (part.positions.len(), part.indices.len())
+    for (outward, u, v) in [(x, y, z), (y, z, x), (z, x, y)] {
+        part.add_face(middle.add(outward), u, v)
+        part.add_face(middle.sub(outward), v, u)
+    }
+    part.end_shape(first_corner, first_index)
+}
+
+priv fn rim_direction(i: u64, segments: u64) -> math.Vec3 {
+    let (sin, cos) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / segments.to_f32())
+    math.Vec3.new(cos, 0.0, sin)
+}
+
+priv fn rim_chance(seed: u32, i: u64) -> f32 {
+    let chance = rand.CellRandom.new(seed, i.to_u32(), 0, 0)
+    chance.next()
+}
+
+// A corner of the rim misses the mean of three chances, its own and those of its neighbours. So the outline bends and has no spikes.
+priv fn SurfacePart.add_fan(mut part: SurfacePart, middle: math.Vec3, radii: math.Vec2, seed: u32, irregularity: f32, segments: u64) {
+    if segments < 3 { return }
+    let (first_corner, first_index) = (part.positions.len(), part.indices.len())
+    let center = part.add_corner(middle, math.Vec3.Y)
+    for i in 0..segments {
+        let missing = (rim_chance(seed, (i + segments - 1) % segments) + rim_chance(seed, i) + rim_chance(seed, (i + 1) % segments)) / 3.0
+        let kept = 1.0 - irregularity * missing
+        let direction = rim_direction(i, segments)
+        let _ = part.add_corner(middle.add(math.Vec3.new(direction.x * radii.x * kept, 0.0, direction.z * radii.y * kept)), math.Vec3.Y)
+    }
+    for i in 0..segments { part.add_triangle(center, center + 1 + ((i + 1) % segments).to_u32(), center + 1 + i.to_u32()) }
+    part.end_shape(first_corner, first_index)
+}
+
+priv fn SurfacePart.add_ring(mut part: SurfacePart, middle: math.Vec3, inner_radius: f32, outer_radius: f32, segments: u64) {
+    if segments < 3 { return }
+    let (first_corner, first_index) = (part.positions.len(), part.indices.len())
+    for i in 0..segments {
+        let direction = rim_direction(i, segments)
+        for radius in [inner_radius, outer_radius] { let _ = part.add_corner(middle.add(direction.scale(radius)), math.Vec3.Y) }
+    }
+    for i in 0..segments {
+        let inner = first_corner.to_u32() + (i * 2).to_u32()
+        let next = first_corner.to_u32() + ((i + 1) % segments * 2).to_u32()
+        part.add_triangle(inner, next + 1, inner + 1)
+        part.add_triangle(inner, next, next + 1)
+    }
+    part.end_shape(first_corner, first_index)
+}
+
+priv fn SurfacePart.add_cylinder(mut part: SurfacePart, middle: math.Vec3, radius: f32, height: f32, segments: u64) {
+    if segments < 3 { return }
+    let (first_corner, first_index) = (part.positions.len(), part.indices.len())
+    let up = math.Vec3.Y.scale(height * 0.5)
+    for i in 0..segments {
+        let direction = rim_direction(i, segments)
+        for end in [up.scale(-1.0), up] { let _ = part.add_corner(middle.add(direction.scale(radius)).add(end), direction) }
+    }
+    for i in 0..segments {
+        let lower = first_corner.to_u32() + (i * 2).to_u32()
+        let next = first_corner.to_u32() + ((i + 1) % segments * 2).to_u32()
+        part.add_triangle(lower, lower + 1, next + 1)
+        part.add_triangle(lower, next + 1, next)
+    }
+    for is_top in [false, true] {
+        let end = if is_top { up } else { up.scale(-1.0) }
+        let normal = if is_top { math.Vec3.Y } else { math.Vec3.Y.scale(-1.0) }
+        let first = part.positions.len().to_u32()
+        for i in 0..segments { let _ = part.add_corner(middle.add(rim_direction(i, segments).scale(radius)).add(end), normal) }
+        for i in 1..segments.to_u32() - 1 {
+            if is_top { part.add_triangle(first, first + i + 1, first + i) } else { part.add_triangle(first, first + i, first + i + 1) }
+        }
+    }
+    part.end_shape(first_corner, first_index)
+}
+
+fn build_surface_model(name: str, parts: [SurfacePart]) -> Option<Model> {
+    let low = math.Vec3.splat(std.f32.INFINITY)
+    let high = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let corner_count: u64 = 0
+    for part in parts {
+        if part.indices.is_empty() { continue }
+        let (part_low, part_high) = compute_bounds(part.positions)
+        low = low.min(part_low)
+        high = high.max(part_high)
+        corner_count += part.positions.len()
+    }
+    if corner_count == 0 { return .None }
+    // On the grid too, so that the corners stay exact.
+    let center = to_grid(low.lerp(high, 0.5))
+    let vertices: Vec<u32> = Vec.with_capacity(corner_count * VERTEX_STRIDE)
+    let tints: Vec<u32> = Vec.with_capacity(corner_count)
+    let tangent_frames: Vec<u32> = Vec.with_capacity(corner_count * 2)
+    let indices: Vec<u32> = []
+    let materials: Vec<Material> = []
+    let material_ranges: Vec<MaterialRange> = []
+    for part in parts {
+        if part.indices.is_empty() { continue }
+        let first_vertex = tints.len().to_u32()
+        let tint = screen_tint(part.material)
+        for i in 0..part.positions.len() {
+            let local = part.positions[i].sub(center)
+            let normal = part.normals[i]
+            for coordinate in [local.x, local.y, local.z] { vertices.push(coordinate.to_bits()) }
+            vertices.push(pack_signed(normal.x, 127.0) & 255 | (pack_signed(normal.y, 127.0) & 255) << 8 | (pack_signed(normal.z, 127.0) & 255) << 16)
+            // No parts that move, and no other shape far away.
+            for _ in 4..VERTEX_STRIDE { vertices.push(0) }
+            tints.push(tint)
+            tangent_frames.push(pack_direction(normal))
+            tangent_frames.push(pack_direction(any_tangent(normal)) | BITANGENT_SIDE)
+        }
+        material_ranges.push(MaterialRange { material: materials.len(), first_index: indices.len(), index_count: part.indices.len() })
+        materials.push(part.material.clone())
+        for index in part.indices { indices.push(first_vertex + index) }
+    }
+    let index_count = indices.len()
+    // A piece of a larger surface must not vanish before the rest of it, so the model has no last level.
+    .Some(Model {
+        name: name.clone(), bounds_min: low, bounds_max: high, center, lod_end: std.f32.INFINITY, vertices: move vertices, indices: move indices, lods: [Lod { start: 0.0, first_index: 0, index_count }], shadow_lod: .None
+        lines: [], panes: [], pieces: [], tints: move tints, part_names: [], materials: move materials, material_ranges: move material_ranges, tangent_frames: move tangent_frames
+    })
+}
+
+// docs/model_format.md says how `TANG` and `TINT` hold what follows.
+priv const BITANGENT_SIDE: u32 = 1 << 16
+
+priv fn pack_signed(value: f32, most: f32) -> u32 { std.f32.round(value * most).to_i32().cast_unsigned() }
+
+priv fn sign_of(value: f32) -> f32 { if value < 0.0 { -1.0 } else { 1.0 } }
+
+priv fn pack_direction(direction: math.Vec3) -> u32 {
+    let flat = direction.scale(1.0 / std.f32.max(direction.x.abs() + direction.y.abs() + direction.z.abs(), 1.0e-20))
+    let (x, y) = if flat.z < 0.0 { ((1.0 - flat.y.abs()) * sign_of(flat.x), (1.0 - flat.x.abs()) * sign_of(flat.y)) } else { (flat.x, flat.y) }
+    pack_signed(x, 32767.0) & 65535 | (pack_signed(y, 32767.0) & 65535) << 16
+}
+
+// The materials of a batch have no maps, so any direction across the normal will do.
+priv fn any_tangent(normal: math.Vec3) -> math.Vec3 { if normal.z.abs() > normal.x.abs() { math.Vec3.new(0.0, normal.z, -normal.y) } else { math.Vec3.new(normal.y, -normal.x, 0.0) } }
+
+priv fn screen_channel(value: f32) -> u32 {
+    let light = std.f32.clamp(value, 0.0, 1.0)
+    ((if light < 0.0031308 { light * 12.92 } else { 1.055 * std.f32.pow(light, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u32()
+}
+
+// What a picture without materials shows: the colour as on a screen with the shine, or the colour of the glow with its strength.
+priv fn screen_tint(material: Material) -> u32 {
+    let glow = std.f32.max(material.emission.x, std.f32.max(material.emission.y, material.emission.z))
+    let color = if glow > 0.0 { material.emission.scale(1.0 / glow) } else { math.Vec3.new(material.base_color[0], material.base_color[1], material.base_color[2]) }
+    let more = if glow > 0.0 { 128 + (std.f32.min(glow, 1.0) * 127.0 + 0.5).to_u32() } else { ((1.0 - material.roughness) * 127.0 + 0.5).to_u32() }
+    screen_channel(color.x) | screen_channel(color.y) << 8 | screen_channel(color.z) << 16 | more << 24
+}
