@@ -1,0 +1,92 @@
+namespace collision
+
+// The true distance between two convex things at any rotation, from their farthest points alone. The gaps of the contact search are no distance: by separating axes, two corners that face each other lie nearer than they do.
+// It is the search of Gilbert, Johnson and Keerthi, "A Fast Procedure for Computing the Distance between Complex Objects in Three-Dimensional Space" (1988).
+// It ends as van den Bergen says in "A Fast and Robust GJK Implementation for Collision Detection of Convex Objects" (1999): each step also gives a distance that the things have at least.
+
+// The search ends when it is this close, a quarter of what counts as a touch, or at the share of the distance that an `f32` cannot tell apart. So a distance is never too short, and too long by no more than this.
+priv const WAY_TOLERANCE: f32 = interfaces.TOUCH_TOLERANCE * 0.25
+
+// No source: 24 steps were the most in 300000 random pairs of shapes, for two cylinders.
+priv const MAX_WAY_STEPS: u64 = 64
+
+// It counts with an `ExactPoint`. Points on a round side lie so close together that an `f32` cannot tell to which side of them the origin lies.
+priv fn ExactPoint.toward(a: ExactPoint, way: ExactPoint, share: f64) -> ExactPoint { ExactPoint { x: a.x + way.x * share, y: a.y + way.y * share, z: a.z + way.z * share } }
+
+priv fn ExactPoint.narrow(p: ExactPoint) -> math.Vec3 { math.Vec3.new(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+// A corner, an edge or a side, and its point that is nearest to the origin.
+@derive(Copy) priv struct Simplex { points: [ExactPoint; 4], count: u64, nearest: ExactPoint }
+
+priv fn simplex_of_corner(a: ExactPoint) -> Simplex { Simplex { points: [a; 4], count: 1, nearest: a } }
+
+priv fn simplex_of_edge(a: ExactPoint, b: ExactPoint) -> Simplex {
+    let way = b.sub(a)
+    let (along, length_sq) = (-a.dot(way), way.dot(way))
+    if along <= 0.0 { return simplex_of_corner(a) }
+    if along >= length_sq { return simplex_of_corner(b) }
+    Simplex { points: [a, b, b, b], count: 2, nearest: a.toward(way, along / length_sq) }
+}
+
+priv fn Simplex.or_nearer(simplex: Simplex, other: Simplex) -> Simplex { if other.nearest.dot(other.nearest) < simplex.nearest.dot(simplex.nearest) { other } else { simplex } }
+
+priv fn simplex_of_side(a: ExactPoint, b: ExactPoint, c: ExactPoint) -> Simplex {
+    let normal = b.sub(a).cross(c.sub(a))
+    // How much each corner counts for the point of the plane below the origin. All three count if this point lies on the side.
+    let by_a = b.cross(c.sub(b)).dot(normal)
+    let by_b = c.cross(a.sub(c)).dot(normal)
+    let by_c = a.cross(b.sub(a)).dot(normal)
+    if by_a <= 0.0 || by_b <= 0.0 || by_c <= 0.0 { return simplex_of_edge(a, b).or_nearer(simplex_of_edge(b, c)).or_nearer(simplex_of_edge(c, a)) }
+    let sum = by_a + by_b + by_c
+    Simplex { points: [a, b, c, c], count: 3, nearest: a.toward(b.sub(a), by_b / sum).toward(c.sub(a), by_c / sum) }
+}
+
+// If the origin and a fourth point lie on the same side of a plane.
+priv fn is_origin_beside(a: ExactPoint, b: ExactPoint, c: ExactPoint, fourth: ExactPoint) -> bool {
+    let normal = b.sub(a).cross(c.sub(a))
+    normal.dot(fourth.sub(a)) * normal.dot(a) < 0.0
+}
+
+priv fn Simplex.holds_origin_with(side: Simplex, d: ExactPoint) -> bool {
+    let (a, b, c) = (side.points[0], side.points[1], side.points[2])
+    is_origin_beside(a, b, c, d) && is_origin_beside(a, b, d, c) && is_origin_beside(a, c, d, b) && is_origin_beside(b, c, d, a)
+}
+
+priv fn Simplex.joined_with(simplex: Simplex, point: ExactPoint) -> Simplex {
+    let (a, b, c) = (simplex.points[0], simplex.points[1], simplex.points[2])
+    if simplex.count == 1 { return simplex_of_edge(a, point) }
+    if simplex.count == 2 { return simplex_of_side(a, b, point) }
+    // The new point is nearer than the old side, so the nearest place lies on a side with this point.
+    simplex_of_side(a, b, point).or_nearer(simplex_of_side(b, c, point)).or_nearer(simplex_of_side(c, a, point))
+}
+
+// The shortest way from the second thing to the first one, or `.None` if it is longer than `limit`. It is zero if they touch or overlap.
+// Each thing gives its farthest point in a direction with the length 1. `guess` is about the way from the second to the first, and any will do.
+pub fn shortest_way(guess: math.Vec3, limit: f32, first: math.Vec3 -> math.Vec3, second: math.Vec3 -> math.Vec3) -> Option<math.Vec3> {
+    let start = guess.try_normalize() ?? math.Vec3.Y
+    let simplex = simplex_of_corner(exact(first(start.neg())).sub(exact(second(start))))
+    for _ in 0..MAX_WAY_STEPS {
+        let way = simplex.nearest.narrow()
+        let distance = way.length()
+        if distance <= interfaces.TOUCH_TOLERANCE { return .Some(math.Vec3.ZERO) }
+        let direction = way.scale(1.0 / distance)
+        let point = exact(first(direction.neg())).sub(exact(second(direction)))
+        let least = exact(direction).dot(point).to_f32()
+        if least > limit { return .None }
+        if distance - least <= std.f32.max(WAY_TOLERANCE, distance * interfaces.PARALLEL_LIMIT) { break }
+        if least <= 0.0 && simplex.count == 3 && simplex.holds_origin_with(point) { return .Some(math.Vec3.ZERO) }
+        let next = simplex.joined_with(point)
+        if next.nearest.dot(next.nearest) >= simplex.nearest.dot(simplex.nearest) { break }
+        simplex = next
+    }
+    .Some(simplex.nearest.narrow())
+}
+
+// The free space between a shape of a question and another convex thing, or `.None` if it is wider than `reach`. It is 0 if they touch or overlap.
+// All places count from the place of the shape. `middle` is any point of the other thing, `other` gives the farthest point of its core in a direction, and `other_radius` is how far it reaches around this core.
+pub fn clearance_between(shape: interfaces.SolidShape, rotation: math.Quat, reach: f32, middle: math.Vec3, other_radius: f32, other: math.Vec3 -> math.Vec3) -> Option<f32> {
+    let radius = shape.ball_radius + other_radius
+    let way = shortest_way(middle.neg(), reach + radius, { direction => shape.core_support(rotation, direction) }, other)?
+    let distance = way.length() - radius
+    .Some(if distance <= interfaces.TOUCH_TOLERANCE { 0.0 } else { distance })
+}

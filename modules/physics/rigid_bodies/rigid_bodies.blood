@@ -4,6 +4,9 @@ namespace rigid_bodies
     pub gravity: f32 = 9.81
     pub world_friction: f32 = 0.7
     pub world_bounciness: f32 = 0.0
+    // The rules of the surface of the level. It counts as added before all bodies, so its choice comes first.
+    pub world_friction_rule: Option<CombineRule> = .None
+    pub world_bounciness_rule: Option<CombineRule> = .None
     pub substep_count: u64 = 4
     pub contact_frequency: f32 = 30.0
     pub contact_damping_ratio: f32 = 10.0
@@ -26,31 +29,41 @@ namespace rigid_bodies
 @derive(Copy, std.Json) pub struct Material {
     pub friction: f32 = 0.6
     pub bounciness: f32 = 0.1
+    // Brakes every spin of a ball, a capsule or a cylinder, also one on the spot.
     pub rolling_resistance: f32 = 0.02
+    // Brakes only the spin about the direction in which two surfaces press together, for every shape.
+    pub torsional_friction: f32 = 0.0
     pub damping: f32 = 0.02
     pub angular_damping: f32 = 0.2
     // The number that the game gives to the surface, for `interfaces.WorldHit.material`.
     pub kind: u64 = 0
+    // How a value mixes with that of the other surface. Without a choice on either side, friction is the root of the product and bounciness the larger value.
+    // The rolling resistance and the torsional friction follow the rule for friction.
+    pub friction_rule: Option<CombineRule> = .None
+    pub bounciness_rule: Option<CombineRule> = .None
 }
 
 @derive(Copy) pub struct BodyConfig {
     pub shape: Shape
     pub position: math.Vec3
     pub mass: f32
+    pub gravity_scale: f32 = 1.0
     pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
     pub velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub angular_velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub material: Material = Material {}
     pub filter: Filter = Filter {}
+    pub locks: AxisLocks = AxisLocks {}
 }
 
 @derive(Copy, Eq, std.Json) pub struct BodyHandle { priv index: u64, priv generation: u32 }
 
-// `velocity` is that of the centre of mass, which only for a hull or a compound can lie beside `position`.
+// `velocity` is that of the centre of mass along free axes. Only for a hull or compound can that centre lie beside `position`.
 @derive(Copy) pub struct Body {
     pub shape: Shape
     pub material: Material
     pub mass: f32
+    pub gravity_scale: f32
     pub position: math.Vec3
     pub rotation: math.Quat
     pub velocity: math.Vec3
@@ -60,6 +73,7 @@ namespace rigid_bodies
     pub filter: Filter = Filter {}
     pub is_sensor: bool = false
     sensor_targets: SensorTargets = SensorTargets {}
+    pub locks: AxisLocks = AxisLocks {}
     target: Pose
     previous_position: math.Vec3
     previous_rotation: math.Quat
@@ -75,9 +89,14 @@ namespace rigid_bodies
     still_time: f32 = 0.0
     sleep_group: u64 = 0
     buoyant_force: f32 = 0.0
+    // What `add_force` and `add_torque` have collected for the next step, in newtons and newton metres.
+    force: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    torque: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
 }
 
-@derive(Copy) struct BodySlot { generation: u32 = 0, is_used: bool = true, body: Body, leaf: u64 = 0, sweep_all: bool = false }
+// `serial` counts the bodies in the order in which the game made them. A slot that is used again gets a new one, and a piece that
+// keeps the handle of a broken body keeps it too.
+@derive(Copy) struct BodySlot { generation: u32 = 0, is_used: bool = true, body: Body, leaf: u64 = 0, sweep_all: bool = false, serial: u64 = 0 }
 
 @derive(Copy) struct Bounds { min: math.Vec3, max: math.Vec3, margin: f32 }
 
@@ -104,6 +123,7 @@ pub struct RigidBodies {
     pub config: Config
     slots: Vec<BodySlot> = []
     free_slots: Vec<u64> = []
+    next_serial: u64 = 0
     convexes: Vec<Convex> = []
     bounds: Vec<Bounds> = []
     // The leaf of a body holds its bounds. A sensor lies in no layer there, because only the sensor itself looks for others.
@@ -157,9 +177,10 @@ fn Body.new(from: BodyConfig, shapes: ShapeStore, restored: bool = false) -> Bod
     let (inverse_inertia, inverse_products) = inverse_of(properties.moments.scale(from.mass), properties.products.scale(from.mass))
     let rotation = body_rotation(from.rotation, restored)
     Body {
-        shape: from.shape, material: from.material, mass: from.mass, position: from.position, rotation, velocity: from.velocity, angular_velocity: from.angular_velocity
+        gravity_scale: if from.gravity_scale.is_finite() { from.gravity_scale } else { 1.0 }
+        shape: from.shape, material: from.material, mass: from.mass, position: from.position, rotation, velocity: from.locks.free_move(from.velocity), angular_velocity: from.locks.free_turn(from.angular_velocity)
         target: Pose { position: from.position, rotation }, previous_position: from.position, previous_rotation: rotation, inverse_mass: 1.0 / from.mass, inverse_inertia, inverse_products
-        mass_center: properties.center, inner_radius: shapes.inner_radius(from.shape), swing_radius: shapes.swing_radius(from.shape, properties.center), filter: from.filter
+        mass_center: properties.center, inner_radius: shapes.inner_radius(from.shape), swing_radius: shapes.swing_radius(from.shape, properties.center), filter: from.filter, locks: from.locks
     }
 }
 
@@ -171,7 +192,9 @@ fn Body.set_center(mut body: Body, center: math.Vec3) { body.position = center.s
 
 fn Body.as_part(body: Body) -> BodyPart { BodyPart { shape: body.shape, position: body.position, rotation: body.rotation, material: body.material } }
 
-fn Body.world_inverse_inertia(body: Body, convex: Convex) -> SymmetricMatrix {
+fn Body.world_inverse_inertia(body: Body, convex: Convex) -> SymmetricMatrix { body.unlocked_inverse_inertia(convex).with_locked_turns(body.locks) }
+
+fn Body.unlocked_inverse_inertia(body: Body, convex: Convex) -> SymmetricMatrix {
     if body.inverse_products == math.Vec3.ZERO { return convex.world_inverse_inertia(body.inverse_inertia) }
     let turned = collision.MassProperties { moments: body.inverse_inertia, products: body.inverse_products }.placed(math.Vec3.ZERO, body.rotation)
     SymmetricMatrix { xx: turned.moments.x, yy: turned.moments.y, zz: turned.moments.z, xy: turned.products.x, xz: turned.products.y, yz: turned.products.z }
@@ -202,6 +225,8 @@ pub fn RigidBodies.add(mut bodies: RigidBodies, from: BodyConfig) -> BodyHandle 
         bodies.slots[index].is_used = true
         bodies.refresh_convex(index)
     }
+    bodies.slots[index].serial = bodies.next_serial
+    bodies.next_serial += 1
     bodies.put_in_tree(index)
     bodies.is_changed = true
     bodies.handle_at(index)
@@ -284,11 +309,12 @@ pub fn RigidBodies.get(bodies: RigidBodies, handle: BodyHandle) -> view Body {
 pub fn RigidBodies.pose(bodies: RigidBodies, handle: BodyHandle, fraction: f32) -> Pose {
     assert bodies.contains(handle)
     let body = bodies.slots[handle.index].body
-    let rotation = body.previous_rotation.nlerp(body.rotation, fraction)
-    if body.mass_center == math.Vec3.ZERO { return Pose { position: body.previous_position.lerp(body.position, fraction), rotation } }
-    // The body turns about its centre of mass, so that is what moves in a straight line.
-    let center = body.previous_center().lerp(body.center_of_mass(), fraction)
-    Pose { position: center.sub(rotation.mul_vec3(body.mass_center)), rotation }
+    let rotation = if body.locks.holds_all_turns() { body.rotation } else { body.previous_rotation.nlerp(body.rotation, fraction) }
+    let position = if body.mass_center == math.Vec3.ZERO { body.previous_position.lerp(body.position, fraction) } else {
+        let center = body.previous_center().lerp(body.center_of_mass(), fraction)
+        center.sub(rotation.mul_vec3(body.mass_center))
+    }
+    Pose { position: body.locks.keep_position(body.position, position), rotation }
 }
 
 pub fn RigidBodies.set_pose(mut bodies: RigidBodies, handle: BodyHandle, pose: Pose) {
@@ -313,8 +339,9 @@ pub fn RigidBodies.set_pose(mut bodies: RigidBodies, handle: BodyHandle, pose: P
 pub fn RigidBodies.set_velocity(mut bodies: RigidBodies, handle: BodyHandle, velocity: math.Vec3, angular_velocity: math.Vec3) {
     assert bodies.contains(handle)
     bodies.wake_slot(handle.index)
-    bodies.slots[handle.index].body.velocity = velocity
-    bodies.slots[handle.index].body.angular_velocity = angular_velocity
+    let locks = bodies.slots[handle.index].body.locks
+    bodies.slots[handle.index].body.velocity = locks.free_move(velocity)
+    bodies.slots[handle.index].body.angular_velocity = locks.free_turn(angular_velocity)
 }
 
 pub fn RigidBodies.wake(mut bodies: RigidBodies, handle: BodyHandle) {
@@ -357,7 +384,9 @@ fn RigidBodies.refresh_convex(mut bodies: RigidBodies, index: u64) {
 
 fn RigidBodies.refresh_bounds(mut bodies: RigidBodies, index: u64, seconds: f32) {
     let body = bodies.slots[index].body
-    let margin = bodies.config.contact_distance + std.f32.min(body.velocity.length() * seconds, body.inner_radius)
+    // A strong force adds speed in the step itself, and a surface that the body reaches with it has to be known before.
+    let speed = body.velocity.add(body.force.scale(body.inverse_mass * seconds)).length()
+    let margin = bodies.config.contact_distance + std.f32.min(speed * seconds, body.inner_radius)
     let convex = bodies.convexes[index]
     let half = convex.half_extents().add(math.Vec3.splat(margin))
     let (min, max) = (convex.center.sub(half), convex.center.add(half))
