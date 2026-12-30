@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare Crates and Driving physics across worker counts and a restore. The capture command starts both samples without a window. Only a person runs it."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 from itertools import combinations, zip_longest
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 from statistics import median
+from threading import Lock
 
 
 TIMEOUT_SECONDS = 120  # tools/checkpoint.sh:45-46
@@ -24,6 +26,12 @@ BLAST = "wait 1; keys D {seconds}; move 400 250; key E; wait 0.2; key E; wait 0.
 # no source: scripted approach, boarding and throttle timings from plan 12 S3
 DRIVE = "wait 1; keys D 0.4; key E; wait 3; keys W 5"
 STILL = "wait 4"  # docs/mac-engine/capture.md:60
+LONG_STEPS = 10_000  # samples/crates/main.blood, LONG_RUN_STEPS
+LONG_PICTURE = "320x200@1"
+# The blasts of BLAST at the middle of LONG_PICTURE. 200 steps more than the checksum needs, because the script counts its seconds in f32.
+LONG_SCRIPT = "wait 1; keys D 1; move 160 100; key E; wait 0.2; key E; wait 0.2; key E; wait 168"
+LONG_RUNS = (("long-first", []), ("long-second", []), ("long-far", ["--far-body"]))
+LONG_TIMEOUT_SECONDS = 1200  # no source
 
 
 @dataclass(frozen=True)
@@ -64,7 +72,7 @@ SCENARIOS = (
 )
 
 
-def run_capture(folder):
+def run_capture(folder, jobs=1):
     import subprocess
 
     if not folder.is_dir():
@@ -86,10 +94,11 @@ def run_capture(folder):
     clean = {k: v for k, v in os.environ.items()
              if k != "BLOOD_THREADS" and not k.startswith("HEMOGLOBINE_")}
     # One timing pair per trial and one run per scenario, mode and variant (plan 12 S3).
-    total = 2 * PAIRS + len(SCENARIOS) * len(MODES) * len(VARIANTS)
+    total = 2 * PAIRS + len(SCENARIOS) * len(MODES) * len(VARIANTS) + len(LONG_RUNS)
     number = 0
+    lock = Lock()
 
-    def run(name, program, args, threads, **extra):
+    def run(name, program, args, threads, timeout=TIMEOUT_SECONDS, **extra):
         nonlocal number
         env = dict(clean, **extra)
         if threads is not None:
@@ -97,12 +106,13 @@ def run_capture(folder):
         with (folder / (name + ".log")).open("xb") as err, (folder / (name + ".out")).open("wb") as out:
             try:
                 status = subprocess.run([folder / program, *args], cwd=Path("samples") / program,
-                                        env=env, stdout=out, stderr=err, timeout=TIMEOUT_SECONDS).returncode
+                                        env=env, stdout=out, stderr=err, timeout=timeout).returncode
             except subprocess.TimeoutExpired:
                 status = "timeout"
-        print(f"run {name}.log status={status}", file=log, flush=True)
-        number += 1
-        print(f"{number}/{total} {name}.log", flush=True)
+        with lock:
+            print(f"run {name}.log status={status}", file=log, flush=True)
+            number += 1
+            print(f"{number}/{total} {name}.log", flush=True)
 
     with (folder / "capture.txt").open("w") as log:
         print(f"commit={commit}\nmachine={machine}", file=log)
@@ -114,14 +124,22 @@ def run_capture(folder):
             for mode in timing_order(trial):
                 run(f"phases-{trial}-{mode}", "crates", ["--yard", "--script", STILL],
                     dict(MODES)[mode], HEMOGLOBINE_SOLVER_PHASES="1")
-        for scene in SCENARIOS:
-            args = ["--yard"] if scene.yard else []
-            args.extend(["--script", scene.script])
-            extra = {"HEMOGLOBINE_RIGID_VAN": "1"} if scene.program == "driving" else {}
-            for mode, threads in MODES:
-                for variant in VARIANTS:
-                    run(f"{scene.name}-{mode}-{variant}", scene.program, args, threads,
-                        HEMOGLOBINE_PHYSICS_TRACE=scene.settings(variant), **extra)
+        # Nothing below measures time, so these runs can share the machine.
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            waiting = []
+            for name, args in LONG_RUNS:
+                waiting.append(pool.submit(run, name, "crates", [*args, "--script", LONG_SCRIPT], None,
+                                           LONG_TIMEOUT_SECONDS, HEMOGLOBINE_PICTURE=LONG_PICTURE))
+            for scene in SCENARIOS:
+                args = ["--yard"] if scene.yard else []
+                args.extend(["--script", scene.script])
+                extra = {"HEMOGLOBINE_RIGID_VAN": "1"} if scene.program == "driving" else {}
+                for mode, threads in MODES:
+                    for variant in VARIANTS:
+                        waiting.append(pool.submit(run, f"{scene.name}-{mode}-{variant}", scene.program, args, threads,
+                                                   HEMOGLOBINE_PHYSICS_TRACE=scene.settings(variant), **extra))
+            for job in waiting:
+                job.result()
         print("capture complete", file=log)
     print("capture complete")
     return 0
@@ -384,7 +402,44 @@ def coverage(scene, rows, traces, checks, observations):
     observations["O2"] += sum(len(r.get("rigid", {}).get("joint_breaks", [])) for r in rows)
 
 
-def parity(folder, baseline, capture, scene, checks, observations, problems, widths):
+def checksum_of(item):
+    value = item[1].get("rigid", {}).get("checksum") if item else None
+    return value if type(value) is int else None
+
+
+def compare_checksums(sums, scene, step, failed, problems):
+    """D8 across workers for each variant, D9 across the variants of each worker count."""
+    modes = tuple(dict(MODES))
+    groups = [("D8", [(m, v) for m in modes]) for v in VARIANTS] + [("D9", [(m, v) for v in VARIANTS]) for m in modes]
+    for gate, keys in groups:
+        values = [sums[key] for key in keys]
+        if gate in failed or None not in values and len(set(values)) == 1:
+            continue
+        failed.add(gate)
+        found = ", ".join(f"{m}-{v}={'<missing>' if sums[m, v] is None else sums[m, v]}" for m, v in keys)
+        problems.append(f"{gate} {scene.name} rigid.step={step} rigid.checksum: {found}")
+
+
+def long_run(folder, capture, lines):
+    """D10. Three runs of Crates over LONG_STEPS fixed steps give one checksum, the last with a far body until the end."""
+    lines.extend(["", "| Long run | step | bodies | checksum |", "|---|---:|---:|---:|"])
+    found = []
+    for name, _ in LONG_RUNS:
+        path = folder / f"{name}.log"
+        text = path.read_text(errors="replace") if path.is_file() else ""
+        rows = re.findall(r"^Crates checksum step=(\d+) bodies=(\d+) value=(\d+)$", text, re.M)
+        good = len(rows) == 1 and int(rows[0][0]) == LONG_STEPS and f"run {name}.log status=0" in capture
+        found.append(rows[0][1:] if good else None)
+        step, bodies, value = rows[0] if rows else ("n/a",) * 3
+        lines.append(f"| {name} | {step} | {bodies} | {value} |")
+    if None in found:
+        return "D10 long run: FAIL a run is missing or incomplete"
+    if len(set(found)) != 1:
+        return "D10 long run: FAIL " + " ".join(value for _, value in found)
+    return f"D10 long run: PASS steps={LONG_STEPS} bodies={found[0][0]} checksum={found[0][1]}"
+
+
+def parity(folder, baseline, capture, scene, checks, observations, problems, widths, table):
     traces = {(m, v): Trace(folder, scene, m, v) for m, _ in MODES for v in VARIANTS}
     comparisons = [("D4", (m, v), (n, v)) for v in VARIANTS for m, n in combinations(dict(MODES), 2)]
     comparisons += [("D5", (m, "plain"), (m, v)) for m, _ in MODES for v in VARIANTS[1:]]
@@ -396,9 +451,13 @@ def parity(folder, baseline, capture, scene, checks, observations, problems, wid
     # the one-worker data needed by coverage, never the whole yard history.
     rows = []
     failures = set()
+    sums_failed = set()
     streams = [trace.rows() for trace in traces.values()]
     for step, group in enumerate(zip_longest(*streams), scene.first):
         current = dict(zip(traces, group))
+        sums = {key: checksum_of(item) for key, item in current.items() if key != "baseline"}
+        table.append((scene.name, step, *sums.values()))
+        compare_checksums(sums, scene, step, sums_failed, problems)
         plain = current["one", "plain"]
         if plain and plain[1]:
             row = plain[1]
@@ -423,7 +482,7 @@ def parity(folder, baseline, capture, scene, checks, observations, problems, wid
                 problems.append(f"{gate} {scene.name} {first} vs {second} rigid.step={step} "
                                 f"{path}: {json.dumps(a)} vs {json.dumps(b)}")
 
-    failed = {gate for gate, _, _ in failures}
+    failed = {gate for gate, _, _ in failures} | sums_failed
     for key, trace in traces.items():
         if key == "baseline":
             if trace.errors or traces["one", "plain"].errors:
@@ -432,7 +491,7 @@ def parity(folder, baseline, capture, scene, checks, observations, problems, wid
             if f"run {trace.path.name} status=0" not in capture:
                 trace.errors.append("missing successful exit")
             if trace.errors:
-                failed.update(("D4", "D5"))
+                failed.update(("D4", "D5", "D8", "D9"))
             if trace.mode == "pool" and trace.width:
                 widths.add(trace.width)
         if trace.errors:
@@ -459,16 +518,19 @@ def write_report(folder, baseline):
     lines.extend(s for s in capture if s.startswith("run ") and not s.endswith(" status=0"))
     speed = timings(folder, lines)
 
-    lines.extend(["", "| Scenario | D4 | D5 |", "|---|---|---|"])
-    checks, problems, widths = [], [], set()
+    long_verdict = long_run(folder, capture, lines)
+    lines.extend(["", "| Scenario | D4 | D5 | D8 checksum across workers | D9 checksum after a restore |", "|---|---|---|---|---|"])
+    checks, problems, widths, table = [], [], set(), []
     observations = {"O1": "no", "O2": 0, "O3": 0}
-    totals = dict(D4=0, D5=0, D7=0)
+    totals = dict(D4=0, D5=0, D7=0, D8=0, D9=0)
     for scene in SCENARIOS:
-        failed = parity(folder, baseline, capture, scene, checks, observations, problems, widths)
+        failed = parity(folder, baseline, capture, scene, checks, observations, problems, widths, table)
         for gate in totals:
             totals[gate] += gate not in failed
-        lines.append(f"| {scene.name} | {verdict('D4' not in failed)} | {verdict('D5' not in failed)} |")
+        lines.append(f"| {scene.name} | " + " | ".join(verdict(gate not in failed) for gate in ("D4", "D5", "D8", "D9")) + " |")
     lines.insert(width_index, "pool_width=" + (", ".join(map(str, sorted(widths))) or "unknown"))
+    head = ("scenario", "step", *(f"{m}-{v}" for m, _ in MODES for v in VARIANTS))
+    (folder / "checksums.tsv").write_text("".join("\t".join(map(str, row)) + "\n" for row in (head, *table)))
     lines.append("")
     for check, name, ok in sorted(checks):
         lines.append(f"{check} {name}: {verdict(ok)}")
@@ -484,6 +546,9 @@ def write_report(folder, baseline):
     missing = sorted({check for check, _, ok in checks if not ok})
     verdicts.append("D6 coverage: " + ("FAIL " + " ".join(missing) if missing else "PASS"))
     verdicts.append("D7 baseline: " + (verdict(totals["D7"] == total) if baseline else "SKIPPED"))
+    for gate, label in (("D8", "worker"), ("D9", "restore")):
+        verdicts.append(f"{gate} {label} checksums: {verdict(totals[gate] == total)} ({totals[gate]} of {total} scenarios)")
+    verdicts.append(long_verdict)
     (folder / "results.md").write_text("\n".join(lines + [""] + verdicts) + "\n")
     print(*verdicts, sep="\n")
     failed = [line.split()[0] for line in verdicts if ": FAIL" in line]
@@ -499,6 +564,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     capture = commands.add_parser("capture", help="run Crates and Driving without a window")
     capture.add_argument("folder", type=Path, metavar="FOLDER")
+    capture.add_argument("--jobs", type=int, default=1, metavar="N", help="runs at once, after the timing pairs")
     report = commands.add_parser("report", help="compare the captured logs without launching programs")
     report.add_argument("folder", type=Path, metavar="FOLDER")
     report.add_argument("--baseline", type=Path, metavar="FOLDER")
@@ -506,7 +572,7 @@ def main():
     ROOT = Path(__file__).resolve().parents[1]
     os.chdir(ROOT)
     if args.command == "capture":
-        return run_capture(args.folder)
+        return run_capture(args.folder, max(args.jobs, 1))
     return write_report(args.folder, args.baseline)
 
 
