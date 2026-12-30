@@ -195,7 +195,7 @@ Use the `editor` tool with `{"action":"show","name":"animation"}`. Read `animati
 |---|---|
 | `animation` | Set `name` to one of `clip_names` or use `body/BODY` with a skeleton from `bodies`. |
 | `animation_creature` | Set `name` to a member of `creatures`. Wait for that body to load before choosing a clip. |
-| `animation_add` | Give a new clip name in `name`. Start with a lowercase letter and use lowercase letters, digits and underscores. The editor saves the source and selects it. |
+| `animation_add` | Give a new clip name in `name`. Start with a lowercase letter and use lowercase letters, digits and underscores. The editor saves the source and selects it. Omit `text` for keyframes. On the human rig, use `rest` for `idle`, `limp_stand` or `crouch_idle`, or `gait` for a locomotion action. Both use the project’s measurements. |
 | `animation_view`, `animation_clothes` | Use a camera name from `views` for the first action. The second toggles clothing on a human. |
 | `animation_controls`, `animation_partner` | Toggle the handles of the human body, in any pose, or the second body of a paired clip. |
 | `animation_bind`, `animation_game` | Toggle bind pose when `can_bind`, or project playback when `can_show_game`. For project playback, `name` may be a route from `routes`. |
@@ -208,6 +208,7 @@ For the following actions, set `name` to the selected `clip`. Key and edit numbe
 |---|---|
 | `animation_key` | Send a key number from `key_times`, `insert` at the current time or `delete` on a selected key. For both `keys` and `joints`, `loop` adds a one-second return to the first pose. `once` removes the automatic return. Read `loops` for the current mode. `extend` adds one second and selects the new key before any return. For `keys`, `pass` toggles pass-through and `clear` clears the selection. |
 | `animation_value` | For a selected human key, use `key=value` from `values`. Time and hold use seconds. Bend, turn, twist and side use degrees. Crouch and weight use the ranges shown. |
+| `animation_targets` | For a selected human key, send JSON with a hand pose, a gaze target or control movements. For example, `{"right":{"pose":"reach","gesture":"point"}}` uses the project's arm and hand definitions. |
 | `animation_joint` | For `joints`, send an axis from `axes` to see its value and limits. Send `axis=value` to set it at the current frame, adding a key if needed. Use metres for root translation and degrees for rotations. |
 | `animation_gait` | Set gait speed in metres per second between `gait.least` and `gait.most`. |
 | `animation_undo`, `animation_redo` | Use the selection's history when `undo_steps` or `redo_steps` is positive. |
