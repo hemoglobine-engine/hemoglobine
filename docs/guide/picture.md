@@ -728,6 +728,27 @@ A game with existing maps can call `renderer.set_room_probes(frame, probes)?` be
 - `steps` bounds screen samples from 1 to 128, plus five refinements at a crossing. `thickness` must be positive and rejects hits too far behind the opaque surface.
 - `max_roughness` sets the upper limit for screen rays, above zero and at most one. Rough surfaces can still use the filtered cube.
 
+### Horizon glow
+
+One coloured band just above the horizon gives metal, glass and wet ground a neon glow from one side. Only reflections and the light on real materials get it. The sky behind the scene stays as it is, and a surface without a real material does not change.
+
+```blood
+render_settings.horizon_band = .Some(flat_renderer.HorizonBand {
+    color: math.Vec3.new(1.0, 0.1, 0.6), direction: flat_renderer.HorizonBand.toward(90.0), strength: 2.0, sharpness: 6.0
+})
+```
+
+- `color` is linear, and `strength` is the brightness. Both can change while the game runs. The light follows over five frames.
+- `direction` is any way on the map, x to the east and y to the south. `HorizonBand.toward` takes degrees from north over east.
+- A higher `sharpness` makes the band narrower from left to right. A rougher metal shows it wider and dimmer, and a matt surface that faces it takes a faint tint.
+- `.None` turns it off.
+
+A negative colour, strength or sharpness, or a band without a direction, is refused. The last valid band stays, and `app.renderer.surroundings_refusal()` says why. `HorizonBand.problem` asks the same before.
+
+In the editor, turn **Light → Horizon glow** on and move **Direction** to see the glow walk over the metal. **Keep in level** stores it with the other light choices as `light.horizon_band`. A rules game uses it at once. A custom game passes its settings through `application.with_surroundings(settings, level.light)`. The harness takes the same record as `horizon_band` of `set_rendering`.
+
+The formula comes from [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L61). SANG widens the band for each roughness with numbers of its own. Here the filter that already blurs the sky for each roughness does it.
+
 ### GPU particles
 
 The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.
