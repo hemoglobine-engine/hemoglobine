@@ -119,7 +119,7 @@ Vertex buffers:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | The view | `camera` | all that take one |
-| 0, 1 | Corners, placement including paper white for linear output | `game_ui` | `ui` |
+| 0, 1 | Corners, placement including paper white for linear output and the frost of a panel | `game_ui` | `ui` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 2, 3 | Simulated particles and sorted indices | `effects_view` | `gpu_particles` |
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
@@ -219,7 +219,8 @@ Fragment textures:
 | 1 to 4, 19 to 34, 35 to 50 | Ground weights in RGBA groups, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
 | 4, 5, 6 | Wave field and opaque color and depth copies | `water_view` | `lake` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
-| 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
+| 0 to 4 | Glyphs, grain, picture, glyphs as distances, the blurred world | `game_ui` | `ui` |
+| 0 | The world or the last step of its blur | `game_ui` | `ui_backdrop` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 | 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
 | 38, 39 | Stored light of the lamp groups on the six faces of a cell, and the mean direction to the lamps | `lighting` | `flat_renderer_stored_light`, for `flat_renderer` |
