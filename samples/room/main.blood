@@ -36,9 +36,17 @@ room                    a room and its yard, in a window
   --develop             shows frame timings and reloads shaders and talk.json on edits
                         Slang compiles in the background when more than one worker is available
   --behind              the window stays behind the others
+  --record FILE         writes the input of each fixed step into a replay file
+  --play FILE           plays a replay file and ends after its last step
+  --bot X,Z             a bot opens the door, plans a way to this place, walks it and prints
+                        reached, stuck or no path. --record keeps what it pressed. A run
+                        that ends before the bot has a result ends with status 1
+    --bot-shuts-door    with --bot: the door falls shut after the bot has planned its way
+  --fingerprints FILE   writes the fingerprint of each fixed step, one line per step, to compare two runs
   --seconds N           ends after N seconds
   --script TEXT         plays the keys of TEXT without a window
     --state FILE        with --script: writes the last state for tools/compare_states.py
+    --character-fingerprint  with --script: prints the fingerprint of the figure after each fixed step
   --shot FILE           writes one picture as PNG and opens no window
     --sprites           show camera, directional and ground sprites. --sprite-seed N, --cover
     --trails            show a blade sweep, an electric arc and a trail through the floor. --cover
@@ -115,6 +123,12 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     let assets = "$home/assets"
     let scene = scene_files.load("$assets/room.tscn")?
     let script = application.ScriptConfig.from_arguments()
+    // A broken option or replay ends here, before a window opens.
+    let bot_goal = bot_option()?
+    let tape = match move replay.InputTape.from_arguments(START_NUMBER) {
+        .Ok(tape) => move tape
+        .Err(message) => fail application.ScriptError { message: message.clone() }
+    }
     let picture_path = option_value("--shot")
     let is_played = script.is_none() && picture_path.is_none()
     let folder_name = if is_played { DATA_FOLDER.clone() } else { "$DATA_FOLDER Script" }
@@ -152,18 +166,18 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
         game.scan_people(mut app.renderer, model_renderer.Scan { opacity: opacity.to_f32(), density: density.to_f32() })
     }
     if has_flag("--scan") { game.scan = .Some(flat_renderer.ScanFill { speed: number_option("--scan-speed", 0.1).to_f32() }) }
-    let screens = Screens.new(Menu.new(mut app, move settings_path), move player_portrait, assets)?
+    let screens = Screens.new(Menu.new(mut app, move settings_path), move player_portrait, assets, tape.start_number)?
     apply_settings(mut app, screens.menu.settings)
     if picture_path.is_some() { app.set_volume(0.01) }
     update_bounce(mut app.renderer, has_flag("--bounce"))?
     apply_display_options(mut app)
     let session = Session.new(move game, move screens, move level, move sounds)
+    session.prints_fingerprint = config.script.is_some() && has_flag("--character-fingerprint")
     session.opening = Opening.from_options()
     session.opening.apply(mut app)?
     if option_value("--whole-material") is .Some(name) {
         if keep_material_whole(mut app.renderer, name) is .Some(names) { fail data_tables.make_error("--whole-material: there is no $name, only $names") }
     }
-    app.offer_commands([opening_info()])
     // Set the shot’s door pose and lamp state before the first capture.
     if picture_path.is_some() { place_player_for_picture(mut app, mut session) }
     let captures = if has_flag("--reflections") { RoomCaptures.start(mut app, mut session)? } else { RoomCaptures {} }
@@ -185,6 +199,8 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
         application.save_picture(target, path)?
     } else {
         let run = app.start(config)
+        let fingerprints = replay.Fingerprints.from_arguments(tape.start_number)
+        if !tape.is_playing() { if bot_goal is .Some(goal) { session.bot = .Some(LevelBot.new(goal, has_flag("--bot-shuts-door"))) } }
         scope {
             let save_task = fork { save_worker.run(save_files, .Some(check_save)) }
             // Leave the frame thread and the save receiver their own carriers.
@@ -192,7 +208,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
                 let worker = app.shaders.reload_worker()
                 scope {
                     let compile_task = fork { worker.run() }
-                    play(mut app, mut run, mut session, save_worker, mut captures) { mut game =>
+                    play(mut app, mut run, mut session, save_worker, mut captures, mut tape, mut fingerprints) { mut game =>
                         game.poll_reloads(worker)
                     }
                     // Wake both receivers before either join can run a queued job.
@@ -202,7 +218,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
                 }
                 app.shaders.finish_reloads(move worker)
             } else {
-                play(mut app, mut run, mut session, save_worker, mut captures) { mut _game => }
+                play(mut app, mut run, mut session, save_worker, mut captures, mut tape, mut fingerprints) { mut _game => }
                 save_worker.stop()
             }
             let _ = std.tasks.Task.join(move save_task)
@@ -210,6 +226,10 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
         save.Worker.release(move save_worker)
         app.stop(move run)?
         app.write_state(config, { mut file => session.visit_state(mut file) })?
+        if tape.save() is .Some(message) { fail application.ScriptError { message: message.clone() } }
+        if tape.note is .Some(note) { std.sys.Stdio.eprintln("room: $note") }
+        if fingerprints.save() is .Some(message) { fail application.ScriptError { message: message.clone() } }
+        if session.bot is .Some(bot) { if bot.missing_result(session.game) is .Some(message) { fail application.ScriptError { message: message.clone() } } }
     }
 }
 
@@ -225,6 +245,26 @@ fn update_bounce(mut renderer: flat_renderer.Renderer, requested: bool) needs { 
     renderer.build_probes(probe_light.Grid {
         origin: math.Vec3.new(-3.2, 0.2, -2.0), spacing: 0.8, columns: 9, rows: 4, layers: 6
     })?
+}
+
+@derive(std.Json) priv struct FrostArguments { frost: f32 }
+
+fn menu_frost_info() -> harness.CommandInfo {
+    harness.CommandInfo {
+        name: "set_menu_frost", about: "Blurs the room behind the menu until the game ends. It starts at 0."
+        parameters: [harness.Parameter { name: "frost", kind: .Number, about: "The share of the colour of the menu that gives way to the blurred room, from 0 to 1.", is_required: true }]
+    }
+}
+
+fn set_menu_frost(mut app: application.App, mut session: Session, command: harness.Command) {
+    match command.decode<FrostArguments>() {
+        .Ok(arguments) => {
+            if !(arguments.frost >= 0.0 && arguments.frost <= 1.0) { return app.refuse(command, "frost must be from 0 to 1") }
+            session.screens.menu.screen.set_background_frost(arguments.frost)
+            app.answer(command, arguments.frost)
+        }
+        .Err(reason) => app.refuse(command, reason)
+    }
 }
 
 fn apply_display_options(mut app: application.App) needs { std.sys.Env } {
@@ -258,6 +298,15 @@ fn pair_option(name: str) -> Option<(f64, f64)> needs { std.sys.Env } {
     let parts = text.split(",")
     if parts.len() != 2 { return .None }
     .Some((std.num.parse_f64(parts[0]) ?? 0.0, std.num.parse_f64(parts[1]) ?? 0.0))
+}
+
+fn bot_option() -> Option<math.Vec2> needs { std.sys.Env } fails { application.ScriptError } {
+    if !has_flag("--bot") { return .None }
+    let numbers: Vec<f32> = []
+    let words = (option_value("--bot") ?? "").split(",")
+    for word in words { if (try { std.num.parse_f64(word.trim())? }).ok() is .Some(number) && number.to_f32().is_finite() { numbers.push(number.to_f32()) } }
+    if words.len() != 2 || numbers.len() != 2 { fail application.ScriptError { message: "--bot needs a place as two numbers in metres, X and Z, such as --bot 4.5,4.6" } }
+    .Some(math.Vec2.new(numbers[0], numbers[1]))
 }
 
 fn place_player_for_picture(mut app: application.App, mut session: Session) needs { std.sys.Env } {
@@ -304,7 +353,10 @@ fn draw_picture(mut app: application.App, mut session: Session, target: platform
             app.input.left_pressed = clicked_button == "left" && frame_index == FRAMES_PER_INPUT
             app.input.right_pressed = clicked_button == "right" && frame_index == FRAMES_PER_INPUT
             if frame_index == 0 { session.open_screen(mut app, first_screen, state) } else { session.handle_screen_input(mut app, state) }
+            session.finish_actions(mut app, state)
             draw_screens(mut app, mut session, frame, state)
+            // A picture plays no fixed steps.
+            session.screens.water_fight.step(state.dt, now)
             session.game.sleep(session.screens.hours_passed)
         }
         let sprites = has_flag("--sprites")
@@ -336,11 +388,12 @@ fn draw_screens(mut app: application.App, mut session: Session, frame: platform.
     session.screens.draw(mut app.canvas, app.saves.slot_list, state.now)
 }
 
-fn play(mut app: application.App, mut run: application.Runner, mut session: Session, save_worker: save.Worker<save.EncodedState>, mut captures: RoomCaptures, poll_reloads: |mut application.App|)
+fn play(mut app: application.App, mut run: application.Runner, mut session: Session, save_worker: save.Worker<save.EncodedState>, mut captures: RoomCaptures, mut tape: replay.InputTape, mut fingerprints: replay.Fingerprints, poll_reloads: |mut application.App|)
         needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     app.update_saves(save_worker, .Some(check_save))
     app.finish_saves(save_worker, .Some(check_save))
     app.show_profiler(mut run, has_flag("--develop"))
+    app.offer_commands([menu_frost_info(), opening_info()])
     let seconds = number_option("--seconds", 0.0)
     let spread = spreads_reflections()
     let percent = number_option("--reflection-budget", captures.budget_percent)
@@ -357,6 +410,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         else { tracing.steps = std.f64.min(steps, 128.0).to_u32() }
     }
     let shows_trails = has_flag("--trails")
+    if tape.is_recording() { tape.begin(session.state_number()) }
     while !app.input.quit_requested {
         poll_reloads(mut app)
         app.defer_looks(captures.busy())
@@ -366,12 +420,13 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         for event in app.take_save_events() { session.handle_save_event(mut app, event, turn.total_time) }
         session.run_commands(mut app)
         for path in std.mem.take(mut app.changed_files) { session.reload_story(mut app, path, turn.total_time) }
-        let is_walking = session.screens.current() == .Walk
+        // The input numbers of a replay or a bot walk and look.
+        let is_walking = session.screens.current() == .Walk && !session.is_watched(tape)
         if app.input.focus_lost || !is_walking { run.set_mouse_locked(false) } else if app.input.left_pressed { run.set_mouse_locked(true) }
         app.profiler.begin("Input")
         let state = session.frame_state(turn.dt, turn.total_time)
         session.update_commands(app, turn.dt)
-        session.handle_screen_input(mut app, state)
+        if !session.is_watched(tape) { session.handle_screen_input(mut app, state) }
         if is_walking {
             session.handle_walk_commands(mut app, state)
             session.look_with_stick(turn.dt)
@@ -380,7 +435,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         app.profiler.end()
         app.set_paused(session.screens.pauses_game())
         app.profiler.begin("Rules")
-        session.step(app.steps.count, app.steps.seconds)
+        session.step(mut app, mut tape, mut fingerprints, state)
         app.profiler.end()
         let step_fraction = app.steps.fraction
         let scene = update_scene(mut app, mut session, (turn.target.w.to_f32(), turn.target.h.to_f32()), step_fraction, turn.dt)
