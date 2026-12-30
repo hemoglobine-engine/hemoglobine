@@ -24,7 +24,9 @@ static const float GLOW_SHARE_SHOWN = 0.25;
     if (cascade < 0 || cascade >= CASCADE_COUNT || inside.y < 0 || inside.y >= side || inside.x < 1) return float3(0);
     float4 depths = gather_layer_depths(sun_still_maps, inside / side, cascade);
     if (sun.cascades[cascade].has_moving > 0) depths = max(depths, gather_layer_depths(sun_moving_maps, inside / side, cascade));
-    return distance_shown(1 - max(max(depths.x, depths.y), max(depths.z, depths.w)));
+    // A map also looks far towards the sun, for things that throw a shadow from there. What takes the shadow lies in a ball as wide as the map, at its far end (`CascadePlace.depth`). So these meters take all greys, and what stands nearer to the sun is black.
+    float width = sun.cascades[cascade].texel / sun.uv_texel;
+    return distance_shown(1 - max(max(depths.x, depths.y), max(depths.z, depths.w)) * sun.cascades[cascade].depth / width);
 }
 
 // How much of the sun reaches the surface, without the clouds. A surface that faces away from the sun gets nothing. The edge is that of `add_sun` in flat_renderer_sun.slang.
