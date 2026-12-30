@@ -1,0 +1,89 @@
+namespace water_view
+
+// How far falling water and the ground around a lake are looked for in the picture, in meters, if the style of the lake names no distance. As in samples/flooded_ruin.
+priv const TRACE_DISTANCE: f32 = 100.0
+
+// One painted lake: its height and the rectangle around it.
+@derive(Copy) struct StillWater { body: u8, level: f32, low: math.Vec2, high: math.Vec2 }
+
+fn add_still(mut still: Vec<StillWater>, body: u8, level: f32, at: math.Vec2) {
+    for i in 0..still.len() {
+        if still[i].body != body { continue }
+        still[i].low = still[i].low.min(at)
+        still[i].high = still[i].high.max(at)
+        return
+    }
+    still.push(StillWater { body, level, low: at, high: at })
+}
+
+fn look_pipeline(gpu: platform.Gpu, shaders: shader_library.Shaders, fragment_function: str) -> platform.Pipeline needs { platform.Rt } fails { platform.GpuError } {
+    gpu.create_pipeline(shaders.library("lake")?, platform.PipelineDescriptor {
+        vertex_function: "lake_vs", fragment_function: fragment_function.clone(), color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    })?
+}
+
+// All values that the water of a game shares. A look with a value outside of its range is refused with a sentence, and the old look stays. `lake.look` gives it back. Ask `needs_rebuild` after a change of the wave.
+pub fn Lake.set_look(mut lake: Lake, look: water.WaterLook) -> Option<str> {
+    if look.problem() is .Some(reason) { return .Some(reason.clone()) }
+    lake.look = look
+    .None
+}
+
+// The look refuses a mirror, also one that the game asks for.
+fn Lake.is_without_mirror(lake: Lake) -> bool { lake.look.mirror == .Some(0.0) }
+
+priv fn Lake.wants_mirror(lake: Lake) -> bool { (lake.look.mirror ?? 0.0) > 0.0 }
+
+// A frame has one mirror. Of several painted lakes the nearest in the picture gets it, because it fills the most of the picture. A river falls, so no mirror fits it.
+priv fn Lake.mirror_level(lake: Lake, view: camera.View) -> Option<f32> {
+    if lake.level.is_some() { return lake.level }
+    let eye = view.cam.eye
+    let frustum = view.frustum()
+    let level: Option<f32> = .None
+    let nearest = std.f32.INFINITY
+    for body in lake.still {
+        if eye.y <= body.level || !frustum.intersects_box(math.Vec3.new(body.low.x, body.level, body.low.y), math.Vec3.new(body.high.x, body.level, body.high.y)) { continue }
+        let aside = std.f32.max(std.f32.max(body.low.x - eye.x, eye.x - body.high.x), 0.0)
+        let ahead = std.f32.max(std.f32.max(body.low.y - eye.z, eye.z - body.high.y), 0.0)
+        let distance = math.Vec3.new(aside, eye.y - body.level, ahead).length_sq()
+        if distance >= nearest { continue }
+        nearest = distance
+        level = .Some(body.level)
+    }
+    level
+}
+
+// Asks the renderer for what the look needs in this frame: the copies of the picture for the view through the water, and the mirror. Call it after `app.begin_scene` and before the first surface or shadow pass. A look that asks for neither costs nothing.
+pub fn Lake.request_look(lake: Lake, mut renderer: flat_renderer.Renderer) {
+    if lake.vertex_count == 0 { return }
+    if lake.look.see_through == .Some(true) || lake.wants_mirror() { renderer.request_refraction() }
+    if !lake.wants_mirror() { return }
+    if lake.mirror_level(renderer.view) is .Some(level) { renderer.request_mirror(level, lake.look.mirror ?? 0.0) }
+}
+
+// Water without the full waves of `draw_waves`, with the view through it and the mirror that its look asks for. Without them it is the same as `draw`. A mirror shows models. The ground, the trees and falling rivers come from the picture itself, and beyond it stands the sky.
+pub fn Lake.draw_look(lake: Lake, pass: platform.RenderPass, renderer: flat_renderer.Renderer, wind: math.Vec2, rain: f32) needs { platform.Rt } {
+    if lake.vertex_count == 0 { return }
+    let sees_through = lake.look.see_through == .Some(true)
+    let copies = if sees_through || lake.wants_mirror() { renderer.refraction_view() } else { Option<flat_renderer.RefractionView>.None }
+    let .Some(behind) = copies else {
+        lake.draw(pass, renderer.view, wind, rain)
+        return
+    }
+    let mirrored = if lake.wants_mirror() { renderer.mirror_view() } else { Option<flat_renderer.MirrorView>.None }
+    let distance = if !lake.wants_mirror() { 0.0 } else if lake.style.mirror_distance > 0.0 { lake.style.mirror_distance } else { TRACE_DISTANCE }
+    let height: f32 = 0.0
+    if mirrored is .Some(shown) {
+        height = shown.height
+        pass.set_pipeline(if lake.current is .Some(current) { current.clear_mirror_pipeline } else { lake.mirror_pipeline })
+        pass.set_fragment_texture(MIRROR_PICTURE_SLOT, shown.picture)
+    } else { pass.set_pipeline(if lake.current is .Some(current) { current.clear_pipeline } else { lake.clear_pipeline }) }
+    pass.set_fragment_value(OPTICS_SLOT, WaterOptics {
+        absorption: platform.float4_from(lake.style.absorption, 0.0), foam: lake.style.foam, caustics: 0.0, mirror_distance: distance, mirror_height: height
+        sees_through: if sees_through { 1.0 } else { 0.0 }, reserved: 0.0, more: platform.float2(0.0, 0.0)
+    })
+    pass.set_fragment_texture(BED_COLOR_SLOT, behind.color)
+    pass.set_fragment_texture(BED_DEPTH_SLOT, behind.depth)
+    renderer.ambient_sky.bind_fragment(pass, SKY_DEPTHS_SLOT)
+    lake.draw_surface(pass, renderer.view, wind, rain)
+}
