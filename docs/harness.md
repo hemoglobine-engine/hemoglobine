@@ -304,7 +304,7 @@ Send `record_timings` with `{"on":true}` to record how long each processor part 
 
 The game sorts only to answer `timings`. For a clean recording, stop it before you ask. The tab Speed asks with `since` for the newer samples twice a second and computes the same numbers in the editor. Its buttons are Record, Stop recording and Clear recording. The editor action `measure` presses them with the name `record`, `stop` or `clear`.
 
-Export CSV… in the tab Speed asks for a place and writes the samples behind the shown percentiles. The tab then shows the path of the file, or why it could not be written. The editor action `measure` with the name `export` takes a file inside of the project as `text`. The game command `export_timings` writes the same table to `out/timings.csv` in the folder of the project and answers with the path.
+Export CSV… in the tab Speed asks for a place and writes the samples behind the shown percentiles. The tab then shows the path of the file, or why it could not be written. The editor action `measure` with the name `export` takes a `.csv` file inside of the project as `text`. The game command `export_timings` writes the same table to `out/timings.csv` in the folder of the project and answers with the path.
 
 The columns are `part_number`, `part_name`, `sample_index` and `time_ns`. The parts have the order of the tab and count from 0. Sample 0 is the oldest of its part, and a part has at most 2,048 lines. Two parts can share a name under different parents, so group by `part_number`.
 
