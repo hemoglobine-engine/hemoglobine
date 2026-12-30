@@ -40,6 +40,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
 ```zsh
 samples/hello/run.sh                                  # shows it
 tools/editor.sh                                       # "New project" starts with an empty level and a movable player
+tools/new_project.sh "My Game"                        # the same from a terminal
 ```
 
 [`docs/new_game.md`](new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
@@ -53,7 +54,7 @@ tools/editor.sh                                       # the editor: a native win
 tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
 ```
 
-The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Project creation, manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
 
 ## Modules
 
@@ -107,7 +108,7 @@ samples/hills/run.sh
 
 `samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the loading screen of `brand`. It uses `brand`, `roads`, `traffic`, `minimap` and `ground_view`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
 
-`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`. `--measure --fire` writes the pictures of one torch that `tools/fire_pictures.py` checks. Its torches burn with `fire_view`.
+`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`. `--measure --fire` writes the pictures of one torch that `tools/fire_pictures.py` checks. Its torches burn with `fire_view`. With `--mirror-switch PillarRight` the key M takes that kind out of the water mirror and puts it back.
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
@@ -185,7 +186,7 @@ An agent that opens a picture must review it before it works on. [`docs/picture_
 
 ## Use it in a game
 
-"New project" in the editor does all of this for a new game. For a game that exists:
+"New project" in the editor and `tools/new_project.sh` do all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:
