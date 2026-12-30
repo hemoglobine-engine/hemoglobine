@@ -83,7 +83,7 @@ float4 simple_material_fs(SimpleMaterialVertex in, bool is_behind : SV_IsFrontFa
     float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     float3 normal = normalize(is_behind ? -in.normal : in.normal), numbers = occlusion_roughness_metal(in.uv);
     float3 lit = simple_light_on(color.rgb, normal) + metal_highlight(color.rgb, in.position, normal, numbers.y, numbers.z);
-    float4 out = simple_output(lit, emission_of(in.uv) + in.emissive, in.flash);
+    float4 out = simple_output(lit, moving_emission(in.uv, in.position) + in.emissive, in.flash);
     if (is_cut_out(color.a)) discard;
     return out;
 }
