@@ -77,8 +77,13 @@ float4 masked_scan_shape_fs(ScanVertex in) : SV_Target {
 [ForceInline] float scan_pattern(float2 pixel) {
     float4 shape = scan_shapes[uint2(pixel)];
     if (shape.y <= 0) discard;
-    float2 to_line = abs(frac(pixel / max(scan_fill.grid_spacing / shape.z, MIN_GRID_SPACING)) - 0.5);
-    float grid = smoothstep(0.38, 0.47, max(to_line.x, to_line.y));
+    // At pitches of four pixels or less the fractional stripe can fall
+    // entirely between pixel centres. Align a one-pixel line there, blending
+    // back to the original fractional width and phase at the usual pitch.
+    float pitch = max(scan_fill.grid_spacing / shape.z, MIN_GRID_SPACING);
+    float fine = saturate((7.0 - pitch) / 3.0);
+    float2 nearest = abs(frac((pixel - 0.5 * fine) / pitch + 0.5) - 0.5) * pitch;
+    float grid = 1 - smoothstep(0.03 * pitch, lerp(0.12 * pitch, 1.0, fine), min(nearest.x, nearest.y));
     float rim = pow(saturate(1 - shape.x), RIM_POWER);
     float sweep = 1 - smoothstep(0.0, SWEEP_REACH, abs(pixel.y - scan_fill.sweep_row));
     return saturate(grid * GRID_SHARE + rim * scan_fill.rim + sweep * SWEEP_SHARE) * shape.y;
