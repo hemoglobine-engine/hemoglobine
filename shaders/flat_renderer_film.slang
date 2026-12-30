@@ -67,13 +67,25 @@ float4 film_table_fs(Full in) : SV_Target {
     return lerp(sample_linear(film_table, uv).rgb, sample_linear(film_table, uv + float2(1.0 / FILM_TABLE_SIZE, 0)).rgb, place.b - layer);
 }
 
+// The light in the size of the output, with the filter that the game chose.
+[ForceInline] float3 upscaled_light(float2 uv, float2 size) {
+    if (film.upscale_filter != UPSCALE_SOFT && film.upscale_filter != UPSCALE_SHARPENED) return grown(lit_picture, uv);
+    float3 soft = sample_linear(lit_picture, uv).rgb;
+    if (film.upscale_filter == UPSCALE_SOFT) return soft;
+    // The neighbours lie one pixel of the smaller picture away. The two shares are those of 96Ems, "SANG", gpu_wgsl_post.blood, `fs_downsample_sharp`. The light has no upper limit here, because the exposure and the curve of the film come later.
+    float2 texel = 1 / size;
+    float3 neighbours = sample_linear(lit_picture, uv + float2(0, -texel.y)).rgb + sample_linear(lit_picture, uv + float2(0, texel.y)).rgb
+                      + sample_linear(lit_picture, uv + float2(-texel.x, 0)).rgb + sample_linear(lit_picture, uv + float2(texel.x, 0)).rgb;
+    return max(soft * 1.36 - neighbours * 0.09, 0.0);
+}
+
 // The light that falls on the film.
 [ForceInline] float3 exposed_light(float2 pixel) {
     float2 uv = pixel * output_size.zw;
     uint width, height;
     // After the antialiasing the picture can be larger than the targets of the surfaces.
     lit_picture.GetDimensions(width, height);
-    float3 c = all(output_size.xy == float2(width, height)) ? lit_picture[uint2(pixel)].rgb : grown(lit_picture, uv);
+    float3 c = all(output_size.xy == float2(width, height)) ? lit_picture[uint2(pixel)].rgb : upscaled_light(uv, float2(width, height));
     c = lerp(c, sample_linear(spread_picture, uv).rgb, settings.spread_share) * settings.exposure * measured_exposure[uint2(0)].r;
     if (film.vignette > 0) {
         // The light falls with the fourth power of the cosine of its angle. A corner lies at the square root of 2, for each shape of the picture (Epic Games, "Unreal Engine" 4, PostProcessCommon.ush, `ComputeVignetteMask`).
