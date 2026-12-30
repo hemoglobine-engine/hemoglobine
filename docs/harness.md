@@ -187,6 +187,8 @@ Unsaved dialogue work in the current project stays in `state.drafts` even when t
 
 ### Animation through the editor
 
+The **Game actions** list comes from each project body. Choosing an existing action opens its clip. Choosing an empty action fills the clip name for creation. Other names stay available for studies. The editor reports supported names in `game_actions` and whether the selected name is used in `used_in_game`. A saved playback file takes effect when the game reloads the library.
+
 Use the `editor` tool with `{"action":"show","name":"animation"}`. Read `animation` in the reply or ask for `state`. Wait while `kind` is `reading`. An `empty` library has a body and no clips. In that case, `can_add` tells you whether you can create the first clip. For `error`, read `problem`. Check the selected `creature`, the drawn `body` and `preview_ready` before using `look`.
 
 | Action | Argument and effect |
@@ -204,7 +206,7 @@ For the following actions, set `name` to the selected `clip`. Key and edit numbe
 
 | Action | `text` and effect |
 |---|---|
-| `animation_key` | Send a key number from `key_times`, `insert` at the current time or `delete` on a selected key. For `kind` of `keys`, `pass` toggles pass-through and `clear` clears the selection. For `joints`, `extend` appends a second of motion. |
+| `animation_key` | Send a key number from `key_times`, `insert` at the current time or `delete` on a selected key. For both `keys` and `joints`, `loop` adds a one-second return to the first pose. `once` removes the automatic return. Read `loops` for the current mode. `extend` adds one second and selects the new key before any return. For `keys`, `pass` toggles pass-through and `clear` clears the selection. |
 | `animation_value` | For a selected human key, use `key=value` from `values`. Time and hold use seconds. Bend, turn, twist and side use degrees. Crouch and weight use the ranges shown. |
 | `animation_joint` | For `joints`, send an axis from `axes` to see its value and limits. Send `axis=value` to set it at the current frame, adding a key if needed. Use metres for root translation and degrees for rotations. |
 | `animation_gait` | Set gait speed in metres per second between `gait.least` and `gait.most`. |
@@ -214,7 +216,11 @@ For the following actions, set `name` to the selected `clip`. Key and edit numbe
 | `animation_correction` | When `can_correct`, use `add=axis`, `select=index`, `degrees=value` or `delete`. To change timing, send a frame field from `correction_values` such as `full_from_frame=6`. Values run through `last_frame`. |
 | `animation_publish`, `animation_apply_correction` | Save playback when `can_publish`, or apply the pending correction when `can_apply_correction`. |
 
-The editor saves key, gait and correction edits in the project automatically. Motion goals stay in the preview until publication. Check the returned `message`, the editor's `notice` and the next `state` for file errors. Restart a running game to load the saved clips. A solved or published clip still needs visual review. Only a person can approve a clip.
+A loop includes its return key in `key_times`. For human keys, edit the first pose to change the return pose. For joints, changing either endpoint updates both. The return key stays while looping. In Once mode playback stops on the final pose, or on the first pose when reversed.
+
+Open the project folder from the start screen and select **Animation**. A project with a custom renderer declares the build target `character_preview.main` in `tools/character_preview/package.blood`. The editor builds that target on demand and asks it for project rigs and drawings through `game_editor.CharacterPreview`. The target calls `game_editor.serve_preview()` with its own renderer. The editor keeps the timeline, solving, playback and controls in the same window. Switching projects closes the previous renderer. A failure to load the declared renderer appears in the Animation panel.
+
+**Game actions** lists the names the project requests for this rig. Select a name to open the existing clip or fill in the new clip name. The editor saves key, gait and correction edits in the project automatically. **Save playback clip** writes the solved motion the game reads. Motion goals stay in the preview until that save. Check the returned `message`, the editor's `notice` and the next `state` for file errors. Restart a running game to load the saved clips. A solved or published clip still needs visual review. Only a person can approve a clip.
 
 ### Accessibility
 

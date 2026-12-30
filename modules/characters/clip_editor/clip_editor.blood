@@ -103,7 +103,13 @@ priv const FLOOR_TILE_SIZE: f32 = 1.0
 pub fn ClipEntry.is_checking(entry: ClipEntry) -> bool { entry.checked_revision < entry.requested_revision || entry.needs_solve }
 // The game still plays a clip from older sources.
 pub fn ClipEntry.waits_for_game(entry: ClipEntry) -> bool { entry.waiting_file.len() > 0 }
-pub fn ClipEntry.duration(entry: ClipEntry) -> f32 { if entry.clip is .Some(clip) { std.f32.max(clip.duration(), 0.01) } else { 1.0 } }
+pub fn ClipEntry.duration(entry: ClipEntry) -> f32 {
+    if entry.source is .Some(source) && !source.keys.is_empty() && (entry.clip.is_none() || entry.is_checking() || entry.error != "") {
+        let last: view authoring.Key = source.keys[source.keys.len() - 1]
+        return std.f32.max(last.time + last.hold, 0.01)
+    }
+    if entry.clip is .Some(clip) { std.f32.max(clip.duration(), 0.01) } else { 1.0 }
+}
 pub fn ClipEntry.status(entry: ClipEntry) -> ClipStatus {
     if entry.is_checking() || entry.checked_revision == 0 { return .Checking }
     if entry.error != "" || entry.issues.len() > 0 { return .Unsolved }
@@ -125,6 +131,9 @@ pub fn ClipEditor.load(assets: str, batch: u64) -> ClipEditor needs { std.sys.Fs
     editor.read_gaits()?
     // Measured clips and those of other tools are here to look at.
     for name in names_in("$folder/built", ".clip")? { if !editor.clips.any({ entry => entry.name == name }) { editor.add_built(name)? } }
+    for name in names_in("$folder/compendium", ".json")? {
+        if can_plan(name) && !editor.clips.any({ entry => entry.name == name }) { editor.add_built(name)? }
+    }
     editor.request_all()
     editor
 }
@@ -316,6 +325,7 @@ pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs 
     editor.clips[i].checked_revision = revision
     editor.clips[i].issues = move issues
     editor.clips[i].error = move error
+    if preview_record != "" { editor.clips[i].previewing = true }
     editor.clips[i].preview_text = move preview_text
     editor.clips[i].preview_record = move preview_record
     editor.clips[i].waiting_file = move solved_file
@@ -447,6 +457,12 @@ pub fn ClipEditor.advance(mut editor: ClipEditor, now: f64) {
     if !editor.is_playing || editor.clips.is_empty() { return }
     let .Some(loops) = (if editor.entry().clip is .Some(clip) { Option.Some(clip.loops) } else { Option<bool>.None }) else { return }
     let duration = editor.playback_duration()
+    if !loops && editor.entry().source.is_some() {
+        let time = editor.time + dt * (if editor.reversed { -editor.playback_speed } else { editor.playback_speed })
+        editor.time = std.f32.clamp(time, 0.0, duration)
+        if (editor.reversed && time <= 0.0) || (!editor.reversed && time >= duration) { editor.is_playing = false }
+        return
+    }
     if editor.reversed {
         editor.time -= dt * editor.playback_speed
         if loops {
@@ -610,6 +626,7 @@ pub fn ClipEditor.end_drag(mut editor: ClipEditor) {
 // A value of the chosen keyframe.
 pub fn ClipEditor.set_value(mut editor: ClipEditor, number: authoring.Number, value: f32) {
     let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
+    if source.is_copy(key) && number != .Time { return }
     let i = editor.selected_clip
     let is_same_change = if editor.clips[i].last_value is .Some((last_key, last_number, at)) { last_key == key && last_number == number && editor.now - at < SAME_CHANGE_SECONDS } else { false }
     if !is_same_change { editor.clips[i].push_undo(source) }
@@ -622,6 +639,7 @@ pub fn ClipEditor.set_value(mut editor: ClipEditor, number: authoring.Number, va
 
 priv fn ClipEditor.update_source(mut editor: ClipEditor, source: authoring.ClipSource) {
     let i = editor.selected_clip
+    editor.shows_game = false
     editor.clips[i].source = .Some(source.clone())
     editor.clips[i].has_unsaved_changes = true
     editor.clips[i].changed_at = editor.now
@@ -664,8 +682,40 @@ pub fn ClipEditor.redo(mut editor: ClipEditor) {
 priv fn ClipEditor.take_keys_of(mut editor: ClipEditor, move source: authoring.ClipSource, other: authoring.ClipSource) {
     editor.clips[editor.selected_clip].last_value = .None
     source.keys = other.keys.clone()
+    source.loops = other.loops
     editor.update_source(source)
     editor.validate_selected_key()
+    editor.go_to_time(editor.time)
+}
+
+pub fn ClipEditor.set_loop(mut editor: ClipEditor, loops: bool) {
+    let .Some(source) = editor.entry().source.clone() else { return }
+    if source.keys.is_empty() || source.loops == loops { return }
+    let last = source.keys.len() - 1
+    if loops {
+        let time = source.keys[last].time + source.keys[last].hold + 1.0
+        let pass = source.keys[0].pass
+        source.keys.push(authoring.Key { time, pass, loop_return: true })
+    } else if last > 0 && source.keys[last].loop_return {
+        let _ = source.keys.pop() catch { std.NotFound { .. } => return }
+    }
+    source.loops = loops
+    editor.commit_edit(source)
+    editor.go_to_time(editor.time)
+}
+
+pub fn ClipEditor.extend(mut editor: ClipEditor) {
+    let .Some(source) = editor.entry().source.clone() else { return }
+    let at = if source.loops && !source.keys.is_empty() { source.keys.len() - 1 } else { source.keys.len() }
+    if at == 0 { return }
+    let key = source.keys[at - 1].clone()
+    key.time += key.hold + 1.0
+    key.hold = 0.0
+    key.loop_return = false
+    if source.loops { source.keys[at].time += 1.0 }
+    source.keys.insert(at, move key) catch { std.NotFound { .. } => return }
+    editor.commit_edit(source)
+    editor.select_key(at)
 }
 
 pub fn ClipEditor.insert_key(mut editor: ClipEditor) {
@@ -691,7 +741,11 @@ pub fn ClipEditor.delete_key(mut editor: ClipEditor) {
 
 pub fn ClipEditor.toggle_pass_through(mut editor: ClipEditor) {
     let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
-    source.keys[key].pass = !source.keys[key].pass
+    if source.is_copy(key) { return }
+    let pass = !source.keys[key].pass
+    source.keys[key].pass = pass
+    let last = source.keys.len() - 1
+    if key == 0 && source.loops && source.keys[last].loop_return { source.keys[last].pass = pass }
     editor.commit_edit(source)
 }
 
@@ -802,7 +856,7 @@ pub fn ClipEditor.save(mut editor: ClipEditor, saves_now: bool) needs { std.sys.
 
 priv fn ClipEntry.write_source(mut entry: ClipEntry) needs { std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
     let .Some(source) = entry.source else { return }
-    let text = authoring.with_keys(entry.file_text, source.keys)?
+    let text = authoring.with_keys(entry.file_text, source.keys, .Some(source.loops))?
     if text == entry.file_text { return }
     if !saved_files.save_if_current(entry.path, std.bytes.of_str(text), entry.file_text)? { fail data_tables.make_error("Another program changed ${entry.name}.json") }
     entry.file_text = move text

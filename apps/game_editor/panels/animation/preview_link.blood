@@ -1,0 +1,81 @@
+namespace game_editor
+
+@derive(std.Json) struct PreviewRequestData {
+    body: str = ""
+    frame: Option<PreviewFrame> = .None
+    surface: u32 = 0
+}
+
+@derive(std.Json) struct PreviewReply {
+    body: str = ""
+    rig: Option<PreviewRig> = .None
+    error: str = ""
+}
+
+struct PreviewLink {
+    assets: str = ""
+    child: Vec<std.sys.IoChild> = []
+}
+
+fn PreviewLink.close(mut link: PreviewLink) needs { std.sys.Process } {
+    let previous = std.mem.replace(mut link, PreviewLink {})
+    PreviewLink.release(move previous)
+}
+
+fn PreviewLink.release(move link: PreviewLink) needs { std.sys.Process } {
+    let PreviewLink { child: children, .. } = move link
+    for child in move children {
+        child.close_stdin()
+        if (child.wait_within(300_000_000) catch { std.sys.IoError { .. } => .None }).is_some() {
+            let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        } else { child.abort() }
+    }
+}
+
+fn PreviewLink.open(mut link: PreviewLink, assets: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if link.assets == assets && !link.child.is_empty() { return true }
+    link.close()
+    let folder = workbench.parent_folder(assets)
+    if !std.sys.Fs.exists("$folder/tools/character_preview/package.blood")? { return false }
+    let program = "$folder/out/character_preview"
+    let command = std.sys.command(program)
+    std.sys.in_dir(mut command, folder)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options)?
+    link.child.push(move child)
+    link.assets = assets.clone()
+    true
+}
+
+priv fn PreviewLink.read(mut link: PreviewLink, request: PreviewRequestData) -> PreviewReply needs { std.sys.Clock } fails { std.sys.IoError, data_tables.DataError } {
+    let message = std.bytes.of_str("${std.json.encode(request)}\n")
+    let answer = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    let sent = 0u64
+    while sent < message.len() {
+        if std.sys.Clock.now() >= deadline { fail data_tables.make_error("The project renderer stopped reading") }
+        let wrote = link.child[0].write_some(message[sent..])?
+        if wrote == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        sent += wrote
+    }
+    while answer.len() < 16_777_216 && std.sys.Clock.now() < deadline {
+        let n = link.child[0].read_stdout_within(mut answer, 100_000_000)?
+        if n == 0 {
+            if link.child[0].try_wait()?.is_some() { fail data_tables.make_error("The project renderer exited before replying") }
+            continue
+        }
+        if answer.view_of()[answer.len() - 1] == '\n' {
+            return std.json.decode_bytes<PreviewReply>(answer.view_of()) catch {
+                std.json.Bad { field, .. } => fail data_tables.make_error("Invalid project renderer response at ${field ?? "root"}")
+            }
+        }
+    }
+    fail data_tables.make_error("No complete reply from the project renderer")
+}
+
+fn PreviewLink.ask(mut link: PreviewLink, assets: str, request: PreviewRequestData) -> PreviewReply needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, data_tables.DataError } {
+    if link.assets != assets || link.child.is_empty() { fail data_tables.make_error("The project renderer is no longer connected") }
+    let reply = link.read(request) catch { error => { link.close(); fail error } }
+    if reply.error != "" { fail data_tables.make_error(reply.error.clone()) }
+    reply
+}

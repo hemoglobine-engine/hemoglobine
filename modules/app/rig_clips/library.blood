@@ -61,6 +61,15 @@ pub fn Library.load(assets: str, body: str) -> Library needs { std.sys.Fs } fail
             if data_tables.open_table("$folder/clips/${file.name}")?.contains("joint_keys") { library.names.push(move name) }
         }
     }
+    if std.sys.Fs.exists("$folder/compendium")? {
+        for file in std.sys.Fs.list("$folder/compendium")? {
+            if !file.name.ends_with(".json") { continue }
+            let name = "${file.name[0..file.name.len() - 5]}"
+            if library.names.contains(name) || animation.gait_of(name) != name { continue }
+            let source = clip_editor.CompendiumSource.load(assets, body, name) catch { data_tables.DataError { .. } => continue, _ => ? }
+            if source.compiler == "compendium_hoof" { library.names.push(move name) }
+        }
+    }
     library.names.sort()
     if !library.names.is_empty() { library.choose(0) }
     library
@@ -241,11 +250,25 @@ pub fn Library.seek(mut library: Library, time: f32) {
     library.time = std.f32.clamp(time, 0.0, library.duration())
 }
 
+pub fn Library.toggle_playback(mut library: Library) {
+    library.shows_bind = false
+    if !library.playing {
+        if library.reversed && library.time <= 0.0 { library.time = library.duration() }
+        else if !library.reversed && library.time >= library.duration() { library.time = 0.0 }
+    }
+    library.playing = !library.playing
+}
+
 pub fn Library.advance(mut library: Library, now: f64) {
     let delta = if library.now == 0.0 { 0.0 } else { (now - library.now).to_f32() }
     library.now = now
     let duration = library.duration()
-    if library.playing && duration > 0.0 { library.time = std.f32.rem_euclid(library.time + delta * (if library.reversed { -library.speed } else { library.speed }), duration) }
+    if !library.playing || duration <= 0.0 { return }
+    let time = library.time + delta * (if library.reversed { -library.speed } else { library.speed })
+    if library.source is .Some(source) && !source.loops {
+        library.time = std.f32.clamp(time, 0.0, duration)
+        if (library.reversed && time <= 0.0) || (!library.reversed && time >= duration) { library.playing = false }
+    } else { library.time = std.f32.rem_euclid(time, duration) }
 }
 
 pub fn Library.update_pose(mut library: Library) {
@@ -262,28 +285,50 @@ pub fn Library.update_pose(mut library: Library) {
     } else { library.pose = library.rig.rest_pose() }
 }
 
-@derive(Copy) pub enum Change { Insert, Delete, Set(u64, f32), Extend }
+@derive(Copy) pub enum Change { Insert, Delete, Set(u64, f32), Loop(bool), Extend }
 
 pub fn Library.change(mut library: Library, change: Change) {
     let .Some(source) = library.source.clone() else { return }
     let frame = library.frame()
+    let last = source.joint_keys.len() - 1
+    let second = std.num.max(1u64, std.f32.round(source.rate).to_u64())
     match change {
+        .Loop(loops) => {
+            if source.loops == loops { return }
+            if loops {
+                let end = source.last() + second
+                let values = source.joint_keys[0].values.clone()
+                source.joint_keys.push(JointKey { frame: end, values: move values })
+            } else {
+                let _ = source.joint_keys.pop() catch { std.NotFound { .. } => return }
+                frame = std.num.min(frame, source.last())
+            }
+            source.loops = loops
+        }
         .Delete => {
-            if source.joint_keys.len() <= 2 || frame == 0 { return }
+            if source.joint_keys.len() <= 2 || frame == 0 || source.loops && (last <= 2 || frame == source.last()) { return }
             let .Some(i) = source.joint_keys.find_index({ key => key.frame == frame }) else { return }
             let _ = source.joint_keys.remove(i) catch { std.NotFound { .. } => return }
             frame = std.num.min(frame, source.last())
         }
         .Extend => {
-            frame = source.last() + source.rate.to_u64()
+            let at = if source.loops { last } else { last + 1 }
+            let next = source.joint_keys[at - 1].clone()
+            next.frame += second
+            frame = next.frame
+            if source.loops { source.joint_keys[last].frame += second }
+            source.joint_keys.insert(at, move next) catch { std.NotFound { .. } => return }
+        }
+        .Insert => {
+            if source.joint_keys.any({ key => key.frame == frame }) { return }
             let _ = source.key_at(frame)
         }
-        .Insert => { let _ = source.key_at(frame) }
         .Set(index, value) => {
             if index >= library.rig.dofs.len() || !std.f32.is_finite(value) { return }
-            let key = source.key_at(frame)
+            let key = if source.loops && frame == source.last() { 0 } else { source.key_at(frame) }
             source.joint_keys[key].values[index] = value
             library.rig.clamp(mut source.joint_keys[key].values)
+            if source.loops && key == 0 { source.joint_keys[last].values = source.joint_keys[0].values.clone() }
         }
     }
     let channel = if change is .Set(index, _) { Option.Some((frame, index)) } else { Option<(u64, u64)>.None }

@@ -30,14 +30,10 @@ export BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 program=$engine/apps/game_editor/out/editor
 entry=game_editor.main
 cd "$engine"
-if ! $makes_app && [ -f "$root/tools/editor/package.blood" ]; then
-    entry=project_editor.main
-    program=$root/out/project_editor
-    cd "$root"
-fi
+if ! $makes_app && [ "$engine" = "$root/out/engine" ]; then program=$root/out/editor; fi
 mkdir -p "$(dirname "$program")"
 if ! "$BLOOD" build "$entry" -o "$program" >&2; then
-	if $only_build || $makes_app || [ ! -x "$program" ]; then
+	if $only_build || $makes_app || [ "$engine" = "$root/out/engine" ] || [ ! -x "$program" ]; then
 		echo "editor.sh: error: the editor does not build" >&2
 		exit 1
 	fi
