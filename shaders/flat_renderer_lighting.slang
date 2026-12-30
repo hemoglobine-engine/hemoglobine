@@ -5,12 +5,14 @@
 #include "flat_renderer_lamps.slang"
 #include "flat_renderer_mist.slang"
 #include "flat_renderer_scatter.slang"
+#include "flat_renderer_stored_light.slang"
 #include "flat_renderer_sun.slang"
 
 [ForceInline] ReflectedLight reflected_light(SurfacePoint surface, float3 to_eye, Open sky, float2 local = float2(1), float probe_coverage = 0, bool is_quick = false) {
     ReflectedLight around = light_from_all_sides(surface, to_eye, sky), sum = { around.diffuse * local.x, float3(0) };
     add_sun(sum, surface, to_eye, local.y, is_quick);
     add_lamps(sum, surface, to_eye, sky, probe_coverage, is_quick);
+    add_stored_light(sum, surface, to_eye);
     if (surface.has_material) sum.shine *= all_bounces(surface, to_eye);
     sum.shine += around.shine;
     return sum;

@@ -72,7 +72,7 @@ void irradiance_cs(uint3 id : SV_DispatchThreadID) {
         float3 direction = way / distance;
         sum += float4(sample_cube_mip(sky_around, direction, level).rgb * direction_term(id.x, direction), 1) * covered;
     }
-    irradiance_rows[id.x] = float4(sum.rgb / sum.w * (4 * PI * TERM_SCALES[id.x]), 0);
+    irradiance_rows[id.x] = float4(sum.rgb / sum.w * (4 * PI * TERM_SCALES[id.x]), id.x == 0 ? filter.ceiling_share : 0);
 }
 
 // The number of samples is that of Karis (2013, `IntegrateBRDF`).
