@@ -318,12 +318,12 @@ Textures from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as 
 
 ## The editor
 
-`apps/game_editor` has one file or folder for each panel, in `panels/`. It holds the state of the panel, its messages, its update and its view. `root.blood` is the only file that names all panels, and it only passes messages on. The picture of the game is in `stage/`. What several parts share is in `state.blood`, `games.blood`, `selection.blood` and `asks.blood`.
+`apps/game_editor` has one file or folder for each panel, in `panels/`. It holds the state of the panel, its messages, its update and its view. `root.blood` is the only file that names all panels, and it only passes messages on. The picture of the game is in `stage/`. What several parts share is in `state.blood`, `games.blood`, `selection.blood` and `asks.blood`. The frame around the panels is in `editor.blood` (the bar on top and the three columns), `sidebar.blood`, `open_files.blood` (the tabs of the files), `panel.blood` (the inspector and the drawer), `menus.blood`, `sheets.blood` and `palette.blood`. The controls are in `controls.blood` and `look.blood`.
 
 A new panel `Sound` is one new file and at most four lines in `root.blood`:
 
-1. Write `panels/sound.blood` with `const SOUND: str = "sound"` and `fn sound_panel() -> Panel`. The struct `Panel` in `panel.blood` says what a panel can give: its edge, the words on its tab, its `draw`, the panels at the other edges that it `brings` to the front, and when the window calls it. All fields but the first four have a default.
-2. Add `sound_panel()` to `every_panel`. A panel without state and without messages of its own is done now: it has its tab, and `show` of an agent opens it by its name. Without this line the compiler says nothing, and the tab is missing.
+1. Write `panels/sound.blood` with `const SOUND: str = "sound"` and `fn sound_panel() -> Panel`. The struct `Panel` in `panel.blood` says what a panel can give: its place, its name for the search, its `draw`, and when the window calls it. `.Right` is a page of the inspector, `.Left` a kind of file in the middle, and `.Bottom` a page of the drawer, which needs a line in `PAGES` too. All fields but the first four have a default.
+2. Add `sound_panel()` to `every_panel`. A panel without state and without messages of its own is done now: the search and `show` of an agent open it by its name. Without this line the compiler says nothing, and the page is missing. A part of the world also needs its line in `Editor.world_parts`, so that the sidebar lists it.
 3. If the panel remembers something, write `struct SoundPanel` with a default for each field, and add `sound: SoundPanel = SoundPanel {}` to `Panels`. The panel finds it in `editor.panels.sound`.
 4. If it has buttons or fields, write `enum SoundMsg` and `Editor.receive_sound`, and add `Sound(SoundMsg)` to `Msg` and its line to `pass_on`. The compiler names the line that is missing.
 

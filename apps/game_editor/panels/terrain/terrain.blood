@@ -1,6 +1,12 @@
 namespace game_editor
 
 const TERRAIN: str = "terrain"
+// The number of ticks that a slider rests before its value makes the ground anew.
+priv const RESTING_TICKS: u64 = 3
+
+// What a stroke of the brush or a click on the ground makes.
+@derive(Copy, Eq) enum TerrainPage { Sculpt, Paint, Scatter, Trees, Biome, Roads, Water, Erode }
+
 struct TerrainPanel {
     destination: Option<math.Vec2> = .None
     saving: bool = false
@@ -22,6 +28,10 @@ struct TerrainPanel {
     stage: PictureBrush = PictureBrush {}
     layer_path: str = ""
     layer_amount: Option<f32> = .None
+    // The worker only draws the map again, so the tool stays.
+    keeps_tool: bool = false
+    // The ticks since `layer_amount` or `recipe` last changed.
+    rested: u64 = 0
 }
 
 enum TerrainMsg {
@@ -30,21 +40,15 @@ enum TerrainMsg {
     Visit
     AtCamera
     Picture
-    Mountains
+    Choose(TerrainPage)
     MountainSeed(str)
     Sediment(u64)
     ClearMask(bool)
     Mountain(MountainAction)
-    Roads
-    Waters
     Road(RoadAction)
     Drag(ui.DragEvent)
-    Planting(bool)
-    Biome
     Forest(bool)
     Recipe(landscape.AlpineRules)
-    ApplyRecipe(landscape.AlpineRules)
-    Scatter
     ScatterKind(u64)
     ScatterErase(bool)
     ScatterDensity(f32)
@@ -66,7 +70,7 @@ enum TerrainMsg {
 }
 
 fn terrain_panel() -> Panel {
-    Panel { name: TERRAIN, place: .Right, label: { editor => if editor.panels.terrain.changed() { "Terrain •" } else { "Terrain" } }, draw: Editor.draw_terrain, take: .Some(Editor.terrain_reply), has_tab: .Some({ editor => editor.project.is_some() }) }
+    Panel { name: TERRAIN, place: .Right, label: { editor => if editor.panels.terrain.changed() { "Terrain •" } else { "Terrain" } }, draw: Editor.draw_terrain, take: .Some(Editor.terrain_reply), tick: .Some(Editor.settle_terrain), has_tab: .Some({ editor => editor.project.is_some() }) }
 }
 
 fn TerrainPanel.changed(panel: TerrainPanel) -> bool {
@@ -93,6 +97,7 @@ priv fn TerrainPanel.open(mut panel: TerrainPanel, project: str) {
     panel.points.clear()
     if panel.parked.find_index({ item => item.0 == project }) is .Some(i) {
         if (try { panel.parked.remove(i)? }).ok() is .Some((_, doc)) {
+            if !doc.stack.edits.is_empty() { panel.match_tool(doc.stack.edits[doc.selected].settings.paint) }
             panel.document = .Some(move doc)
             panel.action = .Some(.Refresh)
             return
@@ -123,7 +128,7 @@ fn Editor.update_terrain(mut editor: Editor, worker: TerrainWorker, mut runner: 
         editor.panels.terrain.picture = next
         // Opening a stack and undoing an addition can select a different
         // kind of layer without a row click.
-        if problem == "" && document is .Some(doc) && !doc.stack.edits.is_empty() {
+        if problem == "" && !editor.panels.terrain.keeps_tool && document is .Some(doc) && !doc.stack.edits.is_empty() {
             editor.panels.terrain.match_tool(doc.stack.edits[doc.selected].settings.paint)
         }
         if document is .Some(doc) {
@@ -145,6 +150,7 @@ fn Editor.update_terrain(mut editor: Editor, worker: TerrainWorker, mut runner: 
         }
     }
     if editor.panels.terrain.action.take() is .Some(action) {
+        editor.panels.terrain.keeps_tool = action is .Refresh
         let request = TerrainRequest { mountains: editor.panels.terrain.brush.mountains, project: editor.panels.terrain.project.clone(), action: move action, document: editor.panels.terrain.document.take() }
         let _ = worker.requests.send(move request)
         editor.panels.terrain.busy = true
@@ -171,15 +177,9 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
     if editor.serves_agent || editor.is_headless { return editor.refuse("Only a person in the editor can change terrain.") }
     if editor.panels.terrain.busy || editor.panels.terrain.action.is_some() || editor.panels.terrain.project != editor.projects[i].folder { return }
     if editor.panels.terrain.stage.down { return }
-    if editor.panels.terrain.stage.active && msg is .Reset | .Planting(true) { editor.stop_painting() }
+    if editor.panels.terrain.stage.active && msg is .Reset { editor.stop_painting() }
     editor.panels.terrain.layer_amount = .None
     if !(msg is .Recipe(_)) { editor.panels.terrain.recipe = .None }
-    if msg is .Planting(_) | .Biome | .Scatter | .Roads | .Waters {
-        if editor.panels.terrain.brush.mountains {
-            editor.panels.terrain.brush.mountains = false
-            editor.panels.terrain.action = .Some(.Refresh)
-        }
-    }
     if msg is .Jump(_) | .Reset | .Mountain(_) {
         editor.panels.terrain.mountain_seed = .None
         editor.panels.terrain.sediment = .None
@@ -192,56 +192,32 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
         }
         .Destination(point) => { editor.panels.terrain.destination = .Some(point) }
         .Visit | .AtCamera => editor.travel_to_area(msg is .Visit)
-        .Mountains => {
-            editor.panels.terrain.planting = false
-            editor.panels.terrain.brush.biome = false
-            editor.panels.terrain.brush.scatter = false
-            editor.panels.terrain.brush.mountains = true
-            editor.panels.terrain.action = .Some(.Refresh)
-        }
+        .Choose(page) => editor.choose_terrain_page(page)
         .MountainSeed(text) => { editor.panels.terrain.mountain_seed = .Some(text.clone()) }
         .ClearMask(clear) => { editor.panels.terrain.brush.clear_mask = clear }
         .Sediment(channel) => { editor.panels.terrain.sediment = .Some(channel) }
-        .Mountain(action) => { editor.panels.terrain.action = .Some(.Mountain(action)) }
+        .Mountain(action) => {
+            if action is .Generate(_) { editor.panels.terrain.turn(.Erode) }
+            editor.panels.terrain.action = .Some(.Mountain(action))
+        }
         .SelectEdit(index) => editor.panels.terrain.select_edit(index)
-        .LayerAmount(value) => { editor.panels.terrain.layer_amount = .Some(value) }
+        .LayerAmount(value) => {
+            editor.panels.terrain.layer_amount = .Some(value)
+            editor.panels.terrain.rested = 0
+        }
         .Edit(action) => {
             if action is .Add(paint) { editor.panels.terrain.match_tool(paint) }
             editor.panels.terrain.action = .Some(.Edit(action))
         }
         .Picture => editor.toggle_painting()
-        .Roads | .Waters => {
-            if !editor.panels.terrain.stage.active { editor.toggle_painting() }
-            if editor.panels.terrain.stage.active && editor.panels.terrain.document.take() is .Some(taken) {
-                let doc = move taken
-                doc.water_mode = msg is .Waters
-                doc.new_lake = false
-                doc.first = .None
-                editor.panels.terrain.document = .Some(move doc)
-                editor.panels.terrain.stage.roads = true
-            }
-        }
         .Road(action) => editor.panels.terrain.road_action(action)
         .Jump(target) => { editor.panels.terrain.action = .Some(.Jump(target)) }
         .Reset => { editor.panels.terrain.action = .Some(.Open) }
         .Drag(event) => editor.panels.terrain.drag(event)
-        .Planting(value) => {
-            editor.panels.terrain.brush.biome = false
-            editor.panels.terrain.planting = value
-            editor.panels.terrain.brush.scatter = false
-        }
-        .Biome => {
-            editor.panels.terrain.planting = false
-            editor.panels.terrain.brush.scatter = false
-            editor.panels.terrain.brush.biome = true
-        }
         .Forest(clear) => { editor.panels.terrain.brush.clear_biome = clear }
-        .Recipe(rules) => { editor.panels.terrain.recipe = .Some(rules) }
-        .ApplyRecipe(rules) => { editor.panels.terrain.action = .Some(.Recipe(rules)) }
-        .Scatter => {
-            editor.panels.terrain.brush.biome = false
-            editor.panels.terrain.planting = false
-            editor.panels.terrain.brush.scatter = true
+        .Recipe(rules) => {
+            editor.panels.terrain.recipe = .Some(rules)
+            editor.panels.terrain.rested = 0
         }
         .ScatterKind(value) => { editor.panels.terrain.brush.kind = value }
         .ScatterErase(value) => { editor.panels.terrain.brush.erase = value }
@@ -323,122 +299,60 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
     }
 }
 
-priv fn Editor.draw_terrain(editor: Editor, mut v: ui.View<Msg>) {
-    let panel: view TerrainPanel = editor.panels.terrain
-    if panel.problem != "" { note(mut v, "problem", panel.problem) }
-    let .Some(doc) = panel.document else {
-        if panel.busy { note(mut v, "busy", "Updating the terrain…") }
-        else { text_button(mut v, "reset", "Reload", .Plain, .Terrain(.Reset), .Fill) }
-        return
-    }
-    let width = editor.right_width - 21.0
-    let brush = panel.brush
-    let field: view landscape.TerrainFile = doc.file
-    let scale = width / (std.num.max(field.cols, field.rows) - 1).to_f32()
-    let paged = doc.area.is_some()
-    if doc.area is .Some(area) { panel.draw_area(mut v, doc, area, width, editor.stage.frame.is_some()) }
-    else if doc.original.is_none() && !doc.changed() {
-        text_button(mut v, "large", "New 4 × 4 km world", .Plain, .Terrain(.NewWorld), .Fill)
-    }
-    if panel.stage.roads {
-        if doc.water_mode { doc.draw_water(mut v, width) } else { doc.draw_roads(mut v) }
-        return doc.draw_terrain_files(mut v)
-    }
-    if panel.stage.active {
-        text_button(mut v, "picture", "Stop painting in 3D", .Strong, .Terrain(.Picture), .Fill)
-        note(mut v, "guide", "Hold and drag on the ground. Esc cancels a stroke. Save to keep it in Play.")
-    } else {
-        if editor.has_command(landscape.PREVIEW_TERRAIN) && editor.stage.frame.is_some() {
-            if doc.original.is_some() && doc.saved_palette != field.layers {
-                note(mut v, "save-palette", "Save the material palette before painting in 3D.")
-            } else if doc.original.is_some() {
-                text_button(mut v, "picture", "Paint in 3D", .Strong, .Terrain(.Picture), .Fill)
-                if !paged {
-                    text_button(mut v, "water", "Rivers and lakes", .Plain, .Terrain(.Waters), .Fill)
-                    text_button(mut v, "roads", "Roads and paths", .Plain, .Terrain(.Roads), .Fill)
-                }
+// The strength of a layer and the rules of a biome compose the whole ground, so they count once their slider rests.
+priv fn Editor.settle_terrain(mut editor: Editor) {
+    if editor.panels.terrain.layer_amount.is_none() && editor.panels.terrain.recipe.is_none() { return }
+    editor.panels.terrain.rested += 1
+    if editor.panels.terrain.rested < RESTING_TICKS || editor.panels.terrain.busy || editor.panels.terrain.action.is_some() || editor.panels.terrain.stage.down { return }
+    if editor.panels.terrain.layer_amount.take() is .Some(value) { editor.panels.terrain.action = .Some(.Edit(.Strength(value))) }
+    else if editor.panels.terrain.recipe.take() is .Some(rules) { editor.panels.terrain.action = .Some(.Recipe(rules)) }
+}
+
+fn TerrainPanel.page(panel: TerrainPanel) -> TerrainPage {
+    if panel.stage.roads { return if panel.document is .Some(doc) { if doc.water_mode { .Water } else { .Roads } } else { .Roads } }
+    if panel.brush.mountains { return .Erode }
+    if panel.planting { return .Trees }
+    if panel.brush.scatter { return .Scatter }
+    if panel.brush.biome { return .Biome }
+    if panel.brush.tool == .Paint { .Paint } else { .Sculpt }
+}
+
+priv fn TerrainPanel.turn(mut panel: TerrainPanel, page: TerrainPage) {
+    panel.brush.mountains = page == .Erode
+    panel.brush.biome = page == .Biome
+    panel.brush.scatter = page == .Scatter
+    panel.planting = page == .Trees
+}
+
+// Roads and water are drawn in the picture of the running game, and trees on the map alone.
+priv fn Editor.choose_terrain_page(mut editor: Editor, page: TerrainPage) {
+    let has_mountains = editor.panels.terrain.brush.mountains
+    let is_line = page == .Roads || page == .Water
+    if page == .Trees || editor.panels.terrain.stage.roads && !is_line { editor.stop_painting() }
+    editor.panels.terrain.turn(page)
+    // The map shows the mask of the erosion on that page alone.
+    if has_mountains != (page == .Erode) { editor.panels.terrain.action = .Some(.Refresh) }
+    if page == .Sculpt || page == .Paint {
+        // A layer takes either heights or paint, so the top one of the wanted kind is chosen with the tool.
+        if editor.panels.terrain.document is .Some(doc) {
+            let edits: view Vec<landscape.EditLayer> = doc.stack.edits
+            let paints = page == .Paint
+            if doc.selected < edits.len() && edits[doc.selected].settings.paint != paints {
+                let wanted: Option<u64> = .None
+                for i in 0..edits.len() { if edits[i].settings.paint == paints { wanted = .Some(i) } }
+                if wanted is .Some(index) { editor.panels.terrain.select_edit(index) }
             }
-            else { note(mut v, "create", "Create terrain to paint in 3D.") }
         }
+        editor.panels.terrain.match_tool(page == .Paint)
     }
-    if !panel.stage.active || brush.mountains {
-        if panel.picture is .Some(image) {
-            v.image("ground", ui.Size { w: (field.cols - 1).to_f32() * scale, h: (field.rows - 1).to_f32() * scale }, image)
-            v.on_drag({ event => .Some(.Terrain(.Drag(event))) })
-        }
-        note(mut v, "guide", "Drag on the map. North is up. ${field.cols} × ${field.rows} samples every ${format.decimal(field.spacing, 2)} m.")
-    }
-    if !paged { text_button(mut v, "mountains", "Generate and erode", if brush.mountains { .Strong } else { .Plain }, .Terrain(.Mountains), .Fill) }
-    v.row("mode", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        text_button(mut v, "ground", "Ground", if !brush.mountains && !panel.planting && !brush.scatter && !brush.biome { .Strong } else { .Plain }, .Terrain(.Planting(false)), .Fill)
-        if !paged { text_button(mut v, "biome", "Biome", if brush.biome { .Strong } else { .Plain }, .Terrain(.Biome), .Fill) }
-        if panel.stage.active || paged {
-            text_button(mut v, "scatter", "Scatter", if brush.scatter { .Strong } else { .Plain }, .Terrain(.Scatter), .Fill)
-        }
-    }
-    if !panel.stage.active && !paged {
-        v.row("plant-tools", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-            text_button(mut v, "scatter", "Scatter", if brush.scatter { .Strong } else { .Plain }, .Terrain(.Scatter), .Fill)
-            text_button(mut v, "plants", "Trees", if panel.planting { .Strong } else { .Plain }, .Terrain(.Planting(true)), .Fill)
-        }
-    }
-    if !paged && !brush.mountains && !panel.planting && !brush.scatter && !brush.biome { panel.draw_layers(mut v, doc, width) }
-    let radius = std.f32.max(brush.radius, field.spacing)
-    let reach = std.f32.max(radius, std.f32.max(12.0, 32.0 * field.spacing))
-    terrain_slider(mut v, "radius", "Radius", "${format.decimal(radius, 2)} m", radius, ui.kit.SliderSpec { min: field.spacing, max: reach, step: 0.1, width }) { value => .Terrain(.Radius(value)) }
-    if brush.mountains { panel.draw_mountains(mut v, doc) }
-    else if brush.biome { panel.draw_biome(mut v, doc, width) }
-    else if brush.scatter { brush.draw_scatter(mut v, width) }
-    else if panel.planting { panel.plants.draw(mut v, field, width) }
-    else {
-        v.row("sculpt", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-            tool_button(mut v, "Raise", .Raise, brush.tool)
-            tool_button(mut v, "Lower", .Lower, brush.tool)
-            tool_button(mut v, "Smooth", .Smooth, brush.tool)
-        }
-        v.row("finish", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-            tool_button(mut v, "Flatten", .Flatten, brush.tool)
-            tool_button(mut v, "Noise", .Noise, brush.tool)
-            tool_button(mut v, "Paint", .Paint, brush.tool)
-        }
-        terrain_slider(mut v, "strength", "Brush strength", "${(brush.strength * 100.0).round().to_u64()}%", brush.strength, ui.kit.SliderSpec { min: 0.01, max: 1.0, step: 0.01, width }) { value => .Terrain(.Strength(value)) }
-        if brush.tool == .Flatten {
-            terrain_slider(mut v, "height", "Target height", "${format.decimal(brush.height, 1)} m", brush.height, ui.kit.SliderSpec { min: -50.0, max: 50.0, step: 0.1, width }) { value => .Terrain(.Height(value)) }
-        }
-        if brush.tool == .Paint { panel.draw_materials(mut v, field) }
-    }
-    doc.draw_terrain_files(mut v)
-}
-
-priv fn TerrainDocument.draw_terrain_files(doc: TerrainDocument, mut v: ui.View<Msg>) {
-    v.row("history", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        text_button(mut v, "undo", "Undo (${doc.undo.len()})", .Plain, .Terrain(.Jump(if doc.undo.is_empty() { 0 } else { doc.undo.len() - 1 })), .Fill)
-        text_button(mut v, "redo", "Redo (${doc.redo.len()})", .Plain, .Terrain(.Jump(if doc.redo.is_empty() { doc.undo.len() } else { doc.undo.len() + 1 })), .Fill)
-    }
-    v.row("files", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        text_button(mut v, "reset", "Reset", .Plain, .Terrain(.Reset), .Fill)
-        text_button(mut v, "save", if doc.original.is_none() { "Create terrain" } else { "Save" }, .Strong, .Terrain(.Save), .Fill)
-    }
-}
-
-priv fn tool_button(mut v: ui.View<Msg>, label: str, tool: TerrainTool, active: TerrainTool) {
-    text_button(mut v, label, label, if tool == active { .Strong } else { .Plain }, .Terrain(.Tool(tool)), .Fill)
-}
-
-// Layout and density steps match the material strength controls.
-priv fn TerrainBrush.draw_scatter(brush: TerrainBrush, mut v: ui.View<Msg>, width: f32) {
-    let names = ["Grass", "Flowers", "Rocks"]
-    v.row("kinds", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        for k in 0..landscape.SCATTER_KINDS {
-            text_button(mut v, names[k], names[k], if brush.kind == k { .Strong } else { .Plain }, .Terrain(.ScatterKind(k)), .Fill)
-        }
-    }
-    v.row("coverage", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        text_button(mut v, "fill", "Paint", if !brush.erase { .Strong } else { .Plain }, .Terrain(.ScatterErase(false)), .Fill)
-        text_button(mut v, "erase", "Erase", if brush.erase { .Strong } else { .Plain }, .Terrain(.ScatterErase(true)), .Fill)
-    }
-    if brush.erase { note(mut v, "clear", "Erase only the selected kind.") }
-    else {
-        terrain_slider(mut v, "density", "Density", "${(brush.density * 100.0).round().to_u64()}%", brush.density, ui.kit.SliderSpec { min: 0.01, max: 1.0, step: 0.01, width }) { value => .Terrain(.ScatterDensity(value)) }
+    if !is_line { return }
+    if !editor.panels.terrain.stage.active { editor.toggle_painting() }
+    if editor.panels.terrain.stage.active && editor.panels.terrain.document.take() is .Some(taken) {
+        let doc = move taken
+        doc.water_mode = page == .Water
+        doc.new_lake = false
+        doc.first = .None
+        editor.panels.terrain.document = .Some(move doc)
+        editor.panels.terrain.stage.roads = true
     }
 }

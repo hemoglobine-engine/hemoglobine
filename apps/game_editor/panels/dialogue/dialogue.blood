@@ -11,8 +11,6 @@ struct DialogueWork {
     has_searched: bool = false
     // The dialogue files of the project, from its folder on.
     files: Vec<str> = []
-    // The text of the path field.
-    path: str = ""
     // The open file, from the folder of the project on. Empty: none.
     opened: str = ""
     // The bytes of the open file as read. Save writes only over these bytes.
@@ -30,6 +28,8 @@ struct DialogueWork {
     answer: u64 = 0
     drafts: Vec<Draft> = []
     preview: Option<dialogue_editor.Preview> = .None
+    // The middle shows the played talk in place of the script.
+    is_playing: bool = false
     // The values that the person has set for the preview.
     values: Vec<dialogue.Flag> = []
     // Counts each change of the rows, for the lists.
@@ -37,11 +37,10 @@ struct DialogueWork {
 }
 
 // `others` holds the work of the projects that are not open now and have unsaved changes.
-struct DialogueTab { work: DialogueWork = DialogueWork {}, others: Vec<DialogueWork> = [], previous_height: Option<f32> = .None }
+struct DialogueTab { work: DialogueWork = DialogueWork {}, others: Vec<DialogueWork> = [] }
 
 enum DialogueMsg {
     Look
-    Path(str)
     Open(str)
     Reload
     Save
@@ -63,27 +62,29 @@ enum DialogueMsg {
     NewLine
     NewAnswer
     Delete
+    // Plays the chosen talk from its start, or from the line that it names. `Edit` goes back to the script.
     Preview(str)
+    Edit
     Choose { answer: u64, passes: bool }
 }
 
 @derive(std.Json) struct DialogueField { name: str, text: str }
 @derive(std.Json) struct DialoguePreviewState { talk: str, rows: Vec<str>, offers: Vec<str>, is_over: bool, problem: str }
-// What the state answer of the editor session holds while the tab Dialogue is open.
+// What the state answer of the editor session holds while a dialogue is in front.
 @derive(std.Json) struct DialogueState { files: Vec<str>, file: str, problem: str, is_changed: bool, changed_on_disk: bool, can_undo: bool, can_redo: bool, talks: Vec<str>, asides: Vec<str>, filter: str, shown_talks: Vec<str>, shown_asides: Vec<str>, found: Vec<str>, talk: str, aside: str, line: str, answer: u64, rows: Vec<str>, fields: Vec<DialogueField>, problems: Vec<str>, talk_notes: Vec<str>, values: Vec<str>, preview: Option<DialoguePreviewState> }
 
 fn dialogue_panel() -> Panel {
     Panel { name: DIALOGUE, place: .Left, label: { editor => if editor.panels.dialogue.work.is_changed() { "Dialogue •" } else { "Dialogue" } },
-        draw: Editor.draw_dialogue, brings: [DIALOGUE_PREVIEW, DIALOGUE_LINES], has_tab: .Some({ editor => editor.project.is_some() }),
+        draw: Editor.draw_dialogue, has_tab: .Some({ editor => editor.project.is_some() }),
         each_second: .Some(.Dialogue(.Look)), watch: .Some(Editor.watch_dialogue) }
 }
 
 fn dialogue_lines_panel() -> Panel {
-    Panel { name: DIALOGUE_LINES, place: .Bottom, label: { _ => "Lines" }, draw: Editor.draw_dialogue_lines, has_tab: .Some(Editor.shows_dialogue) }
+    Panel { name: DIALOGUE_LINES, place: .Bottom, label: { _ => "Lines" }, draw: Editor.draw_dialogue_page, has_tab: .Some(Editor.shows_dialogue) }
 }
 
 fn dialogue_preview_panel() -> Panel {
-    Panel { name: DIALOGUE_PREVIEW, place: .Right, label: { _ => "Preview" }, draw: Editor.draw_dialogue_preview, has_tab: .Some(Editor.shows_dialogue) }
+    Panel { name: DIALOGUE_PREVIEW, place: .Right, label: { _ => "Preview" }, draw: Editor.draw_dialogue_inspector, has_tab: .Some(Editor.shows_dialogue) }
 }
 
 fn Editor.shows_dialogue(editor: Editor) -> bool { editor.open_left == DIALOGUE && editor.start_screen.is_none() }
@@ -170,15 +171,6 @@ fn DialogueWork.found_lines(work: DialogueWork) -> Vec<(str, str)> {
 }
 
 priv fn Editor.watch_dialogue(mut editor: Editor, bench: workbench.Workbench) {
-    // Keep the empty stage intact (stage/stage.blood, draw_empty_stage, and look.blood, word).
-    // Symbol, three gaps, title and hint with their line padding, and Start.
-    let stage_height = 44.0 + 3.0 * 8.0 + 15.0 + 6.0 + TEXT_SIZE + 6.0 + ROW_HEIGHT
-    if editor.shows_dialogue() && editor.open_bottom == DIALOGUE_LINES {
-        if editor.panels.dialogue.previous_height.is_none() {
-            editor.panels.dialogue.previous_height = .Some(editor.bottom_height)
-            editor.bottom_height = std.f32.max(editor.bottom_height, editor.window.h - TOP_HEIGHT - stage_height)
-        }
-    } else if editor.panels.dialogue.previous_height.take() is .Some(height) { editor.bottom_height = height }
     let .Some(i) = editor.project else { return }
     let folder = editor.projects[i].folder.clone()
     if editor.panels.dialogue.work.project == folder { return }
@@ -209,6 +201,7 @@ priv fn DialogueWork.adopt(mut work: DialogueWork, target: dialogue_editor.Targe
 priv fn DialogueWork.changed(mut work: DialogueWork) {
     if work.editing is .Some(e) { work.problems = e.document.problems() }
     work.preview = .None
+    work.is_playing = false
     work.revision += 1
 }
 
@@ -231,8 +224,9 @@ priv fn DialogueWork.open(mut work: DialogueWork, path: str) -> Option<str> need
         work.line = ""
         work.answer = 0
     }
+    // A file begins with its first talk.
+    if work.target().is_none() && !editing.document.talks.is_empty() { work.talk = editing.document.talks[0].id.clone() }
     work.opened = path.clone()
-    work.path = path.clone()
     work.original = .Some(move bytes)
     work.editing = .Some(move editing)
     work.open_problem = ""
@@ -363,15 +357,25 @@ priv fn DialogueWork.edit(mut w: DialogueWork, mut e: dialogue_editor.Editing, m
     }
     w.problems = e.document.problems()
     w.preview = .None
+    w.is_playing = false
     w.revision += 1
     .Ok("")
 }
 
 priv fn DialogueWork.pick(mut w: DialogueWork, e: dialogue_editor.Editing, msg: DialogueMsg) -> Option<str> {
     match msg {
-        .ChooseTalk(id) => w.select(e, .Talk(id.clone()))
-        .ChooseAside(id) => w.select(e, .Aside(id.clone()))
+        .ChooseTalk(id) => {
+            let problem = w.select(e, .Talk(id.clone()))
+            // While a talk plays, the next one plays too.
+            if problem.is_none() && w.is_playing { w.preview = .Some(dialogue_editor.Preview.start(e.document, w.talk, "", w.values)) }
+            problem
+        }
+        .ChooseAside(id) => {
+            w.is_playing = false
+            w.select(e, .Aside(id.clone()))
+        }
         .ChooseLine(id) => {
+            w.is_playing = false
             let t = w.talk.clone()
             w.select(e, .Line(t, id.clone()))
         }
@@ -383,8 +387,12 @@ priv fn DialogueWork.pick(mut w: DialogueWork, e: dialogue_editor.Editing, msg: 
             let target = dialogue_editor.Target.Answer(w.talk.clone(), w.line.clone(), n - 1)
             w.select(e, target)
         }
-        .Go { talk, line } => w.go(e, talk, line)
+        .Go { talk, line } => {
+            w.is_playing = false
+            w.go(e, talk, line)
+        }
         .Problem(n) => {
+            w.is_playing = false
             if n == 0 || n > w.problems.len() { return .Some("There is no problem $n.") }
             let p = w.problems[n - 1].clone()
             match p.place {
@@ -396,6 +404,7 @@ priv fn DialogueWork.pick(mut w: DialogueWork, e: dialogue_editor.Editing, msg: 
         .Preview(from) => {
             if w.talk == "" { return .Some("Choose a talk first.") }
             w.preview = .Some(dialogue_editor.Preview.start(e.document, w.talk, from, w.values))
+            w.is_playing = true
             .None
         }
         .Choose { answer, passes } => {
@@ -419,7 +428,7 @@ priv fn DialogueWork.receive(mut w: DialogueWork, bench: workbench.Workbench, pr
     }
     match msg {
         .Look => return .Ok(if shown && w.look() { "The file changed on disk: read again." } else { "" })
-        .Path(text) => w.path = text.clone()
+        .Edit => w.is_playing = false
         .Filter(text) => {
             w.filter = text.clone()
             w.revision += 1
@@ -540,7 +549,7 @@ fn Editor.dialogue_action(editor: Editor, name: str, text: str) -> Result<Msg, s
             let .Some(answer) = (try { std.num.parse_u64(words[0])? }).ok() else { return .Err(reason) }
             .Choose { answer, passes: words.len() == 1 || words[1] != "fail" }
         }
-        _ => return .Err("the tab Dialogue has no button $name. It has open, reload, save, undo, redo, filter, talk, aside, line, answer, set, new_talk, new_aside, new_line, new_answer, delete, problem, preview, choose, value")
+        _ => return .Err("a dialogue has no action $name. It has open, reload, save, undo, redo, filter, talk, aside, line, answer, set, new_talk, new_aside, new_line, new_answer, delete, problem, preview, choose, value")
     }
     .Ok(.Dialogue(move button))
 }

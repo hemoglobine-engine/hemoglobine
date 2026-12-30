@@ -52,15 +52,15 @@ Use the terrain fields `retiring_bound_bytes` and `retiring_padding_bound_bytes`
 
 ### Watch memory in the editor
 
-The Memory tab at the bottom of the editor draws these values over time. While the tab is in front, it asks the game for `prop_stream_budget`, `prop_stream` and `route_stream` up to five times a second. It keeps the last 70 seconds.
+The part **Memory** of the page **Profiler**, in the drawer of the editor, draws these values over time. While Profiler is open, it asks the game for `prop_stream_budget`, `prop_stream` and `route_stream` up to five times a second. It keeps the last 70 seconds.
 
 | On the graph | Value |
 | --- | --- |
 | Green line, Models | `prop_stream.reserved_bytes` plus `prop_stream.retiring_bytes` |
 | Blue line, Route | `route_stream.live_bytes` plus `route_stream.retiring_bytes`, in Forest and Mountains |
-| Red line, Model budget | `prop_stream_budget.gpu_bytes` plus `prop_stream_budget.retiring_gpu_bytes` |
+| Red line, Budget | `prop_stream_budget.gpu_bytes` plus `prop_stream_budget.retiring_gpu_bytes` |
 
-Padding is outside the lines, as in the [route ceilings](../mac-engine/memory.md#reading-actual-use). The line below the graph gives padding, CPU staging, retained CPU bytes, the copies of the last update and the whole device. A game that the editor starts gets no options. Start Forest or Mountains with their options and `HEMOGLOBINE_HARNESS=window` from a shell, then open the game on the start screen under RUNNING NOW. Hills publishes these values only with `HEMOGLOBINE_STREAM_CELLS=1` in its environment. The `state` command of the editor session gives the same numbers in `memory` while the tab is in front.
+Padding is outside the lines, as in the [route ceilings](../mac-engine/memory.md#reading-actual-use). The rows below the graph give the peak, padding, CPU staging, retained CPU bytes, the last upload and the whole device. A game that the editor starts gets no options. Start Forest or Mountains with their options and `HEMOGLOBINE_HARNESS=window` from a shell, then open the game on the start screen under **Running**. Hills publishes these values only with `HEMOGLOBINE_STREAM_CELLS=1` in its environment. The `state` command of the editor session gives the same numbers in `memory` while Profiler is open.
 
 ## Describe the cells
 

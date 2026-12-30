@@ -8,7 +8,7 @@ A person makes a game in the editor:
 tools/editor.sh
 ```
 
-`tools/editor.sh --app` makes `out/Hemoglobine Editor.app`, which opens from Finder. The app begins with the start screen: the recent projects, the samples of the engine, "Open…" (⌘O) and "New project" (⌘N). "New project" asks for a name and a location. "Choose…" opens a folder dialog. "Create" makes the game, opens it and starts it. The button with four squares beside the name of the project, or ⇧⌘O, goes back to the start screen.
+`tools/editor.sh --app` makes `out/Hemoglobine Editor.app`, which opens from Finder. The app begins with the start screen: the recent projects, the samples of the engine, "Open…" (⌘O) and "New project" (⌘N). "New project" asks for a name and a folder. A click on the folder opens a folder dialog. "Create" makes the game, opens it and starts it. ⇧⌘O goes back to the start screen. The name of the project at the top opens a menu with the recent projects, the samples, "Open…" and "New project…".
 
 From a terminal one command does the same, with the same steps and the same template:
 
@@ -61,11 +61,11 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 
 ### Undo in the active document
 
-Choose a tab or edit a value to make that document active. Press **⌘Z** to undo and **⇧⌘Z** to redo. An empty history leaves other documents alone. The stage, Object, Light and Weather share the running level’s steps. While painting in 3D, the brush uses Terrain’s steps.
+Bring a file to the front or edit a value to make that document active. Press **⌘Z** to undo and **⇧⌘Z** to redo. An empty history leaves other documents alone. The picture, the outline and the pages of objects, light and weather share the running level’s steps. While **Paint in view** is on, the brush uses Terrain’s steps.
 
-Open **History** next to **Files** at the lower left. Check the document name and path. The checkmark shows the current step. Choose an earlier row to go back or a later one to go forward. **Starting state** goes back as far as the document still remembers. Making a new edit after going back replaces the later steps. Choose **Files** to return to the project tree.
+Hold the undo button beside the names of the open files to see the steps, with the newest at the top. The checkmark shows the current step. Choose an earlier row to go back or a later one to go forward. The menu shows up to 14 steps. The row **Open** with the name of the file goes back as far as the document still remembers. Making a new edit after going back replaces the later steps.
 
-Material, Particles and Timeline keep the last 200 edits. Successive changes to the same field or slider within a second usually form one step. Turning a preview, playing it and moving the time cursor add no steps. **Record key** is separate from editing the key. Undoing a recording restores its draft. Save writes the current result. Undo after saving changes the draft, so save again to update the file.
+Materials, particles and cutscenes keep the last 200 edits. Successive changes to the same field or slider within a second usually form one step. Turning a preview, playing it and moving the time cursor add no steps. **Record key** is separate from editing the key. Undoing a recording restores its draft. Save writes the current result. Undo after saving changes the draft, so save again to update the file.
 
 Terrain, Level, Animation, Dialogue and Code use their own histories and limits. Wait for Terrain to finish updating and finish typing a dialogue field before jumping. Older games may expose only the adjacent level steps. Reopening or reloading a document starts a new history.
 
@@ -89,32 +89,32 @@ When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` be
 
 ### Several levels in one game
 
-1. Open **Assets → Levels** in a rules game. Enter a new name such as **Courtyard**. Choose **New level** for an empty scene with a `PlayerStart` point, or select a saved level and choose **Duplicate** for an independent copy. The editor adds `.level.json` to the name.
-2. Select a level and choose **Open level** to edit it. Save the current scene first. Each switch starts a fresh editing history. Kinds, prefabs, terrain, timeline, numbers and rules belong to the project. Object IDs, lighting and placement belong to the level.
-3. Choose **Set as first** on the level that should open at launch and on **New Game**. Opening a level to edit it leaves this choice alone. Without `levels.json`, games still start in `level.json`.
-4. Add a **Trigger box** at the doorway. In Object, enter the exact filename, for example `Courtyard.level.json`, in **destination**, press Enter and save. The player travels when its position enters the box. Leave the field empty for an ordinary trigger. Set **once** to allow one use per remembered visit.
+1. Choose **New level…** in the plus menu beside **Files** in a rules game. Enter a new name such as **Courtyard** and choose **Create** for an empty scene with a `PlayerStart` point. For an independent copy of a saved level, right-click it in the list of files, choose **File details** and then **Duplicate level** in the "…" menu. The editor adds `.level.json` to the name.
+2. Click a level in the list of files to edit it. Save the current scene first. Each switch starts a fresh editing history. Kinds, prefabs, terrain, timeline, numbers and rules belong to the project. Object IDs, lighting and placement belong to the level.
+3. Right-click the level that should open at launch and on **New Game**, choose **File details** and turn on **First level**. Opening a level to edit it leaves this choice alone. Without `levels.json`, games still start in `level.json`.
+4. Press ⇧⌘L and add a **Trigger box** at the doorway. On its page, enter the exact filename, for example `Courtyard.level.json`, in **Destination**, press Enter and save. The player travels when its position enters the box. Leave the field empty for an ordinary trigger. Turn on **Once** to allow one use per remembered visit.
 5. To travel from rules, read `world.level` and return the target filename in `Shown.next_level` on a fixed step. Clear the request before asking for the same destination again. A rule takes priority over a door on that step. The first visit starts the rules in the destination world. Put the player at `PlayerStart` in your start function.
 
-**Continue** restores the active level, other visited levels and player effects. Returning restores each level’s saved rules state, elapsed time and trigger history, including the player’s last position if the rules store it. The player clock keeps advancing across trips, so entering another scene cannot restart poison. Turn on **Reset on entry** to start that scene fresh on travel. Loading a slot still resumes the active scene. A legacy slot resumes `level.json`. Keep filenames stable, since doors and slots use them directly.
+**Continue** restores the active level, other visited levels and player effects. Returning restores each level’s saved rules state, elapsed time and trigger history, including the player’s last position if the rules store it. The player clock keeps advancing across trips, so entering another scene cannot restart poison. Turn on **Reset on entry** in the details of a level to start that scene fresh on travel. Loading a slot still resumes the active scene. A legacy slot resumes `level.json`. Keep filenames stable, since doors and slots use them directly.
 
 The optional `levels.json` can contain `{"first":"Courtyard.level.json","reset_on_entry":["level.json"]}`. The checker reports missing destinations. The harness command `level_open` takes a `file` argument for editing. Read `play_world` for the active `level` and remembered `visited` files. Goal measurements use the starting world and do not simulate trips between scenes.
 
 ### Paint in the game picture
 
-Start a rules game and open **Terrain**. For a flat project choose **Create terrain** once and let the game load the grid. Choose **Paint in 3D** to enter Inspect. Move over the ground to see the brush radius in metres. Hold the left button to raise a hill, or drag to shape a ridge. Select Lower, Smooth, Flatten, Noise or Paint to use the other ground tools. The brush targets terrain, even behind a model. Only visible ground shows the rim.
+Start a rules game and open **Terrain** in the group **World**. For a flat project choose **New terrain** in the plus menu beside **Files**, press **Create terrain** once and let the game load the grid. Turn on **Paint in view** under **Brush** to enter **Edit**. Move over the ground to see the brush radius in metres. Hold the left button to raise a hill, or drag to shape a ridge. Choose **Lower**, **Smooth**, **Flat** or **Noise**, or the tool **Paint**, to change the ground in another way. The brush targets terrain, even behind a model. Only visible ground shows the rim.
 
-Release for one **Undo** step. Escape cancels the current stroke. **Stop painting in 3D** returns to the map and **Play** restores the saved ground in the game. Both keep the draft in the panel. **Reset** discards the draft. **Save** writes `terrain.json` beside the level, exits the tool and lets the game reload it. Use the overhead map to place individual trees and assign materials. Save those changes before previewing them in the picture.
+Release for one **Undo** step. Escape cancels the current stroke. Turning **Paint in view** off returns to the map and **Play** restores the saved ground in the game. Both keep the draft. **Reload** in the "…" menu discards the draft. ⌘S writes `terrain.json` beside the level, exits the tool and lets the game reload it. Use the overhead map to place individual trees and assign materials. Save those changes before previewing them in the picture.
 
 ### Height and paint layers
 
-Open **Terrain** and choose **Ground** on the map or **Paint in 3D** in the game. Your original ground stays at the bottom as a read-only base. The first stroke above a bare base creates a layer. Use **+ Height layer** for sculpting and **+ Paint layer** to paint with any ground material. You can add up to eight layers. Selecting a row picks the matching brush type. The highlighted row is the target.
+Open **Terrain** and choose **Sculpt** or **Paint**. Your original ground stays at the bottom as a read-only base. The first stroke above a bare base creates a layer. The plus of **Layers** adds a height layer while **Sculpt** is chosen, and a paint layer for any ground material while **Paint** is chosen. You can add up to eight layers. Selecting a row picks the matching brush type. The highlighted row is the target.
 
 - Layers apply from the base upward. **Up** moves the selected layer closer to the top. **Down** moves it closer to the base. The layer keeps its number.
-- **Hide** reveals what lies below. **Show** restores the contribution. **Lock** blocks strokes until you choose **Unlock**. A hidden layer also refuses strokes. You can still change a locked layer’s visibility, strength and order.
-- Drag **Layer strength** and click **Set layer to …%**. Zero gives the same ground as hiding the layer. **Brush strength** affects new strokes only.
+- Turning **Visible** off reveals what lies below. Turning it on restores the contribution. **Locked** blocks strokes until you turn it off. A hidden layer also refuses strokes. You can still change a locked layer’s visibility, strength and order.
+- Drag **Strength** under **Layers** to set how much the layer counts. Zero gives the same ground as hiding the layer. **Strength** under **Brush** affects new strokes only.
 - Try a hill below a flattened patch, then move the hill above the patch. Two additive height strokes alone have the same effect in either order. Paint order matters where the colors overlap.
 
-Use **Undo** and **Redo** for layer changes as well as strokes. Hand-placed trees and the material palette are shared across the stack. Replacing a material changes every use of its channel. **Save** writes the [landscape blocks](world.md#landscape-layers) and updates `terrain.json`. Keep them together when moving a project. Old terrain opens without conversion until you save.
+Use **Undo** and **Redo** for layer changes as well as strokes. Hand-placed trees and the material palette are shared across the stack. Replacing a material changes every use of its channel. ⌘S writes the [landscape blocks](world.md#landscape-layers) and updates `terrain.json`. Keep them together when moving a project. Old terrain opens without conversion until you save.
 
 Projects without that file keep their flat field. Use `world.ground_at(x, z)` in rules to read the sculpted height at any position. The goal solver uses the same surface for landings and the edge of the field. Existing rules that read `world.ground` still get the flat field height.
 
@@ -122,68 +122,68 @@ The project template samples the ground under the player at the start and end of
 
 ### Ground materials
 
-In **Terrain → Ground**, choose **Paint**. Each numbered slot has a colour on the overhead map. Hover to see its name or click to select it. The selected path appears below the palette. Use **+ Paint layer** if a height layer is selected.
+In **Terrain**, choose **Paint**. Each slot under **Materials** has a name and the colour that it has on the overhead map. Click a slot to select it. Add a paint layer if a height layer is selected.
 
-On the map, enter a preset such as `gravel_road` or a project path such as `assets/sand.material` with a [packed terrain pair](world.md#paint-the-ground). Choose **+ Add material** to extend the palette up to 16 slots. This selects the new slot and leaves existing paint in place. **Replace slot** changes that material on every paint layer and road. Undo and redo work for both operations. **Save** the palette and wait for the game to reload before painting in 3D.
+While **Paint in view** is off, choose a preset such as `gravel_road` or a project file such as `assets/sand.material` with a [packed terrain pair](world.md#paint-the-ground) in **Add** to extend the palette up to 16 slots. This selects the new slot and leaves existing paint in place. **Replace** changes the selected material on every paint layer and road. Undo and redo work for both operations. Save the palette with ⌘S and wait for the game to reload before painting in the view.
 
 The picture blends up to four materials at each spot. Stronger paint takes priority. If two weights tie for the last place, the lower slot number wins. Texture height shapes the visible transition. The map shows the paint mix before texture detail. Weaker contributions remain in the layers and can resurface when you hide an edit.
 
 ### Roads and paths
 
-Start a rules game with saved terrain. In **Terrain**, choose **Roads and paths**. Click the ground twice to make a road. Keep clicking to bend and extend it. The rings mark control points. The bed follows the slope along its length and levels the ground across its width. The verge blends into the existing landscape.
+Start a rules game with saved terrain. In **Terrain**, choose **Roads**. Click the ground twice to make a road. Keep clicking to bend and extend it. The rings mark control points. The bed follows the slope along its length and levels the ground across its width. The verge blends into the existing landscape.
 
 - Select a road by its row or a ring. Drag a ring to move the road and uncover the previous ground. Escape cancels a drag. Undo and Redo treat a drag as one change.
-- Use **Width** for the full bed and **Verge** for the fade on each side. Each click changes the measurement by one grid step. Narrow the bed for a path. Pick a material from the terrain palette for its surface.
-- Choose **New road** to start another curve. Cross the first road, end near its centre or Shift-click an existing ring to join it. The engine rebuilds junctions from the current positions. The two roads keep separate control points.
-- **Remove road** reveals the layers below. **Finish roads** returns to the map with the changes in your draft. **Save** keeps the [editable curves](world.md#road-curves) and reloads the game. An isolated first point stays outside the saved data.
+- Use **Width** for the full bed and **Verge** for the fade on each side. Each drag of a slider is one undo step. Narrow the bed for a path. Pick a material from the terrain palette in **Surface**.
+- Press the plus of **Roads** to start another curve. Cross the first road, end near its centre or Shift-click an existing ring to join it. The engine rebuilds junctions from the current positions. The two roads keep separate control points.
+- **Remove** reveals the layers below. Choosing another tool returns to the map with the changes in your draft. ⌘S keeps the [editable curves](world.md#road-curves) and reloads the game. An isolated first point stays outside the saved data.
 
 ### Rivers and lakes
 
-Start a rules game with saved terrain. Choose **Terrain → Rivers and lakes**. Click two points on the ground to cut a river, then click again to extend the bend. The higher end becomes the source. On level ground, start upstream. Adjust **Width** and **Depth** in metres. Make the width several grid cells across for a clear channel. Dark, glossy banks follow the water.
+Start a rules game with saved terrain. In **Terrain**, choose **Water**. Click two points on the ground to cut a river, then click again to extend the bend. The higher end becomes the source. On level ground, start upstream. Adjust **Width** and **Depth** in metres. Make the width several grid cells across for a clear channel. Dark, glossy banks follow the water.
 
-Choose **New lake** and click inside a depression. **Level** sets the surface elevation in world metres. Each click moves one grid interval. **Fine level** moves a tenth of a metre. Lowering the surface to the seed's height empties the lake. Above a saddle the water can spread into a neighbouring valley, all the way to the map edge.
+Choose **New lake** and click inside a depression. **Level** sets the surface elevation in world metres. Its slider moves in steps of 0.05 metres. Lowering the surface to the seed's height empties the lake. Above a saddle the water can spread into a neighbouring valley, all the way to the map edge.
 
-**Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam). **Flow cycles** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps). **Wave height** also counts for all water. Above 0 it rolls one [large wave](water.md#large-wave) through it and shows the direction, length, speed, sharpness and fineness of the wave.
+**Foam** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam noise** under **All water** counts for all water. See [Shore foam](water.md#shore-foam). **Flow** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps). **Height** under **Waves** also counts for all water. Above 0 it rolls one [large wave](water.md#large-wave) through it and shows the direction, length, speed, sharpness and fineness of the wave.
 
-**Current**, **Stylized** and **Realistic** below **All water** set the whole look of the water at once. **Mirror**, **View through the water** and **Darkening with depth** can change after that. See [Water styles](water.md#water-styles).
+**Current**, **Stylized** and **Realistic** under **All water** set the whole look of the water at once. **Mirror**, **See the bed through the water** and **Darkening** can change after that. See [Water styles](water.md#water-styles).
 
-Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. **Finish water** leaves the draft in Terrain and returns the game to its saved ground. **Save** keeps the [water shapes](world.md#painted-water) for play.
+Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. Choosing another tool leaves the draft in Terrain and returns the game to its saved ground. ⌘S keeps the [water shapes](world.md#painted-water) for play.
 
 ### Grass and scatter
 
-In **Terrain** choose **Paint in 3D**, then **Scatter**. Select **Grass**, **Flowers** or **Rocks** and **Paint**. Set **Radius** and **Density**, then drag on the ground. The patch fills as you drag and thins at its edges. Painting again keeps the greater density at each point. Choose **Erase** to clear just the selected kind across the brush, even where several kinds overlap.
+In **Terrain** choose **Scatter** and turn on **Paint in view**. Set **Kind** to **Grass**, **Flowers** or **Rocks** and **Stroke** to **Paint**. Set **Radius** and **Density**, then drag on the ground. The patch fills as you drag and thins at its edges. Painting again keeps the greater density at each point. Choose **Erase** to clear just the selected kind across the brush, even where several kinds overlap.
 
-Escape cancels the stroke. Undo and Redo each move one stroke. **Ground** returns to the height and paint layers. On the overhead map you can also draw scatter strokes and see their coverage on release. **Trees** edits individual trees separately. **Save** keeps the [density map](world.md#scatter-placement) with the landscape. The same densities reproduce the same placement when the game opens.
+Escape cancels the stroke. Undo and Redo each move one stroke. **Sculpt** and **Paint** return to the height and paint layers. On the overhead map you can also draw scatter strokes and see their coverage on release. **Trees** edits individual trees separately. ⌘S keeps the [density map](world.md#scatter-placement) with the landscape. The same densities reproduce the same placement when the game opens.
 
 ### Alpine forest
 
-Choose **Terrain → Paint in 3D → Biome → Alpine forest**. Set **Radius** and drag once from a flat onto a hillside. Look for grass blades and firs on the lower ground and exposed rock on steep faces. Switch to **Ground → Raise** on a height layer. The forest follows the hill as you sculpt. Hide the layer to see the old forest again.
+In **Terrain** choose **Biome** and turn on **Paint in view**. Set **Radius** and drag once from a flat onto a hillside. Look for grass blades and firs on the lower ground and exposed rock on steep faces. Switch to **Sculpt** and **Raise** on a height layer. The forest follows the hill as you sculpt. Hide the layer to see the old forest again.
 
-- **Steep** and **Flats** cycle through the ground palette. Choosing the other rule’s material swaps the two. Start with `cliff_side` and `leafy_grass`. Add a second slot first if the project has just one.
-- **Rock from** sets the slope angle in degrees. **Firs below** sets an absolute height in metres. Choose **Apply rules to forest** to update the whole patch. A small brush can miss all tree sites.
-- **Erase** reveals the ground underneath. Hand trees and hand-painted scatter stay in place. The overhead map also accepts biome strokes. Escape cancels a picture stroke. Undo and Redo restore strokes and rule changes. **Save** keeps the [recipe and mask](world.md#biome-rules).
+- **Steep** and **Flat** each take a material of the ground palette. Choosing the other rule’s material swaps the two. Start with `cliff_side` and `leafy_grass`. Add a second slot first if the project has just one.
+- **Rock from** sets the slope angle in degrees. **Firs below** sets an absolute height in metres. A change of a rule updates the whole patch. A small brush can miss all tree sites.
+- **Erase** reveals the ground underneath. Hand trees and hand-painted scatter stay in place. The overhead map also accepts biome strokes. Escape cancels a picture stroke. Undo and Redo restore strokes and rule changes. ⌘S keeps the [recipe and mask](world.md#biome-rules).
 
 ### Add a model or change its material
 
-In `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
+In `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use the list of files to make a model available in the level.
 
-1. Choose **Import…** for a Blender, FBX, GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
-2. Select the `.body` file and choose **Level kind and material…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
-3. Leave the material blank for the model’s original surfaces, enter a saved project path such as `materials/oak.material`, or choose **Use open material** after saving it in the Material panel. A shared material covers every surface of every instance of this kind. **Use original materials** removes the override.
-4. Choose **Review kind**. Check the change and the list of files that Build profiles would omit. Keep models, materials and textures under `assets/`, `materials/`, `levels/` or `prefabs/` for automatic packaging. Other project paths can work locally and need a custom package.
-5. Choose **Confirm changes** to update `kinds.json`. Once the game reloads, drag the model onto the scene or choose its kind in **Level**. If the model or palette changed on disk, choose **Reload sources and keep edits**, then review again. The original kind must still refer to this model.
+1. Choose **Import…** in the plus menu beside **Files** for a Blender, FBX, GLB or glTF model, review the files and choose **Confirm**. Skip this step if the project already has the `.body` file.
+2. Click the `.body` file under **Models** and choose **Level kind…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
+3. Leave **Material** on **Original** for the model’s original surfaces, or choose a saved file such as `materials/oak.material`. A shared material covers every surface of every instance of this kind. **Original** removes the override.
+4. Choose **Review**. Check the change and the files after **Also packs**, which lie outside the usual folders of an export. Keep models, materials and textures under `assets/`, `materials/`, `levels/` or `prefabs/` for automatic packaging. Other project paths can work locally and need a custom package.
+5. Choose **Confirm** to update `kinds.json`. Once the game reloads, drag the model from the list of files onto the scene or press ⇧⌘L and choose its kind. If the model or palette changed on disk, choose **Reload sources** in the "…" menu, then review again. The original kind must still refer to this model.
 
-Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. Saving a material decodes its maps. Normal, metallic and roughness, occlusion and transmission maps require linear DDS data. A terrain pair needs an sRGB BC7 `_height.dds` and a linear BC7 `_roughness.dds` with the same stem. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first. Assets also keeps the three required files `level.json`, `kinds.json` and `numbers.json` at the project root.
+Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. Saving a material decodes its maps. Normal, metallic and roughness, occlusion and transmission maps require linear DDS data. A terrain pair needs an sRGB BC7 `_height.dds` and a linear BC7 `_roughness.dds` with the same stem. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first. The editor also keeps the three required files `level.json`, `kinds.json` and `numbers.json` at the project root.
 
 ### Play a character from another program
 
 1. Export the mesh with its skeleton and actions. Use metres, Y up and +Z forward for glTF. Apply nonuniform scale to the rig before export. For FBX use Blender 4.5 or newer on the import computer. Its [native FBX importer uses ufbx](https://developer.blender.org/docs/features/code_layout/) and passes the takes through the background GLB export. Games need neither tool.
-2. In **Assets → Import…** choose the original glTF, GLB, Blender or FBX file. Review the paths and confirm. A skinned mesh adds `assets/models/NAME.character` beside the ordinary static `.body`. Keep the packed GLB and the import settings in `models/` for rebuilds and source updates.
-3. In **Assets → Characters** select the `.character` file. Choose a clip by name and press **Play**. Use **Pause**, drag the time slider or switch between **Front** and **Side**. The imported skin appears on the left and the dressed engine humanoid on the right. A skin without actions shows its rest pose. Keys with constant interpolation (STEP) switch at once, for the position and the rotation of a bone each on its own. The import log and the panel name these bones, and a slow drag of the slider shows one clean switch.
-4. For the comparison use a biped with engine names or common humanoid names such as Hips, Head, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg and LeftFoot with matching right limbs. A Mixamo namespace is fine. Missing matches leave the source playable and the panel names the missing joint. A file with no skin makes a static model only.
+2. Choose **Import…** in the plus menu beside **Files** and pick the original glTF, GLB, Blender or FBX file. Review the paths and confirm. A skinned mesh adds `assets/models/NAME.character` beside the ordinary static `.body`. Keep the packed GLB and the import settings in `models/` for rebuilds and source updates.
+3. Click the `.character` file under **Characters** in the list of files. Under **Preview**, choose a **Clip** by name and press the play button. Pause it, drag **Time** or switch between **Front** and **Side**. The imported skin appears on the left and the dressed engine humanoid on the right. A skin without actions shows its rest pose. Keys with constant interpolation (STEP) switch at once, for the position and the rotation of a bone each on its own. The import log and the rows **Hard cut** name these bones, and a slow drag of the slider shows one clean switch.
+4. For the comparison use a biped with engine names or common humanoid names such as Hips, Head, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg and LeftFoot with matching right limbs. A Mixamo namespace is fine. Missing matches leave the source playable and the page names the missing joint. A file with no skin makes a static model only.
 5. Use **Import settings…** to correct units or the up axis. Linked changes replace the character at its original path and reset the preview. A failed import keeps the previous files. A previously skinned source needs its skin on every save. Give a static replacement a new name.
 
-The panel also lists the materials of the character by name. Choose one, and a second copy of the character takes the right side. Change its **Base colour**, **Glow colour**, **Metal** and **Roughness**, and only the parts with this material change on this copy. The note below says how many parts these are. Choose the name again to bring back the engine humanoid. The panel saves nothing. In a game the same change is one call:
+**Materials** on the same page lists the materials of the character by name. Choose one, and a second copy of the character takes the right side. Change its **Color**, **Glow**, **Metal** and **Roughness**, and only the parts with this material change on this copy. **Changed** says how many parts these are. Choose the name again to bring back the engine humanoid. The page saves nothing. In a game the same change is one call:
 
 ```blood
 let armour = skin.dress()
@@ -193,50 +193,50 @@ renderer.characters.push(character_renderer.CharacterInstance { model, matrices,
 
 `set_material` sets all four values of every part whose material has exactly this name, and gives back the number of these parts. An unknown name gives 0 and changes nothing. Keep one `Dress` for each copy that looks different. A copy without `materials` looks as the file says.
 
-To place the character in a level, select its `.character` file, choose **Level kind…** and give the kind a name. Drag the file onto the scene, select the new object and write the name of a clip into **Clip** in the Object panel. An empty field gives the rest pose. If the file has no such clip, **Problems** names the object and lists the clips. The list is right again as soon as the file has the clip.
+To place the character in a level, click its `.character` file, choose **Level kind…** and give the kind a name. Drag the file onto the scene, select the new object and write the name of a clip into **Clip** on its page. An empty field gives the rest pose. If the file has no such clip, **Problems** names the object and lists the clips. The list is right again as soon as the file has the clip.
 
 The character pass requires Metal. It draws the base colour, glow, metal and roughness of each material and the strongest four weights per vertex. The import leaves textures, subdivision and distance detail to the static model. A character that a game opens straight from a GLB shows its textures, see [a GLB in a running game](picture.md#a-glb-in-a-running-game). The character keeps named position shapes for future use. Shape animation, constraints, animated scale and separate rigid accessories are outside the skeletal preview. Bake constraints to bones before export. See [the runtime format and calls](../model_format.md#imported-characters). A finished game can also open a GLB that a player adds, see [a GLB in a running game](picture.md#a-glb-in-a-running-game).
 
 ### Keep a model linked to Blender
 
-In **Assets → Import…**, choose the original `.blend` file, review the paths and choose **Confirm changes**. Use a different filename for each model. Importing another source with the same stem replaces the link after review. The editor uses Blender on the PATH or in `/Applications/Blender.app`. Set `BLENDER` to a different executable, or set `HEMOGLOBINE_BLENDER_PYTHON` to Python with Blender’s `bpy` installed. The background export disables automatic scripts. GLB and glTF imports skip Blender.
+Choose **Import…** in the plus menu beside **Files**, pick the original `.blend` file, review the paths and choose **Confirm**. Use a different filename for each model. Importing another source with the same stem replaces the link after review. The editor uses Blender on the PATH or in `/Applications/Blender.app`. Set `BLENDER` to a different executable, or set `HEMOGLOBINE_BLENDER_PYTHON` to Python with Blender’s `bpy` installed. The background export disables automatic scripts. GLB and glTF imports skip Blender.
 
-Select the packed GLB in `models/` or its compiled body in `assets/models/`. Open **Import settings…**, edit the fields, choose **Reimport…** and confirm the changes.
+Right-click the packed GLB in `models/` or its compiled body in `assets/models/` in the list of files and choose **File details**. Open **Import settings…**, edit the fields, choose **Reimport…** and confirm the changes.
 
 - **Scale** multiplies all dimensions. Use 1 for the original size.
-- **Y up** keeps the standard glTF orientation, including Blender’s normal export. **Z up** turns an already Z-up file so its Z axis points up in the game.
-- **Texture limit** caps the longest side in pixels by discarding larger mip levels. Use 0 to keep the original size.
-- **Automatic** builds distance-based levels of detail. **Full** keeps the original triangle count at all distances. **Smooth surface…** still uses the separate subdivision settings.
+- **Y** as **Up axis** keeps the standard glTF orientation, including Blender’s normal export. **Z** turns an already Z-up file so its Z axis points up in the game.
+- **Texture px** caps the longest side in pixels by discarding larger mip levels. Use 0 to keep the original size.
+- **Automatic** as **Detail** builds distance-based levels of detail. **Full** keeps the original triangle count at all distances. **Smooth surface…** still uses the separate subdivision settings.
 
-Save the original while the project is open in the desktop editor. The editor watches the source even with another tab selected. It also tracks the local buffers and images of a glTF import. For a Blender model, save the blend file again after changing external textures. The converter stages the new files before replacing the body at the same path. Kinds, placements and material overrides stay in place. If conversion fails, check **Assets**, fix the source and save again. The last good model stays in the running game.
+Save the original while the project is open in the desktop editor. The editor watches the source even with another file in front. It also tracks the local buffers and images of a glTF import. For a Blender model, save the blend file again after changing external textures. The converter stages the new files before replacing the body at the same path. Kinds, placements and material overrides stay in place. If conversion fails, read **Log** on the page of the file, fix the source and save again. The last good model stays in the running game.
 
 Keep `models/NAME.import.json` beside `models/NAME.glb`. It records the settings and the last imported content fingerprint. A source inside the project uses a relative path. A source outside uses an absolute path, so import it again from its new location if you move it. The desktop editor checks for changes when a project reopens. A game running alone reads compiled assets. To rebuild from the packed GLB without the original, run `tools/models.sh models assets/models NAME` from the engine with the project paths adjusted as needed.
 
 ### Refresh previews and linked files
 
-The Material panel watches the open file and its maps. External edits reload a clean material. If you have a draft, save a copy or choose **Reset** to read the changed file. **Retry preview** requests another sphere after a failed preview. The sphere has a fixed sky and does not simulate terrain blending.
+The page of a material watches its file and its maps. External edits reload a clean material. If you have a draft, choose **Save as copy** or **Reset to file** in the "…" menu to read the changed file. **Retry preview** requests another sphere after a failed preview. The sphere has a fixed sky and does not simulate terrain blending.
 
-Assets refreshes model and prefab thumbnails when the source or its dependencies change. During a refresh or after a failed update, the panel labels the last successful picture if one is available. A successful replacement takes its place. Renaming or removing the asset retires its old picture.
+The editor refreshes the pictures of models and prefabs when the source or its dependencies change. During a refresh or after a failed update, the page keeps the last successful picture if one is available. A successful replacement takes its place. Renaming or removing the asset retires its old picture.
 
-During an editing session, switching assets, kinds or projects keeps unfinished model overrides. Select the same model and kind to resume. If a model or prefab preview fails, repair the file named in **Assets** and choose **Retry preview**. Fixing a missing texture also triggers a new preview on the next scan. If a texture changes after you reviewed a model override, review the kind again before confirming.
+During an editing session, switching assets, kinds or projects keeps unfinished model overrides. Select the same model and kind to resume. If a model or prefab preview fails, repair the file named on its page and choose **Retry preview**. Fixing a missing texture also triggers a new preview on the next scan. If a texture changes after you reviewed a model override, review the kind again before confirming.
 
 When the live rules game refuses an edit, the previous scene remains active. It watches the latest attempted files as well as the active dependencies, including preset terrain map pairs. Repairing a newly referenced file can trigger another reload. The watcher polls twice per second and checks modification time, metadata change time, file identity and size. An edit that preserves all four can go unnoticed.
 
-Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved active level with prefabs expanded, or the first level if no game is connected. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
+Record each key before previewing. The cutscene checks movement, sound and light keys when you play or save it. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved active level with prefabs expanded, or the first level if no game is connected. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selection** and then **Update key**. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
 
-A camera key has an eye, an aim, a field of view and a path. **Curved** glides through the key and **Cut** jumps to it. **Aim at selection** keeps the camera on a level item, also while a movement track moves it, and three offsets shift the aim in meters.
+A camera key has an eye, an aim, a field of view and a path. **Curved** glides through the key and **Cut** jumps to it. **Selection** as **Aim at** keeps the camera on a level item, also while a movement track moves it, and three offsets shift the aim in meters.
 
-**Shake strength** moves the eye by up to that many meters along each axis and the aim by 35 percent of the same movement. **Shake speed** gives the swings per second. Both ease to the next key inside a shot. The shake depends only on the keys and the time, so each playback shows the same camera. The player option **Camera shake** scales it.
+**Strength** under **Shake** moves the eye by up to that many meters along each axis and the aim by 35 percent of the same movement. **Speed** gives the swings per second. Both ease to the next key inside a shot. The shake depends only on the keys and the time, so each playback shows the same camera. The player option **Camera shake** scales it.
 
-A **Character** key moves an imported character of the level: its place on the ground, turn, size, clip, start time in the clip and crossfade. Place, turn and size glide to the next key. An empty clip goes on with the one before, and during a crossfade the old clip keeps moving until it is gone. **Stride length** is the way that one loop of the clip covers. With it the steps follow the distance, and a foot on the ground stays where it is. Zero plays the clip in real time.
+A **Character** key moves an imported character of the level: its place on the ground, turn, size, clip, start time in the clip and crossfade. Place, turn and size glide to the next key. **Go on** as **Clip** goes on with the one before, and during a crossfade the old clip keeps moving until it is gone. **Stride** is the way that one loop of the clip covers. With it the steps follow the distance, and a foot on the ground stays where it is. Zero plays the clip in real time.
 
-**Look at selection** makes the character follow a level item with its gaze, also while the item moves. **Look in a direction** takes a yaw that counts like **Turn**, so the same number looks straight ahead, and a pitch above the horizon. The eyes take a small turn alone, then the head, the chest, and last the hips and feet. Hips and feet turn only while the character stands. A rig without eye bones looks with the head. Planted feet and the gaze need a body with two legs and known bone names. The log names what a body cannot do. If a character or a clip is missing, **Play** and **Save** name the key, the clip and the clips that the file has.
+**Selection** under **Gaze** makes the character follow a level item with its gaze, also while the item moves. **Direction** takes a yaw that counts like **Turn**, so the same number looks straight ahead, and a pitch above the horizon. The eyes take a small turn alone, then the head, the chest, and last the hips and feet. Hips and feet turn only while the character stands. A rig without eye bones looks with the head. Planted feet and the gaze need a body with two legs and known bone names. The log names what a body cannot do. If a character or a clip is missing, playing and saving name the key, the clip and the clips that the file has.
 
-**Contact sheet** asks the running game of the project for six pictures of the saved cutscene, taken from the middles of six equal parts, and shows each with its time below it. Save the timeline first. The game goes on where it was.
+**Contact sheet** in the "…" menu asks the running game of the project for six pictures of the saved cutscene, taken from the middles of six equal parts, and shows each with its time below it. Save the timeline first. The game goes on where it was.
 
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
 
-A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before **Play** and **Save**.
+A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before the cutscene plays or is saved.
 
 A **Subtitle** key has a text and a duration, and its bar in the lane is as long as the line stays. The game draws the line low in the picture and above the sound captions, with the text size and the subtitle background that the player chose. A line without a text or a duration, a line that ends after the timeline and two lines that overlap are refused, and the message quotes them.
 
@@ -250,7 +250,7 @@ Mac build profiles link Metal libraries offline. The packer checks them against 
 
 The legacy file-list mode without a profile or a supplied pack can start the game once with `--pack-shaders` to collect project-specific Slang entries. That mode still compiles Metal source on the player's Mac. List the game’s own shaders in `AppConfig.shader_files`.
 
-Use `tools/app.sh --profile` from a game folder after **Save profiles**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. Without `--program` it links the current source with `--release`, as **Build** in the editor does. Supply `--program PATH` to pack an existing executable instead, or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change in the Build panel so you can review unsaved settings before choosing **Reset**.
+Use `tools/app.sh --profile` from a game folder after **Save profile**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. Without `--program` it links the current source with `--release`, as **Export** in the editor does. Supply `--program PATH` to pack an existing executable instead, or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change on the page **Export** so you can review unsaved settings before choosing **Reset** in its "…" menu.
 
 Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
 
@@ -284,11 +284,11 @@ By default the Mac profile builds from the merged sources. For reuse, run `tools
 
 ### Package a game from the editor
 
-Open **Build** in the bottom panel or press ⌘K and search for **Show Build panel**. Choose **macOS** or **Windows x64**. Pick a package name, quality and an optional square PNG inside the project. To use a PNG from the Assets tab, select the file there, return to Build and choose **Use selected PNG from Assets**. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
+Choose **Export…** in the menu beside **Run**, or press ⌘K and search for **Export…**. Set **Platform** to **macOS** or **Windows**. Pick a **Name**, a **Quality** and an optional square PNG as **Icon**. **Icon** lists the PNG files of the project. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
 
-**Save profiles** writes both targets to `build_profiles.json`. The Windows SDK and redistributable paths stay in the editor session. Clear the SDK field to use `LIB`. Leave the DLL path blank if the PC already has the Visual C++ x64 Redistributable.
+**Save profile** in the "…" menu writes both targets to `build_profiles.json`. The Windows SDK and redistributable paths stay in the editor session. Clear **SDK folder** to use `LIB`. Leave **Runtime** blank if the PC already has the Visual C++ x64 Redistributable.
 
-**Build** uses the settings on screen and the saved game files. It makes a release build in a new `out/Name.app` or `out/Name-Windows` inside the project. Use a new name to keep an earlier build. The tab shows the current step, elapsed time and output. Choose **Stop build** to cancel.
+**Export** uses the settings on screen and the saved game files. It makes a release build in a new `out/Name.app` or `out/Name-Windows` inside the project. Use a new name to keep an earlier build. The page shows the current step, elapsed time and output. Choose **Stop** to cancel or **Hide** to go on working during the build.
 
 Both targets include engine shaders and starter fonts. They supply missing night sky files in `assets/sky` from the engine. Project copies of `moon.png` and `stars.bin` take precedence. Keep both together to see the same [night sky](picture.md#sun-air-stars-and-moon) during development and after export.
 
@@ -301,7 +301,7 @@ The engine samples also include any shared models, textures or data listed in `t
 
 The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below.
 
-For a Mac project, use **Add project path** for extra data loaded directly by the game. **Save profiles** stores these paths in `mac.resources`. The command-line Mac profile reads them too and uses the saved icon if none was specified. The packer follows known level, prefab, model, texture and sound references and rejects missing files, ambiguous destinations and paths leading outside the project. The signed `Resources/resource_manifest.json` lists each other resource with its size and SHA-256 digest.
+A Mac profile can name more project paths in `mac.resources` of `build_profiles.json`, for data that the packer does not find by itself. The command-line Mac profile reads them too and uses the saved icon if none was specified. The packer follows known level, prefab, model, texture and sound references and rejects missing files, ambiguous destinations and paths leading outside the project. The signed `Resources/resource_manifest.json` lists each other resource with its size and SHA-256 digest.
 
 ### Pack a Windows folder on macOS
 
@@ -319,7 +319,7 @@ The destination must be new. By default the packer checks the executable, builds
 
 The executable sits beside `Resources`. At startup that folder becomes the working directory. The game can open `assets` and the engine reads `shaders` and `compiled_shaders`.
 
-For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project /path/to/your/game` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and its linked landscape blocks and fill missing presets in `assets/terrain` from the engine.
+For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project /path/to/your/game` and supply the matching executable. This includes the standard project files of an export. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and its linked landscape blocks and fill missing presets in `assets/terrain` from the engine.
 
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 
@@ -369,17 +369,17 @@ It shows the running game with its objects, its light and its level, and builds 
 
 ### Source files
 
-Click a folder in **Files** to expand it, then click a text file. The centre shows line numbers and syntax colours. You can edit files in the open project. Files outside it, including a separate engine checkout, open read-only. Scroll sideways with a trackpad or Shift and the wheel. Click a blue compiler location in **Problems** to open the file and highlight the line. The local source link in **Log** uses the same view.
+Click **Code** in the list of files to expand it, then click a file. Other text files such as `kinds.json` stand below the groups. The centre shows line numbers and syntax colours. You can edit files in the open project. Files outside it, including a separate engine checkout, open read-only. Scroll sideways with a trackpad or Shift and the wheel. Click a blue compiler location in **Problems** to open the file and highlight the line. The local source link in **Log** uses the same view.
 
 Click in the text to type. Drag or hold Shift and use the arrows to select. Double-click a word to select it. Option and the left or right arrow move by words. Use ⌘C to copy, ⌘X to cut, ⌘V to paste, ⌘Z to undo and ⇧⌘Z to redo. Press **⌘S** to save, even halfway through editing a rule. On Windows use Ctrl for these shortcuts.
 
-Press **⌘J** to switch between code and the game without losing edits. **⌘W** closes the file. If **Unsaved** appears, closing the file or window, opening another file or changing projects offers **Save**, **Discard** and **Cancel**. Cancel keeps the draft.
+Press **⌘J** to switch between code and the game without losing edits. **⌘W** closes the file in front. With only one file open that is not a source file, it closes the editor. A dot beside the name of a file marks unsaved edits. Closing such a file or the window, or changing projects, offers **Save**, **Don’t save** and **Cancel**. Cancel keeps the draft. Opening another file keeps the edits and asks nothing.
 
 If another program changes or removes the file, saving stops and your draft stays open. Copy any edits you want to keep before discarding the draft and reopening the file. In a recorded project review outside changes in **Problems**. To use another editor, choose **Open in external editor** from ⌘K. The view reads UTF-8 files up to 8 MB. File types unknown to the Blood syntax package use plain text.
 
 #### Results after saving
 
-Save a Blood file to run `blood check` for its project in the background. **Checking…** changes to **Check passed** on success. A failed check opens **Problems**. Click a location there to jump to the line. Red line numbers and underlines mark errors in the saved text. Editing hides the marks in the draft. Save again to refresh them. A check leaves the running program alone. Use **⌘R** to build and run the new code.
+Save a Blood file to run `blood check` for its project in the background. A check that passes shows nothing. A failed check opens **Problems**. Click a location there to jump to the line. Red line numbers and underlines mark errors in the saved text. Editing hides the marks in the draft. Save again to refresh them. A check leaves the running program alone. Use **⌘R** to build and run the new code.
 
 While a development game is connected, save a watched shader or data file and use **⌘J** to see the result. Rules games watch `level.json`, `kinds.json`, `numbers.json` and linked assets. For a project shader, put the file in the project's `shaders/` folder before starting the game. A rules game started with the harness looks there first and uses the configured shader directory for the remaining files. Keep the same file name and shader interface, including for an overridden include.
 
@@ -387,14 +387,14 @@ A failed reload keeps the last working version in the game. Save a correction to
 
 ### Terminal
 
-Open **Terminal** on the bottom shelf. Blood Terminal starts your interactive shell in the open project’s folder. Drag the divider up to make more room for `vim`. The shell runs with your account’s permissions. Commands typed here can change files directly. The editor’s existing review of outside changes still applies.
+Open **Terminal** in the drawer at the bottom. Blood Terminal starts your interactive shell in the open project’s folder. Drag the upper edge of the drawer to make more room for `vim`. The shell runs with your account’s permissions. Commands typed here can change files directly. The editor’s existing review of outside changes still applies.
 
-- Click the grid to type. Control keys and Escape go to the shell. Click the stage or another panel to use its shortcuts again.
+- Click the grid to type. Control keys and Escape go to the shell. Click the picture or another part of the window to use its shortcuts again.
 - Use the wheel or trackpad to scroll through history. Press ⌘F and type a search. Return goes to the next match, Shift–Return to the previous one, and Escape closes Find.
 - Drag across text and press ⌘C to copy it. Press ⌘V to paste. Confirm a paste containing line breaks or control characters only after checking the text.
-- Switching tabs keeps the shell running. After `exit`, use **Restart shell**. Changing projects or closing the editor ends the session, so save work in the shell first.
+- Switching to another page of the drawer keeps the shell running. After `exit`, use **Restart shell**. Changing projects or closing the editor ends the session, so save work in the shell first.
 
-The editor embeds Blood’s `ui.terminal` pane. Its `LocalSession` runs on a worker. The editor presents each new game picture before passing a bounded chunk of shell output to `PaneState`. The tab supports local sessions only. It ignores clipboard requests from shell output and does not open links.
+The editor embeds Blood’s `ui.terminal` pane. Its `LocalSession` runs on a worker. The editor presents each new game picture before passing a bounded chunk of shell output to `PaneState`. The page supports local sessions only. It ignores clipboard requests from shell output and does not open links.
 
 ## The calls of a module
 
@@ -612,19 +612,19 @@ In a game of your own, make the tiles with `build_tiles` of a `static_world` vie
 - In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
 - End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
-- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own. The tab Speed of the editor [records the P50, P95 and P99](../harness.md#percentiles-of-processor-times) of each part on the CPU.
-- Choose **Speed → Measure**, then drag over the graph. **Lost game time** gives the selected frame’s discarded game time in nanoseconds. In a harness `profile` with `history`, read `frames[].game_time`. For each frame, `carried_ns + elapsed_ns = steps × step_ns + kept_ns + dropped_ns`. Elapsed game time includes clock scaling and excludes pauses, loading and suspended intervals. When more whole steps are due than the frame limit, the clock discards the entire excess, including the fractional step.
+- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own. The page **Profiler** in the drawer of the editor [records the P50, P95 and P99](../harness.md#percentiles-of-processor-times) of each part on the CPU.
+- In **Profiler**, choose **Measure**, then drag over the graph. **Lost game time** gives the selected frame’s discarded game time in nanoseconds. In a harness `profile` with `history`, read `frames[].game_time`. For each frame, `carried_ns + elapsed_ns = steps × step_ns + kept_ns + dropped_ns`. Elapsed game time includes clock scaling and excludes pauses, loading and suspended intervals. When more whole steps are due than the frame limit, the clock discards the entire excess, including the fractional step.
 - `tools/check_clock.sh` checks one rule of the engine: a held clock plays only the steps that somebody asks for. Run it in **Terminal**, from a sample as `../../tools/check_clock.sh` and from your own project as `engine/tools/check_clock.sh`. It visits every state that pause, resume, hold, let go, step and frame can reach, then compares each action with the engine’s clock. **PROVEN** gives the number of states. **BROKEN** gives the actions that lead to the fault. `--limit 5` stops after five states and says **STOPPED EARLY**, which is no proof. `--planted-fault` shows a broken copy of the rule.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
 ### Follow an error in Log
 
-Open **Log** below the game. Choose **All**, **Info**, **Warning** or **Error** and type part of a message, source path or object name. Search ignores case. **Collapse** groups matching messages with the same severity and cause, even if another message came between them. The count covers the recent entries in the panel. Turn it off to see each occurrence again.
+Open **Log** below the game. Choose **All**, **Info**, **Warnings** or **Errors** and type part of a message, source path or object name. Search ignores case. **Collapse repeats** in the "…" menu groups matching messages with the same severity and cause, even if another message came between them. The count covers the recent entries in the list. Turn it off to see each occurrence again.
 
-**Pause on error** asks the running game to hold its clock when the editor receives a new error, even if the current filter hides it. It starts off. Use **Go on** (⌘P) to resume. Changing filters or replaying history does not pause the game.
+**Pause on error** in the same menu asks the running game to hold its clock when the editor receives a new error, even if the current filter hides it. It starts off. Use **Continue** (⌘P) to resume. Changing filters or replaying history does not pause the game.
 
-Click the blue source location to see the line captured at the fault and open the current file in the same editor used by Problems. The two can differ after a reload. Click the item ID or object name to select it in Object. For example, a malformed particle curve file links to the JSON error and the emitter that uses it.
+Click the blue source location to see the line captured at the fault and open the current file in the same editor used by Problems. The two can differ after a reload. Click the item ID or object name to select it. For example, a malformed particle curve file links to the JSON error and the emitter that uses it.
 
 Games can supply either link or both as the optional fourth argument of `app.log.write`. Use a project-relative or absolute file path and one-based line and column. Use `item` for a level ID or `object` for a runtime inspection name. For a parser that returns a byte offset, `game_log.Cause.at_byte(path, bytes, offset)` captures the line from those bytes.
 

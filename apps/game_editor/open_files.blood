@@ -1,0 +1,206 @@
+namespace game_editor
+
+const FILE_BAR: f32 = 36.0
+// A press on the undo button that lasts this many ticks opens the list of the steps.
+priv const HOLD_TICKS: u64 = 4
+
+// What the middle of the window can show. Each kind but `Code` has one tab at most.
+@derive(Copy, Eq) enum FileKind { Stage, Code, Dialogue, Animation, Cutscene, Model }
+
+// `has_drawer` says if the drawer below stands open while this file is in front.
+struct OpenFile { kind: FileKind, path: str, has_drawer: bool }
+
+struct OpenFiles {
+    rows: Vec<OpenFile> = []
+    at: u64 = 0
+    // Source files that are open behind another one, with their edits and the place of their caret.
+    parked: Vec<CodePanel> = []
+    // Since when the undo button is held, and where it stands.
+    held: Option<(u64, ui.Rect)> = .None
+}
+
+enum FileTabMsg { Show(u64), Close(u64), Save, Drawer, PressUndo(ui.Rect), ReleaseUndo }
+
+// The file that the older parts of the window have in front.
+fn Editor.front_file(editor: Editor) -> (FileKind, str) {
+    if editor.panels.code.shown { return (.Code, editor.panels.code.place.file.clone()) }
+    match editor.open_left {
+        "animation" => (.Animation, editor.panels.animation.body.clone())
+        "dialogue" => (.Dialogue, if editor.panels.dialogue.work.opened != "" { editor.panels.dialogue.work.opened.clone() } else { "Dialogue" })
+        "viewer" => (.Model, if editor.panels.viewer.path != "" { editor.panels.viewer.path.clone() } else { "Model" })
+        "timeline" => (.Cutscene, cutscenes.TIMELINE_FILE)
+        _ => (.Stage, if editor.panels.level.list is .Some(level) { level.file.clone() } else if editor.project is .Some(index) { editor.projects[index].name.clone() } else { "Game" })
+    }
+}
+
+fn Editor.front_kind(editor: Editor) -> FileKind { editor.front_file().0 }
+
+// Every part of the window, and an agent too, can bring something to the front. The tabs follow after each message.
+fn Editor.follow_files(mut editor: Editor) {
+    if editor.project.is_none() { editor.files = OpenFiles {}; return }
+    let (kind, path) = editor.front_file()
+    let current = editor.panels.code.place.file.clone()
+    let kept: Vec<str> = [panel.place.file.clone() for panel in editor.files.parked]
+    editor.files.rows.retain({ row => row.kind != .Code || row.path == current || kept.contains(row.path) })
+    let found = editor.files.rows.find_index({ row => row.kind == kind && (kind != .Code || row.path == path) })
+    if found is .Some(at) {
+        editor.files.rows[at].path = move path
+        editor.files.at = at
+    } else {
+        editor.files.rows.push(OpenFile { kind, path, has_drawer: kind == .Stage })
+        editor.files.at = editor.files.rows.len() - 1
+    }
+}
+
+fn Editor.has_drawer(editor: Editor) -> bool { editor.files.at < editor.files.rows.len() && editor.files.rows[editor.files.at].has_drawer }
+
+fn Editor.show_drawer(mut editor: Editor, is_shown: bool) { if editor.files.at < editor.files.rows.len() { editor.files.rows[editor.files.at].has_drawer = is_shown } }
+
+fn Editor.receive_file_tab(mut editor: Editor, mut bench: workbench.Workbench, msg: FileTabMsg, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match msg {
+        .Show(index) => if index < editor.files.rows.len() { editor.show_file(index) }
+        .Close(index) => {
+            if index >= editor.files.rows.len() { return }
+            let row = editor.files.rows[index].clone()
+            if row.kind == .Code {
+                editor.show_file(index)
+                return editor.receive_code(mut bench, .Close, mut commands)
+            }
+            if editor.files.rows.len() == 1 { return }
+            let _ = (try { editor.files.rows.remove(index)? }).ok()
+            if editor.files.at == index { editor.show_file(std.num.min(index, editor.files.rows.len() - 1)) }
+        }
+        .Save => editor.save_front(mut bench, mut commands)
+        .Drawer => editor.show_drawer(!editor.has_drawer())
+        .PressUndo(area) => { editor.files.held = .Some((editor.ticks, area)) }
+        .ReleaseUndo => if editor.files.held.take().is_some() { editor.receive_history(bench, .Undo) }
+    }
+}
+
+// Called with each tick. The list opens while the button is still down.
+fn Editor.watch_undo(mut editor: Editor) {
+    let .Some((since, area)) = editor.files.held else { return }
+    if editor.ticks < since + HOLD_TICKS { return }
+    editor.files.held = .None
+    editor.menu = .Some(OpenMenu { kind: .Undo, area })
+}
+
+priv fn Editor.show_file(mut editor: Editor, index: u64) {
+    let row = editor.files.rows[index].clone()
+    if row.kind == .Code {
+        if !editor.bring_code(row.path) { return }
+        editor.show_code()
+        return
+    }
+    editor.panels.code.shown = false
+    match row.kind {
+        .Animation => editor.turn_to_panel(ANIMATION)
+        .Dialogue => editor.turn_to_panel(DIALOGUE)
+        .Cutscene => editor.turn_to_panel(TIMELINE)
+        .Model => editor.turn_to_panel(VIEWER)
+        _ => editor.turn_to_panel(if editor.panels.level.list.is_some() { LEVEL } else { SCENE })
+    }
+}
+
+// Puts an open source file in front of the others and keeps the one that was there. False for a file that is not open.
+fn Editor.bring_code(mut editor: Editor, file: str) -> bool {
+    if editor.panels.code.place.file == file { return true }
+    let .Some(at) = editor.files.parked.find_index({ panel => panel.place.file == file }) else { return false }
+    let .Ok(next) = try { editor.files.parked.remove(at)? } else { return false }
+    editor.park_code()
+    editor.panels.code = move next
+    true
+}
+
+fn Editor.park_code(mut editor: Editor) {
+    if editor.panels.code.place.file == "" { return }
+    editor.panels.code.dragging = false
+    editor.files.parked.push(std.mem.replace(mut editor.panels.code, CodePanel {}))
+}
+
+// Command-S writes all that belongs to the file in front.
+priv fn Editor.save_front(mut editor: Editor, mut bench: workbench.Workbench, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if editor.panels.material.changed && editor.is_open(MATERIAL) { return editor.receive_material(bench, .Save) }
+    if editor.panels.particles.changed && editor.is_open(PARTICLES) { return editor.receive_particles(bench, .Save) }
+    match editor.front_kind() {
+        .Code => editor.receive_code(mut bench, .Save, mut commands)
+        .Dialogue => editor.receive_dialogue(bench, .Save)
+        .Cutscene => editor.receive_timeline(bench, .Save)
+        .Animation => if editor.has_unsaved_file(.Animation, "") { editor.receive_animation(.GiveToGame) }
+        .Model => ()
+        .Stage => {
+            if editor.panels.terrain.changed() { editor.receive_terrain(bench, .Save) }
+            if editor.panels.level.list.is_some() { editor.receive_level(.Save) }
+        }
+    }
+}
+
+fn Editor.has_unsaved_file(editor: Editor, kind: FileKind, path: str) -> bool {
+    match kind {
+        .Code => if editor.panels.code.place.file == path { editor.panels.code.source.dirty } else { editor.files.parked.any({ panel => panel.place.file == path && panel.source.dirty }) }
+        .Dialogue => editor.panels.dialogue.work.is_changed()
+        .Cutscene => editor.panels.timeline.changed || editor.panels.timeline.editing
+        .Animation => !editor.panels.animation.clips.is_empty() && !editor.panels.animation.clips[0].clips.is_empty() && editor.panels.animation.clips[0].entry().waits_for_game()
+        .Model => false
+        .Stage => editor.has_unsaved(editor.game) || editor.panels.terrain.changed()
+    }
+}
+
+fn file_kind_symbol(kind: FileKind) -> str { match kind { .Stage => "mountain.2", .Code => "chevron.left.forwardslash.chevron.right", .Dialogue => "text.bubble", .Animation => "figure.walk", .Cutscene => "film", .Model => "cube" } }
+
+fn Editor.draw_file_tabs(editor: Editor, mut v: ui.View<Msg>) {
+    v.row("files", ui.Box { style: filled(mut v, WINDOW), h: .Fixed { pt: FILE_BAR - 1.0 }, align: .Center }) { mut v =>
+        v.row("tabs", ui.Box { style: v.style(ui.Style { clip_children: true }), h: .Fill }) { mut v =>
+            for i in 0..editor.files.rows.len() {
+                let row: view OpenFile = editor.files.rows[i]
+                let is_front = i == editor.files.at
+                let name = last_part(row.path)
+                let is_changed = editor.has_unsaved_file(row.kind, row.path)
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                    v.stack("tab", ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                        let id = v.scope_id().child("show")
+                        let ground = color(if is_front { PANEL } else { WINDOW })
+                        let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ground), hover_bg: .Some(color(PANEL)), pressed_bg: .Some(color(PANEL)), pad: ui.Insets.zero(), focus_for: id })
+                        v.button_box("show", name, .Fill, .Fill, style, .FileTab(.Show(i)))
+                        v.describe(if is_front { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        v.row("face", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } }), w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            v.row("words", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                v.decorative()
+                                symbol(mut v, "sign", file_kind_symbol(row.kind), 14.0, 11.0, if is_front { INK } else { QUIET })
+                                word(mut v, "name", name, TEXT_SIZE, if is_front { INK } else { QUIET })
+                            }
+                            if is_changed { symbol(mut v, "dot", "circle.fill", 15.0, 7.0, AMBER) } else { close_button(mut v, "Close $name", .FileTab(.Close(i))) }
+                        }
+                    }
+                    upright_hairline(mut v, "edge")
+                }
+            }
+        }
+        let state = editor.history_state()
+        symbol_button(mut v, "undo", "arrow.uturn.backward", "Undo", false, !state.busy && state.position > 0, .History(.Undo), "⌘Z", QUIET, .Hold)
+        symbol_button(mut v, "redo", "arrow.uturn.forward", "Redo", false, !state.busy && state.position < state.steps.len(), .History(.Redo), "⇧⌘Z")
+        v.spacer("end", .Fixed { pt: 4.0 }, .Fill)
+    }
+    hairline(mut v, "files_line")
+}
+
+// A short press undoes one step, and a long one opens the list of all steps.
+fn holds_undo(mut v: ui.View<Msg>) {
+    v.on_input({ move event => match event.kind {
+        .Down { button: .Left, .. } => .Send(.FileTab(.PressUndo(event.rect)))
+        .Up { .. } => .Send(.FileTab(.ReleaseUndo))
+        _ => .Pass
+    } })
+}
+
+priv fn close_button(mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    v.stack("close", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 } }) { mut v =>
+        let id = v.scope_id().child("action")
+        let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LIFTED)), pressed_bg: .Some(color(HOVER)), radius: 4.0, pad: ui.Insets.zero(), focus_for: id })
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        v.row("face", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v, "sign", "xmark", 15.0, 8.0, FAINT)
+        }
+    }
+}
