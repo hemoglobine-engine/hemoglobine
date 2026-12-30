@@ -1,0 +1,191 @@
+namespace water
+
+// Square pictures of water whose sides join, so one of them covers any surface. Each is `size * size` pixels of red, green, blue and alpha, row by row, with x along a row and z from row to row. The same arguments always give the same bytes.
+//
+// A byte of a direction holds 128 + 127 * value, so 128 is exactly 0. Read it as (byte - 128) / 127.
+// - A picture of waves holds the unit normal of the surface: red its x, green its z, blue its y (up).
+// - A picture of the current holds the unit direction of the flow, red its x and green its z, and in blue the speed as byte / 255, from 0 for still water to 1 for the fastest current of the game. The direction has length 1 also where the speed is 0.
+// The alpha is always 255.
+
+// The finest of the four waves has 8 crests along a side, and a wave needs two pixels.
+pub const MIN_PICTURE_SIZE: u64 = 16
+
+// `x` and `z` count the crests along each side. Whole numbers join at the sides, and whole `turns` join the end of a loop to its start.
+@derive(Copy) priv struct Ripple { x: f32, z: f32, turns: f32 }
+priv const RIPPLES: [Ripple; 4] = [Ripple { x: 3.0, z: 2.0, turns: 1.0 }, Ripple { x: 5.0, z: -3.0, turns: -2.0 }, Ripple { x: 2.0, z: 7.0, turns: 3.0 }, Ripple { x: 8.0, z: -5.0, turns: -1.0 }]
+// The shares of the four waves and of the noise in the height. Together they reach 1.
+priv const RIPPLE_SHARE: f32 = 0.6
+priv const NOISE_SHARE: f32 = 0.8
+priv const NOISE_CELLS: u32 = 8
+priv const NOISE_OCTAVES: u32 = 4
+priv const CURRENT_CELLS: u32 = 4
+// The direction comes from a slope, in which each octave counts as much as the first one. More than one would crumble the bends.
+priv const PATH_OCTAVES: u32 = 1
+priv const SPEED_OCTAVES: u32 = 3
+// How much the speed of the current changes from place to place.
+priv const SPEED_RANGE: f32 = 0.6
+
+// The tilt of small waves. `strength` is the greatest height that a crest can have above still water, as a share of the side that the picture covers.
+pub fn wave_picture(size: u64, seed: u32, strength: f32) -> Vec<u8> {
+    assert size >= MIN_PICTURE_SIZE && strength.is_finite() && strength >= 0.0
+    tilt_picture(wave_heights(size, seed, tiled_noise(size, seed, "waves", NOISE_CELLS, NOISE_OCTAVES)), size, strength)
+}
+
+// The same waves in motion. The last picture leads back to the first one, and the first one is `wave_picture`. The fastest wave turns three times in a loop. A blend halfway between two pictures lowers it to cos(3 * pi / count): 0.83 with 16 pictures, and 0.96 with 32.
+pub fn wave_loop(count: u64, size: u64, seed: u32, strength: f32) -> Vec<Vec<u8>> {
+    let frames = WaveLoop.new(count, size, seed, strength)
+    [frames.picture(i) for i in 0..count]
+}
+
+// Keep the two noise fields across pictures. A file exporter needs only one frame in memory at a time.
+pub struct WaveLoop {
+    priv count: u64
+    priv size: u64
+    priv seed: u32
+    priv strength: f32
+    priv noise: Vec<f32>
+    priv later_noise: Vec<f32>
+}
+
+pub fn WaveLoop.new(count: u64, size: u64, seed: u32, strength: f32) -> WaveLoop {
+    assert count >= 1 && size >= MIN_PICTURE_SIZE && strength.is_finite() && strength >= 0.0
+    WaveLoop {
+        count, size, seed, strength
+        noise: tiled_noise(size, seed, "waves", NOISE_CELLS, NOISE_OCTAVES)
+        later_noise: tiled_noise(size, seed, "later waves", NOISE_CELLS, NOISE_OCTAVES)
+    }
+}
+
+pub fn WaveLoop.picture(frames: WaveLoop, i: u64) -> Vec<u8> {
+    assert i < frames.count
+    let turn = i.to_f32() / frames.count.to_f32()
+    // Two fields on a circle change at an even pace and close after one turn.
+    let (sine, cosine) = std.f32.sin_cos(std.f32.TAU * turn)
+    let mixed: Vec<f32> = Vec.with_capacity(frames.noise.len())
+    for k in 0..frames.noise.len() { mixed.push(frames.noise[k] * cosine + frames.later_noise[k] * sine) }
+    tilt_picture(wave_heights(frames.size, frames.seed, mixed, turn), frames.size, frames.strength)
+}
+
+// The direction and speed of a current that bends and never runs into itself, because it follows the contour lines of a noise. `base_speed` goes from 0 to 1, and the speed changes by up to half of `SPEED_RANGE` around it, but never below 0 or above 1.
+pub fn current_picture(size: u64, seed: u32, base_speed: f32) -> Vec<u8> {
+    assert size >= MIN_PICTURE_SIZE && base_speed >= 0.0 && base_speed <= 1.0
+    let heights = tiled_noise(size, seed, "current path", CURRENT_CELLS, PATH_OCTAVES)
+    let speeds = tiled_noise(size, seed, "current speed", CURRENT_CELLS, SPEED_OCTAVES)
+    let pixels: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for row in 0..size { for col in 0..size {
+        let (rise_x, rise_z) = rise_at(heights, size, col, row)
+        let length = std.f32.sqrt(rise_x * rise_x + rise_z * rise_z)
+        let (x, z) = if length > 0.0 { (-rise_z / length, rise_x / length) } else { (1.0f32, 0.0f32) }
+        pixels.push(direction_byte(x))
+        pixels.push(direction_byte(z))
+        pixels.push((255.0 * std.f32.clamp(base_speed + SPEED_RANGE * speeds[row * size + col], 0.0, 1.0)).round().to_u8())
+        pixels.push(255)
+    } }
+    pixels
+}
+
+// How long a loop takes when its waves keep the speed of deep water: angular frequency = sqrt(g * k), as in shaders/water_waves.slang. Whole turns cannot fit all four waves, so it is the mean of the four.
+pub fn wave_loop_seconds(tile_meters: f32) -> f32 {
+    let sum: f32 = 0.0
+    for ripple in RIPPLES { sum += ripple.turns.abs() * std.f32.TAU / std.f32.sqrt(GRAVITY * ripple.wave_number(tile_meters)) }
+    sum / RIPPLES.len().to_f32()
+}
+
+// The speed of the longest of the four waves in deep water, in metres per second.
+pub fn wave_drift_speed(tile_meters: f32) -> f32 { std.f32.sqrt(GRAVITY / RIPPLES[0].wave_number(tile_meters)) }
+
+priv fn Ripple.wave_number(ripple: Ripple, tile_meters: f32) -> f32 { std.f32.TAU * std.f32.sqrt(ripple.x * ripple.x + ripple.z * ripple.z) / tile_meters }
+
+// The height of each pixel, from -1 to 1. `turn` is the place in the loop, from 0 to 1.
+priv fn wave_heights(size: u64, seed: u32, noise: [f32], turn: f32 = 0.0) -> Vec<f32> {
+    let starts: Vec<f32> = [rand.hash_range(seed, "wave start", i.to_u32(), 0.0, std.f32.TAU) for i in 0..RIPPLES.len()]
+    let heights: Vec<f32> = Vec.with_capacity(size * size)
+    for row in 0..size {
+        let v = (row.to_f32() + 0.5) / size.to_f32()
+        for col in 0..size {
+            let u = (col.to_f32() + 0.5) / size.to_f32()
+            let sum: f32 = 0.0
+            for i in 0..RIPPLES.len() {
+                let ripple = RIPPLES[i]
+                sum += std.f32.sin(std.f32.TAU * (ripple.x * u + ripple.z * v + ripple.turns * turn) + starts[i])
+            }
+            heights.push(RIPPLE_SHARE * sum / RIPPLES.len().to_f32() + NOISE_SHARE * noise[row * size + col])
+        }
+    }
+    heights
+}
+
+priv fn tilt_picture(heights: [f32], size: u64, strength: f32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for row in 0..size { for col in 0..size {
+        let (rise_x, rise_z) = rise_at(heights, size, col, row)
+        let slope_x = rise_x * strength
+        let slope_z = rise_z * strength
+        let up = 1.0 / std.f32.sqrt(slope_x * slope_x + slope_z * slope_z + 1.0)
+        pixels.push(direction_byte(-slope_x * up))
+        pixels.push(direction_byte(-slope_z * up))
+        pixels.push(direction_byte(up))
+        pixels.push(255)
+    } }
+    pixels
+}
+
+// How much the values rise along x and z, for one side of the picture. The neighbour of the last pixel is the first one, so no side has a seam.
+priv fn rise_at(values: [f32], size: u64, col: u64, row: u64) -> (f32, f32) {
+    let along_x = values[row * size + (col + 1) % size] - values[row * size + (col + size - 1) % size]
+    let along_z = values[(row + 1) % size * size + col] - values[(row + size - 1) % size * size + col]
+    let scale = 0.5 * size.to_f32()
+    (along_x * scale, along_z * scale)
+}
+
+priv fn direction_byte(value: f32) -> u8 { (128.0 + 127.0 * std.f32.clamp(value, -1.0, 1.0)).round().to_u8() }
+
+// Noise from -0.5 to 0.5. Each octave has half the cells of the next one and twice its height.
+priv fn tiled_noise(size: u64, seed: u32, name: str, cells: u32, octaves: u32) -> Vec<f32> {
+    let values: Vec<f32> = Vec.filled(size * size, 0.0)
+    let height: f32 = 0.5
+    let total: f32 = 0.0
+    let side = cells
+    for octave in 0..octaves {
+        total += height
+        // A cell below two pixels would only sparkle, so a small picture shows the large shapes of the big one.
+        if 2 * side.to_u64() <= size { add_noise(mut values, size, side, rand.hash_key_indexed(seed, name, octave), height) }
+        height *= 0.5
+        side *= 2
+    }
+    for i in 0..values.len() { values[i] = values[i] / total }
+    values
+}
+
+// Gradient noise: each corner of a cell has a slope in a direction from the seed. Noise from heights at the corners would be level along all lines of the cells, and a current would show them as straight edges.
+priv fn add_noise(mut values: Vec<f32>, size: u64, side: u32, seed: u32, height: f32) {
+    let slopes: Vec<math.Vec2> = Vec.with_capacity((side * side).to_u64())
+    for row in 0..side { for col in 0..side {
+        let (sine, cosine) = std.f32.sin_cos(std.f32.TAU * rand.hash_triple(col, row, seed))
+        slopes.push(math.Vec2.new(cosine, sine))
+    } }
+    // Four slopes of length 1 that all rise to the middle of a cell reach sqrt(0.5) there.
+    let scale = height * std.f32.sqrt(0.5)
+    let cells_per_pixel = side.to_f32() / size.to_f32()
+    for row in 0..size {
+        let z = (row.to_f32() + 0.5) * cells_per_pixel
+        let top = z.floor().to_u32()
+        // The cells go around the picture.
+        let bottom = (top + 1) % side
+        let down = z - z.floor()
+        let share_z = fade(down)
+        for col in 0..size {
+            let x = (col.to_f32() + 0.5) * cells_per_pixel
+            let left = x.floor().to_u32()
+            let right = (left + 1) % side
+            let across = x - x.floor()
+            let share_x = fade(across)
+            let above = std.f32.lerp(slopes[(top * side + left).to_u64()].dot(math.Vec2.new(across, down)), slopes[(top * side + right).to_u64()].dot(math.Vec2.new(across - 1.0, down)), share_x)
+            let below = std.f32.lerp(slopes[(bottom * side + left).to_u64()].dot(math.Vec2.new(across, down - 1.0)), slopes[(bottom * side + right).to_u64()].dot(math.Vec2.new(across - 1.0, down - 1.0)), share_x)
+            values[row * size + col] = values[row * size + col] + scale * std.f32.lerp(above, below, share_z)
+        }
+    }
+}
+
+// Perlin, "Improving Noise", 2002. Its second derivative is 0 at both ends, so the tilt has no creases along the cells.
+priv fn fade(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }

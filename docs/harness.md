@@ -54,7 +54,7 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Left | Above, the scene: the objects of the game, its level if it has one, the animations, and the tab Dialogue with the talks and asides of a dialogue file. Below, the files of the project. Text files open in the centre. Media files open in their usual application |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
 | Right | Agents chat and game activity, object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation. Preview, which plays a talk, belongs to the tab Dialogue |
-| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, the Speed frame history and the Memory history of streamed bytes |
+| Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, the Speed frame history with the recorded percentiles, and the Memory history of streamed bytes |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
@@ -299,6 +299,14 @@ A picture does not go through the socket. The answer of `look` names a shared su
 A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same, but only for a game that the agent started itself. Changes in a game of the editor belong to the person.
 
 A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
+
+## Percentiles of processor times
+
+Send `record_timings` with `{"on":true}` to record how long each processor part of a frame takes. Send `{"on":false}` to stop and `{"clear":true}` to drop what is recorded. A recording that starts again continues with the same samples. While it is off, nothing is stored.
+
+`timings` returns the parts in the order of the tab Speed. `count` is the number of samples of a part since the last clear, with one sample for each frame in which the part ran. `stats` has the mean, P50, P95 and P99 of its last 2,048 samples. Each percentile is the smallest sample that this share of the samples does not exceed, so it is always a measured time. `worst_ns` covers the whole recording, including samples that have left the store. Add `{"samples":true}` for the stored samples, with the oldest first. All times are in nanoseconds.
+
+The game sorts only to answer `timings`. For a clean recording, stop it before you ask. The tab Speed asks with `since` for the newer samples twice a second and computes the same numbers in the editor. Its buttons are Record, Stop recording and Clear recording. The editor action `measure` presses them with the name `record`, `stop` or `clear`.
 
 ## Measuring a Mac window
 
