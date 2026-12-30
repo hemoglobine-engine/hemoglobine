@@ -385,6 +385,24 @@ let render_settings = flat_renderer.RenderSettings { edge_wear: 1.0, joint_grime
 - A band that is narrower than half a pixel is not drawn. At a picture height of 1000 pixels and a lens of 60 degrees the edge band ends about 5.5 m from the eye and the joint band about 35 m.
 - The preset Low turns both bands off.
 
+## Wear on open faces
+
+Plain walls, floors and metal parts can look used without a texture and without texture coordinates. The renderer makes three patterns and one large pattern of dirt on the graphics card, once, before its first frame. It lays them over still models by their place in the world. Walls show pores, uneven tone and a few cracks. A material with more than 0.35 of metal shows grain, dents and tarnish. An upward face shows the grit and the cracks of a ground. Walls also get vertical streaks of rain, and dirt at their foot up to about 1.6 m above the ground.
+
+```blood
+let wall = app.renderer.instances.add(model_renderer.ModelInstance { model, position, wear: true })
+let render_settings = flat_renderer.RenderSettings { wear_color: 1.0, wear_roughness: 1.0, wear_relief: 1.0 }
+```
+
+- `wear` of an instance says that its solid surfaces take the wear. It is false unless the game sets it. The pattern stands still in the world, so an instance with `is_moving`, with a pose or with `is_character` takes none. Leave `wear` away from a model that the game moves in another way, such as a door, or the pattern slides over it.
+- `wear_color`, `wear_roughness` and `wear_relief` are the strengths for the whole picture. Colour and roughness go from 0 to 1 and relief from 0 to 2. At 0 a part is off. All are 0 unless the game sets them, and then the picture is the same as without the wear.
+- `wear_size` is the size of a pattern in metres, 1.5 without another number. A pore is a hundredth of it, 15 mm, which air voids of concrete usually do not exceed (ACI 309.2R-98). The dirt is six times as large, and it shifts the pattern from place to place so that no crack comes back after each repeat.
+- The pattern knows metal, upward faces and everything else, and no wood. Leave `wear` away from wooden things and from lawns, or they get the pores and cracks of concrete.
+- `ground_height` says where the walls stand. A rules game takes the height of its field.
+- A game with levels needs no code. Each kind of `kinds.json` takes the wear unless its row says `"wear": false`. The `light` table of a level file holds `"wear_size"`, `"wear_color"`, `"wear_roughness"` and `"wear_relief"`.
+- In the editor the Light panel has the four sliders below Joint grime. Keep in level writes them into the level.
+- Formulas and numbers are those of [SANG](https://github.com/96Ems/SANG/blob/5d13ed9b1c3b3acdb5fed8f4c5ce674d9e986767/sang/gpu_wgsl_env.blood#L602).
+
 What the bands do not do:
 
 - An edge band shows where both faces are in the picture, and where a face ends against something farther away. In the second case it has half its strength and no turned normal.

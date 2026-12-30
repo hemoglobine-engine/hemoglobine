@@ -193,3 +193,13 @@
     default: return image.SampleLevel(tile_sampler_slot, uv, 0);
     }
 }
+
+// One layer of an array that repeats.
+[ForceInline] float4 sample_tile_layer(Texture2DArray<float4> image, float2 uv, uint layer, float mip_level) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler tile_sampler(filter::linear, mip_filter::linear, address::repeat);");
+        __intrinsic_asm "$0.sample(tile_sampler, $1, $2, level($3))";
+    default: return image.SampleLevel(tile_sampler_slot, float3(uv, layer), mip_level);
+    }
+}

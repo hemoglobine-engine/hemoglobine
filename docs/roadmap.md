@@ -62,6 +62,7 @@ These files must compile without an edit. So every public call that they use kee
 | The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang` | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
 | Worn edges and grime in joints | `flat_renderer_edges.slang` | `edged`. A model instance asks for them with `SURFACE_TAKES_EDGE_BANDS` in the alpha of the material target |
+| Wear on open faces | `flat_renderer_wear.slang`, `wear_patterns.slang` | `worn`. A model instance asks for it with `SURFACE_TAKES_WEAR` in the alpha of the material target |
 | Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
 | The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |

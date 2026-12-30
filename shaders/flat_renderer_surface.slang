@@ -18,6 +18,8 @@ static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STAN
 // Landscape has fixed dielectric optics, so its optics target can carry
 // height, slope eligibility, local curvature and signed brush correction.
 static const uint SURFACE_GROUND = 16;
+// The instance of a model takes the wear of open faces, see flat_renderer_wear.slang.
+static const uint SURFACE_TAKES_WEAR = 32;
 
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }

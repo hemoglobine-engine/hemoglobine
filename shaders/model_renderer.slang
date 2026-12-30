@@ -15,11 +15,17 @@ CastV solid_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
     return o;
 }
 
-[shader("fragment")]
-SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+// The alpha of the material target also says that the instance takes wear.
+[ForceInline] SurfaceOutput with_wear(SurfaceOutput surface, uint flags) {
+    if ((flags & INSTANCE_WEAR) != 0) surface.material.a += SURFACE_TAKES_WEAR / 255.0;
+    return surface;
+}
 
 [shader("fragment")]
-SurfaceOutput textured_surface_fs(TexturedVertex in) { return moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+SurfaceOutput solid_surface_fs(SolidV in) { return with_wear(moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags); }
+
+[shader("fragment")]
+SurfaceOutput textured_surface_fs(TexturedVertex in) { return with_wear(moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags); }
 
 // For a pass that has only the first two surface targets.
 struct Surface { float4 normal : SV_Target0; float4 tint : SV_Target1; };
@@ -63,7 +69,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 [ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
     float3 numbers = occlusion_roughness_metal(in.uv);
     // A material with a thickness gets the light through its body in `material_light_fs`, so it writes no light of a thin leaf.
-    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
+    return with_wear(material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags);
 }
 
 [shader("fragment")]
