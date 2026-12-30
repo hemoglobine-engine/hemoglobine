@@ -1,0 +1,216 @@
+namespace animation_check
+
+pub struct LimbRange { pub limb: str, pub degrees: f32 }
+
+// RIG-7: neighbours that share skin turn against each other about the limb by at most this much.
+priv const MOST_TWIST: f32 = 60.0
+
+priv fn Replay.goes_past(replay: Replay, dof: u64, limit: f32, way: f32) -> bool {
+    for f in 0..replay.played.count { if (replay.played.angles[f * replay.played.width + dof] - limit) * way > HINGE_SLACK { return true } }
+    false
+}
+
+// The ranges of a joint form a convex body, and between two frames the angles go straight. So a clip whose frames are legal is legal all the time, and only the others are looked at more closely.
+fn note_limits(rig: armature.Skeleton, replay: Replay, mut found: Vec<Found>) {
+    let values: Vec<f32> = Vec.with_capacity(replay.count)
+    for bone in rig.bones {
+        if bone.derived() { continue }
+        for d in bone.dofs {
+            if d == armature.NONE { continue }
+            let dof = rig.dofs[d.to_u64()]
+            for way in [1.0f32, -1.0f32] {
+                let limit = if way > 0.0 { dof.hi } else { dof.lo }
+                if !replay.goes_past(d.to_u64(), limit, way) { continue }
+                values.clear()
+                for m in 0..replay.count { values.push((replay.angle(d.to_u64(), m) - limit) * way) }
+                for excess in replay.excesses(values, HINGE_SLACK) {
+                    let fault = replay.fault(.Limit, rig.dof_name(d.to_u64()), "", excess, limit * DEGREES, "degrees")
+                    fault.value = (limit + way * excess.value) * DEGREES
+                    found.push(Found { fault: move fault, over: excess.value / HINGE_SLACK })
+                }
+            }
+        }
+        note_cone(rig, replay, bone, mut values, mut found)
+    }
+}
+
+// How far a joint swings, and which share of its cone that is. An angle outside of its own range is a fault of its own, so it counts as nothing here.
+priv fn cone_at(rig: armature.Skeleton, replay: Replay, bone: armature.Bone, moment: u64, mut angles: [f32]) -> (f32, f32) {
+    let swing: f32 = 0.0
+    for k in 0..2 {
+        let d = bone.dofs[k].to_u64()
+        let x = replay.angle(d, moment)
+        angles[d] = std.f32.clamp(x, rig.dofs[d].lo, rig.dofs[d].hi)
+        if std.f32.abs(x - angles[d]) > HINGE_SLACK { return (0.0, 0.0) }
+        swing += x * x
+    }
+    (std.f32.sqrt(swing), rig.swing_share(angles, bone))
+}
+
+priv fn note_cone(rig: armature.Skeleton, replay: Replay, bone: armature.Bone, mut values: Vec<f32>, mut found: Vec<Found>) {
+    if bone.dofs[0] == armature.NONE || bone.dofs[1] == armature.NONE { return }
+    let angles = rig.rest_angles()
+    let is_out = false
+    for f in 0..replay.played.count { if cone_at(rig, replay, bone, f * replay.parts, mut angles).1 > 1.0 { is_out = true } }
+    if !is_out { return }
+    values.clear()
+    for m in 0..replay.count {
+        let (swing, share) = cone_at(rig, replay, bone, m, mut angles)
+        values.push(if share > 1.0 { swing - swing / share } else { 0.0 })
+    }
+    for excess in replay.excesses(values, HINGE_SLACK) {
+        let (swing, share) = cone_at(rig, replay, bone, excess.worst, mut angles)
+        let fault = replay.fault(.Limit, "${bone.name}.swing", "", excess, swing / share * DEGREES, "degrees")
+        fault.value = swing * DEGREES
+        found.push(Found { fault: move fault, over: excess.value / HINGE_SLACK })
+    }
+}
+
+// TIME-5: from one frame to the next no joint turns the long way round. The game goes straight from one stored angle to the next, so an angle that jumps by a whole turn spins the limb.
+fn note_flips(rig: armature.Skeleton, replay: Replay, mut found: Vec<Found>) {
+    let clip: view animation.Clip = replay.played
+    let w = clip.width
+    for bone in rig.bones {
+        if bone.derived() { continue }
+        let last: Option<u64> = .None
+        for f in 1..clip.count {
+            let before = clip.angles[(f - 1) * w..f * w]
+            let after = clip.angles[f * w..(f + 1) * w]
+            let (way, farthest, axis) = (0.0f32, 0.0f32, armature.NONE)
+            for d in bone.dofs {
+                if d == armature.NONE { continue }
+                let by = std.f32.abs(after[d.to_u64()] - before[d.to_u64()])
+                way += by
+                if by > farthest {
+                    farthest = by
+                    axis = d
+                }
+            }
+            // A joint cannot turn farther than its angles do together.
+            if way <= std.f32.PI { continue }
+            let dot = bone.turn(before).dot(bone.turn(after))
+            if dot >= 0.0 && farthest <= std.f32.PI { continue }
+            let by = if farthest > std.f32.PI { farthest } else { 2.0 * std.f32.acos(std.f32.clamp(dot, -1.0, 1.0)) }
+            let (from, to) = ((f - 1).to_f32() * clip.step, f.to_f32() * clip.step)
+            // A single wrong frame turns there and back. That is one fault.
+            if last is .Some(k) && f == k + 1 {
+                let known = found.len() - 1
+                found[known].fault.to = to
+                last = .Some(f)
+                continue
+            }
+            last = .Some(f)
+            let what = if farthest > std.f32.PI { rig.dof_name(axis.to_u64()) } else { bone.name.clone() }
+            found.push(Found { fault: ClipFault { kind: .Flip, what: move what, from, to, time: to, value: by * DEGREES, limit: 180.0, unit: "degrees" }, over: by / std.f32.PI })
+        }
+    }
+}
+
+// Two bones next to each other in the skin of a limb. `aim` is the way along the limb.
+@derive(Copy) priv struct SkinJoint { near: u32, far: u32, aim: math.Vec3 }
+
+// The bones on `parent` that take a share of the turn of `source`, from the near end of `parent` to its far end. On the right side `aim` points back to the body, so the distance tells their order.
+priv fn add_twisted(rig: armature.Skeleton, parent: u32, source: u32, mut order: Vec<u32>) {
+    let own = [i.to_u32() for i in 0..rig.bones.len() if rig.bones[i].parent == parent && rig.bones[i].twist_of == source]
+    own.sort_by { a, b =>
+        let (x, y) = (rig.bones[a.to_u64()].offset.length_sq(), rig.bones[b.to_u64()].offset.length_sq())
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    for i in own { order.push(i) }
+}
+
+// RIG-7: twist bones that turn back on their own bone lie before its far end, and those that turn with the next bone lie before that one.
+priv fn skin_joints(rig: armature.Skeleton, limb: armature.Limb) -> Vec<SkinJoint> {
+    let order: Vec<u32> = []
+    let above = rig.bones[limb.root.to_u64()].parent
+    if above != armature.NONE { order.push(above) }
+    for i in 0..limb.chain.len() {
+        add_twisted(rig, limb.chain[i], limb.chain[i], mut order)
+        order.push(limb.chain[i])
+        if i + 1 < limb.chain.len() { add_twisted(rig, limb.chain[i], limb.chain[i + 1], mut order) }
+    }
+    [SkinJoint { near: order[i - 1], far: order[i], aim: rig.bones[order[i].to_u64()].aim } for i in 1..order.len()]
+}
+
+fn note_twists(rig: armature.Skeleton, replay: Replay, mut found: Vec<Found>) {
+    let values: Vec<f32> = Vec.with_capacity(replay.count)
+    for limb in rig.limbs { for joint in skin_joints(rig, limb) {
+        values.clear()
+        for m in 0..replay.count {
+            let between = replay.at(m, joint.near).q.conjugate().mul(replay.at(m, joint.far).q)
+            values.push(std.f32.abs(armature.twist_angle(between, joint.aim)) * DEGREES)
+        }
+        for excess in replay.excesses(values, MOST_TWIST) {
+            found.push(Found { fault: replay.fault(.Twist, rig.bones[joint.far.to_u64()].name, rig.bones[joint.near.to_u64()].name, excess, MOST_TWIST, "degrees"), over: excess.value / MOST_TWIST })
+        }
+    } }
+}
+
+// The limit is that of a person, so it asks for a body with two feet and two hands.
+fn note_knees(rig: armature.Skeleton, replay: Replay, mut found: Vec<Found>) {
+    if rig.feet.len() != 2 || rig.hands.len() != 2 { return }
+    let most = MotionLimits {}.knee_twist
+    let values: Vec<f32> = Vec.with_capacity(replay.count)
+    for limb in rig.limbs {
+        if !rig.feet.any({ foot => foot.bone == limb.end }) { continue }
+        values.clear()
+        for m in 0..replay.count {
+            let knee = replay.at(m, limb.joint).p
+            let thigh = knee.sub(replay.at(m, limb.root).p).normalize_or_zero()
+            let shin = replay.at(m, limb.end).p.sub(knee).normalize_or_zero()
+            // A straight leg has no direction of its knee.
+            values.push(if angle_between(thigh, shin) > BENT_KNEE { angle_between(across(shin, thigh).neg(), front_of_leg(replay.at(m, 0), thigh)) } else { 0.0 })
+        }
+        for excess in replay.excesses(values, most) { found.push(Found { fault: replay.fault(.KneeOut, rig.bones[limb.joint.to_u64()].name, "", excess, most, "degrees"), over: excess.value / most }) }
+    }
+}
+
+// How far each joint turns in the whole clip, in radians.
+priv fn turned(clip: animation.Clip) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(clip.width)
+    for d in 0..clip.width {
+        let (least, most) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+        for f in 0..clip.count {
+            let x = clip.angles[f * clip.width + d]
+            least = std.f32.min(least, x)
+            most = std.f32.max(most, x)
+        }
+        out.push(most - least)
+    }
+    out
+}
+
+// The farthest turn of a joint between the root of a limb and its end.
+priv fn limb_turn(rig: armature.Skeleton, limb: armature.Limb, turned: [f32]) -> f32 {
+    let out: f32 = 0.0
+    for bone in limb.chain { for d in rig.bones[bone.to_u64()].dofs { if d != armature.NONE { out = std.f32.max(out, turned[d.to_u64()]) } } }
+    out
+}
+
+// How far each limb moves in a clip.
+pub fn limb_ranges(rig: armature.Skeleton, clip: animation.Clip) -> Vec<LimbRange> {
+    if clip.count == 0 { return [] }
+    let turns = turned(clip)
+    [LimbRange { limb: limb.name.clone(), degrees: limb_turn(rig, limb, turns) * DEGREES } for limb in rig.limbs]
+}
+
+// WORK-12: a limb that stands still in a body that moves. A foot that stands on the ground from the first frame to the last one holds its leg.
+fn note_frozen(rig: armature.Skeleton, clip: animation.Clip, options: GateOptions, mut found: Vec<Found>) {
+    let turns = turned(clip)
+    for limb in rig.limbs {
+        let own = limb_turn(rig, limb, turns)
+        if own > HINGE_SLACK || options.held_limbs.contains(limb.name) || clip.stands_on(rig, limb.end) { continue }
+        let is_moving = false
+        for d in 0..rig.dofs.len() {
+            let is_turn = match rig.dofs[d].axis { .Flex | .Side | .Twist => true, .MoveX | .MoveY | .MoveZ => false }
+            if is_turn && turns[d] > HINGE_SLACK && !rig.under(rig.dofs[d].bone, limb.root) { is_moving = true }
+        }
+        if is_moving { found.push(Found { fault: ClipFault { kind: .Frozen, what: limb.name.clone(), to: clip.duration(), value: own * DEGREES, limit: HINGE_SLACK * DEGREES, unit: "degrees" }, over: 1.0 }) }
+    }
+}
+
+// `Clip.stands_all_the_time` for one foot.
+priv fn animation.Clip.stands_on(clip: animation.Clip, rig: armature.Skeleton, bone: u32) -> bool {
+    let edge = 1.5 * clip.step
+    clip.contacts.any({ c => c.foot.to_u64() < rig.feet.len() && rig.feet[c.foot.to_u64()].bone == bone && c.from <= edge && c.to >= clip.duration() - edge })
+}
