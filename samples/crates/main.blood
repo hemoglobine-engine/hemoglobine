@@ -5,6 +5,12 @@ crates                  move boxes, open a gate and break a wall
   W A S D               move
   left mouse button     throw a ball at the pointer
   E                     trigger an explosion at the pointer
+  --gravity             compare four undamped balls at different gravity scales,
+                        then let a wind and a flood wake the lighter crates
+  --locks               add crates that cannot tip over, leave a line or move
+  --forces              add bodies under steady forces and torques
+  --mixing              slide crates and drop and roll balls on slabs that mix
+                        friction and bounciness by each rule
   --yard                widen the view and add four conveyors carrying 12 crates
                         on 576 independently driven rollers
   --course              add the sweep course: fast boxes over ridges and
@@ -91,6 +97,15 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     let app = application.App.new(config)?
     let world = new_world()
     let game = Game.new(world)
+    let gravity = if std.os.args().contains("--gravity") { GravityTrial.new(mut game) } else { GravityTrial {} }
+    let locks = if std.os.args().contains("--locks") { LockTrial.new(mut game) } else { LockTrial {} }
+    let forces: Vec<Probe> = if std.os.args().contains("--forces") { game.install_forces() } else { [] }
+    let with_mixing = std.os.args().contains("--mixing")
+    let mixing = Mixing.new()
+    if with_mixing {
+        mixing.install(mut game)
+        std.sys.Stdio.eprintln("mixing reused ${mixing.reused}")
+    }
     let course = Course.new()
     let course_view = CourseView {}
     let trace = YardTrace {}
@@ -117,13 +132,21 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
             game.act(input.action)
             // A search for the shortest replay of this event looks for the line.
             if had_wall && !game.is_wall_standing() { std.sys.Stdio.eprintln("$TITLE step ${game.step_count + 1}: The wall broke") }
+            game.push_probes(forces)
+            if with_mixing { mixing.add_late(mut game) }
             if physics.enabled() { physics.begin(mut game.bodies) }
+            gravity.flow(mut game, world, app.steps.seconds)
+            locks.blow(mut game, world, app.steps.seconds)
             game.step(world, input.direction, app.steps.seconds)
             if prints_fingerprint { std.sys.Stdio.eprintln("character step=${game.step_count} fingerprint=${game.figure.fingerprint()}") }
             if physics.enabled() && physics.record(game.bodies, app.steps.seconds, game.hits[first_hit..]) is .Some(row) {
                 let record = CratesStep { rigid: move row, wall: game.wall.clone(), net: game.net.save() }
                 std.sys.Stdio.eprintln("physics ${std.json.encode(record)}")
             }
+            gravity.report(game)
+            locks.report(game)
+            if with_mixing { for line in mixing.step(game, world, app.steps.seconds) { std.sys.Stdio.eprintln(line) } }
+            for probe in forces { std.sys.Stdio.eprintln("forces ${probe.line(game.bodies, game.step_count)}") }
             if measure_yard { trace.capture(game) }
             if with_yard && is_script && game.step_count == 1 { std.sys.Stdio.eprintln(display.yard_report(game)) }
             if with_course { course.step(app.steps.seconds) }
@@ -140,16 +163,25 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         if tape.is_finished() { app.input.quit_requested = true }
         play_hits(mut app, game.hits, hit_sound)
         display.update(game, shapes, mut app.renderer.instances, app.steps.fraction, app.steps.seconds)
+        if with_mixing { mixing.show(shapes, mut app.renderer.instances, app.steps.fraction) }
         if with_course { course_view.update(course, shapes, mut app.renderer.instances, app.steps.fraction) }
         let player = game.figure_position(app.steps.fraction)
         let focus_point = if with_course { COURSE_VIEW_FOCUS } else if with_yard { player.scale(0.4) } else { player }
         // Sweep course camera from plan 11 S4. The pitch and field of view match the yard.
         let view = if with_course { camera.Camera.orbit(focus_point, 0.0, 52.0, 60.0, 46.0) } else if with_yard { camera.Camera.orbit(focus_point, 0.0, 52.0, 26.0, 46.0) } else { camera.Camera.orbit(focus_point, 0.0, 38.0, 20.0, 40.0) }
+        if with_mixing {
+            // Centre the view between the five columns, above the three rows of slabs.
+            view = camera.Camera.orbit(math.Vec3.new(2.4, 0.0, 7.0), 0.0, 56.0, 20.0, 40.0)
+        }
         let _ = app.begin_scene(view)
         if !tape.is_playing() && aimed_point(app, world, game.bodies) is .Some(target) {
             if app.input.left_pressed { actions.push(StepInput { direction: math.Vec2.ZERO, action: .Throw(game.throw_direction(target)) }.encode()) }
             if app.input.pressed.contains(.E) { actions.push(StepInput { direction: math.Vec2.ZERO, action: .Blast(target) }.encode()) }
         }
+        gravity.show_scales(mut app, game)
+        locks.show_names(mut app, game)
+        for probe in forces { probe.show_name(mut app, game.bodies) }
+        if with_mixing { mixing.show_names(mut app) }
         let text_color = app.canvas.draw_list.theme.text
         let _ = app.canvas.draw_text(24.0, 36.0, "Awake: ${game.bodies.awake_count()} of ${game.bodies.count()}", game_ui.semibold(18.0), text_color, .Left)
         let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, "W A S D: Move    Left Mouse Button: Throw    E: Explosion", game_ui.semibold(15.0), text_color, .Left)
@@ -172,6 +204,20 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     if tape.save() is .Some(message) { fail application.ScriptError { message: message.clone() } }
     if tape.note is .Some(note) { std.sys.Stdio.eprintln("$TITLE: $note") }
     if fingerprints.save() is .Some(message) { fail application.ScriptError { message: message.clone() } }
+}
+
+fn label(mut app: application.App, at: math.Vec3, text: str) {
+    let point = app.renderer.view.world_to_screen(at)
+    if point.z <= 0.0 { return }
+    let x = point.x / app.renderer.view.w * app.canvas.w
+    let y = point.y / app.renderer.view.h * app.canvas.h
+    if x < 0.0 || x > app.canvas.w || y < 0.0 || y > app.canvas.h { return }
+    let style = game_ui.semibold(15.0)
+    let edge = 4.0 + app.canvas.text_width(text, style) * 0.5
+    let left = std.f32.clamp(x, edge, app.canvas.w - edge)
+    let base = std.f32.max(y, style.size + 2.0)
+    let _ = app.canvas.draw_text(left, base + 1.0, text, style, game_ui.Color.from_hex(0x1c2229), .Center)
+    let _ = app.canvas.draw_text(left, base, text, style, app.canvas.draw_list.theme.text, .Center)
 }
 
 fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {
