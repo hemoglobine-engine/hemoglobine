@@ -52,15 +52,19 @@ static const float WEAR_FOOT_HEIGHT = 1.6;
     float4 one = sample_tile_layer(wear_patterns, uv * wear.x + sin(float2(3, 7) * floor(choice)), layer, max(level, 0));
     float4 other = sample_tile_layer(wear_patterns, uv * wear.x + sin(float2(3, 7) * (floor(choice) + 1)), layer, max(level, 0));
     float4 pattern = lerp(one, other, smoothstep(0.2, 0.8, frac(choice) - 0.1 * dot(one - other, float4(1))));
-    float tone = (0.3 + 1.4 * pattern.z) * (0.76 + 0.48 * dirt.y);
-    surface.color *= lerp(1, tone, wear.y);
-    if (!is_level) {
-        float foot = 1 - smoothstep(0, WEAR_FOOT_HEIGHT, position.y - settings.ground.x + (dirt.y - 0.5) * 1.2);
-        surface.color *= 1 - wear.y * (0.3 * foot + 0.6 * max(dirt.z - 0.5, 0));
+    if (wear.y > 0) {
+        float tone = (0.3 + 1.4 * pattern.z) * (0.76 + 0.48 * dirt.y);
+        surface.color *= lerp(1, tone, wear.y);
+        if (!is_level) {
+            float foot = 1 - smoothstep(0, WEAR_FOOT_HEIGHT, position.y - settings.ground.x + (dirt.y - 0.5) * 1.2);
+            surface.color *= 1 - wear.y * (0.3 * foot + 0.6 * max(dirt.z - 0.5, 0));
+        }
+        surface.color = saturate(surface.color);
     }
-    surface.color = saturate(surface.color);
     if (wear.z > 0) surface.roughness = clamp(surface.roughness + wear.z * ((pattern.w - 0.5) * 0.7 + (dirt.y - 0.5) * 0.35), MIN_ROUGHNESS, 1);
-    float2 slope = (pattern.xy * 2 - 1) * wear.w;
-    surface.normal = normalize(surface.normal - right * slope.x - ahead * slope.y);
+    if (wear.w > 0) {
+        float2 slope = (pattern.xy * 2 - 1) * wear.w;
+        surface.normal = normalize(surface.normal - right * slope.x - ahead * slope.y);
+    }
     return surface;
 }
