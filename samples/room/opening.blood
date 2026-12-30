@@ -1,0 +1,181 @@
+namespace room
+
+const OPENING_COMMAND: str = "cutout"
+
+// The way from the gate around the house, as x and z in metres, for the view along a cube diagonal. No source for the places.
+priv const WAY: [(f32, f32); 5] = [(-1.4, 6.0), (-1.4, 3.6), (-4.4, 3.6), (-4.4, -3.6), (2.0, -3.6)]
+// No source for the width of the way and of its edge in metres.
+priv const WAY_HALF_WIDTH: f32 = 0.8
+priv const WAY_EDGE: f32 = 0.4
+// The fence of room.tscn is this high. Lower things on the way hide nothing of it.
+priv const PROP_HEIGHT: f32 = 1.1
+// No source: the edge has half the size that half a body has in the picture.
+priv const EDGE_PER_HALF_BODY: f32 = 0.5
+// `hidden_ring_fs` draws no line within this share of the oval. So the body lies inside of it.
+priv const RING_INSIDE: f32 = 0.78
+// No source for the hue. White paper in the sun has about 3, so the line glows a little.
+priv const RING_COLOR: math.Vec3 = math.Vec3 { x: 1.5, y: 4.0, z: 6.0 }
+
+// What opens around the player. Without an option and without the command `cutout` nothing here changes the picture.
+pub struct Opening {
+    pub is_round: bool = false
+    pub has_path: bool = false
+    pub has_ring: bool = false
+    // Pixels of the window. Without it the opening is as large as the body in the picture.
+    pub size: Option<(f32, f32)> = .None
+    // A camera at this distance behind the player that no wall stops, in metres.
+    pub far: f32 = 0.0
+    // Half the height of a parallel view in metres, and its quarter turns.
+    pub half_height: f32 = 0.0
+    pub turn: u64 = 0
+    is_used: bool = false
+}
+
+// Every field that the editor leaves empty stays as it is.
+@std.Json(deny_unknown_fields) @derive(std.Json) struct OpeningOrder { round: Option<bool> = .None, path: Option<bool> = .None, ring: Option<bool> = .None, far: Option<f32> = .None, player: Vec<f32> = [] }
+
+@derive(std.Json) struct OpeningState { round: bool, path: bool, ring: bool, far: f32, opened_models: u64 }
+
+// A game marks what may open. The ground, the plants and the people always stay whole, and so does the door, because it moves.
+fn opens_as(name: str) -> model_renderer.Opens {
+    for plant in ["Tree", "Bush", "Far"] { if name.starts_with(plant) { return .Never } }
+    match name {
+        "House" | "Roof" | "Windows" => .Building
+        "Land" | "Path" | "Parquet" | "Rug" | "Door" | "Ida" => .Never
+        _ => .Prop
+    }
+}
+
+fn opening_info() -> harness.CommandInfo {
+    harness.CommandInfo {
+        name: OPENING_COMMAND, about: "Opens the house around the player, and shows what is hidden behind it."
+        parameters: [
+            harness.Parameter { name: "round", kind: .Boolean, about: "A round opening follows the player." }
+            harness.Parameter { name: "path", kind: .Boolean, about: "The way around the house stays free in the isometric view." }
+            harness.Parameter { name: "ring", kind: .Boolean, about: "An oval ring marks a player whom something still hides." }
+            harness.Parameter { name: "far", kind: .Number, about: "The distance of a camera that no wall stops, in metres, for the third person (key V). 0 gives the usual camera back." }
+            harness.Parameter { name: "player", kind: .Point, about: "Puts the player here. Behind the house is 0.7 0 -3.6." }
+        ]
+    }
+}
+
+fn Opening.from_options() -> Opening needs { std.sys.Env } {
+    let opening = Opening { is_round: has_flag("--cutout"), has_path: has_flag("--cutout-path"), has_ring: has_flag("--ring"), far: number_option("--far", 0.0).to_f32(), half_height: number_option("--isometric", 0.0).to_f32(), turn: number_option("--turn", 0.0).to_u64() }
+    if pair_option("--cutout-size") is .Some(size) { opening.size = .Some((size.0.to_f32(), size.1.to_f32())) }
+    opening.is_used = opening.is_round || opening.has_path || opening.has_ring || opening.far > 0.0 || opening.half_height > 0.0
+    opening
+}
+
+// Call it after each change. The pipelines come with the first one.
+fn Opening.apply(opening: Opening, mut app: application.App) needs { platform.Rt } fails { platform.GpuError } {
+    if !opening.is_round && !opening.has_path && !opening.has_ring {
+        app.renderer.cutout = .None
+        app.renderer.hidden_ring = .None
+        return
+    }
+    app.renderer.load_cutout(app.shaders)?
+    if !opening.has_path {
+        app.renderer.set_cutout_path(.None)
+        return
+    }
+    let points: Vec<math.Vec2> = [math.Vec2.new(place.0, place.1) for place in WAY]
+    app.renderer.set_cutout_path(.Some(model_renderer.CutoutPath.along(points, WAY_HALF_WIDTH, WAY_EDGE, GROUND, BODY_HEIGHT, PROP_HEIGHT)))
+}
+
+// Keeps one material whole on every model. Gives back the names of all materials if there is none with this name.
+fn keep_material_whole(mut renderer: flat_renderer.Renderer, name: str) -> Option<str> {
+    let names: Vec<str> = []
+    let is_found = false
+    for handle in renderer.model_draws.loaded_models() {
+        for material in renderer.model_draws.mesh(handle).materials { names.push(material.name.clone()) }
+        if renderer.model_draws.set_material_opens(handle, name, false) { is_found = true }
+    }
+    if is_found { .None } else { .Some(std.text.join(names, ", ")) }
+}
+
+priv fn middle_of_body(feet: math.Vec3) -> math.Vec3 { feet.add(math.Vec3.new(0.0, BODY_HEIGHT * 0.5, 0.0)) }
+
+// The camera of the game, or one that looks through the walls.
+fn Opening.choose_camera(opening: Opening, game: Game, usual: camera.Camera) -> camera.Camera {
+    let target = middle_of_body(game.current.position)
+    if opening.half_height > 0.0 { return camera.Camera.isometric(target, opening.turn, opening.half_height) }
+    if opening.far <= 0.0 || game.camera_rig.is_first_person() { return usual }
+    camera.Camera.orbit(target, game.camera_rig.heading(), game.camera_rig.third_person.pitch / RADIANS_PER_DEGREE, opening.far, game.camera_rig.config.third_person.fov)
+}
+
+// Call it after `App.begin_scene`, because the editor can put a parallel camera in place of the one of the game.
+fn Opening.follow(opening: Opening, mut renderer: flat_renderer.Renderer, figure: model_renderer.InstanceHandle) {
+    if !opening.is_used { return }
+    // The first person hides the body, and the other cameras must show it.
+    if renderer.view.cam.orthographic() || opening.far > 0.0 { renderer.instances.update(figure) { mut instance => instance.is_visible = true } }
+    let feet = renderer.instances.get(figure).position
+    let middle = middle_of_body(feet)
+    let (radius, edge_width) = opening.pixels(renderer.view, middle)
+    renderer.cutout = if opening.is_round || opening.has_path {
+        // A radius of 0 leaves only the way.
+        .Some(model_renderer.Cutout { focus: middle, ground_height: feet.y, radius: if opening.is_round { radius } else { 0.0 }, edge_width })
+    } else { .None }
+    renderer.hidden_ring = if opening.has_ring {
+        .Some(flat_renderer.HiddenRing { center: middle, half_width: MOVE_CONFIG.radius / RING_INSIDE, half_height: BODY_HEIGHT * 0.5 / RING_INSIDE, color: RING_COLOR })
+    } else { .None }
+}
+
+// The radius and the width of the edge, in pixels of the window. The whole body lies inside of the edge.
+fn Opening.pixels(opening: Opening, view: camera.View, middle: math.Vec3) -> (f32, f32) {
+    if opening.size is .Some(size) { return size }
+    let half_body = view.pixels_per_meter(view.world_to_screen(middle).z) / view.render_scale * BODY_HEIGHT * 0.5
+    let edge_width = half_body * EDGE_PER_HALF_BODY
+    (half_body + edge_width * 0.5, edge_width)
+}
+
+// One line for `tools` that measure the picture: the middle of the body and the size of the opening in pixels, and how many models opened.
+fn Opening.report(opening: Opening, renderer: flat_renderer.Renderer, figure: model_renderer.InstanceHandle) -> str {
+    let middle = middle_of_body(renderer.instances.get(figure).position)
+    let place = renderer.view.world_to_screen(middle).scale(1.0 / renderer.view.render_scale)
+    let (radius, edge_width) = opening.pixels(renderer.view, middle)
+    "opening at ${place.x} ${place.y}, radius $radius, edge $edge_width, opened models ${renderer.model_draws.opened_count()}"
+}
+
+fn Opening.publish(opening: Opening, mut app: application.App) {
+    if !opening.is_used { return }
+    app.publish("cutout_round", opening.is_round)
+    app.publish("cutout_path", opening.has_path)
+    app.publish("cutout_ring", opening.has_ring)
+    let opened = app.renderer.model_draws.opened_count()
+    app.publish("cutout_models", opened)
+}
+
+// The panel Commands of the editor and the agents change the opening with it while the game runs.
+fn Session.run_commands(mut session: Session, mut app: application.App) needs { platform.Rt } {
+    for command in app.take_commands() {
+        if command.name == "set_menu_frost" {
+            set_menu_frost(mut app, mut session, command)
+            continue
+        }
+        if command.name != OPENING_COMMAND {
+            app.refuse(command, "The room does not know this command.")
+            continue
+        }
+        match command.decode<OpeningOrder>() {
+            .Err(reason) => app.refuse(command, reason)
+            .Ok(order) => {
+                if !order.player.is_empty() && order.player.len() != 3 {
+                    app.refuse(command, "player needs three numbers.")
+                    continue
+                }
+                session.opening.is_used = true
+                session.opening.is_round = order.round ?? session.opening.is_round
+                session.opening.has_path = order.path ?? session.opening.has_path
+                session.opening.has_ring = order.ring ?? session.opening.has_ring
+                session.opening.far = order.far ?? session.opening.far
+                if order.player.len() == 3 { session.game.place_player(inspection.to_point(order.player), session.game.current.heading) }
+                session.opening.apply(mut app) catch { platform.GpuError { message } => {
+                    app.refuse(command, message)
+                    continue
+                } }
+                let opened_models = app.renderer.model_draws.opened_count()
+                app.answer(command, OpeningState { round: session.opening.is_round, path: session.opening.has_path, ring: session.opening.has_ring, far: session.opening.far, opened_models })
+            }
+        }
+    }
+}
