@@ -38,3 +38,31 @@ lake.style.shore_foam = water.Foam { width: 0.6, red: 0.9, green: 0.85, blue: 0.
 For painted water, use **Terrain → Rivers and lakes**. Select a lake or a river and change **Foam width**, **Foam red**, **Foam green** and **Foam blue**. **Foam irregularity** below **All water** counts for every body. The picture changes at once, each click is one step of Undo, and **Save** keeps the values in `terrain.json`: `foam` in each entry of `stack.waters`, and `stack.water_look`. A file without them gets the starting values.
 
 `samples/forest` takes `--foam METRES` and `--foam-irregularity SHARE`, with and without `--waves`.
+
+## Generated water pictures
+
+`water` makes pictures of water from a size and a seed. All four sides join, so one picture covers any surface. The same arguments always give the same bytes.
+
+```sh
+blood build water_pictures.main --release -o out/water_pictures
+out/water_pictures waves 256 7 0.05 out/waves.png
+out/water_pictures current 256 7 0.5 out/current.png
+out/water_pictures loop 32 256 7 0.05 out/loop
+```
+
+- `water.wave_picture(size, seed, strength)` holds the tilt of small waves. `strength` is the greatest height that a crest can have, as a share of the side of the water that the picture covers.
+- `water.wave_loop(count, size, seed, strength)` holds the same waves in motion. The last picture leads back to the first one. Take 16 pictures or more. To export a loop one picture at a time, use `water.WaveLoop.new(count, size, seed, strength)` and call `picture(i)` for each index from 0 through `count - 1`, as the command line does.
+- `water.current_picture(size, seed, base_speed)` holds a current with smooth bends. `base_speed` goes from 0 to 1, and the speed changes by up to 0.3 around it. The result never leaves 0 to 1.
+
+Each picture is RGBA with 8 bits. A byte of a direction holds 128 + 127 * value, so 128 is 0. The waves hold the normal: red is x, green is z and blue is up. The current holds its direction in red (x) and green (z), and its speed in blue as byte / 255. Still water has blue 0.
+
+A lake can take its small waves from these pictures:
+
+```blood
+let ripples = water_view.RipplePictures.new(app.renderer.gpu, app.shaders, water.wave_loop(32, 256, seed, strength), 256)?
+lake.draw_pictures(ripples, scene_pass.pass, app.renderer.view, wind, conditions.rain)
+```
+
+`draw_pictures` replaces `lake.draw`. A list with one wave picture works too. Its waves then drift in two layers. The side in pixels must be a power of two. The argument `tile_meters` is the side of the water that one picture covers. The waves have the height of the picture at full wind, and weaker wind lowers them.
+
+`samples/forest` takes `--ripple-picture` for one picture and `--ripple-loop` for the loop. `--waves` has its own waves and comes first.
