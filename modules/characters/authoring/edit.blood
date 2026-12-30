@@ -314,12 +314,87 @@ pub fn ClipSource.set_number(mut source: ClipSource, k: u64, number: Number, val
 
 priv fn ClipSource.own_goal(source: ClipSource, kit: Kit, k: u64, hand: u64) -> HandKey fails { data_tables.DataError } {
     let goal = source.hand_at(k, kit.hand_side(hand)) ?? HandKey { hand: kit.hand_side(hand), free: true }
-    if goal.free || goal.lets_go || goal.pose != "" { fail data_tables.make_error("This hand touches nothing. Name the place that it touches in the source") }
+    if goal.lets_go { fail data_tables.make_error("This hand is on its way between two holds. Pull it at one of those keys") }
     if goal.grip != "" { fail data_tables.make_error("This hand holds ${goal.grip} in the other hand. Move the other hand") }
     goal
 }
 
+// A pose as a key. The arms keep their joints, and the feet stand where they stand.
+pub fn Key.of_pose(kit: Kit, pose: armature.Pose, time: f32) -> Key fails { data_tables.DataError } {
+    let angles = kit.rig.angles_of(pose)
+    kit.rig.clamp(mut angles)
+    let key = Key { time: rounded(time, 100.0) }
+    for hand in 0..kit.rig.hands.len() { key.hands.push(HandKey { hand: kit.hand_side(hand), gesture: kit.nearest_gesture(hand, angles), angles: kit.arm_angles(hand, angles)? }) }
+    for foot in 0..kit.rig.feet.len() {
+        let at = pose.global[kit.rig.feet[foot].bone.to_u64()]
+        let ahead = at.q.mul_vec3(math.Vec3.NEG_Z)
+        key.feet.push(FootKey { foot: kit.foot_side(foot), at: [rounded(at.p.x, 1000.0), rounded(at.p.z, 1000.0)], yaw: rounded(std.f32.atan2(-ahead.x, -ahead.z) / DEGREE, 10.0) })
+    }
+    key
+}
+
+// A hand that holds or touches something. The other states leave the arm to its joints.
+priv fn HandKey.is_bound(key: HandKey) -> bool { !key.free && !key.lets_go && !key.poses_arm() && !only_gesture(key) }
+
+// An arm that touches nothing has no goal to move. A hand on its way from or to a hold is not free, or else a pull between two keys would break the hold.
+priv fn ClipSource.arm_is_free(source: ClipSource, kit: Kit, k: u64, hand: u64) -> bool {
+    let side = kit.hand_side(hand)
+    let .Some(goal) = source.hand_at(k, side) else { return true }
+    if !goal.lets_go { return goal.poses_arm() }
+    let before = false
+    for i in 0..k { for own in source.keys[i].hands { if own.hand == side && !own.lets_go && !only_gesture(own) { before = own.is_bound() } } }
+    if before { return false }
+    for i in k + 1..source.keys.len() {
+        let next = if source.is_copy(i) { 0 } else { i }
+        for own in source.keys[next].hands { if own.hand == side && !own.lets_go && !only_gesture(own) { return !own.is_bound() } }
+    }
+    true
+}
+
+// The fingers at a key, as `Plan.new` finds them.
+priv fn ClipSource.gesture_at(source: ClipSource, kit: Kit, k: u64, side: str) -> str fails { data_tables.DataError } {
+    let scene = source.scene_points()
+    let found = "relaxed"
+    for i in 0..=k { for own in source.keys[i].hands { if own.hand == side && own.own_gesture(kit, scene)? is .Some(gesture) { found = move gesture } } }
+    found
+}
+
+// Turns the joints of a free arm until `from` lies at `to`. The key keeps the angles, so the arm goes along with the chest.
+priv fn ClipSource.turn_arm(mut source: ClipSource, kit: Kit, k: u64, hand: u64, pose: armature.Pose, from: ik.Anchor, to: math.Vec3) fails { data_tables.DataError } {
+    let free = kit.arm_dofs(hand)?
+    let start = kit.rig.angles_of(pose)
+    kit.rig.clamp(mut start)
+    let problem = ik.Problem { reference: [a for a in start], prior: kit.priors(KEY_PRIOR) }
+    // The weight of a hand on its place in `Target.add`. Not exact: the window waits for this solve at each move of the mouse, also when the place is out of reach.
+    problem.goals.push(ik.Goal.new(from, ik.Anchor.world(armature.Transform { p: to, q: math.Quat.IDENTITY }), 90.0, 0.0))
+    // The mouse goes on from the pose at the start of the pull, so one solve from there keeps the arm from jumping between two bends.
+    // A straight arm shows the solver no way to bend, so the elbow gets the bend that the distance of the palm asks for.
+    for limb in kit.rig.limbs { if limb.end == kit.rig.hands[hand].bone && from.bone == limb.end {
+        let (upper, lower) = arm_lengths(kit.rig, limb)
+        let wrist = pose.global[limb.end.to_u64()].p.add(to.sub(from.at(pose).p))
+        let dof = kit.rig.bones[limb.joint.to_u64()].dofs[0]
+        if dof != armature.NONE { problem.reference[dof.to_u64()] = elbow_bend(upper, lower, wrist.sub(pose.global[limb.root.to_u64()].p).length()) }
+    } }
+    let solver = ik.Solver.new(kit.rig, free)
+    let turned = [a for a in problem.reference]
+    kit.rig.clamp(mut turned)
+    let reached = kit.rig.rest_pose()
+    let _ = solver.solve(kit.rig, problem, mut turned, mut reached, 60)
+    kit.rig.clamp(mut turned)
+    let side = kit.hand_side(hand)
+    let next = source.follower(k)
+    let gesture = source.gesture_at(kit, k, side)?
+    let later = if next is .Some(n) { source.gesture_at(kit, n, side)? } else { "" }
+    source.set_hand(k, HandKey { hand: side.clone(), gesture: move gesture, angles: kit.arm_angles(hand, turned)? })
+    // `set_hand` gives the next key the arm that it had. It keeps its fingers too.
+    if next is .Some(n) { if source.gesture_at(kit, n, side)? != later { if source.keys[n].hand(side) is .Some(i) { source.keys[n].hands[i].gesture = move later } } }
+}
+
 pub fn ClipSource.move_hand(mut source: ClipSource, kit: Kit, plan: Plan, k: u64, hand: u64, pose: armature.Pose, by: math.Vec3) fails { data_tables.DataError } {
+    if source.arm_is_free(kit, k, hand) {
+        let palm = ik.Anchor.site(kit.rig, kit.rig.hands[hand].palm)
+        return source.turn_arm(kit, k, hand, pose, palm, palm.at(pose).p.add(by))?
+    }
     let goal = source.own_goal(kit, k, hand)?
     let base = HandKey { hand: goal.hand.clone(), point: goal.point.clone(), to: goal.to.clone() }
     let frame = plan.target(kit, hand, base, source.keys[k].time)?.to.at(pose)
@@ -328,6 +403,13 @@ pub fn ClipSource.move_hand(mut source: ClipSource, kit: Kit, plan: Plan, k: u64
 }
 
 pub fn ClipSource.move_elbow(mut source: ClipSource, kit: Kit, k: u64, hand: u64, pose: armature.Pose, by: math.Vec3) fails { data_tables.DataError } {
+    if source.arm_is_free(kit, k, hand) {
+        for limb in kit.rig.limbs { if limb.end == kit.rig.hands[hand].bone {
+            let elbow = ik.Anchor { bone: limb.joint, local: armature.Transform.IDENTITY }
+            return source.turn_arm(kit, k, hand, pose, elbow, elbow.at(pose).p.add(by))?
+        } }
+        return
+    }
     let goal = source.own_goal(kit, k, hand)?
     if goal.extension >= 0.0 { fail data_tables.make_error("This arm is stretched. Its elbow has no goal") }
     for limb in kit.rig.limbs {
@@ -404,8 +486,9 @@ priv fn HandKey.text(key: HandKey) -> str {
     if key.free { parts.push("\"free\": true") }
     if key.lets_go { parts.push("\"lets_go\": true") }
     if key.pose != "" { push_text(mut parts, "pose", key.pose) }
+    if key.angles.len() > 0 { parts.push("\"angles\": [${std.text.join(["{\"dof\": ${quoted(angle.dof)}, \"degrees\": ${digits(angle.degrees)}}" for angle in key.angles], ", ")}]") }
     if key.gesture != "" { push_text(mut parts, "gesture", key.gesture) }
-    if key.free || key.lets_go || key.pose != "" || only_gesture(key) { return object(parts) }
+    if key.free || key.lets_go || key.poses_arm() || only_gesture(key) { return object(parts) }
     if key.grip != "" { push_text(mut parts, "grip", key.grip) } else {
         push_text(mut parts, "point", key.point)
         push_text(mut parts, "to", key.to)
@@ -527,6 +610,9 @@ priv fn key_list(text: str) -> Option<KeyList> {
     }
     .None
 }
+
+// The file of a new clip.
+pub fn ClipSource.new_text(source: ClipSource) -> str { "{\"name\": ${quoted(source.name)}, \"skeleton\": ${quoted(source.skeleton)}, \"keys\": [\n  ${std.text.join([key.text() for key in source.keys], ",\n  ")}\n]}\n" }
 
 pub fn with_keys(text: str, keys: [Key], loops: Option<bool> = .None) -> str fails { data_tables.DataError } {
     let old: ClipSource = std.json.decode_bytes(std.bytes.of_str(text)) catch { _ => fail data_tables.make_error("the source does not read") }

@@ -197,7 +197,7 @@ Use the `editor` tool with `{"action":"show","name":"animation"}`. Read `animati
 | `animation_creature` | Set `name` to a member of `creatures`. Wait for that body to load before choosing a clip. |
 | `animation_add` | Give a new clip name in `name`. Start with a lowercase letter and use lowercase letters, digits and underscores. The editor saves the source and selects it. |
 | `animation_view`, `animation_clothes` | Use a camera name from `views` for the first action. The second toggles clothing on a human. |
-| `animation_controls`, `animation_partner` | Toggle human pose handles or the second body of a paired clip. |
+| `animation_controls`, `animation_partner` | Toggle the handles of the human body, in any pose, or the second body of a paired clip. |
 | `animation_bind`, `animation_game` | Toggle bind pose when `can_bind`, or project playback when `can_show_game`. For project playback, `name` may be a route from `routes`. |
 | `animation_play`, `animation_reverse` | Toggle playback or its direction when `can_play`. |
 | `animation_time`, `animation_frame`, `animation_speed` | Send `text` with seconds from zero through `duration`, a frame step of `-1` or `1`, or a speed factor of `0.1`, `0.25` or `1`. Seeking pauses the clip. |
