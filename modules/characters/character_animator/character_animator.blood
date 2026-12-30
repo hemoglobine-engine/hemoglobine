@@ -27,6 +27,7 @@ pub struct CharacterAnimator {
     crawl_trail: animation.CrawlTrail
     feed: FeedState = FeedState {}
     crawl: CrawlState = CrawlState {}
+    palms: [animation.Spring; 2] = [animation.Spring { at: 1.0 }; 2]
     pub follow_forward: bool = false
     forward: Option<compendium_run.LivePace> = .None
     settle: Option<Settle> = .None
@@ -93,6 +94,8 @@ pub fn CharacterAnimator.teleport(mut body: CharacterAnimator, position: math.Ve
     body.crawl_trail.reset()
     body.feed = FeedState {}
     body.crawl = CrawlState {}
+    body.palms = [animation.Spring { at: 1.0 }; 2]
+    body.hold = PropHold {}
     body.forward = .None
     body.settle = .None
     body.ragdoll.stop()
@@ -148,14 +151,16 @@ pub fn CharacterAnimator.pose<G: Ground>(mut body: CharacterAnimator, skeleton: 
     let under = ground.foot_ground(root.p)
     body.ground_height = .Some(under.height)
     let ascending = body.ascend(skeleton, request, ground, root, dt)
+    let full_body = body.overrides_legs(animations)
+    let support = if full_body || ascending { 1.0f32 } else { body.upright_support(animations) }
     if !ascending {
         let animated = body.animator.output()
         for i in 0..animated.len() { body.joint_angles[i] = if i < 3 { animated[i] * body.scale } else { animated[i] } }
-        if body.animator.programmed || !request.is_on_feet() || request.stance == .Sit || body.overrides_legs(animations) {
+        if body.animator.programmed || !request.is_on_feet() || request.stance == .Sit || full_body || support <= 0.0 {
             body.warping.reset()
             skeleton.apply(body.joint_angles, mut body.local_pose)
         }
-        else { body.warp_pose(skeleton, request, under.normal, dt) }
+        else { body.warp_pose(skeleton, request, under.normal, support, dt) }
     }
     body.aim_and_look(skeleton, animations, request, root, dt)
     skeleton.apply(body.joint_angles, mut body.local_pose)
@@ -171,11 +176,13 @@ pub fn CharacterAnimator.pose<G: Ground>(mut body: CharacterAnimator, skeleton: 
         body.move_trunk_to_contacts(skeleton, root)
         if animations.feed is .Some(plan) { body.graze_near_ground(skeleton, animations, plan, request, ground, root, dt) }
         body.carry_speed(skeleton, dt)
-        body.stand_on_ground(skeleton, config, request, ground, root, dt)
+        let can_step = !full_body && !body.is_in_turn_state(animations) && skeleton.hands.len() == 2
+        body.stand_on_ground(skeleton, config, request, ground, root, support, can_step, dt)
         body.follow_lift(skeleton, animations, request, dt)
     }
     body.reach_contacts(skeleton, root)
-    body.hold.choose(skeleton, animations.grasps, request.props, config.prop_halflife, dt)
+    if request.props.is_empty() && (request.stance == .Prone || full_body) { body.hold = PropHold {} }
+    else { body.hold.choose(skeleton, animations.grasps, request.props, config.prop_halflife, dt) }
     body.move_prop(request, dt)
     body.hold_prop(skeleton, animations)
     body.follow_ragdoll(skeleton, ground, root, dt)
@@ -228,6 +235,10 @@ priv fn CharacterAnimator.turn(mut body: CharacterAnimator, animations: Characte
     if body.animator.programmed_turn() {
         body.is_turning = false
         body.facing = request.facing
+        return
+    }
+    if request.actions.any({ action => action.floor_support }) {
+        body.is_turning = false
         return
     }
     let config = animations.config.turn
@@ -331,7 +342,7 @@ priv fn CharacterAnimator.apply_root_motion(mut body: CharacterAnimator, animati
         body.position = math.Vec3.new(target.x, body.position.y + step.rise, target.z)
         body.facing = target.yaw
         body.output.root_motion = step
-    } else if body.is_in_turn_state(animations) {
+    } else if body.is_in_turn_state(animations) && !body.overrides_legs(animations) {
         let yaw = body.animator.root.yaw * body.turn_correction(animations, animation.wrap(CharacterAnimator.wanted_facing(request) - body.facing))
         body.facing += yaw
         body.output.root_motion = animation.RootStep { root: animation.Root { yaw } }
@@ -376,10 +387,17 @@ priv fn ground_normal<G: Ground>(ground: G, at: math.Vec3, turn: math.Quat, slop
     math.Vec3.Y.sub(ahead.scale(rise)).sub(right.scale(bank)).normalize_or_zero()
 }
 
-priv fn CharacterAnimator.warp_pose(mut body: CharacterAnimator, skeleton: armature.Skeleton, request: Request, normal: math.Vec3, dt: f32) {
+priv fn CharacterAnimator.upright_support(body: CharacterAnimator, animations: CharacterAnimations) -> f32 {
+    let .Some(bind) = animations.crawl else { return 1.0 }
+    let height = body.animator.output()[1] * bind.scale
+    let ankle = bind.body.sheet.ankle_up.to_f32()
+    std.f32.smoothstep(bind.height + ankle, bind.body.sheet.shank.to_f32() + ankle, height)
+}
+
+priv fn CharacterAnimator.warp_pose(mut body: CharacterAnimator, skeleton: armature.Skeleton, request: Request, normal: math.Vec3, support: f32, dt: f32) {
     let (sine, cosine) = std.f32.sin_cos(body.facing)
     let velocity = math.Vec2.new(request.velocity.x * cosine - request.velocity.y * sine, -request.velocity.x * sine - request.velocity.y * cosine).scale(1.0 / body.scale)
-    let motion = animation.WarpMotion { clip: body.animator.root, velocity, yaw: body.facing, ground: normal, weight: 1.0 }
+    let motion = animation.WarpMotion { clip: body.animator.root, velocity, yaw: body.facing, ground: normal, weight: support }
     body.warping.step(skeleton, mut body.limbs, mut body.joint_angles, mut body.local_pose, motion, dt)
 }
 
@@ -420,11 +438,11 @@ priv fn CharacterAnimator.lean(mut body: CharacterAnimator, skeleton: armature.S
     skeleton.apply(body.joint_angles, mut body.local_pose)
 }
 
-priv fn CharacterAnimator.stand_on_ground<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, config: Config, request: Request, ground: G, root: armature.Transform, dt: f32) {
+priv fn CharacterAnimator.stand_on_ground<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, config: Config, request: Request, ground: G, root: armature.Transform, support: f32, can_step: bool, dt: f32) {
     // FEET-2. A supported transfer already has fitted shoe contacts.
     let fitted = request.actions.any({ action => action.floor_support })
     if fitted || request.stance == .Prone { body.foot_ik.reset() }
-    let stands = request.is_on_feet() && !fitted && request.stance != .Sit
+    let stands = request.is_on_feet() && !fitted && request.stance != .Sit && support > 0.0
     body.foot_ik.slope = if stands && config.hips_follow_slope { ground.foot_ground(root.p).normal } else { math.Vec3.Y }
     body.foot_ik.probes(body.local_pose, root, mut body.probes)
     body.foot_grounds.clear()
@@ -444,10 +462,10 @@ priv fn CharacterAnimator.stand_on_ground<G: Ground>(mut body: CharacterAnimator
         body.foot_ik.feet[i].swing_share = if body.animator.programmed { .Some(body.animator.swing[i]) } else { .None }
     }
     if body.animator.machine.measured_stride { body.clear_webbed_feet() }
-    body.adjust_prints(root, request, stands, config.turn.moving_speed * body.scale)
+    body.adjust_prints(root, request, stands && can_step && support == 1.0, config.turn.moving_speed * body.scale)
     let settling = body.settle_feet(dt)
     let planned = stands && (body.animator.machine.measured_stride || body.animator.machine.gait != .Other || request.stance == .Crouch || settling)
-    body.foot_ik.step(skeleton, mut body.limbs, mut body.joint_angles, mut body.local_pose, root, body.foot_grounds, body.planted, if stands { 1.0 } else { 0.0 }, dt, planned, request.stance == .Crouch, settling)
+    body.foot_ik.step(skeleton, mut body.limbs, mut body.joint_angles, mut body.local_pose, root, body.foot_grounds, body.planted, if stands { support } else { 0.0 }, dt, planned, request.stance == .Crouch, settling)
 }
 
 priv fn CharacterAnimator.move_prop(mut body: CharacterAnimator, request: Request, dt: f32) {
