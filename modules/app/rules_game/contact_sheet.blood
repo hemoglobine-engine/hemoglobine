@@ -1,0 +1,156 @@
+namespace rules_game
+
+const CONTACT_SHEET_COMMAND: str = "contact_sheet"
+priv const SHEET_FOLDER: str = "contact_sheets"
+priv const SHEET_FILE: str = "timeline.png"
+// The clock of the round counts in steps, and a moment that falls on a step belongs to it.
+priv const STEP_SLACK: f64 = 1.0e-4
+
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) struct SheetWish { width: u64 = 1280, height: u64 = 720 }
+
+struct SheetJob { command: harness.Command, wish: SheetWish }
+
+@derive(std.Json) struct SheetAnswer { file: str, width: u64, height: u64, times: Vec<f32> }
+
+fn contact_sheet_info() -> harness.CommandInfo {
+    harness.CommandInfo {
+        name: CONTACT_SHEET_COMMAND
+        about: "Draws the middles of six equal parts of the saved cutscene into one PNG, three beside each other in two rows. The game and its save stay as they are. The answer has the file and the six times in seconds."
+        parameters: [harness.Parameter { name: "width", kind: .Integer, about: "Pixels, 1280 without it. Each picture gets a third." }, harness.Parameter { name: "height", kind: .Integer, about: "Pixels, 720 without it. Each picture gets a third." }]
+        changes_game: false
+    }
+}
+
+// Between two frames of the game.
+fn Game.draw_sheets<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for job in std.mem.take(mut game.sheets) {
+        match game.draw_sheet(mut app, config, rules, job.wish) {
+            .Ok(answer) => app.answer(job.command, answer)
+            .Err(reason) => app.refuse(job.command, reason)
+        }
+    }
+}
+
+// Reads the saved file itself, because the game keeps its last good cutscene when a new one has a fault.
+priv fn Game.sheet_timeline<S: std.Storable>(game: Game<S>, folder: str) -> Result<cutscenes.Timeline, str> needs { std.sys.Fs } {
+    let path = "$folder/${cutscenes.TIMELINE_FILE}"
+    try {
+        if !std.sys.Fs.exists(path)? { return .Err("This project has no cutscene. Save one in the Timeline tab first.") }
+        let source = cutscenes.Timeline.read(std.sys.Fs.read(path)?)?
+        if source.keys.is_empty() { return .Err("${cutscenes.TIMELINE_FILE} has no keys, so there is nothing to show.") }
+        if source != game.files.timeline.source { return .Err(if game.file_notice != "" { game.file_notice.clone() } else { "The game has not read the saved cutscene yet. Ask again in a moment." }) }
+        return .Ok(move source)
+    } catch {
+        cutscenes.TimelineError { message } => return .Err("${cutscenes.TIMELINE_FILE}: $message")
+        std.sys.IoError { kind, path: place } => return .Err("$place: ${kind.message()}")
+    }
+}
+
+priv fn Game.draw_sheet<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, wish: SheetWish) -> Result<SheetAnswer, str>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(layout) = inspection.SheetLayout.of(wish.width, wish.height) else { return .Err("Choose a width and a height from 64 to 8192 pixels.") }
+    let source = match game.sheet_timeline(config.folder) {
+        .Ok(value) => move value
+        .Err(reason) => return .Err(reason)
+    }
+    let .Some(data_folder) = game.data_folder else { return .Err("This game has no folder for its files.") }
+    let folder = "$data_folder/$SHEET_FOLDER"
+    let times = inspection.sheet_times(source.duration)
+    // A round of its own plays without input from the start of the cutscene. What the pictures read of the game steps aside until all six are drawn.
+    game.files.world.seek_movements(0.0)
+    let .Some(round) = begin_round(rules, game.files.world, game.files.numbers, game.tables) else {
+        game.files.world.seek_movements(game.round.seconds)
+        return .Err(NO_SAVED_FORM)
+    }
+    let live_round = std.mem.replace(mut game.round, move round)
+    let live_player = std.mem.replace(mut game.files.timeline.player, cutscenes.Player.new<str>())
+    let live_time = game.files.timeline.time
+    // The particles begin anew. Their pipelines and buffers go on from picture to picture, so both share them.
+    let live_emitters = std.mem.replace(mut game.emitters, SceneEffects {})
+    game.emitters.renderer = live_emitters.renderer.take()
+    let (width, height) = layout.drawn_size()
+    let stills = app.begin_stills(width, height)
+    let number = game.picture.models.number
+    let models = std.mem.replace(mut game.picture.models, KindModels { number })
+    let own_picture = Picture.new(mut app, game.files, move models)
+    let live_picture = std.mem.replace(mut game.picture, move own_picture)
+    game.round.weather.follow_level(mut app, game.editor.level.weather)
+    let wished = game.round.shown.weather.clone()
+    game.round.weather.follow_rules(wished)
+
+    let pictures: Vec<inspection.Picture> = []
+    let problem: Option<str> = .None
+    for moment in times {
+        let steps = game.play_until(rules, moment, app.steps.seconds)
+        problem = game.draw_moment(mut app, config, stills, moment, steps)
+        if problem.is_some() { break }
+        pictures.push(stills.picture())
+    }
+
+    let Picture { models: used, .. } = std.mem.replace(mut game.picture, move live_picture)
+    game.picture.models = move used
+    app.end_stills(move stills)
+    live_emitters.renderer = game.emitters.renderer.take()
+    game.emitters = move live_emitters
+    game.round = move live_round
+    game.files.timeline.player = move live_player
+    game.files.timeline.time = live_time
+    game.files.world.seek_movements(game.round.seconds)
+    game.files.timeline.follow_movements(game.files.world)
+
+    if problem is .Some(reason) { return .Err("The graphics card could not draw the sheet: $reason") }
+    let .Some(sheet) = layout.join(pictures) else { return .Err("The six pictures do not fit into one sheet.") }
+    let .Some(png) = sheet.to_png(std.num.max(sheet.w, sheet.h)) else { return .Err("The sheet does not fit into a PNG.") }
+    let file = "$folder/$SHEET_FILE"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, png)?
+    } catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+    .Ok(SheetAnswer { file, width: sheet.w, height: sheet.h, times })
+}
+
+// Plays the round without input up to the last whole step before the moment. Gives the number of steps.
+priv fn Game.play_until<S: std.Storable>(mut game: Game<S>, rules: game_rules.Rules<S>, moment: f32, step: f32) -> u64 {
+    let steps: u64 = 0
+    while game.round.seconds + step.to_f64() <= moment.to_f64() + STEP_SLACK {
+        game.files.world.seek_movements(game.round.seconds + step.to_f64())
+        game.round.step(rules, game.files.world, game.files.numbers, game_rules.Input {}, step)
+        game.round.weather.follow_rules(game.round.shown.weather)
+        game.round.weather.advance(step)
+        steps += 1
+    }
+    steps
+}
+
+// The game as `Game.update` shows it, with the camera, the objects and the lights of the moment.
+priv fn Game.draw_moment<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, stills: application.Stills, moment: f32, steps: u64) -> Option<str>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let scene = game.files.timeline.source.compile() catch { cutscenes.TimelineError { message } => return .Some(message.clone()) }
+    game.files.timeline.player.restore(move scene, cutscenes.SaveState { time: moment, next_event: 0, next_confirm: 0 })
+    game.files.timeline.time = moment
+    game.files.world.seek_movements(moment.to_f64())
+    game.files.timeline.follow_movements(game.files.world)
+    // Flickering lamps and the sun read the clock of the round, which stands at its last step.
+    let played = std.mem.replace(mut game.round.seconds, moment.to_f64())
+    let problem: Option<str> = .None
+    for is_first in [true, false] {
+        let frame = app.begin_still(stills, moment, is_first)
+        app.steps.count = if is_first { steps } else { 0 }
+        game.picture.show(mut app, game.files, game.editor, game.round, game.land, 1.0)
+        let focus_point = game.focus_point(1.0)
+        let orbit = camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)
+        let lens = game.place_fixtures(mut app.renderer.lights, orbit)
+        if !app.renderer.volume_fog.set_regions(game.fog_regions) { let _ = app.renderer.volume_fog.set_regions([]) }
+        let eye = game.files.timeline.player.view(lens, 1.0, game.files.timeline.targets, app.canvas.accessibility.shake_scale).camera
+        game.round.weather.show(mut app, eye.eye)
+        app.aim_still(eye)
+        game.emitters.prepare(mut app, config.folder, game.editor, game.round.shown.hidden)
+        provide { std.tasks.Tasks.Deterministic } {
+            let pass = game.begin_picture(mut app, frame, game.scene(config, focus_point))
+            problem = app.finish_still(stills, move frame, move pass)
+        }
+        if problem.is_some() { break }
+    }
+    game.round.seconds = played
+    problem
+}
