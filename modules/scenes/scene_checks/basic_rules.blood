@@ -2,6 +2,9 @@ namespace scene_checks
 
 priv const SMALLEST_SCALE: f32 = 0.001
 priv const LARGEST_SCALE: f32 = 1000.0
+// From the rule suspicious_scale of SANG. A model outside of these was probably made in another unit.
+priv const SMALLEST_MODEL_SCALE: f32 = 0.1
+priv const LARGEST_MODEL_SCALE: f32 = 10.0
 priv const TWIN_DISTANCE: f32 = 0.01
 priv const TWIN_TURN: f32 = 0.9999
 // Rounding in a file moves a side by less than this.
@@ -11,7 +14,8 @@ priv const NUMBER_KEYS: [str; 7] = ["position", "rotation", "scale", "size", "ra
 // A level file that is being checked, with its text as JSON.
 struct Subject { path: str, name: str, value: std.json.Value, level: levels.Level<str, std.json.Value>, problems: Vec<levels.LevelProblem> }
 
-struct ModelFile { mesh: Option<ModelMesh>, problem: str }
+// Only a character has clips.
+struct ModelFile { mesh: Option<ModelMesh>, problem: str, clips: Vec<str> = [] }
 
 fn Subject.new(path: str, move value: std.json.Value) -> Subject needs { std.sys.Fs } {
     let problems: Vec<levels.LevelProblem> = []
@@ -51,7 +55,7 @@ fn Subject.arrange(mut subject: Subject, table: levels.KindTable, rules: RuleSet
     run.count = [object.id for object in subject.level.objects if object.relations.is_some()].len()
     if run.count == 0 && !subject.level.has_parents() { return }
     let bounds: Map<str, math.Aabb> = Map.new()
-    for look in table.looks { if look.body is .Model(file) { if model_files.get_view(join_path(folder, file)) is .Some(model) { if model.mesh is .Some(mesh) { bounds.insert(file.clone(), mesh.bounds) } } } }
+    for look in table.looks { if model_files.get_view(join_path(folder, look.file())) is .Some(model) { if model.mesh is .Some(mesh) { bounds.insert(look.file(), mesh.bounds) } } }
     subject.level.layout = levels.Layout.new(table, rules.walker, { file => bounds.get_cloned(file) })
     for fault in subject.level.arrange() {
         let name = subject.level.object_name(fault.id)
@@ -66,7 +70,8 @@ fn Subject.check_numbers(subject: Subject, mut findings: Vec<Finding>) {
     let rows = subject.begin("file", "rows that a game can read")
     for problem in subject.problems {
         let (name, id) = subject.row_name(problem)
-        if subject.raw_row(problem) is .Some(row) { if broken_number(row) is .Some((key, measure)) {
+        // Water height is an elevation, so it can be zero or negative.
+        if problem.section != "waters" && subject.raw_row(problem) is .Some(row) { if broken_number(row) is .Some((key, measure)) {
             run.fail_with(name, id, "", .Some(measure), "$name has the $key ${rounded(measure.measured)}, and ${limit_words(measure)}")
             continue
         } }
@@ -81,10 +86,59 @@ fn Subject.check_numbers(subject: Subject, mut findings: Vec<Finding>) {
             run.fail_with(name, .Some(object.id.number), "", .Some(measure), "$name has the $key ${rounded(measure.measured)}, and ${limit_words(measure)}")
         }
     }
-    rows.count = level.objects.len() + level.points.len() + level.areas.len() + level.paths.len() + level.groups.len()
+    rows.count = level.objects.len() + level.points.len() + level.areas.len() + level.paths.len() + level.groups.len() + level.basins.len() + level.waters.len()
     rows.finish(mut findings)
     run.finish(mut findings)
 }
+
+// The things of a prefab are in the level too, with the clip that their instance gives them.
+fn Subject.check_clips(subject: Subject, table: levels.KindTable, model_files: Map<str, ModelFile>, folder: str, mut findings: Vec<Finding>) {
+    let run = subject.begin("clip", "characters with a known clip")
+    for object in subject.level.objects {
+        if object.clip == "" { continue }
+        let .Some(index) = table.find(object.kind) else { continue }
+        let (name, file) = (object_name(object), table.looks[index].file())
+        let clips: Vec<str> = []
+        if file != "" {
+            // A file that nobody can read is a fault of the rule `model`.
+            let .Some(model) = model_files.get_view(join_path(folder, file)) else { continue }
+            if model.mesh.is_none() { continue }
+            clips = model.clips.clone()
+        }
+        run.count += 1
+        if character_mesh.find_clip_name(clips, object.clip).is_some() { continue }
+        let text = if file == "" { "$name names the clip ${object.clip}, but its kind ${object.kind} is a plain shape without a model" } else if clips.len() == 0 { "$name names the clip ${object.clip}, but the model $file has no clips" } else { "$name names the clip ${object.clip}, which the model $file does not have. Its clips: ${std.text.join(clips, ", ")}" }
+        run.fail_with(name, .Some(object.id.number), object.clip, .None, text)
+    }
+    if run.count > 0 { run.finish(mut findings) }
+}
+
+// Games stretch plain shapes on purpose, so only models count, each with its final scale in the level.
+fn Subject.check_scales(subject: Subject, table: levels.KindTable, mut findings: Vec<Finding>) {
+    let run = subject.begin("scale", "placed models")
+    for object in subject.level.objects {
+        let .Some(index) = table.find(object.kind) else { continue }
+        if table.looks[index].body is .Shape { .. } { continue }
+        run.count += 1
+        let worst: Option<(str, Measure)> = .None
+        for (side, factor) in [("width", object.scale.x), ("height", object.scale.y), ("depth", object.scale.z)] {
+            // `number` names these.
+            if !(factor >= SMALLEST_SCALE && factor <= LARGEST_SCALE) { continue }
+            // The product of two scales can miss a limit by its last digit.
+            let measured = rounded(factor).to_f32()
+            let measure = if measured < 1.0 { at_least(measured, SMALLEST_MODEL_SCALE) } else { at_most(measured, LARGEST_MODEL_SCALE) }
+            if measure.passes() { continue }
+            if worst is .Some((_, known)) { if known.times_off() >= measure.times_off() { continue } }
+            worst = .Some(("$side", measure))
+        }
+        let .Some((side, measure)) = worst else { continue }
+        let name = object_name(object)
+        run.fail_with(name, .Some(object.id.number), "", .Some(measure), "$name has the scale ${rounded(measure.measured)} in its $side, and a model needs ${if measure.limit == .AtLeast { "at least" } else { "at most" }} ${rounded(measure.allowed)}. Change the model instead")
+    }
+    run.finish(mut findings)
+}
+
+priv fn Measure.times_off(measure: Measure) -> f32 { if measure.limit == .AtLeast { measure.allowed / measure.measured } else { measure.measured / measure.allowed } }
 
 priv fn limit_words(measure: Measure) -> str { if measure.limit == .AtLeast { "it needs at least ${rounded(measure.allowed)}" } else { "it can be at most ${rounded(measure.allowed)}" } }
 
@@ -157,6 +211,17 @@ fn Subject.build_scene(subject: Subject, table: levels.KindTable, model_files: M
                 } else {
                     meshes.file = path.clone()
                     meshes.fail_with(name, id, "", .None, "$name needs the model $file: ${model.problem}")
+                }
+            }
+            .Character { file } => {
+                let path = join_path(folder, file)
+                let .Some(model) = model_files.get_view(path) else { continue }
+                if model.mesh is .Some(mesh) {
+                    meshes.count += 1
+                    scene.things.push(new_character_thing(object, index, mesh))
+                } else {
+                    meshes.file = path.clone()
+                    meshes.fail_with(name, id, "", .None, "$name needs the character $file: ${model.problem}")
                 }
             }
         }
