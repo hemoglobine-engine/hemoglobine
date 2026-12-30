@@ -1,0 +1,149 @@
+namespace edit_scenes
+
+// The exit codes, so that a script knows the result without reading the text.
+priv const DONE: u8 = 0
+priv const NOT_SAVED: u8 = 1
+priv const WRONG_USE: u8 = 2
+priv const NO_FILE: u8 = 3
+priv const BROKEN_LEVEL: u8 = 4
+priv const REFUSED: u8 = 5
+priv const PERSON_DECIDES: str = "A person accepts it or takes it back, on the page Problems of the editor."
+
+// The answer for a program. `game` is the process of the running game that holds the level, and `faults` are those that the edit has brought.
+@derive(std.Json) priv struct Answer { operations: Vec<level_commands.DoneOperation>, plan: levels.ChangePlan, game: Option<u64> = .None, faults: Vec<scene_checks.Finding> = [], notes: Vec<str> = [] }
+
+@derive(std.Json) priv struct Refusal { code: u64, text: str, changes_file: Option<bool> = .Some(false) }
+
+// Changes a level by operations in numbers, all of them or none.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let order = match read_order(std.os.args()) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return refuse(WRONG_USE, "$reason\n$USAGE")
+    }
+    if order.path.ends_with(levels.PREFAB_ENDING) { return refuse(WRONG_USE, "${order.path} is a prefab. It is changed in the window of the editor") }
+    let path = std.sys.Fs.resolve(order.path) catch { std.sys.IoError { kind, .. } => return refuse(if kind == .NotFound { NO_FILE } else { NOT_SAVED }, "${order.path}: ${kind.message()}") }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return refuse(NO_FILE, "${order.path} is no file that can be read: ${kind.message()}") }
+    provide { platform.Rt } { edit(order, path, std.text.from_utf8_lossy(bytes)) }
+}
+
+// A running game that holds the level is asked first, because it may hold changes that no file has.
+priv fn edit(order: Order, path: str, text: str) -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let found: Option<level_commands.RunningLevel> = .None
+    match move level_commands.find_running_level(path) {
+        .Ok(game) => { found = move game }
+        .Err(reason) => return refuse(NOT_SAVED, "nothing was changed: $reason")
+    }
+    if move found is .Some(game) {
+        let code = edit_in_game(order, path, text, mut game)
+        game.close()
+        return code
+    }
+    edit_file(order, path, text)
+}
+
+// The game makes the change itself, as one step of `undo`, and nobody writes the file behind its back. It also does the dry run, because only it knows what a person has locked.
+priv fn edit_in_game(order: Order, path: str, text: str, mut game: level_commands.RunningLevel) -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let name = "${game.title} (process ${game.process})"
+    let commands = match game.change("commands", "{}") {
+        .Ok(value) => (try { std.json.decode<Vec<harness.CommandInfo>>(value)? }).ok() ?? []
+        .Err(reason) => return refuse(NOT_SAVED, "nothing was changed: $name: $reason")
+    }
+    if !commands.any({ info => info.name == level_commands.EDIT_COMMAND }) { return refuse(NOT_SAVED, "nothing was changed: $name edits this level, and its build is older than this command. Start the game again") }
+    let value = match game.change(level_commands.EDIT_COMMAND, level_commands.edit_arguments(order.operations, order.is_dry)) {
+        .Ok(found) => found.clone()
+        .Err(reason) => {
+            // It may have made the change, so nobody may read here that nothing was changed.
+            if game.is_unsure { return refuse(NOT_SAVED, reason, !order.is_dry) }
+            // A game can refuse what it has saved already, such as a level without its start. Then it has the old level again, and the file gets it back.
+            if !order.is_dry && game.is_saved && read_text(path) != .Some(text.clone()) {
+                let _ = game.change("level_save", "{}")
+                if read_text(path) != .Some(text.clone()) { return refuse(NOT_SAVED, "$name refused the edit and the file has changed. Check it before trying again. $reason", true) }
+            }
+            return refuse(REFUSED, "nothing was changed: $name: $reason")
+        }
+    }
+    let .Some(done) = (try { std.json.decode<level_commands.EditAnswer>(value)? }).ok() else { return refuse(NOT_SAVED, "$name gave an answer that this program does not understand", !order.is_dry) }
+    let held = if game.is_saved { "" } else { ". It holds other changes that are not saved, so ${if order.is_dry { "it would not save this either" } else { "this is not saved either. Save the level there" }}" }
+    let note = if done.plan.changes.len() == 0 { "These operations leave the level in $name unchanged." } else if order.is_dry { "$name edits this level and would make the change$held" } else { "$name edits this level and has made the change. One undo takes it back$held" }
+    report(order, path, game.text ?? text, done, .Some(game.process), [note])
+}
+
+priv fn edit_file(order: Order, path: str, text: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let editor = match level_commands.file_editor(path, text) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return refuse(BROKEN_LEVEL, "${order.path}: $reason")
+    }
+    let done = match level_commands.run_operations(mut editor, order.operations, interfaces.FlatGround {}, order.is_dry) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return refuse(REFUSED, "nothing was changed: $reason")
+    }
+    if done.plan.changes_file {
+        if record_refusal(path) is .Some(reason) { return refuse(NOT_SAVED, "nothing was changed: $reason") }
+        if !order.is_dry {
+            let is_saved = saved_files.save_if_current(path, std.bytes.of_str(done.text), text) catch { std.sys.IoError { kind, path: place } => return refuse(NOT_SAVED, "nothing was changed: $place: ${kind.message()}") }
+            if !is_saved { return refuse(NOT_SAVED, "nothing was changed, because somebody else has changed ${order.path} in this moment. Start the edit again") }
+            done.plan.is_saved = true
+        }
+    }
+    report(order, path, text, done, .None, [])
+}
+
+// The operations in their order, then what is different in the level, and then what the checks find new in it. A new fault does not refuse the edit.
+priv fn report(order: Order, path: str, before: str, done: level_commands.EditAnswer, game: Option<u64>, notes: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let answer = Answer { operations: done.operations.clone(), plan: done.plan.clone(), game, notes: notes.to_vec() }
+    answer.plan.file = order.path.clone()
+    if done.plan.changes.len() > 0 {
+        let checker = scene_checks.Checker.new(project_of(path))
+        let _ = checker.check_text(path, before)
+        answer.faults = checker.check_text(path, done.text).new_faults()
+    }
+    if order.is_json { print_line(std.json.encode(answer)) } else {
+        for i in 0..answer.operations.len() { print_line("${i + 1}  ${answer.operations[i].words}") }
+        for line in answer.plan.lines() { print_line(line) }
+        for note in answer.notes { print_line("note  $note") }
+        for fault in answer.faults { print_line(fault.line()) }
+    }
+    DONE
+}
+
+// The reason goes to stderr, and with --json also to stdout as data.
+priv fn refuse(code: u8, reason: str, unsure: bool = false) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    if std.os.args().any({ word => word == "--json" }) { print_line(std.json.encode(Refusal { code: code.to_u64(), text: reason.clone(), changes_file: if unsure { .None } else { .Some(false) } })) }
+    std.sys.Stdio.eprintln("edit_scenes: $reason")
+    code
+}
+
+// Nobody reads on when the output is closed, and the exit code still says what was done.
+priv fn print_line(line: str) needs { std.sys.Stdio } { let _ = (try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }).ok() }
+
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } { if (try { std.sys.Fs.read(path)? }).ok() is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None } }
+
+// The nearest folder above a level that has a package.blood, as in apps/check_scenes/main.blood.
+priv fn project_of(file: str) -> str needs { std.sys.Fs } {
+    let nearest = folder_of(file)
+    let folder = nearest.clone()
+    while folder != "/" && folder != "." {
+        if std.sys.Fs.exists("$folder/package.blood") ?? false { return folder }
+        folder = folder_of(folder)
+    }
+    nearest
+}
+
+priv fn folder_of(path: str) -> str {
+    let folder = std.path.parent(path) catch { NotFound { .. } => return "." }
+    if folder == "" { "." } else { folder }
+}
+
+// Why nobody but a person changes this file now, or nothing, as in apps/check_scenes/repair.blood. In a project with a record a change from outside waits for the answer of a person.
+priv fn record_refusal(path: str) -> Option<str> needs { std.sys.Fs } {
+    let root = folder_of(path)
+    while root != "." && root != "/" {
+        if saved_files.has_record(root) {
+            let inner = "${path[root.len() + 1..]}"
+            let difference = saved_files.difference_of(root, inner)?
+            return .Some("${saved_files.OutsideChange { path: inner, difference }.line()}. $PERSON_DECIDES")
+        }
+        root = folder_of(root)
+    }
+    .None
+}
