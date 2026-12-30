@@ -62,6 +62,8 @@ These files must compile without an edit. So every public call that they use kee
 | The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang` | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
 | Worn edges and grime in joints | `flat_renderer_edges.slang` | `edged`. A model instance asks for them with `SURFACE_TAKES_EDGE_BANDS` in the alpha of the material target |
+| Wear on open faces | `flat_renderer_wear.slang`, `wear_patterns.slang` | `worn`. A model instance asks for it with `SURFACE_TAKES_WEAR` in the alpha of the material target |
+| Water, worn lanes and slabs on flat ground | `flat_renderer_ground.slang` | `walked_on`, for ground that `on_ground_map` finds |
 | Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
 | The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
@@ -135,11 +137,11 @@ Vertex buffers:
 | 1, 2 | Tufts, style | `plants_view` | `grass` |
 | 1, 2, 3 | Corners, bones, light and colours | `portrait` | `portrait` |
 | 2 | Patches of the ground | `landscape_view` | `landscape_ground` |
-| 2 to 8 | Corners, instances, visible instances, tints, bones, panes, texture coordinates | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer`, `flat_renderer_outlines` |
+| 2 to 8 | Corners, instances, visible instances, tints, bones, panes, texture coordinates | `model_renderer` | `model_renderer`, `model_pictures`, `simple_path`, `flat_renderer`, `flat_renderer_outlines` |
 | 2 to 6 | Corners, characters, visible characters, colours, bones | `character_renderer` | `character_renderer` |
 | 9, 10 | Outlines, the outline of each instance | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
-| 17 | Normals, tangents and second texture coordinates of the materials | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 17 | Normals, tangents and second texture coordinates of the materials | `model_renderer` | `materials`, for `model_renderer`, `simple_path` and `flat_renderer_materials` |
 | 29 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
 
 Vertex textures:
@@ -178,14 +180,17 @@ Fragment buffers:
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
 | 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `flat_renderer_film`, `lake`, `falling_weather` |
-| 13 | The clusters of the lamps | `lighting` | `flat_renderer` |
+| 11 | Light of the simple path | `flat_renderer` | `simple_path`, `character_renderer` in Metal |
+| 13 | The clusters of the lamps, the box of the stored light and the colours of its groups | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
-| 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer`, `simple_path` and `flat_renderer_materials` |
 | 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
 | 20, 21, 22 | Lamps, the list of each cluster, the shadow tiles of the lamps | `lighting` | `flat_renderer` |
 | 23 | Light from the surroundings on a matt surface | `environment_light` | `surroundings`, for `flat_renderer` |
 | 24 | Screen trace and room boxes | `flat_renderer` | `flat_renderer_reflections` |
 | 24 | The face of the cube map that is drawn | `flat_renderer` | `flat_renderer_surroundings` |
+| 27 | Place of the ground map, size of a slab, dry zones | `flat_renderer` | `flat_renderer_ground` |
+| 27 | `surrounding_lights`: the light cards and the generated city, in passes that read nothing else from this slot | `flat_renderer` | `flat_renderer_surrounding_lights` |
 | 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines`, `flat_renderer_antialiasing`, `flat_renderer_depth_of_field`, `flat_renderer_motion_blur`, `flat_renderer_bloom`, `flat_renderer_film` |
 
 Fragment textures:
@@ -210,7 +215,7 @@ Fragment textures:
 | 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
 | 0 to 5 | Depth, light, motion, last picture, material, light before the effects | `flat_renderer` | `flat_renderer_antialiasing` |
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
-| 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
+| 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `simple_path`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
 | 1 to 4, 19 to 34, 35 to 50 | Ground weights in RGBA groups, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
 | 4, 5, 6 | Wave field and opaque color and depth copies | `water_view` | `lake` |
@@ -219,13 +224,16 @@ Fragment textures:
 | 0 | The world or the last step of its blur | `game_ui` | `ui_backdrop` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 | 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
+| 38, 39 | Stored light of the lamp groups on the six faces of a cell, and the mean direction to the lamps | `lighting` | `flat_renderer_stored_light`, for `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
 | 21, 22, 31 | Specular colour, thickness and specular strength | `model_renderer` | `materials` |
 | 23 | Full-resolution opaque light behind refractive glass | `flat_renderer` | `flat_renderer_materials` |
-| 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
-| 64 | Lost bumps of the normal map of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer`, `simple_path` and `flat_renderer_materials` |
+| 64 | Lost bumps of the normal map of a material | `model_renderer` | `materials`, for `model_renderer`, `simple_path` and `flat_renderer_materials` |
 | 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
+| 44 | Patterns of wear, a layer each for concrete, metal, ground and dirt | `flat_renderer` | `flat_renderer_wear` |
+| 45 | Map of flat ground: water, wear and slabs | `flat_renderer` | `flat_renderer_ground` |
 | 46, 47 | Prefiltered room cube array and opaque light | `flat_renderer` | `flat_renderer_reflections` |
 | 40, 41 | What a surface mirrors of its surroundings, the table of its reflectance | `environment_light` | `surroundings`, for `flat_renderer` |
 
@@ -241,6 +249,7 @@ Compute buffers:
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
 | 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
+| 0, 1, 20 | The layer that is stored, the boxes that block, the lamps | `lighting` | `stored_light` |
 
 Compute textures:
 
@@ -252,6 +261,7 @@ Compute textures:
 | 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
+| 0, 1 | Stored light of the lamp groups on six faces, and the mean direction, written | `lighting` | `stored_light` |
 
 Targets that a Metal fragment shader reads during its pass. The number is that of the target. Vulkan uses fixed blending instead. See "What works on one target only".
 
@@ -276,7 +286,7 @@ Samplers with a slot on both targets, which a draw binds:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
-| 0, 1 | The two ways in which the maps of a material end at their edges. Linear, with an anisotropy of 8 | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 0, 1 | The two ways in which the maps of a material end at their edges. Linear, with an anisotropy of 8 | `model_renderer` | `materials`, for `model_renderer`, `simple_path` and `flat_renderer_materials` |
 
 The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`.
 
@@ -297,7 +307,7 @@ These ranges reserve the same numbers for vertex, fragment and compute. The ligh
 |---|---|---|---|
 | Materials | 16, 17 | 21 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
-| Clustered lamps, beside the slots above | | 37 to 39 | 3 |
+| Clustered lamps, beside the slots above | | 37. 38 and 39 hold the stored light | 3 |
 | Probes | 23, 24, diffuse grid 30 | 40, 41, diffuse colour 42, distance moments 43, reserved 44 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
