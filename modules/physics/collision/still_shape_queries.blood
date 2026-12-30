@@ -114,6 +114,69 @@ priv fn LocalShape.deepest_in_mesh(local: LocalShape, mesh: TriangleMesh, at: ma
     best
 }
 
+// Nearer than this a point touches a triangle, and the way to it has no direction of its own. No source.
+priv const TOUCHING_POINT: f32 = 1.0e-5
+
+priv fn ConvexHull.nearest_touch(hull: ConvexHull, at: math.Vec3) -> StillTouch {
+    let found = hull.gap_to_line(at, at, math.Vec3.ZERO)
+    StillTouch { distance: found.gap.distance, normal: found.gap.normal, point: found.point }
+}
+
+// The nearest place on the front of a mesh. A triangle that is seen from behind does not count, as in all questions to a mesh, so a mesh has no inside.
+// Of two triangles at the same distance the one with the lower number counts.
+priv fn TriangleMesh.nearest_touch(mesh: TriangleMesh, at: math.Vec3, reach: f32, mut hull: ConvexHull) -> Option<StillTouch> {
+    let best: Option<StillTouch> = .None
+    let best_triangle: u64 = 0
+    let walk = mesh.sweep(at, math.Vec3.ZERO, math.Vec3.splat(reach), 0.0)
+    while walk.next() is .Some(i) {
+        let triangle = mesh.triangle(i)
+        let from = at.sub(triangle.corners[0])
+        if from.dot(triangle.normal) < 0.0 { continue }
+        hull.set_triangle(triangle.corners[1].sub(triangle.corners[0]), triangle.corners[2].sub(triangle.corners[0]), triangle.normal)
+        let point = hull.nearest_on_triangle(from)
+        let distance = from.distance(point)
+        if best is .Some(other) { if distance > other.distance || distance == other.distance && i > best_triangle { continue } }
+        let normal = if distance > TOUCHING_POINT { from.sub(point).scale(1.0 / distance) } else { triangle.normal }
+        best = .Some(StillTouch { distance, normal, point: triangle.corners[0].add(point), material: mesh.material(i) })
+        best_triangle = i
+        walk.half_size = math.Vec3.splat(distance + interfaces.TOUCH_TOLERANCE)
+    }
+    best
+}
+
+priv fn ConvexHull.clearance_to(hull: ConvexHull, shape: interfaces.SolidShape, at: math.Vec3, rotation: math.Quat, reach: f32) -> Option<f32> {
+    clearance_between(shape, rotation, reach, hull.corners[0].sub(at), 0.0, { direction => hull.support(direction).sub(at) })
+}
+
+// A triangle that the middle of the shape sees from behind does not count, as in `deepest_in_mesh`.
+priv fn TriangleMesh.clearance_to(mesh: TriangleMesh, shape: interfaces.SolidShape, at: math.Vec3, rotation: math.Quat, reach: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    let half = shape.half_extents(rotation).add(math.Vec3.splat(interfaces.TOUCH_TOLERANCE))
+    let nearest = reach
+    let walk = mesh.sweep(at, math.Vec3.ZERO, half.add(math.Vec3.splat(nearest)), 0.0)
+    while walk.next() is .Some(i) {
+        let triangle = mesh.triangle(i)
+        if at.sub(triangle.corners[0]).dot(triangle.normal) < 0.0 { continue }
+        let .Some(distance) = triangle.clearance_to(shape, at, rotation, nearest) else { continue }
+        if best is .Some(other) { if distance >= other { continue } }
+        best = .Some(distance)
+        nearest = distance
+        walk.half_size = half.add(math.Vec3.splat(nearest))
+    }
+    best
+}
+
+// Gap to a single face. A mesh applies its own winding rule before asking.
+pub fn SurfaceTriangle.clearance_to(triangle: SurfaceTriangle, shape: interfaces.SolidShape, at: math.Vec3, rotation: math.Quat, reach: f32) -> Option<f32> {
+    clearance_between(shape, rotation, reach, triangle.corners[0].sub(at), 0.0, { direction => triangle.support(direction).sub(at) })
+}
+
+priv fn SurfaceTriangle.support(triangle: SurfaceTriangle, direction: math.Vec3) -> math.Vec3 {
+    let (a, b, c) = (triangle.corners[0], triangle.corners[1], triangle.corners[2])
+    let farther = if direction.dot(b) > direction.dot(a) { b } else { a }
+    if direction.dot(c) > direction.dot(farther) { c } else { farther }
+}
+
 priv fn StillShapes.to_world(shapes: StillShapes, slot: u64, touch: StillTouch) -> interfaces.WorldHit {
     let shape = shapes.slots[slot].shape
     interfaces.WorldHit {
@@ -127,25 +190,47 @@ priv fn StillShape.to_local(shape: StillShape, from: math.Vec3, direction: math.
     StillWay { from: inverse.mul_vec3(from.sub(shape.position)), direction: inverse.mul_vec3(direction), reach }
 }
 
+// Where a ray first enters one shape.
+priv fn StillShapes.ray_hit_of(shapes: StillShapes, slot: u64, from: math.Vec3, direction: math.Vec3, reach: f32) -> Option<interfaces.WorldHit> {
+    let shape = shapes.slots[slot].shape
+    let way = shape.to_local(from, direction, reach)
+    let found: Option<StillTouch> = match shape.form {
+        .Hull(index) => if shapes.hulls[index].find_ray_touch(way.from, way.direction, way.reach) is .Some(touch) {
+            .Some(StillTouch { distance: touch.distance, normal: touch.normal, point: way.from.add(way.direction.scale(touch.distance)) })
+        } else { .None }
+        .Mesh(index) => shapes.meshes[index].first_ray_touch(way)
+    }
+    let touch = found?
+    .Some(shapes.to_world(slot, touch))
+}
+
 // These shapes have no ground of their own. A person who has to walk on them asks this world beside the one with the ground.
 impl interfaces.WorldQueries for StillShapes {
     fn find_ray_hit(world: StillShapes, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
         let best: Option<interfaces.WorldHit> = .None
         let search = world.sweep(from, direction, math.Vec3.ZERO, max_distance, mask)
         while search.next() is .Some(slot) {
-            let shape = world.slots[slot].shape
-            let way = shape.to_local(from, direction, search.walk.reach)
-            let found: Option<StillTouch> = match shape.form {
-                .Hull(index) => if world.hulls[index].find_ray_touch(way.from, way.direction, way.reach) is .Some(touch) {
-                    .Some(StillTouch { distance: touch.distance, normal: touch.normal, point: way.from.add(way.direction.scale(touch.distance)) })
-                } else { .None }
-                .Mesh(index) => world.meshes[index].first_ray_touch(way)
-            }
-            let .Some(touch) = found else { continue }
-            best = .Some(world.to_world(slot, touch))
-            search.walk.reach = touch.distance
+            let .Some(hit) = world.ray_hit_of(slot, from, direction, search.walk.reach) else { continue }
+            // At the same distance the lower slot counts, as in the list of all hits.
+            if best is .Some(other) { if hit.distance > other.distance || hit.distance == other.distance && slot > ((other.id ?? 0) & 0xffff_ffff) { continue } }
+            best = .Some(hit)
+            search.walk.reach = hit.distance + interfaces.TOUCH_TOLERANCE
         }
         best
+    }
+
+    fn find_ray_hits(world: StillShapes, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32, max_count: u64, mut out: Vec<interfaces.WorldHit>) -> bool {
+        out.clear()
+        let has_more = false
+        let search = world.sweep(from, direction, math.Vec3.ZERO, max_distance, mask)
+        while search.next() is .Some(slot) {
+            let .Some(hit) = world.ray_hit_of(slot, from, direction, max_distance) else { continue }
+            if interfaces.keep_nearest(mut out, hit, max_count) { has_more = true }
+            if !has_more { continue }
+            if out.is_empty() { break }
+            search.walk.reach = out[out.len() - 1].distance + interfaces.TOUCH_TOLERANCE
+        }
+        has_more
     }
 
     fn find_shape_hit(world: StillShapes, shape: interfaces.QueryShape, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
@@ -184,5 +269,52 @@ impl interfaces.WorldQueries for StillShapes {
             }
             if found is .Some(touch) { out.push(world.to_world(slot, touch)) }
         }
+    }
+
+    fn find_nearest(world: StillShapes, at: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.NearestPoint> {
+        let best: Option<interfaces.NearestPoint> = .None
+        let triangle = ConvexHull.empty()
+        // A box around the point that stands still, and it gets smaller with each nearer shape. The tolerance keeps a shape in it that is exactly as near.
+        let search = world.sweep(at, math.Vec3.ZERO, math.Vec3.splat(max_distance + interfaces.TOUCH_TOLERANCE), 0.0, mask)
+        while search.next() is .Some(slot) {
+            let still = world.slots[slot].shape
+            let place = still.to_local(at, math.Vec3.ZERO, 0.0).from
+            let touched: Option<StillTouch> = match still.form {
+                .Hull(index) => .Some(world.hulls[index].nearest_touch(place))
+                .Mesh(index) => world.meshes[index].nearest_touch(place, search.walk.half_size.x, mut triangle)
+            }
+            let .Some(touch) = touched else { continue }
+            let hit = world.to_world(slot, touch)
+            let found = interfaces.nearest_point(at, hit.distance, hit.normal, hit.id, hit.material)
+            if found.distance > max_distance || !found.is_nearer(best) { continue }
+            best = .Some(found)
+            search.walk.half_size = math.Vec3.splat(found.distance + interfaces.TOUCH_TOLERANCE)
+        }
+        best
+    }
+
+    fn find_clearance(world: StillShapes, shape: interfaces.SolidShape, at: math.Vec3, rotation: math.Quat, max_distance: f32, mask: u32) -> Option<interfaces.Clearance> {
+        let best: Option<interfaces.Clearance> = .None
+        let half = shape.half_extents(rotation)
+        // The search looks farther by the tolerance, as in `find_nearest`.
+        let reach = max_distance + interfaces.TOUCH_TOLERANCE
+        // A box around the shape that stands still, and it gets smaller with each nearer one.
+        let search = world.sweep(at, math.Vec3.ZERO, half.add(math.Vec3.splat(reach)), 0.0, mask)
+        while search.next() is .Some(slot) {
+            let still = world.slots[slot].shape
+            let place = still.to_local(at, math.Vec3.ZERO, 0.0).from
+            let turned = still.rotation.conjugate().mul(rotation)
+            let measured = match still.form {
+                .Hull(index) => world.hulls[index].clearance_to(shape, place, turned, reach)
+                .Mesh(index) => world.meshes[index].clearance_to(shape, place, turned, reach)
+            }
+            let .Some(distance) = measured else { continue }
+            let found = interfaces.Clearance { distance, id: .Some(world.id_at(slot)) }
+            if distance > max_distance || !found.is_nearer(best) { continue }
+            best = .Some(found)
+            reach = distance + interfaces.TOUCH_TOLERANCE
+            search.walk.half_size = half.add(math.Vec3.splat(reach))
+        }
+        best
     }
 }
