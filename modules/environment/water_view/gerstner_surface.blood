@@ -1,0 +1,94 @@
+namespace water_view
+
+// What shaders/gerstner_wave.slang needs of `WaterLook.wave`. A height of 0 switches it off.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct GerstnerData { way: simd<f32, 2>, height: f32, reach: f32, wave_number: f32, travel: f32, full_depth: f32, part: f32, corner: simd<f32, 2>, spare: simd<f32, 2> }
+
+fn gerstner_header() -> str { "${platform.shader_struct<GerstnerData>()}\n${platform.slang_constants("GerstnerData", "gerstner", GERSTNER_SLOT)}" }
+
+// The square around the water of a lake, which the parts of the large wave divide, and how often the mesh divides each of its own cells for them.
+@derive(Copy) struct WaveGrid { corner: math.Vec2 = math.Vec2.ZERO, side: f32 = 0.0, spacing: f32 = 1.0, splits: u64 = 1 }
+
+fn WaveGrid.new(wave: water.GerstnerWave, low: math.Vec2, high: math.Vec2, spacing: f32) -> WaveGrid {
+    let grid = WaveGrid { corner: low, side: std.f32.max(high.x - low.x, high.y - low.y), spacing }
+    grid.splits = grid.splits_for(wave)
+    grid
+}
+
+// Flat water keeps the mesh of the ground. Under a wave no cell may be larger than a part. A water with fewer cells than parts gets at most twice as many cells as parts along a side.
+fn WaveGrid.splits_for(grid: WaveGrid, wave: water.GerstnerWave) -> u64 {
+    if wave.height <= 0.0 || grid.side <= 0.0 { return 1 }
+    std.num.max(1u64, (grid.spacing * wave.parts.to_f32() / grid.side).ceil().to_u64())
+}
+
+// All painted water of a terrain is one mesh, so its corners give one square.
+fn WaveGrid.around(wave: water.GerstnerWave, vertices: [LakeVertexData], spacing: f32) -> WaveGrid {
+    if vertices.is_empty() { return WaveGrid { spacing } }
+    let low = math.Vec2.new(std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.scale(-1.0)
+    for vertex in vertices {
+        let place = std.simd.f32x4.to_array(vertex.position)
+        low = math.Vec2.new(std.f32.min(low.x, place[0]), std.f32.min(low.y, place[2]))
+        high = math.Vec2.new(std.f32.max(high.x, place[0]), std.f32.max(high.y, place[2]))
+    }
+    WaveGrid.new(wave, low, high, spacing)
+}
+
+// A change of `look.wave` shows in the next picture. Only a new fineness of a small water, or its first wave, needs a finer mesh: then this is true until `rebuild_area` or `rebuild`.
+pub fn Lake.needs_rebuild(lake: Lake) -> bool { lake.wave_grid.splits_for(lake.look.wave) != lake.wave_grid.splits }
+
+// A crest hides the water behind it, so water with a large wave writes its depth.
+fn Lake.bind_wave(lake: Lake, pass: platform.RenderPass, seconds: f32) needs { platform.Rt } {
+    let wave = lake.look.wave
+    let grid = lake.wave_grid
+    let is_rolling = wave.height > 0.0 && grid.side > 0.0 && wave.problem().is_none()
+    if !is_rolling { wave = water.GerstnerWave {} }
+    let data = GerstnerData {
+        way: platform.float2_from(wave.way()), height: wave.height, reach: wave.reach(), wave_number: wave.wave_number(), travel: wave.travel(seconds)
+        full_depth: wave.full_depth(), part: std.f32.max(grid.side, grid.spacing) / wave.parts.to_f32(), corner: platform.float2_from(grid.corner), spare: platform.float2(0.0, 0.0)
+    }
+    pass.set_depth_state(if is_rolling { lake.rolling_depth_state } else { lake.depth_state })
+    pass.set_vertex_value(GERSTNER_SLOT, data)
+    pass.set_fragment_value(GERSTNER_SLOT, data)
+}
+
+// Divides each triangle into `splits` * `splits` flat ones on the same plane. A new corner is the same sum from both sides of an edge, so no gap opens.
+fn split_triangles(corners: [LakeVertexData], splits: u64) -> Vec<LakeVertexData> {
+    let vertices: Vec<LakeVertexData> = Vec.with_capacity(corners.len() * splits * splits)
+    for t in 0..corners.len() / 3 {
+        let triangle = [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]]
+        for row in 0..splits { for col in 0..splits - row {
+            for (i, j) in [(col, row), (col + 1, row), (col, row + 1)] { vertices.push(mix_corners(triangle, i, j, splits)) }
+            if row + col + 1 == splits { continue }
+            for (i, j) in [(col + 1, row), (col + 1, row + 1), (col, row + 1)] { vertices.push(mix_corners(triangle, i, j, splits)) }
+        } }
+    }
+    vertices
+}
+
+priv fn mix_corners(triangle: [LakeVertexData; 3], i: u64, j: u64, splits: u64) -> LakeVertexData {
+    let whole = splits.to_f32()
+    let weights = [(splits - i - j).to_f32() / whole, i.to_f32() / whole, j.to_f32() / whole]
+    let position: [f32; 4] = [0.0; 4]
+    let flow: [f32; 4] = [0.0; 4]
+    let stream = math.Vec2.ZERO
+    let nearest: f32 = -1.0
+    let body: f32 = 0.0
+    for k in 0..3 {
+        let place = std.simd.f32x4.to_array(triangle[k].position)
+        let current = std.simd.f32x4.to_array(triangle[k].flow)
+        for n in 0..4 {
+            position[n] += place[n] * weights[k]
+            flow[n] += current[n] * weights[k]
+        }
+        let downstream = std.simd.f32x2.to_array(triangle[k].current)
+        stream = stream.add(math.Vec2.new(downstream[0], downstream[1]).scale(weights[k]))
+        // The number of a body does not mix. The nearest corner gives it, and halfway the lower number wins, so both sides of an edge agree.
+        if weights[k] > nearest || (weights[k] == nearest && current[3] < body) {
+            nearest = weights[k]
+            body = current[3]
+        }
+    }
+    flow[3] = body
+    LakeVertexData { position: std.simd.f32x4.from_array(position), flow: std.simd.f32x4.from_array(flow), current: platform.float2_from(stream), reserved: platform.float2(0.0, 0.0) }
+}
