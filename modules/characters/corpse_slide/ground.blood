@@ -1,0 +1,131 @@
+namespace corpse_slide
+
+// The ground at a share of the way from the hips to a mark.
+@derive(Copy) struct Floor { share: f32, height: f32 }
+
+// An upright side in the way of a mark. `gap` is the room of the mark along the normal, and below zero the mark lies inside.
+@derive(Copy) struct Side { normal: math.Vec2, gap: f32 }
+
+@derive(Copy) struct Way { ground: f32, is_held: bool = true, side: Option<Side> = .None }
+
+// A side for the move of the body. `is_shown` tells whether the mark of the shown pose meets it, or only the one of the last pose.
+@derive(Copy) struct Plane { side: Side, is_shown: bool }
+
+// A mark of the lying body beside the hips, and the ground below it.
+@derive(Copy) struct Support { beside: math.Vec2, height: f32, mark: u64 }
+
+// The lists of one step. They keep their memory, so a step allocates nothing once they have grown.
+struct Scratch { marks: Vec<math.Vec3> = [], floors: Vec<Floor> = [], planes: Vec<Plane> = [], supports: Vec<Support> = [], questions: u64 = 0 }
+
+fn to_2d(p: math.Vec3) -> math.Vec2 { math.Vec2.new(p.x, p.z) }
+
+// An individual span can cross one step. The point under the hips
+// can already be several steps lower while the heels are still high.
+// Find the floor within the same drop used by the falling body.
+fn Scratch.ask_ground<W: interfaces.WorldQueries>(mut scratch: Scratch, world: W, config: Config, at: math.Vec2, height: f32, under_hips: bool = false) -> Option<f32> {
+    scratch.questions += 1
+    let down = if under_hips { std.f32.max(LOST_GROUND, config.step_height) } else { config.step_height }
+    let hit = interfaces.WorldQueries.find_ground(world, math.Vec3.new(at.x, height + config.step_height, at.y), config.step_height + down, config.mask)?
+    .Some(hit.point.y)
+}
+
+// Walks over the ground from the hips to a mark, so that a mark behind a wall or above a lower floor finds the ground that the body can reach.
+// `floors` holds the ground on the way.
+fn Scratch.walk<W: interfaces.WorldQueries>(mut scratch: Scratch, world: W, config: Config, from: math.Vec2, ground: f32, to: math.Vec2, radius: f32, slide: math.Vec2 = math.Vec2.ZERO) -> Way {
+    scratch.floors.clear()
+    let distance = to.sub(from).length()
+    if distance < 1.0e-6 {
+        scratch.floors.push(Floor { share: 1.0, height: ground })
+        return Way { ground }
+    }
+    let direction = to.sub(from).scale(1.0 / distance)
+    let spans = std.num.max(std.f32.ceil(distance / GROUND_SPAN).to_u64(), 1)
+    let span = distance / spans.to_f32()
+    let way = Way { ground }
+    let at = from
+    for i in 1..=spans {
+        let next = from.add(direction.scale(span * i.to_f32()))
+        let below = scratch.ask_ground(world, config, next, way.ground)
+        // A sliding body cannot step up like a walker. Where the rise in
+        // the way of the hit would take more than MAX_TILT, sweep at the
+        // foot of the riser so the body turns along it. Behind the hips a
+        // higher tread may still be supporting the heels on a descent.
+        let climbs = direction.dot(slide) > 0.0 && (below ?? way.ground) - way.ground > span * std.f32.tan(MAX_TILT)
+        let clearance = if climbs { 0.0 } else { config.step_height }
+        let ball = math.Vec3.new(at.x, way.ground + clearance + radius, at.y)
+        scratch.questions += 1
+        if interfaces.WorldQueries.find_shape_hit(world, .Sphere { radius }, ball, math.Vec3.new(direction.x, 0.0, direction.y), span, config.mask) is .Some(hit) {
+            let level = to_2d(hit.normal)
+            let normal = if level.length() > 1.0e-6 { level.normalize_or_zero() } else { direction.scale(-1.0) }
+            let left = distance - (i - 1).to_f32() * span - hit.distance
+            way.side = .Some(Side { normal, gap: normal.dot(direction) * left })
+            return way
+        }
+        at = next
+        if below is .Some(height) {
+            way.ground = height
+            way.is_held = true
+            scratch.floors.push(Floor { share: i.to_f32() / spans.to_f32(), height })
+        } else { way.is_held = false }
+    }
+    way
+}
+
+// The slope of the plane through the ground below the lying body, at most as steep as a body may tilt.
+fn Scratch.fit_slope(scratch: Scratch, fall: Fall) -> math.Vec2 {
+    let n = scratch.supports.len().to_f32()
+    if scratch.supports.len() < 2 { return math.Vec2.ZERO }
+    let middle = math.Vec2.ZERO
+    let height: f32 = 0.0
+    for support in scratch.supports {
+        middle = middle.add(support.beside.scale(1.0 / n))
+        height += support.height / n
+    }
+    let (xx, zz, xz, xh, zh): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for support in scratch.supports {
+        let p = support.beside.sub(middle)
+        let h = support.height - height
+        xx += p.x * p.x
+        zz += p.y * p.y
+        xz += p.x * p.y
+        xh += p.x * h
+        zh += p.y * h
+    }
+    // Marks on one line know nothing of the slope across it. This share of their spread keeps the plane level there. No source: it changes a slope along the body by a thousandth.
+    let least = 1.0e-3 * (xx + zz)
+    let divisor = (xx + least) * (zz + least) - xz * xz
+    if divisor <= 1.0e-9 { return math.Vec2.ZERO }
+    let slope = math.Vec2.new((xh * (zz + least) - zh * xz) / divisor, (zh * (xx + least) - xh * xz) / divisor)
+    let steepest = std.f32.tan(MAX_TILT)
+    if slope.length() > steepest { slope = slope.scale(steepest / slope.length()) }
+    scratch.supported_slope(fall, slope)
+}
+
+// Where a ramp ends, a least-squares plane can rest on a single point
+// beyond the ramp. Limit the drop from the highest supporting sole to
+// each lower mark. Include the clearance of the recorded pose itself.
+// For a tilted plane, local height is the dot product with its normal.
+fn Scratch.supported_slope(scratch: Scratch, fall: Fall, slope: math.Vec2) -> math.Vec2 {
+    if scratch.supports.len() < 2 { return slope }
+    let best = std.f32.NEG_INFINITY
+    let heel = scratch.supports[0]
+    let scale = std.f32.sqrt(1.0 + slope.length_sq())
+    for at in scratch.supports {
+        if !fall.marks[at.mark].on_sole { continue }
+        let y = fall.last_place(at.mark).y
+        let support = at.height - slope.dot(at.beside) - y * scale
+        if support > best { best = support; heel = at }
+    }
+    if best == std.f32.NEG_INFINITY { return slope }
+    let share: f32 = 1.0
+    for at in scratch.supports {
+        let drop = slope.dot(heel.beside.sub(at.beside))
+        if drop <= interfaces.TOUCH_TOLERANCE || heel.height <= at.height { continue }
+        let mark = fall.marks[at.mark]
+        let y = fall.last_place(at.mark).y
+        let room = if mark.on_sole { 0.0 } else { std.f32.clamp(y, 0.0, mark.radius) }
+        let allowed = heel.height - at.height + (y - fall.last_place(heel.mark).y) * scale - room
+        if allowed >= 0.0 { share = std.f32.min(share, allowed / drop) }
+    }
+    slope.scale(share)
+}

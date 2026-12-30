@@ -1,0 +1,149 @@
+namespace corpse_slide
+
+// A point on the body that meets the world, as a ball. `at` lies in the frame of its bone. The first mark of a body is its hips.
+// A sole site is already on the outside of the foot. Its radius is for side sweeps only.
+@derive(Copy) pub struct Mark { pub bone: u32, pub at: math.Vec3, pub radius: f32, pub on_sole: bool = false }
+
+// The ball of a bone without a measured capsule. SANG corpse.blood, `corpse_spawn`.
+priv const BARE_RADIUS: f32 = 0.05
+
+priv fn middle_of(skeleton: armature.Skeleton, bone: u32) -> Mark {
+    let radius: f32 = 0.0
+    for capsule in skeleton.capsules { if capsule.bone == bone { radius = std.f32.max(radius, std.f32.max(capsule.ra, capsule.rb)) } }
+    Mark { bone, at: skeleton.bones[bone.to_u64()].end.scale(0.5), radius: if radius > 0.0 { radius } else { BARE_RADIUS } }
+}
+
+// The hips, the head, each hand, and the heel and the toe of each foot. A body with more than two feet has one mark for each foot.
+// A game may give its own marks instead.
+pub fn find_marks(skeleton: armature.Skeleton) -> Vec<Mark> {
+    let marks: Vec<Mark> = [middle_of(skeleton, 0)]
+    if skeleton.eye != armature.NONE { marks.push(middle_of(skeleton, skeleton.sites[skeleton.eye.to_u64()].bone)) }
+    for hand in skeleton.hands { if marks.len() < MAX_MARKS { marks.push(middle_of(skeleton, hand.bone)) } }
+    let has_soles = marks.len() + 2 * skeleton.feet.len() <= MAX_MARKS
+    for foot in skeleton.feet {
+        if has_soles && foot.points.len() >= 2 {
+            for point in [foot.points[0], foot.points[foot.points.len() - 1]] {
+                let site: view armature.Site = skeleton.sites[point.to_u64()]
+                marks.push(Mark { bone: site.bone, at: site.local.p, radius: BARE_RADIUS, on_sole: true })
+            }
+        } else if marks.len() < MAX_MARKS { marks.push(middle_of(skeleton, foot.bone)) }
+    }
+    marks
+}
+
+// The recorded pose at a time, on a floor of the height 0. `scale` is the size of a body that is larger or smaller than the one of the record.
+pub fn recorded_pose(clip: animation.Clip, skeleton: armature.Skeleton, scale: f32, seconds: f32, mut pose: armature.Pose) {
+    if scale == 1.0 {
+        clip.pose_at(skeleton, seconds, mut pose)
+        return
+    }
+    let angles = skeleton.rest_angles()
+    clip.sample(seconds, mut angles)
+    clip.root_at(seconds).place(skeleton, mut angles)
+    for i in 0..3 { angles[i] *= scale }
+    skeleton.apply(angles, mut pose)
+}
+
+// Sweeps between joints keep a diagonal turn from putting the forearm
+// or shin across a stair edge.
+@derive(Copy) struct Segment { a: math.Vec3, b: math.Vec3, radius: f32 }
+struct Shin { knee: u32, ankle: u32, toe: u32, radius: f32, path: Vec<Segment> }
+
+// The way of the marks through one recorded fall. All bodies that play it share it.
+pub struct Fall {
+    pub marks: Vec<Mark>
+    pub seconds: f32
+    step: f32
+    count: u64
+    places: Vec<math.Vec3>
+    limbs: Vec<Segment> = []
+    shins: Vec<Shin> = []
+    // The longest direction of the last pose along the floor, as x and z.
+    long: math.Vec2
+}
+
+pub fn Fall.new(clip: animation.Clip, skeleton: armature.Skeleton, marks: [Mark], scale: f32 = 1.0) -> Fall fails { data_tables.DataError } {
+    if marks.is_empty() || marks.len() > MAX_MARKS { fail data_tables.make_error("${clip.name}: a fall needs 1 to $MAX_MARKS marks, and has ${marks.len()}") }
+    for mark in marks { if mark.bone.to_u64() >= skeleton.bones.len() || mark.radius <= 0.0 { fail data_tables.make_error("${clip.name}: a mark needs a bone of ${skeleton.name} and a radius") } }
+    if clip.loops || clip.width != skeleton.dofs.len() { fail data_tables.make_error("${clip.name} is no fall of ${skeleton.name}") }
+    let fall = Fall { marks: [mark for mark in marks], seconds: clip.duration(), step: clip.step, count: clip.count, places: Vec.with_capacity(clip.count * marks.len()), long: math.Vec2.new(0.0, 1.0) }
+    let pose = skeleton.rest_pose()
+    for limb in skeleton.limbs {
+        for foot in skeleton.feet {
+            if limb.end == foot.bone {
+                fall.shins.push(Shin { knee: limb.joint, ankle: foot.bone, toe: foot.toe, radius: middle_of(skeleton, limb.joint).radius, path: Vec.with_capacity(clip.count) })
+            }
+        }
+    }
+    for i in 0..clip.count {
+        recorded_pose(clip, skeleton, scale, i.to_f32() * clip.step, mut pose)
+        for mark in marks { fall.places.push(pose.global[mark.bone.to_u64()].point(mark.at)) }
+        for shin in mut fall.shins {
+            let a = pose.global[shin.knee.to_u64()].p
+            let b = pose.global[shin.ankle.to_u64()].p
+            shin.path.push(Segment { a, b, radius: std.f32.max(0.0, std.f32.min(shin.radius, std.f32.min(a.y, b.y))) })
+        }
+    }
+    for limb in skeleton.limbs {
+        let joint = pose.global[limb.joint.to_u64()].p
+        for bone in [limb.root, limb.end] {
+            let end = pose.global[bone.to_u64()].p
+            // Never require more room than the original flat recording.
+            let radius = std.f32.min(middle_of(skeleton, bone).radius, std.f32.min(joint.y, end.y))
+            if radius > 0.0 { fall.limbs.push(Segment { a: joint, b: end, radius }) }
+        }
+    }
+    fall.long = fall.find_long_axis()
+    fall
+}
+
+fn Fall.last_place(fall: Fall, mark: u64) -> math.Vec3 { fall.places[(fall.count - 1) * fall.marks.len() + mark] }
+
+priv fn Fall.between(fall: Fall, seconds: f32) -> (u64, u64, f32) {
+    let x = std.f32.clamp(seconds / fall.step, 0.0, (fall.count - 1).to_f32())
+    let before = std.num.min(std.f32.floor(x).to_u64(), fall.count - 1)
+    let after = std.num.min(before + 1, fall.count - 1)
+    (before * fall.marks.len(), after * fall.marks.len(), x - before.to_f32())
+}
+
+fn Fall.hips_at(fall: Fall, seconds: f32) -> math.Vec3 {
+    let (a, b, share) = fall.between(seconds)
+    fall.places[a].lerp(fall.places[b], share)
+}
+
+fn Fall.shin_at(fall: Fall, mark: Mark, seconds: f32) -> Option<Segment> {
+    if !mark.on_sole { return .None }
+    for shin in fall.shins {
+        if mark.bone != shin.ankle && mark.bone != shin.toe { continue }
+        let (lo, hi, share) = fall.between(seconds)
+        let a = shin.path[lo / fall.marks.len()]
+        let b = shin.path[hi / fall.marks.len()]
+        return .Some(Segment { a: a.a.lerp(b.a, share), b: a.b.lerp(b.b, share), radius: std.f32.lerp(a.radius, b.radius, share) })
+    }
+    .None
+}
+
+fn Fall.read_marks(fall: Fall, seconds: f32, mut out: Vec<math.Vec3>) {
+    out.clear()
+    let (a, b, share) = fall.between(seconds)
+    for i in 0..fall.marks.len() { out.push(fall.places[a + i].lerp(fall.places[b + i], share)) }
+}
+
+// The direction in which the marks of the last pose spread the most.
+priv fn Fall.find_long_axis(fall: Fall) -> math.Vec2 {
+    let n = fall.marks.len()
+    let (x, z): (f32, f32) = (0.0, 0.0)
+    for i in 0..n {
+        x += fall.last_place(i).x / n.to_f32()
+        z += fall.last_place(i).z / n.to_f32()
+    }
+    let (xx, zz, xz): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..n {
+        let p = fall.last_place(i)
+        xx += (p.x - x) * (p.x - x)
+        zz += (p.z - z) * (p.z - z)
+        xz += (p.x - x) * (p.z - z)
+    }
+    let (sin, cos) = std.f32.sin_cos(0.5 * std.f32.atan2(2.0 * xz, xx - zz))
+    math.Vec2.new(cos, sin)
+}

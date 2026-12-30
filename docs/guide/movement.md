@@ -280,6 +280,27 @@ if body.lies_still() {
 
 `push` is a shove that the body answers and recovers from. When it throws the hips more than half a meter off, the body falls. `go_limp` is a death or a knockout. For `get_up`, set the position and the facing of the request to those of `place`, and play the clip as an action from the same step on. While the body is limp, `Ground.touch_sphere` tells what it meets. Without your own version it knows only the height of the ground, so write one when the body must meet walls and furniture. `rigid_bodies.touch_solid` answers it for one solid.
 
+A game chooses for each death. When the body dies in a recorded animation instead, `corpse_slide` keeps that fall as it is and moves only the body as a whole:
+
+```blood
+let slides = corpse_slide.Slides.new()
+let fall = slides.add_fall(corpse_slide.Fall.new(clip, human, corpse_slide.find_marks(human))?)
+
+// At the death. The hit has a direction along the floor and a speed.
+let id = slides.start(fall, feet, yaw, corpse_slide.Hit { direction: math.Vec2.new(0.0, -1.0), speed: 2.4 })
+
+// In each fixed step. `world` answers interfaces.WorldQueries, as static_world.StaticWorld does.
+slides.step(world, app.steps.seconds)
+
+// In each frame, for a body that does not rest yet.
+if slides.find(id) is .Some(body) {
+    corpse_slide.recorded_pose(clip, human, 1.0, body.seconds_between(fraction), mut recorded)
+    human.place(recorded, body.root_between(fraction), mut shown)
+}
+```
+
+The body slides on for 0.3 to 1.6 metres, from a speed of 1.5 to 3.4 metres a second. Up to eight marks stay outside of the walls and above the ground. `find_marks` takes the hips, the head, the hands, the heels and the toes from the skeleton, and a game may give its own. At a wall the body turns until it lies along it. On a slope or on stairs it tilts with the ground, by at most 20 degrees. After 0.25 seconds without motion `is_resting` is true for good: the body asks the world nothing more, and a game keeps its last picture. So a floor that goes away later does not move it. There is room for 48 bodies, and a new one takes the place of the oldest. Then `find` gives nothing for the old handle. `save` and `restore` keep the bodies in a saved game. The key K in `samples/animation` shows it.
+
 ## Crates, balls and barrels
 
 ```blood
