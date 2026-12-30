@@ -1,0 +1,354 @@
+namespace stage_character
+
+// The gaze of an imported character. The rule ids are those of docs/animation-compendium.
+// Angles are radians. Yaw above 0 turns to the character's own left, pitch above 0 looks up.
+// Poses hold model transforms in the space of the character, without its place, turn and size.
+
+priv const EYE_LIMIT: f32 = 45.0 // UPPER-4: 45 to 55, the lower end
+priv const HEAD_TURN: f32 = 70.0 // RIG-5: neck and head together, normal adult
+priv const HEAD_UP: f32 = 60.0 // RIG-5, UPPER-4
+priv const HEAD_DOWN: f32 = 40.0 // RIG-5
+priv const CHEST_TURN: f32 = 30.0 // RIG-5: trunk together
+priv const CHEST_BACK: f32 = 25.0 // RIG-5
+priv const CHEST_FORWARD: f32 = 45.0 // RIG-5: 45 to 50, the lower end
+const HEAD_START: f32 = 0.05 // UPPER-4 allows 0.1 s after the eyes. no source for the place inside it
+priv const CHEST_START: f32 = 0.04 // MOVE-5, normal, after the head
+priv const HEAD_SPEED: f32 = 181.0 // MOVE-5: highest speed of the head in a normal turn, degrees per second
+const HIPS_START: f32 = HEAD_START + 0.06 // MOVE-5
+priv const HEAD_TIME: f32 = 0.75 // UPPER-5: calm, peak speed 2 per second for each degree. Smoothstep peaks at 1.5 / time (TIME-11)
+priv const HALF_TURN_TIME: f32 = 2.22 // MOVE-4: 180 degrees, normal
+priv const LONGEST_HEAD_TIME: f32 = 1.7 // 205 degrees at the speed above: from as far left as the body looks back to as far right
+priv const LOOK_COMES: f32 = 1.8 // The longest look with the starts of head and chest
+priv const EYE_ROUNDS: u64 = 4 // The head carries the eye point. Each round puts it where the last one left it.
+priv const HIPS_FREE: f32 = 50.0 + CHEST_TURN // Up to here the parts above the hips take the look.
+priv const EYE_UP: f32 = 0.03925 // Eye point above the head joint in heights of that joint: assets/skeletons/humanoid.json, eye (0, 1.668, -0.092), head (0, 1.605, -0.004)
+priv const EYE_AHEAD: f32 = 0.05483 // The same, ahead of the head joint
+
+@derive(Copy) pub enum GazeTarget { Nothing, Point(math.Vec3), Way(math.Vec3) }
+
+// `time` is the start of the look. Keys stand in the order of time. `target` is the place of the target now.
+@derive(Copy) pub struct GazeKey {
+    pub time: f32
+    pub target: GazeTarget = .Nothing
+    // Where a target that moves was at `time`. Hips and feet turn to this place and stay, because a standing foot cannot follow
+    // an item. Chest, head and eyes follow the item from there. None: `target` does not move.
+    pub place_at_start: Option<math.Vec3> = .None
+}
+
+@derive(Copy) struct GazeShares { eyes: f32 = 0.0, head: f32 = 0.0, chest: f32 = 0.0 }
+
+// Each yaw is counted from the hips, each pitch from the level. The head and the look hold what the parts below them do.
+@derive(Copy) struct GazeTurn {
+    chest_yaw: f32 = 0.0
+    chest_pitch: f32 = 0.0
+    head_yaw: f32 = 0.0
+    head_pitch: f32 = 0.0
+    look_yaw: f32 = 0.0
+    look_pitch: f32 = 0.0
+    nearness: f32 = 0.0
+}
+
+// One look in the space of the model. `side` is the yaw that says on which way round the target lies: left or right behind.
+@derive(Copy) struct Look { time: f32, target: GazeTarget, side: f32 = 0.0 }
+
+struct GazeBones {
+    eyes: Vec<u64>
+    head: u64
+    neck: Vec<u64>
+    spine: Vec<u64>
+    hips: u64
+    front: math.Quat
+    eye_offset: math.Vec3
+    still_eye: math.Vec3
+}
+
+priv fn is_eye(name: str) -> bool {
+    let plain = std.text.lower(name)
+    plain.contains("eye") && !plain.contains("brow") && !plain.contains("lid") && !plain.contains("lash")
+}
+
+fn GazeBones.new(rig: skeleton.Rig, floor: f32) -> GazeBones fails { StageError } {
+    let spine: Vec<u64> = []
+    let neck: Vec<u64> = []
+    for name in ["spine_01", "spine_02", "spine_03", "spine_04", "spine_05"] { if retarget.imported_bone(rig, name) is .Some(i) { spine.push(i) } }
+    for name in ["neck_01", "neck_02"] { if retarget.imported_bone(rig, name) is .Some(i) { neck.push(i) } }
+    let (Some(head), Some(hips), Some(left), Some(right)) = (retarget.imported_bone(rig, "head"), retarget.imported_bone(rig, "pelvis"), retarget.imported_bone(rig, "thigh_l"), retarget.imported_bone(rig, "thigh_r")) else {
+        fail StageError { message: "It has no head or no hips with a name that the engine knows." }
+    }
+    let rest: view Vec<skeleton.BoneTransform> = rig.model_rest_pose
+    let ahead = math.Vec3.Y.cross(rest[right].position.sub(rest[left].position)).normalize_or_zero()
+    if ahead.length_sq() == 0.0 { fail StageError { message: "Its left and right hips are at the same place." } }
+    let eyes: Vec<u64> = []
+    for i in 0..rig.bone_names.len() {
+        if !is_eye(rig.bone_names[i]) { continue }
+        // A bone at the end of an eye bone turns with it.
+        let above = rig.parents[i]
+        while above >= 0 && above.to_u64() != head && !is_eye(rig.bone_names[above.to_u64()]) { above = rig.parents[above.to_u64()] }
+        if above >= 0 && above.to_u64() == head { eyes.push(i) }
+    }
+    let height = rest[head].position.y - floor
+    let bones = GazeBones { eyes, head, neck, spine, hips, front: armature.frame_of(ahead, math.Vec3.Y), eye_offset: math.Vec3.new(0.0, EYE_UP * height, -EYE_AHEAD * height), still_eye: math.Vec3.ZERO }
+    bones.still_eye = bones.eye_point(rig, rig.model_rest_pose)
+    bones
+}
+
+// From the world into the space of the model.
+fn GazeTarget.seen_from(target: GazeTarget, root: Root) -> GazeTarget {
+    match target {
+        .Nothing => .Nothing
+        .Point(at) => .Point(root.inverse_point(at))
+        .Way(way) => .Way(root.rotation.conjugate().mul_vec3(way))
+    }
+}
+
+// TIME-11: a curve between two values with the speeds at both.
+priv fn gaze_curve(x: f32, x0: f32, y0: f32, v0: f32, x1: f32, y1: f32, v1: f32) -> f32 {
+    let long = x1 - x0
+    let t = std.f32.clamp((x - x0) / long, 0.0, 1.0)
+    let (t2, t3) = (t * t, t * t * t)
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (3.0 * t2 - 2.0 * t3) * y1 + (t3 - 2.0 * t2 + t) * long * v0 + (t3 - t2) * long * v1
+}
+
+// UPPER-4: 0 up to 20 degrees, a third at 30, 38 at 50. The speeds at the inner values follow TIME-11.
+priv fn head_share(a: f32, leaving: f32) -> f32 {
+    if a <= 30.0 { return gaze_curve(a, 20.0, 0.0, 0.0, 30.0, 10.0, 1.2) }
+    gaze_curve(a, 30.0, 10.0, 1.2, 50.0, 38.0, leaving)
+}
+
+priv fn signed_shares(shares: GazeShares, angle: f32) -> GazeShares {
+    let k = if angle < 0.0 { -RADIANS } else { RADIANS }
+    GazeShares { eyes: shares.eyes * k, head: shares.head * k, chest: shares.chest * k }
+}
+
+// UPPER-4. Above 50 degrees the chest joins up to its limit, then hips and feet take the rest.
+fn hips_share(yaw: f32) -> f32 {
+    let a = std.f32.abs(yaw) / RADIANS
+    // The hips reach the speed of the look over the span of the chest. no source for this span
+    let share = if a < HIPS_FREE + CHEST_TURN { gaze_curve(a, HIPS_FREE, 0.0, 0.0, HIPS_FREE + CHEST_TURN, CHEST_TURN, 1.0) } else { a - HIPS_FREE }
+    if yaw < 0.0 { -share * RADIANS } else { share * RADIANS }
+}
+
+// What is left above the hips. While the hips cannot follow, the head goes on to its limit and the eyes to theirs.
+fn upper_share(yaw: f32, has_eyes: bool) -> GazeShares {
+    let reach = CHEST_TURN + HEAD_TURN + if has_eyes { EYE_LIMIT } else { 0.0 }
+    let a = std.f32.min(std.f32.abs(yaw) / RADIANS, reach)
+    let chest = gaze_curve(a, 50.0, 0.0, 0.0, HIPS_FREE, CHEST_TURN, 0.0)
+    if !has_eyes { return signed_shares(GazeShares { head: a - chest, chest }, yaw) }
+    let head = head_share(a, 0.0) + gaze_curve(a, HIPS_FREE, 0.0, 0.0, reach, HEAD_TURN - 38.0, 0.0)
+    signed_shares(GazeShares { eyes: a - head - chest, head, chest }, yaw)
+}
+
+// No source gives the shares of a look up or down. Up to 50 degrees the table of the turn is used.
+// Above, the head goes to its limit, the eyes to the 30 degrees that they can hold (UPPER-4), and the chest takes the rest.
+priv fn share_pitch(pitch: f32, has_eyes: bool) -> GazeShares {
+    let a = std.f32.min(std.f32.abs(pitch) / RADIANS, 90.0)
+    let limit = if pitch > 0.0 { HEAD_UP } else { HEAD_DOWN }
+    let bend = if pitch > 0.0 { CHEST_BACK } else { CHEST_FORWARD }
+    if !has_eyes {
+        let head = std.f32.min(a, limit)
+        let chest = std.f32.min(a - head, bend)
+        return signed_shares(GazeShares { head, chest }, pitch)
+    }
+    let head = if a <= 50.0 { head_share(a, 1.2) } else { gaze_curve(a, 50.0, 38.0, 1.2, 12.0 + limit, limit, 0.0) }
+    let bent = 90.0 - limit - 30.0
+    let chest = if bent <= 0.0 { 0.0 } else { gaze_curve(a, 60.0, 0.0, 0.0, 90.0, bent, bent / 30.0) } // no source for the start at 60
+    signed_shares(GazeShares { eyes: a - head - chest, head, chest }, pitch)
+}
+
+priv fn gaze_ease(share: f32) -> f32 {
+    let x = std.f32.clamp(share, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+// UPPER-5: the time of an eye jump, and at most 500 degrees per second at the top of the curve.
+priv fn jump_time(angle: f32) -> f32 {
+    let a = std.f32.abs(angle) / RADIANS
+    std.f32.max(0.025 + 0.0025 * a, 1.5 * a / 500.0)
+}
+
+// MOVE-4, never faster than the head, and not before the last foot has landed: otherwise the hips run away from the feet.
+fn hips_time(turn: f32) -> f32 { std.f32.max(std.f32.max(HEAD_TIME, HALF_TURN_TIME * std.f32.abs(turn) / std.f32.PI), feet_time(turn)) }
+
+// TIME-5: of the ways round, the one that turns the hips least from where they are. No body winds itself up: the way goes at
+// most as far past the back as the eyes reach.
+fn nearest_yaw(yaw: f32, hips: f32) -> f32 {
+    let best = yaw
+    let least = std.f32.abs(hips_share(yaw) - hips)
+    for other in [yaw - std.f32.TAU, yaw + std.f32.TAU] {
+        let far = std.f32.abs(hips_share(other) - hips)
+        if far < least - 1.0e-4 && std.f32.abs(other) <= std.f32.PI + EYE_LIMIT * RADIANS {
+            best = other
+            least = far
+        }
+    }
+    best
+}
+
+// Yaw from the front, pitch, and one over the distance. None without a target.
+fn GazeBones.way_to(bones: GazeBones, target: GazeTarget, eye: math.Vec3) -> Option<(f32, f32, f32)> {
+    let (way, nearness) = match target {
+        .Nothing => { return .None }
+        .Point(at) => (at.sub(eye), 1.0 / std.f32.max(at.distance(eye), 0.05)) // no source for the smallest distance
+        .Way(way) => (way, 0.0f32)
+    }
+    let to = bones.front.conjugate().mul_vec3(way).normalize_or_zero()
+    if to.length_sq() == 0.0 { return .None }
+    let (yaw, pitch) = facing_way(to)
+    .Some((yaw, pitch, nearness))
+}
+
+// `turned` is the yaw of the hips. The parts above them take what is left. Second: the yaw of the target from the front.
+priv fn GazeBones.goal(bones: GazeBones, look: Look, turned: f32, eye: math.Vec3, own: GazeTurn) -> (GazeTurn, f32) {
+    let .Some((now, pitch, nearness)) = bones.way_to(look.target, eye) else { return (own, 0.0) }
+    let moved = animation.wrap(now - look.side)
+    let yaw = look.side + moved
+    let left = yaw - turned
+    // Behind the back the target changes the side. The look goes back to that of the clip before.
+    let reach = (CHEST_TURN + HEAD_TURN + EYE_LIMIT) * RADIANS // no source for the start of this fade
+    let shown = 1.0 - skeleton.smoothstep(reach, std.f32.PI, std.f32.abs(moved))
+    let has_eyes = bones.eyes.len() > 0
+    let turn = upper_share(left, has_eyes)
+    let tilt = share_pitch(pitch, has_eyes)
+    let head_yaw = turn.chest + turn.head
+    let head_pitch = tilt.chest + tilt.head
+    let whole = GazeTurn {
+        chest_yaw: turn.chest, chest_pitch: tilt.chest, head_yaw, head_pitch
+        look_yaw: head_yaw + turn.eyes, look_pitch: head_pitch + tilt.eyes, nearness
+    }
+    (own.toward(whole, shown, shown, shown), yaw)
+}
+
+priv fn GazeTurn.toward(from: GazeTurn, to: GazeTurn, chest: f32, head: f32, eyes: f32) -> GazeTurn {
+    GazeTurn {
+        chest_yaw: std.f32.lerp(from.chest_yaw, to.chest_yaw, chest)
+        chest_pitch: std.f32.lerp(from.chest_pitch, to.chest_pitch, chest)
+        head_yaw: std.f32.lerp(from.head_yaw, to.head_yaw, head)
+        head_pitch: std.f32.lerp(from.head_pitch, to.head_pitch, head)
+        look_yaw: std.f32.lerp(from.look_yaw, to.look_yaw, eyes)
+        look_pitch: std.f32.lerp(from.look_pitch, to.look_pitch, eyes)
+        nearness: std.f32.lerp(from.nearness, to.nearness, eyes)
+    }
+}
+
+// The look at one moment. `own` is the look of the pose without a gaze.
+// Each look mixes from what the looks before it give at this same moment, so a look that is cut off goes on smoothly (TIME-8).
+fn GazeBones.turn_at(bones: GazeBones, looks: [Look], time: f32, turned: f32, eye: math.Vec3, own: GazeTurn) -> GazeTurn {
+    let now = own
+    let before = 0.0f32
+    let first: u64 = 0
+    // A look that has fully come leaves nothing of the ones before it.
+    for k in 0..looks.len() { if looks[k].time <= time - LOOK_COMES { first = k } }
+    for k in first..looks.len() {
+        if looks[k].time > time { break }
+        let (goal, yaw) = bones.goal(looks[k], turned, eye, own)
+        let since = time - looks[k].time
+        let long = std.f32.clamp(1.5 * std.f32.abs(yaw - before) / (HEAD_SPEED * RADIANS), HEAD_TIME, LONGEST_HEAD_TIME)
+        before = yaw
+        let head = gaze_ease((since - HEAD_START) / long)
+        let chest = gaze_ease((since - HEAD_START - CHEST_START) / long) // no source for the time of the chest: that of the head
+        let eyes = gaze_ease(since / jump_time(std.f32.hypot(goal.look_yaw - now.look_yaw, goal.look_pitch - now.look_pitch)))
+        now = now.toward(goal, chest, head, eyes)
+    }
+    // The eyes stay locked on the target while the head still turns, as far as they reach (UPPER-4).
+    let reach = if bones.eyes.len() > 0 { EYE_LIMIT * RADIANS } else { 0.0 }
+    now.look_yaw = std.f32.clamp(now.look_yaw, now.head_yaw - reach, now.head_yaw + reach)
+    now.look_pitch = std.f32.clamp(now.look_pitch, now.head_pitch - reach, now.head_pitch + reach)
+    now
+}
+
+// How far a bone has turned from its rest, seen in the axes of the body. No axis of the rig enters (AXES-1 to AXES-5, RIG-4).
+fn GazeBones.turned(bones: GazeBones, rig: skeleton.Rig, pose: [skeleton.BoneTransform], bone: u64) -> math.Quat {
+    let turn = pose[bone].rotation.mul(rig.model_rest_pose[bone].rotation.conjugate())
+    bones.front.conjugate().mul(turn).mul(bones.front).normalize_or_identity()
+}
+
+// RIG-3: all bones below turn about the joint as one piece, so no length changes.
+fn GazeBones.turn_below(bones: GazeBones, rig: skeleton.Rig, mut pose: Vec<skeleton.BoneTransform>, bone: u64, by: math.Quat) {
+    let turn = bones.front.mul(by).mul(bones.front.conjugate()).normalize_or_identity()
+    let pivot = pose[bone].position
+    let carried = Vec.filled(pose.len(), false)
+    for i in bone..pose.len() {
+        if i != bone && (rig.parents[i] < 0 || !carried[rig.parents[i].to_u64()]) { continue }
+        carried[i] = true
+        pose[i] = skeleton.BoneTransform { position: pivot.add(turn.mul_vec3(pose[i].position.sub(pivot))), rotation: turn.mul(pose[i].rotation).normalize_or_identity() }
+    }
+}
+
+fn GazeBones.eye_point(bones: GazeBones, rig: skeleton.Rig, pose: [skeleton.BoneTransform]) -> math.Vec3 {
+    if bones.eyes.len() == 0 { return pose[bones.head].position.add(bones.front.mul(bones.turned(rig, pose, bones.head)).mul_vec3(bones.eye_offset)) }
+    let sum = math.Vec3.ZERO
+    for eye in bones.eyes { sum = sum.add(pose[eye].position) }
+    sum.scale(1.0 / bones.eyes.len().to_f32())
+}
+
+// Where head and eyes of a pose look, with the hips already turned by `turned`.
+fn GazeBones.own_look(bones: GazeBones, rig: skeleton.Rig, pose: [skeleton.BoneTransform], turned: f32) -> GazeTurn {
+    let (yaw, pitch) = animation.facing(bones.turned(rig, pose, bones.head))
+    let (look_yaw, look_pitch) = animation.facing(bones.turned(rig, pose, if bones.eyes.len() > 0 { bones.eyes[0] } else { bones.head }))
+    GazeTurn { head_yaw: animation.wrap(yaw - turned), head_pitch: pitch, look_yaw: animation.wrap(look_yaw - turned), look_pitch }
+}
+
+// Turns chest, neck, head and eyes. The hips of this pose have already got their yaw: `turned`.
+fn GazeBones.apply(bones: GazeBones, rig: skeleton.Rig, mut pose: Vec<skeleton.BoneTransform>, turn: GazeTurn, turned: f32) {
+    // RIG-6: all spine bones bend, the lowest one does not turn. no source for equal parts
+    let count = bones.spine.len()
+    let hips = math.Quat.from_rotation_y(turned)
+    let last = math.Quat.IDENTITY
+    for k in 0..count {
+        let bend = (k + 1).to_f32() / count.to_f32()
+        let twist = if count == 1 { 1.0 } else { k.to_f32() / (count - 1).to_f32() }
+        let goal = hips.mul(animation.view_turn(turn.chest_yaw * twist, turn.chest_pitch * bend)).mul(hips.conjugate())
+        bones.turn_below(rig, mut pose, bones.spine[k], goal.mul(last.conjugate()))
+        last = goal
+    }
+    let (chest_yaw, chest_pitch) = animation.facing(bones.turned(rig, pose, if count > 0 { bones.spine[count - 1] } else { bones.hips }))
+    let base = turned + turn.chest_yaw
+    let chest_yaw = base + animation.wrap(chest_yaw - base)
+    let (yaw, pitch) = animation.facing(bones.turned(rig, pose, bones.head))
+    // UPPER-4, RIG-5: the head stays inside its range on the trunk. A clip that already goes further keeps its own angle.
+    let side = std.f32.max(HEAD_TURN * RADIANS, std.f32.abs(animation.wrap(yaw - chest_yaw)))
+    let up = std.f32.max(HEAD_UP * RADIANS, pitch - chest_pitch)
+    let down = std.f32.max(HEAD_DOWN * RADIANS, chest_pitch - pitch)
+    let to_yaw = chest_yaw + std.f32.clamp(turned + turn.head_yaw - chest_yaw, -side, side)
+    let to_pitch = chest_pitch + std.f32.clamp(turn.head_pitch - chest_pitch, -down, up)
+    let whole = animation.view_turn(to_yaw, to_pitch).mul(animation.view_turn(yaw, pitch).conjugate()).normalize_or_identity()
+    last = math.Quat.IDENTITY
+    for k in 0..bones.neck.len() + 1 {
+        let part = math.Quat.IDENTITY.slerp(whole, (k + 1).to_f32() / (bones.neck.len() + 1).to_f32()).normalize_or_identity() // no source for equal parts
+        bones.turn_below(rig, mut pose, if k < bones.neck.len() { bones.neck[k] } else { bones.head }, part.mul(last.conjugate()))
+        last = part
+    }
+    if bones.eyes.len() == 0 { return }
+    let head = bones.turned(rig, pose, bones.head)
+    let middle = bones.eye_point(rig, pose)
+    let ahead = bones.front.mul(animation.view_turn(turned + turn.look_yaw, turn.look_pitch)).mul_vec3(math.Vec3.NEG_Z)
+    for eye in bones.eyes {
+        // Both eyes meet at the target, not at infinity.
+        let way = ahead.sub(pose[eye].position.sub(middle).scale(turn.nearness))
+        let (yaw, pitch) = facing_way(head.conjugate().mul(bones.front.conjugate()).mul_vec3(way))
+        let reach = EYE_LIMIT * RADIANS
+        let goal = head.mul(animation.view_turn(std.f32.clamp(yaw, -reach, reach), std.f32.clamp(pitch, -reach, reach))).mul_vec3(math.Vec3.NEG_Z)
+        let now = bones.turned(rig, pose, eye).mul_vec3(math.Vec3.NEG_Z)
+        bones.turn_below(rig, mut pose, eye, math.Quat.from_rotation_arc(now, goal))
+    }
+}
+
+priv fn facing_way(way: math.Vec3) -> (f32, f32) {
+    let to = way.normalize_or_zero()
+    (std.f32.atan2(-to.x, -to.z), std.f32.asin(std.f32.clamp(to.y, -1.0, 1.0)))
+}
+
+// The gaze of one frame, after the hips, the clip and the feet (FEET-2, step 7). `turned` is the yaw that the hips already have.
+fn GazeBones.look(bones: GazeBones, rig: skeleton.Rig, mut pose: Vec<skeleton.BoneTransform>, looks: [Look], time: f32, turned: f32) {
+    if looks.len() == 0 || looks[0].time > time { return }
+    let own = bones.own_look(rig, pose, turned)
+    let eye = bones.eye_point(rig, pose)
+    let made = pose.clone()
+    for _ in 0..EYE_ROUNDS {
+        let turn = bones.turn_at(looks, time, turned, eye, own)
+        made = pose.clone()
+        bones.apply(rig, mut made, turn, turned)
+        eye = bones.eye_point(rig, made)
+    }
+    pose = made
+}
