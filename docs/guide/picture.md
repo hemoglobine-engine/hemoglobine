@@ -150,6 +150,25 @@ if batch.to_model("yard") is .Some(model) {
 - `camera_draw_steps` of `describe.visibility` counts the draw steps of the camera: one for each material of each visible model and level of detail.
 - `samples/outpost/run.sh --surfaces batch` shows a yard that is built this way.
 
+A large area costs less as tiles, because the renderer skips each model outside of the view:
+
+```blood
+let cut = batch.to_tiles("yard", math.Vec2.new(-32.0, -32.0), 16.0, 4)
+let tiles: Vec<models.Model> = []
+for tile in move cut {
+    let models.SurfaceTile { model, .. } = move tile
+    tiles.push(move model)
+}
+for handle in app.renderer.load_models("yard", move tiles)? { let _ = app.renderer.instances.add(model_renderer.ModelInstance { model: handle, position: math.Vec3.ZERO }) }
+```
+
+- `to_tiles` takes the corner with the smallest x and z, the side of a tile in metres and the number of tiles along each side. Load all models of the tiles as one group and give each an instance at 0.
+- The middle of a triangle chooses its tile. A triangle outside of the area goes to the nearest tile, so nothing gets lost. A tile without triangles is left out.
+- Each `SurfaceTile` has its `column`, `row`, `triangle_count` and `model`.
+- The materials draw by their average height in the whole batch, the highest first, in the model of `to_model` and in each tile. So the picture is the same with and without tiles.
+- `camera_triangles` of `describe.visibility` counts the triangles that the camera draws. It falls when the camera looks away from tiles.
+- `samples/outpost/run.sh --surfaces tiles` shows the yard in tiles.
+
 ## A picture of a model for a button
 
 `model_picture` draws one model into a picture for a build menu, an inventory or a shop:
