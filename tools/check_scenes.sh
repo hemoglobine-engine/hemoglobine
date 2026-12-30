@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Checks level files by plain computation, without a game, a window or a graphics card: tools/check_scenes.sh [FOLDER or FILE]... [--json] [--all]
+# Checks level files by plain computation, without a game, a window or a graphics card: tools/check_scenes.sh [FOLDER or FILE]... [--json] [--all] [--repair [--dry-run]]
 # A folder means all levels below it, and a changed level, kinds.json, rules.json, .prefab or .body file means the levels that it has a part in. Without either it is the current folder.
 # --json prints the whole report, and --all also what passed.
-# The exit code is 0 without a fault, 1 with one, and 2 when it could not check, so a build can refuse.
+# --repair mends the simple faults: it changes a level once, checks again and names each fault that is left. With --dry-run it lists each change and saves nothing.
+# A running game that edits the level makes the changes itself, so nothing that it has not saved is lost. With --json both print the list as data.
+# The exit code is 0 without a fault, 1 with one, and 2 when it could not check, so a build can refuse. After --repair it counts what is left, and 2 also means that a level could not be repaired. The dry run ends with the code of the real one.
 # --hook [FOLDER] reads the JSON of a hook of Claude Code on stdin, and refuses with 2 and the faults on stderr. Anything else ends with 0.
 # After an edit (PostToolUse) it refuses while a level of that file has faults. At each end (Stop, SubagentStop, and PreToolUse of SubagentHandback) it refuses
 # until the faults are mended, or named in the last message.
@@ -30,7 +32,7 @@ program=$folder/check_scenes
 tried=$folder/last_try
 lock=$folder/lock
 modules=$engine/modules
-sources=("$engine/apps/check_scenes" "$modules/scenes/scene_checks" "$modules/scenes/levels" "$modules/scenes/object_relations" "$modules/scenes/static_world" "$modules/foundation/data_tables" "$modules/rendering/models" "$modules/app/game_rules" "$modules/characters/character_mesh" "$modules/characters/skeleton" "$modules/characters/body_measure" "$modules/characters/armature")
+sources=("$engine/apps/check_scenes" "$modules/scenes/scene_checks" "$modules/scenes/levels" "$modules/scenes/level_commands" "$modules/scenes/level_editor" "$modules/app/harness" "$modules/foundation/saved_files" "$modules/scenes/object_relations" "$modules/scenes/static_world" "$modules/foundation/data_tables" "$modules/rendering/models" "$modules/app/game_rules" "$modules/characters/character_mesh" "$modules/characters/skeleton" "$modules/characters/body_measure" "$modules/characters/armature")
 
 # It runs after each edit of an agent, so it starts no other program.
 needs_build() {
