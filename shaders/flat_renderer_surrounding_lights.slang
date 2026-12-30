@@ -55,7 +55,9 @@ static const float CARD_EDGE = 2 * (PI / 2) / 256;
         float4 middle = surrounding_lights.cards[2 * i], light = surrounding_lights.cards[2 * i + 1];
         float facing = dot(direction, middle.xyz);
         if (facing <= -0.2) continue;
-        float3 across = normalize(cross(float3(0, 1, 0), middle.xyz) + float3(0.00001, 0, 0)), upward = cross(middle.xyz, across);
+        float3 across = cross(float3(0, 1, 0), middle.xyz);
+        across = dot(across, across) > 1e-12 ? normalize(across) : float3(1, 0, 0);
+        float3 upward = cross(middle.xyz, across);
         float x = asin(clamp(dot(direction, across), -1.0, 1.0)), y = asin(clamp(dot(direction, upward), -1.0, 1.0));
         sum += light.rgb * (strip(x, middle.w) * strip(y, light.w) * smoothstep(-0.2, 0.2, facing));
     }
@@ -77,9 +79,13 @@ float4 surrounding_lights_fs(Full in) : SV_Target {
         }
         city /= CITY_POINTS * CITY_POINTS;
     }
-    return float4(horizon_band(direction) * (1 - city.a) + city.rgb + cards_toward(direction), city.a);
+    return float4(city.rgb + cards_toward(direction), city.a);
 }
 
-// Lays the finished layer over the sky.
+// The band moves independently behind the skyline. Only the uncovered part shines through.
 [shader("fragment")]
-float4 lay_surrounding_lights_fs(Full in) : SV_Target { return sample_cube_mip(surrounding_lights_layer, way_to_face(uint(drawn_face.x), in.at.xy / drawn_face.y), 0); }
+float4 lay_surrounding_lights_fs(Full in) : SV_Target {
+    float3 way = way_to_face(uint(drawn_face.x), in.at.xy / drawn_face.y);
+    float4 layer = sample_cube_mip(surrounding_lights_layer, way, 0);
+    return float4(layer.rgb + horizon_band(normalize(way)) * (1 - layer.a), layer.a);
+}
