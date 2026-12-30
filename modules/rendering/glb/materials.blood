@@ -1,0 +1,277 @@
+namespace glb
+
+// The materials as `tools/gltf_model.py` and `tools/textures.py` take them over, with the same limits: two sets of texture coordinates and two pairs of edges for each material.
+
+const MAP_COUNT: u64 = 9
+priv const MAP_NAMES: [str; 9] = ["baseColorTexture", "metallicRoughnessTexture", "normalTexture", "occlusionTexture", "emissiveTexture", "transmissionTexture", "specularTexture", "specularColorTexture", "thicknessTexture"]
+const BASE_COLOR: u64 = 0
+const SURFACE: u64 = 1
+const NORMAL: u64 = 2
+const OCCLUSION: u64 = 3
+const EMISSION: u64 = 4
+const TRANSMISSION: u64 = 5
+const SPECULAR: u64 = 6
+const SPECULAR_COLOR: u64 = 7
+const THICKNESS: u64 = 8
+priv const MOST_SETS: u64 = 2
+
+priv const GLOW: str = "KHR_materials_emissive_strength"
+priv const GLASS: str = "KHR_materials_transmission"
+priv const REFRACTION: str = "KHR_materials_ior"
+priv const GLOSS: str = "KHR_materials_specular"
+priv const VOLUME: str = "KHR_materials_volume"
+priv const LEAF: str = "KHR_materials_diffuse_transmission"
+priv const MOVED: str = "KHR_texture_transform"
+
+// Two rows that turn (u, v, 1) into another place.
+@derive(Copy, Eq) struct UvMove { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0, e: f64 = 1.0, f: f64 = 0.0 }
+
+// `picture` counts in the images of the file, and later in the textures of the model. `edges` has 0 for repeat, 1 for mirror and 2 for clamp.
+@derive(Copy) struct MapUse { picture: u64, set: u64, edge_u: u64, edge_v: u64, places: UvMove }
+
+// The number of a TEXCOORD and what moves it for the whole material.
+@derive(Copy) struct UvSet { number: u64, moved: UvMove }
+
+struct Surface {
+    material: models.Material
+    label: str
+    maps: [Option<MapUse>; 9]
+    sets: Vec<UvSet> = []
+    // Red, green and blue as on a screen, and the shine or the glow: section TINT of docs/model_format.md.
+    tint: u32
+}
+
+fn UvMove.apply(m: UvMove, uv: math.DVec2) -> math.DVec2 { math.DVec2.new(m.a * uv.x + m.b * uv.y + m.c, m.d * uv.x + m.e * uv.y + m.f) }
+
+// What still moves the coordinates for `own`, when the model holds those that `first` has moved.
+priv fn UvMove.after(own: UvMove, first: UvMove) -> Option<UvMove> {
+    if own == first { return .Some(UvMove {}) }
+    let det = first.a * first.e - first.b * first.d
+    if det.abs() < 1.0e-12 { return .None }
+    let (a, b, d, e) = (first.e / det, -first.b / det, -first.d / det, first.a / det)
+    let (c, f) = (-(a * first.c + b * first.f), -(d * first.c + e * first.f))
+    .Some(UvMove { a: own.a * a + own.b * d, b: own.a * b + own.b * e, c: own.a * c + own.b * f + own.c, d: own.d * a + own.e * d, e: own.d * b + own.e * e, f: own.d * c + own.e * f + own.f })
+}
+
+fn on_screen(light: f64) -> u32 {
+    let share = if light < 0.0031308 { light * 12.92 } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 }
+    (std.f64.clamp(share, 0.0, 1.0) * 255.0).round().to_u32()
+}
+
+fn pack_screen(color: math.DVec3) -> u32 { on_screen(color.x) | on_screen(color.y) << 8 | on_screen(color.z) << 16 }
+
+priv fn Source.share(source: Source, node: Option<std.json.DocNode>, key: str, user: str, fallback: f64, most: f64 = 3.4028234663852886e38) -> f32 fails { data_tables.DataError } {
+    let .Some(found) = node else { return fallback.to_f32() }
+    let value = source.number(found, key, user, fallback)?
+    if value < 0.0 || value > most { fail source.damage("$user has a `$key` outside of its range.") }
+    value.to_f32()
+}
+
+priv fn Source.color(source: Source, node: Option<std.json.DocNode>, key: str, user: str) -> math.Vec3 fails { data_tables.DataError } {
+    let .Some(found) = node else { return math.Vec3.ONE }
+    let c = source.list(found, key, user, [1.0, 1.0, 1.0])?
+    if c.any({ x => x < 0.0 || x > 1.0 }) { fail source.damage("$user has a `$key` outside of its range.") }
+    math.Vec3.new(c[0].to_f32(), c[1].to_f32(), c[2].to_f32())
+}
+
+priv fn Source.edge(source: Source, sampler: std.json.DocNode, key: str, user: str) -> u64 fails { data_tables.DataError } {
+    let mode = source.whole(sampler, key, user, .Some(10497))?
+    if mode == 10497 { return 0 }
+    if mode == 33648 { return 1 }
+    if mode == 33071 { return 2 }
+    fail source.damage("$user has an unknown `$key`.")
+}
+
+priv fn Source.map_use(source: Source, info: std.json.DocNode, mut sets: Vec<UvSet>, user: str) -> MapUse fails { data_tables.DataError } {
+    let texture = source.row("textures", source.whole(info, "index", user)?, user)?
+    if texture.get("source").is_none() { fail source.error("$user has a picture that is neither PNG nor JPEG.") }
+    let picture = source.whole(texture, "source", user)?
+    let _ = source.row("images", picture, user)?
+    let edges: [u64; 2] = [0, 0]
+    if texture.get("sampler").is_some() {
+        let sampler = source.row("samplers", source.whole(texture, "sampler", user)?, user)?
+        edges = [source.edge(sampler, "wrapS", user)?, source.edge(sampler, "wrapT", user)?]
+    }
+    let number = source.whole(info, "texCoord", user, .Some(0))?
+    let own = UvMove {}
+    let extras = info.get("extensions")
+    let moves: Option<std.json.DocNode> = if extras is .Some(all) { all.get(MOVED) } else { .None }
+    if moves is .Some(moved) {
+        number = source.whole(moved, "texCoord", user, .Some(number))?
+        let offset = source.list(moved, "offset", user, [0.0, 0.0])?
+        let scale = source.list(moved, "scale", user, [1.0, 1.0])?
+        let (s, c) = std.f64.sin_cos(source.number(moved, "rotation", user, 0.0)?)
+        // The sign of the sine is that of the example of the extension, and that of glTF-Sample-Renderer and Blender.
+        own = UvMove { a: c * scale[0], b: s * scale[1], c: offset[0], d: -s * scale[0], e: c * scale[1], f: offset[1] }
+    }
+    let set = sets.find_index({ known => known.number == number }) ?? sets.len()
+    if set == sets.len() {
+        if set == MOST_SETS { fail source.error("$user needs a third set of texture coordinates, and a material has at most two.") }
+        sets.push(UvSet { number, moved: own })
+    }
+    let .Some(places) = own.after(sets[set].moved) else { fail source.error("$user shares texture coordinates that another map scales to nothing.") }
+    MapUse { picture, set, edge_u: edges[0], edge_v: edges[1], places }
+}
+
+priv fn Source.check_colors(source: Source, base: [f64], light: [f64], strength: f64, user: str) fails { data_tables.DataError } {
+    if base.any({ x => x < 0.0 || x > 1.0 }) { fail source.damage("$user has a `baseColorFactor` outside of its range.") }
+    if light.any({ x => x < 0.0 || !x.to_f32().is_finite() || !(x * strength).to_f32().is_finite() }) { fail source.damage("$user has an `emissiveFactor` outside of its range.") }
+}
+
+// Without `node` it is the material that glTF gives a surface that names none.
+fn Source.surface(source: Source, node: Option<std.json.DocNode>, label: str, for_skin: bool = false) -> Surface fails { data_tables.DataError } {
+    let empty: Option<std.json.DocNode> = .None
+    let pbr = if node is .Some(found) { found.get("pbrMetallicRoughness") } else { empty }
+    let extras = if node is .Some(found) { found.get("extensions") } else { empty }
+    let glass = if extras is .Some(all) { all.get(GLASS) } else { empty }
+    let gloss = if extras is .Some(all) { all.get(GLOSS) } else { empty }
+    let volume = if extras is .Some(all) { all.get(VOLUME) } else { empty }
+    let glow = if extras is .Some(all) { all.get(GLOW) } else { empty }
+    let refraction = if extras is .Some(all) { all.get(REFRACTION) } else { empty }
+    let leaf = if extras is .Some(all) { all.get(LEAF) } else { empty }
+    let normal = if node is .Some(found) { found.get("normalTexture") } else { empty }
+    let occlusion = if node is .Some(found) { found.get("occlusionTexture") } else { empty }
+    let emissive = if node is .Some(found) { found.get("emissiveTexture") } else { empty }
+    let base: Vec<f64> = if pbr is .Some(found) { source.list(found, "baseColorFactor", label, [1.0, 1.0, 1.0, 1.0])? } else { [1.0, 1.0, 1.0, 1.0] }
+    let lit: Vec<f64> = if node is .Some(found) { source.list(found, "emissiveFactor", label, [0.0, 0.0, 0.0])? } else { [0.0, 0.0, 0.0] }
+    let strength = source.share(glow, "emissiveStrength", label, 1.0)?
+    source.check_colors(base, lit, strength.to_f64(), label)?
+    let scale = if normal is .Some(found) { source.number(found, "scale", label, 1.0)?.to_f32() } else { 1.0 }
+    if !scale.is_finite() { fail source.damage("$label has a normal map scale outside of its range.") }
+    let mode = if node is .Some(found) { text_of(found, "alphaMode") } else { "" }
+    if mode != "" && mode != "OPAQUE" && mode != "MASK" && mode != "BLEND" { fail source.damage("$label has the unknown `alphaMode` $mode.") }
+    let material = models.Material {
+        name: if node is .Some(found) { text_of(found, "name") } else { "" }
+        base_color: [base[0].to_f32(), base[1].to_f32(), base[2].to_f32(), base[3].to_f32()]
+        metallic: source.share(pbr, "metallicFactor", label, 1.0, 1.0)?, roughness: source.share(pbr, "roughnessFactor", label, 1.0, 1.0)?
+        normal_scale: scale
+        occlusion_strength: source.share(occlusion, "strength", label, 1.0, 1.0)?
+        emission: math.Vec3.new(lit[0].to_f32(), lit[1].to_f32(), lit[2].to_f32()).scale(strength)
+        alpha_mode: if mode == "MASK" { .Mask } else if mode == "BLEND" { .Blend } else { .Opaque }
+        alpha_cutoff: source.share(node, "alphaCutoff", label, 0.5)?, is_double_sided: if node is .Some(found) { source.flag(found, "doubleSided", label)? } else { false }
+        transmission: source.share(glass, "transmissionFactor", label, 0.0, 1.0)?, ior: source.share(refraction, "ior", label, 1.5)?
+        specular: source.share(gloss, "specularFactor", label, 1.0, 1.0)?, specular_color: source.color(gloss, "specularColorFactor", label)?
+        thickness: source.share(volume, "thicknessFactor", label, 0.0)?, attenuation_distance: source.share(volume, "attenuationDistance", label, 0.0)?
+        attenuation_color: source.color(volume, "attenuationColor", label)?, diffuse_transmission: source.share(leaf, "diffuseTransmissionFactor", label, 0.0, 1.0)?
+    }
+    if material.ior > 0.0 && material.ior < 1.0 { fail source.damage("$label has an `ior` between 0 and 1.") }
+    let maps: [Option<MapUse>; 9] = [.None; 9]
+    let sets: Vec<UvSet> = []
+    for i in 0..MAP_COUNT {
+        // A character can turn the glow on later with a material override.
+        let info: Option<std.json.DocNode> = if i == BASE_COLOR { if pbr is .Some(own) { own.get(MAP_NAMES[i]) } else { empty } } else if i == SURFACE { if pbr is .Some(own) { own.get(MAP_NAMES[i]) } else { empty } } else if i == NORMAL { normal }
+            else if i == OCCLUSION { if material.occlusion_strength > 0.0 { occlusion } else { empty } }
+            else if i == EMISSION { if for_skin || material.emission != math.Vec3.ZERO { emissive } else { empty } }
+            else if for_skin && (i == TRANSMISSION || i == THICKNESS) { empty }
+            else if i == TRANSMISSION { if material.transmission > 0.0 { if glass is .Some(own) { own.get(MAP_NAMES[i]) } else { empty } } else { empty } }
+            else if i == THICKNESS { if volume is .Some(own) { own.get(MAP_NAMES[i]) } else { empty } } else { if gloss is .Some(own) { own.get(MAP_NAMES[i]) } else { empty } }
+        if info is .Some(found) { maps[i] = .Some(source.map_use(found, mut sets, "$label ${MAP_NAMES[i]}")?) }
+    }
+    let pairs: Vec<u64> = []
+    for map in maps { if map is .Some(layer) { if !pairs.contains(layer.edge_u * 3 + layer.edge_v) { pairs.push(layer.edge_u * 3 + layer.edge_v) } } }
+    if pairs.len() > 2 { fail source.error("$label has maps with more than two ways to go on at their edges.") }
+    let brightest = std.f64.max(lit[0], std.f64.max(lit[1], lit[2]))
+    let is_lit = brightest > 0.0 && emissive.is_none()
+    let color = if is_lit { math.DVec3.new(lit[0], lit[1], lit[2]).scale(1.0 / brightest) } else { math.DVec3.new(base[0], base[1], base[2]) }
+    // The default surface of `tint` in tools/levels.py: 0.8 of light and a roughness of 0.5.
+    if node.is_none() { color = math.DVec3.splat(0.8) }
+    let roughness = if node.is_none() { 0.5 } else { material.roughness.to_f64() }
+    let shine = if is_lit { 128 + (127.0 * std.f64.min(brightest, 1.0)).round().to_u32() } else { (127.0 * (1.0 - roughness)).round().to_u32() }
+    Surface { material, label: label.clone(), maps, sets, tint: pack_screen(color) | shine << 24 }
+}
+
+// The name and the four values that an override by name can set, `material_values` in tools/gltf_character.py. `parts` counts the pieces of the mesh with this material.
+fn Source.skin_material(source: Source, node: Option<std.json.DocNode>, user: str) -> character_mesh.SkinMaterialData fails { data_tables.DataError } {
+    let out = character_mesh.SkinMaterialData { name: "", parts: 1, base_color: [1.0, 1.0, 1.0], emission: [0.0, 0.0, 0.0], metallic: 1.0, roughness: 1.0 }
+    let .Some(material) = node else { return out }
+    out.name = text_of(material, "name")
+    let base: Vec<f64> = [1.0, 1.0, 1.0, 1.0]
+    if material.get("pbrMetallicRoughness") is .Some(pbr) {
+        base = source.list(pbr, "baseColorFactor", user, [1.0, 1.0, 1.0, 1.0])?
+        out.metallic = source.share(.Some(pbr), "metallicFactor", user, 1.0, 1.0)?
+        out.roughness = source.share(.Some(pbr), "roughnessFactor", user, 1.0, 1.0)?
+    }
+    let light = source.list(material, "emissiveFactor", user, [0.0, 0.0, 0.0])?
+    let extras = material.get("extensions")
+    let glow: Option<std.json.DocNode> = if extras is .Some(all) { all.get(GLOW) } else { .None }
+    let strength = source.share(glow, "emissiveStrength", user, 1.0)?.to_f64()
+    source.check_colors(base, light, strength, user)?
+    out.base_color = [base[k].to_f32() for k in 0..3]
+    out.emission = [(x * strength).to_f32() for x in light]
+    out
+}
+
+// The textures of all materials, each once.
+struct Recipes { list: Vec<Recipe> = [], names: Vec<str> = [] }
+
+// On all cores, in the order in which the maps count.
+fn Recipes.make_all(recipes: Recipes, pictures: [Picture]) -> Vec<model_renderer.TextureImage> needs { std.tasks.Tasks } {
+    let list: view Vec<Recipe> = recipes.list
+    let names: view Vec<str> = recipes.names
+    let numbers = [i for i in 0..list.len()]
+    std.tasks.par_map_dynamic(numbers, 1, { i => list[i].make(names[i], pictures) })
+}
+
+// The maps of a material on a character. The four values of its `SkinMaterial` stay out, because they multiply the maps for each copy. The pass of the characters draws no glass, so those two maps are not there.
+fn Source.skin_surface(source: Source, node: Option<std.json.DocNode>, user: str) -> Surface fails { data_tables.DataError } {
+    let surface = source.surface(node, user, true)?
+    let opacity = surface.material.base_color[3]
+    surface.material.base_color = [1.0, 1.0, 1.0, opacity]
+    surface.material.emission = math.Vec3.ONE
+    surface.material.metallic = 1.0
+    surface.material.roughness = 1.0
+    surface
+}
+
+priv fn Recipes.add(mut recipes: Recipes, map: MapUse, recipe: Recipe, name: str) -> MapUse {
+    let index = recipes.list.find_index({ known => known == recipe }) ?? recipes.list.len()
+    if index == recipes.list.len() {
+        recipes.list.push(recipe)
+        recipes.names.push("${name}_$index")
+    }
+    MapUse { picture: index, ..map }
+}
+
+priv fn lies_like(a: MapUse, b: MapUse) -> bool { a.set == b.set && a.edge_u == b.edge_u && a.edge_v == b.edge_v && a.places == b.places }
+
+// Which picture each map takes: `compress` in tools/textures.py. Occlusion joins roughness and metal where both lie equally, and the bumps go into the roughness.
+fn Surface.choose_textures(mut surface: Surface, mut recipes: Recipes) {
+    let one: u32 = 1.0f32.to_bits()
+    let maps = surface.maps
+    let name = if surface.material.name == "" { "texture" } else { surface.material.name.clone() }
+    if maps[BASE_COLOR] is .Some(map) {
+        let cutoff: Option<f32> = match surface.material.alpha_mode {
+            .Opaque => .None
+            // The factor multiplies the opacity of the picture before the cutoff counts.
+            .Mask => .Some(surface.material.alpha_cutoff / std.f32.max(surface.material.base_color[3], 1.0e-6))
+            .Blend => .Some(0.0)
+        }
+        surface.maps[BASE_COLOR] = .Some(recipes.add(map, .Color { picture: map.picture, cutoff_bits: if cutoff is .Some(edge) { .Some(edge.to_bits()) } else { .None } }, name))
+    }
+    if maps[EMISSION] is .Some(map) { surface.maps[EMISSION] = .Some(recipes.add(map, .Color { picture: map.picture, cutoff_bits: .None }, name)) }
+    let place = if maps[SURFACE].is_some() { maps[SURFACE] } else if surface.material.roughness < 1.0 { maps[NORMAL] } else { Option<MapUse>.None }
+    let has_joined = false
+    if place is .Some(map) {
+        let shade: Option<u64> = .None
+        if maps[OCCLUSION] is .Some(own) { if lies_like(own, map) { shade = .Some(own.picture) } }
+        let bumps: Option<u64> = .None
+        if maps[NORMAL] is .Some(own) { if lies_like(own, map) { bumps = .Some(own.picture) } }
+        let metal: Option<u64> = if maps[SURFACE] is .Some(own) { .Some(own.picture) } else { .None }
+        let made = recipes.add(map, .Surface {
+            occlusion: shade, metal_roughness: metal, roughness_bits: if bumps.is_some() { surface.material.roughness.to_bits() } else { one }
+            bumps, scale_bits: if bumps.is_some() { surface.material.normal_scale.to_bits() } else { one }
+        }, name)
+        surface.maps[SURFACE] = .Some(made)
+        if shade.is_some() {
+            surface.maps[OCCLUSION] = .Some(made)
+            has_joined = true
+        }
+        if bumps.is_some() { surface.material.roughness = 1.0 }
+    }
+    if maps[OCCLUSION] is .Some(map) { if !has_joined { surface.maps[OCCLUSION] = .Some(recipes.add(map, .Channel { picture: map.picture, channel: 0 }, name)) } }
+    if maps[NORMAL] is .Some(map) { surface.maps[NORMAL] = .Some(recipes.add(map, .Bumps { picture: map.picture }, name)) }
+    if maps[TRANSMISSION] is .Some(map) { surface.maps[TRANSMISSION] = .Some(recipes.add(map, .Channel { picture: map.picture, channel: 0 }, name)) }
+    if maps[SPECULAR] is .Some(map) { surface.maps[SPECULAR] = .Some(recipes.add(map, .Channel { picture: map.picture, channel: 3 }, name)) }
+    if maps[SPECULAR_COLOR] is .Some(map) { surface.maps[SPECULAR_COLOR] = .Some(recipes.add(map, .Color { picture: map.picture, cutoff_bits: .None }, name)) }
+    if maps[THICKNESS] is .Some(map) { surface.maps[THICKNESS] = .Some(recipes.add(map, .Channel { picture: map.picture, channel: 1 }, name)) }
+}

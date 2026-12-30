@@ -31,6 +31,13 @@ static const uint SURFACE_TAKES_WEAR = 128;
 // A glowing skin has fixed optics. Its optics target stores light as
 // three shares and one power of two (character_renderer.metal).
 [ForceInline] float3 shared_exponent_light(float4 stored) { return stored.rgb * exp2(round(stored.a * 255) - 128); }
+// The other way, as `shared_exponent` in modules/rendering/character_renderer/renderer.blood. No light gives an alpha of 0.
+[ForceInline] float4 shared_exponent(float3 light) {
+    float most = max(light.r, max(light.g, light.b));
+    if (most <= 0) return float4(0);
+    float power = clamp(ceil(log2(most)), -127.0, 127.0);
+    return float4(saturate(light / exp2(power)), (power + 128) / 255);
+}
 
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
