@@ -1,0 +1,131 @@
+namespace new_project
+
+// The exit codes. A stop by a signal gives 128 and the number of the signal, as in a shell.
+priv const MADE: u8 = 0
+priv const FAILED: u8 = 1
+priv const WRONG_USE: u8 = 2
+priv const TAKEN_NAME: u8 = 3
+priv const OCCUPIED_FOLDER: u8 = 4
+// The words for them, in their order.
+priv const RESULTS: [str; 5] = ["made", "failed", "wrong_use", "taken_name", "occupied_folder"]
+priv const USAGE: str = "Usage: new_project NAME [FOLDER] [--level FILE] [--package NAME] [--json]"
+
+// What the command was asked for. The launcher adds the folder of its engine.
+struct Order { title: str = "", folder: str = "", level: str = "", package: str = "", engine: str = "" }
+
+struct Answer { code: u8, text: str }
+
+// The answer as data. `result` is a word for the code, and the commands are for the folder of the game.
+@derive(std.Json) priv struct Reply { result: str, code: u64, text: str, title: str, name: str, folder: str, level: str, build: str, start: str }
+
+// Makes a project with the steps of New project in the editor.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    provide { platform.Rt } { return run() }
+}
+
+priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    // Who closes the output must not end the program while a game is half made.
+    std.sys.Process.ignore_sigpipe()
+    let is_json = std.os.args().any({ argument => argument == "--json" })
+    let nothing = workbench.NewGame { name: "", title: "", folder: "" }
+    let order = match read_order() {
+        .Ok(order) => move order
+        .Err(reason) => return give(Answer { code: WRONG_USE, text: "$reason. $USAGE" }, nothing, is_json)
+    }
+    let here = platform.working_folder()
+    let engine = if order.engine == "" { here.clone() } else { order.engine.clone() }
+    let .Some(bench) = open_bench(engine) else { return give(Answer { code: FAILED, text: "The engine is not in $engine." }, nothing, is_json) }
+    let game = bench.plan_game(order.title, order.folder, order.package, order.level, here)
+    if bench.check_new_game(game).is_none() && bench.has_uncommitted_engine() { std.sys.Stdio.eprintln("This engine has changes that are not committed. The new game gets the last commit, without them.") }
+    let answer = make(mut bench, game)
+    bench.close()
+    give(answer, game, is_json)
+}
+
+priv fn read_order() -> Result<Order, str> needs { std.sys.Env } {
+    let order = Order {}
+    let arguments = std.os.args()
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < arguments.len() {
+        let argument = arguments[at].clone()
+        at += 1
+        if argument == "--json" { continue }
+        // Without this `-h` would be the name of a game.
+        if argument.starts_with("-") && !argument.starts_with("--") { return .Err("There is no option $argument") }
+        if !argument.starts_with("--") {
+            words.push(move argument)
+            continue
+        }
+        if !["--level", "--package", "--engine"].any({ known => known == argument }) { return .Err("There is no option $argument") }
+        if at == arguments.len() { return .Err("$argument needs a value") }
+        let value = arguments[at].clone()
+        at += 1
+        if argument == "--level" { order.level = move value } else if argument == "--package" { order.package = move value } else { order.engine = move value }
+    }
+    if words.len() == 0 || words.len() > 2 { return .Err("It takes a name and one folder") }
+    order.title = words[0].clone()
+    if words.len() == 2 { order.folder = words[1].clone() }
+    .Ok(move order)
+}
+
+// The engine can lie in the folder of a game. The new game then goes beside that game, as it does from the window.
+priv fn open_bench(engine: str) -> Option<workbench.Workbench> needs { std.sys.Fs, std.sys.Env } {
+    let above = workbench.workspace_folder(workbench.parent_folder(engine)) ?? ""
+    let is_inside = workbench.Workspace.open(above) is .Some(workspace) && workspace.engine == engine
+    workbench.Workbench.open(if is_inside { above } else { engine.clone() })
+}
+
+// The signals wait from before the first folder on, so a stop takes away what is half made.
+priv fn make(mut bench: workbench.Workbench, game: workbench.NewGame) -> Answer needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { kind, .. } => return Answer { code: FAILED, text: "The signals of the system cannot be watched: ${kind.message()}" } }
+    let answer = match bench.create_game(game) {
+        .Ok(number) => follow(mut bench, number, signals)
+        .Err(refusal) => Answer { code: code_of(refusal.kind), text: refusal.reason.clone() }
+    }
+    let _ = (try { std.sys.Signals.close(move signals)? }).ok()
+    answer
+}
+
+// Names each step as it begins, and waits for the end of the job or for a signal.
+priv fn follow(mut bench: workbench.Workbench, number: u64, signals: std.sys.SignalWatcher) -> Answer needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let shown: u64 = 0
+    loop {
+        let .Some(at) = bench.find_job(number) else { return Answer { code: FAILED, text: "The job is gone." } }
+        for i in shown..bench.jobs[at].begun.len() { std.sys.Stdio.eprintln(bench.jobs[at].begun[i]) }
+        shown = bench.jobs[at].begun.len()
+        if !bench.jobs[at].is_running() { return Answer { code: if bench.jobs[at].state == .Passed { MADE } else { FAILED }, text: "${bench.jobs[at].output.trim()}" } }
+        let signal: Option<std.sys.Signal> = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }
+        if signal is .Some(one) {
+            bench.stop_job(number)
+            let sign: u8 = match one { .Hup => 1, .Int => 2, _ => 15 }
+            return Answer { code: 128 + sign, text: "Stopped before the game was ready.\n${bench.jobs[at].output.trim()}" }
+        }
+        bench.wait([])
+        bench.update()
+    }
+}
+
+priv fn code_of(kind: workbench.RefusalKind) -> u8 {
+    match kind {
+        .WrongUse => WRONG_USE
+        .TakenName => TAKEN_NAME
+        .OccupiedFolder => OCCUPIED_FOLDER
+        .Failed => FAILED
+    }
+}
+
+// The answer is the only thing on stdout. A refusal goes to stderr, except as data.
+priv fn give(answer: Answer, game: workbench.NewGame, is_json: bool) -> u8 needs { std.sys.Stdio } {
+    let is_made = answer.code == MADE
+    if is_json {
+        let code = answer.code.to_u64()
+        let (build, start) = if is_made { (game.build_command(), game.start_command()) } else { ("", "") }
+        print_line(std.json.encode(Reply {
+            result: if answer.code > OCCUPIED_FOLDER { "stopped" } else { "${RESULTS[code]}" }, code, text: "${answer.text.trim()}", title: game.title.clone(), name: game.name.clone(), folder: game.folder.clone(), level: game.level.clone(), build, start
+        }))
+    } else if is_made { print_line(answer.text) } else { std.sys.Stdio.eprintln("new_project: ${answer.text.trim()}") }
+    answer.code
+}
+
+priv fn print_line(line: str) needs { std.sys.Stdio } { let _ = (try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }).ok() }
