@@ -216,6 +216,10 @@ Use `send_gust` with `{}` to move a local gust through the view. To aim at world
 
 The `weather` reply includes `gust_active` throughout the crossing and `gust_m_s` for the local contribution in m/s. The signed `wind_x` and `wind_z` include that contribution. The rain velocity describes a reference streak at the same reading position. Each visible drop samples its own world position. No level edit is sent.
 
+### Look of the water
+
+Send `water_look` to a game with water to read the style and every value that all its water shares. Send `set_water_look` with `{"style":"Realistic"}` to choose a whole set, and with single values such as `{"darkening":2}` to change the present one. Both in one call start from the style. The reply is the whole new look. A value outside of its range, an unknown field or an unknown style refuses the command, and the water stays as it is. An empty object returns to the saved look. The change is for the picture only: a person keeps a look in **Terrain → Rivers and lakes**. See [Water styles](guide/water.md#water-styles) for the values.
+
 ## Claude Code or Codex in Terminal
 
 Open **Terminal** on the bottom shelf and click **Claude Code** or **Codex**. The editor builds the engine tools in the background and starts the interactive program in the project folder. If the editor cannot find it, set `CLAUDE` or `CODEX` to its executable path before opening the editor. Sign in and review permissions in the program as usual. The launcher passes the `hemoglobine` MCP settings for this session only.
