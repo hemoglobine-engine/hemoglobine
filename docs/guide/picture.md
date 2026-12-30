@@ -231,7 +231,7 @@ app.renderer.instances.set_rebuild(house, .Some(model_renderer.Rebuild { height:
 
 - `height` is the only number that a game must give. Move it from the foot of the model to a little above its top. Above the top the effect ends, and the picture is the same as without it.
 - `band_width` and `band_color` are for the band, which is brightest at the cut. `grid_spacing` and `grid_color` are for the lines. The light of the grid swings between 50 and 100 percent.
-- `darkness` from 0 to 1 says how dark the part above the band is. It also dims what the instance and its materials give off there.
+- `darkness` from 0 to 1 says how dark the surface above the cut is, also under the band, so the band keeps its colour. It also dims what the instance and its materials give off there.
 - `strength` is the light of the band and the grid, on the scale of `emissive_strength`.
 - The effect works for each model of `model_renderer`, with textures, materials, masks and glass. Glass above the cut stays glass and gets the grid. Other instances of the same model stay as they are.
 - `Instances.set_rebuild` is for a cut that moves in each frame. `Instances.update` works too, but it counts as a change of the still world, which makes diffuse probes start again.

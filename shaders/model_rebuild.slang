@@ -22,11 +22,11 @@ static const float GRID_HALF_LINE = 0.04;
 // `height` counts from the cut.
 [ForceInline] bool is_unfinished(RebuildData own, float height) { return height >= own.band_width; }
 
-// `color` is linear. The finished part and the band keep its bits.
+// `color` is linear. The finished part keeps its bits. The band lies on the dark surface: over a sunlit wall its light would turn white, as it does in SANG.
 [ForceInline] float3 rebuilt_color(float3 color, float3 position, uint flags) {
     if (!is_rebuilding(flags)) return color;
     RebuildData own = rebuild_of(flags);
-    return is_unfinished(own, position.y - own.band.w) ? lerp(color, REBUILD_DARK_COLOR, own.darkness) : color;
+    return position.y >= own.band.w ? lerp(color, REBUILD_DARK_COLOR, own.darkness) : color;
 }
 
 // For a point of the picture whose shader has no place in the world.
@@ -36,7 +36,7 @@ static const float GRID_HALF_LINE = 0.04;
 [ForceInline] float3 rebuilt_tint_at(float3 color, float4 at, uint flags) {
     if (!is_rebuilding(flags)) return color;
     RebuildData own = rebuild_of(flags);
-    return is_unfinished(own, point_at(at.xy, at.z).y - own.band.w) ? to_srgb(lerp(to_linear(color), REBUILD_DARK_COLOR, own.darkness)) : color;
+    return point_at(at.xy, at.z).y >= own.band.w ? to_srgb(lerp(to_linear(color), REBUILD_DARK_COLOR, own.darkness)) : color;
 }
 
 // The integral of a row of pulses with the height 1. Each begins at a whole number and is as wide as `line`.
@@ -67,7 +67,7 @@ static const float GRID_HALF_LINE = 0.04;
     if (height < 0) return light;
     if (!is_unfinished(own, height)) {
         float near = 1 - height / own.band_width;
-        return light + to_linear(own.band.rgb) * (own.strength * (BAND_LEAST + BAND_RISE * near * near));
+        return light * (1 - own.darkness) + to_linear(own.band.rgb) * (own.strength * (BAND_LEAST + BAND_RISE * near * near));
     }
     float pulse = 0.75 + 0.25 * sin(view.time * 2 + position.y * 0.7);
     return light * (1 - own.darkness) + to_linear(own.grid.rgb) * (own.strength * share * pulse);
