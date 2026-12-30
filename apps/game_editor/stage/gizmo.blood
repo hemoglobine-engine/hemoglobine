@@ -1,0 +1,268 @@
+namespace game_editor
+
+// The math and the strokes of the handles on a picture. The stage of a level and the stage of a body use the same ones.
+
+// `Select` has no handles, and a drag with it draws a box around what it chooses.
+@derive(Copy, Eq) enum Handle { Select, Move, Turn, Size }
+
+// An axis of the handles by its number, the plane that is upright to it, or the grip in the middle.
+@derive(Copy, Eq) enum Grip { Axis(u64), Plane(u64), Middle }
+
+priv const HANDLE_POINTS: f32 = 84.0
+const GRAB_POINTS: f32 = 9.0
+// In lengths of an arrow. No source.
+const RING_SIZE: f32 = level_editor.RING_SIZE
+// The place and half the side of a plane handle in lengths of an arrow, from the TransformControls of three.js r170: 0.15 and 0.075 of a gizmo whose arrows are 0.5 long.
+priv const PLANE_PLACE: f32 = 0.3
+priv const PLANE_HALF: f32 = 0.15
+// An axis that points at the eye and a plane that one sees from its edge have no handle. TransformControls of three.js r170.
+priv const AXIS_HIDE_THRESHOLD: f32 = 0.99
+priv const PLANE_HIDE_THRESHOLD: f32 = 0.2
+const AXIS_COLORS: [u32; 3] = [0xf0524b, 0x57c785, BLUE]
+const HOT: u32 = 0xffffff
+const AXIS_NAMES: [str; 3] = ["X", "Y", "Z"]
+
+// Where the handles stand, and along which axes. `is_item` is false for objects that no level has.
+@derive(Copy) struct HandlePlace { center: math.Vec3, axes: math.Quat, is_item: bool }
+
+// Which axes have a handle, which grip is under the pointer or held, and its colour. A held grip can stand alone.
+// With `has_ranges` the rings are thin all around, because arcs over them show how far each one goes.
+@derive(Copy) struct GizmoLook { axes: [bool; 3] = [true, true, true], hot: Option<Grip> = .None, hot_tint: u32 = HOT, is_alone: bool = false, has_ranges: bool = false }
+
+fn unit(axis: u64) -> math.Vec3 { level_editor.axis_unit(axis) }
+
+// The place on the picture in points. `.None` for a point outside the depth range.
+fn project_point(view: camera.View, point: math.Vec3) -> Option<(f32, f32)> {
+    let place = view.world_to_screen(point)
+    if !view.cam.contains_depth(place.z) { .None } else { .Some((place.x, place.y)) }
+}
+
+priv fn project_vec2(view: camera.View, position: math.Vec3) -> Option<math.Vec2> {
+    let (x, y) = project_point(view, position)?
+    .Some(math.Vec2.new(x, y))
+}
+
+fn handle_length(view: camera.View, center: math.Vec3) -> f32 { HANDLE_POINTS / std.f32.max(view.pixels_per_meter(center.sub(view.cam.eye).dot(view.cam.back.scale(-1.0))), 0.0001) }
+
+// How much an axis of the handles points at the eye, from 0 to 1.
+priv fn facing(view: camera.View, place: HandlePlace, axis: u64) -> f32 { place.axes.mul_vec3(unit(axis)).dot(view.cam.to_eye(place.center)).abs() }
+
+// An object that no level has knows one size for all axes.
+priv fn has_axis(view: camera.View, handle: Handle, place: HandlePlace, axis: u64) -> bool { (handle != .Size || place.is_item) && facing(view, place, axis) < AXIS_HIDE_THRESHOLD }
+
+priv fn has_plane(view: camera.View, handle: Handle, place: HandlePlace, axis: u64) -> bool { handle == .Move && facing(view, place, axis) > PLANE_HIDE_THRESHOLD }
+
+priv fn stage_distance(pointer: math.Vec2, start: math.Vec2, end: math.Vec2) -> f32 {
+    // Preserve the stage's point pick for very short segments. No source.
+    if end.sub(start).length_sq() < 0.0001 { return pointer.distance(start) }
+    polygons.segment_distance(pointer, start, end)
+}
+
+fn distance_to_line(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    stage_distance(math.Vec2.new(px, py), math.Vec2.new(a.0, a.1), math.Vec2.new(b.0, b.1))
+}
+
+// The corners of a plane handle on the picture. `.None` when one of them lies behind the camera.
+priv fn plane_corners(view: camera.View, place: HandlePlace, axis: u64, length: f32) -> Option<[(f32, f32); 4]> {
+    let (first, second) = (place.axes.mul_vec3(unit((axis + 1) % 3)), place.axes.mul_vec3(unit((axis + 2) % 3)))
+    let (near, far) = ((PLANE_PLACE - PLANE_HALF) * length, (PLANE_PLACE + PLANE_HALF) * length)
+    let corners = [(0.0f32, 0.0f32); 4]
+    for (i, a, b) in [(0u64, near, near), (1, far, near), (2, far, far), (3, near, far)] {
+        let .Some(corner) = project_point(view, place.center.add(first.scale(a)).add(second.scale(b))) else { return .None }
+        corners[i] = corner
+    }
+    .Some(corners)
+}
+
+// True when the point lies on the same side of all four edges.
+priv fn is_inside(px: f32, py: f32, corners: [(f32, f32); 4]) -> bool {
+    let (left, right) = (0u64, 0u64)
+    for i in 0..4u64 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4])
+        if (b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0) >= 0.0 { left += 1 } else { right += 1 }
+    }
+    left == 4 || right == 4
+}
+
+// A ring as the picture and the pointer walk it.
+fn handle_ring(view: camera.View, place: HandlePlace, axis: u64, length: f32) -> level_editor.HandleRing {
+    level_editor.HandleRing.new(place.center, place.center.add(view.cam.to_eye(place.center)), axis, length, place.axes)
+}
+
+// The handle under the pointer.
+fn grip_at(view: camera.View, handle: Handle, place: HandlePlace, px: f32, py: f32, axes: [bool; 3] = [true, true, true]) -> Option<Grip> {
+    let .Some(middle) = project_point(view, place.center) else { return .None }
+    let length = handle_length(view, place.center)
+    let best: Option<Grip> = .None
+    let nearest = GRAB_POINTS
+    if handle == .Turn {
+        let pointer = math.Vec2.new(px, py)
+        for axis in 0..3u64 {
+            if !axes[axis] { continue }
+            let ring = handle_ring(view, place, axis, length)
+            // Ignore the rear half unless the ring faces the eye.
+            let front_only = facing(view, place, axis) < AXIS_HIDE_THRESHOLD
+            let distance = ring.nearest({ p => project_vec2(view, p) }, { a, b => stage_distance(pointer, a, b) }, front_only)
+            if distance < nearest {
+                nearest = distance
+                best = .Some(.Axis(axis))
+            }
+        }
+        return best
+    }
+    if std.f32.hypot(px - middle.0, py - middle.1) <= GRAB_POINTS * (if handle == .Size { 2.0f32 } else { 1.0 }) { return .Some(.Middle) }
+    for axis in 0..3u64 {
+        if !axes[axis] || !has_axis(view, handle, place, axis) { continue }
+        let .Some(end) = project_point(view, place.center.add(place.axes.mul_vec3(unit(axis)).scale(length))) else { continue }
+        let distance = distance_to_line(px, py, middle, end)
+        if distance < nearest {
+            nearest = distance
+            best = .Some(.Axis(axis))
+        }
+    }
+    if best.is_some() { return best }
+    for axis in 0..3u64 { if has_plane(view, handle, place, axis) { if plane_corners(view, place, axis, length) is .Some(corners) { if is_inside(px, py, corners) { return .Some(.Plane(axis)) } } } }
+    .None
+}
+
+fn point(place: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt.new(place.0, place.1) }
+
+fn stroke(rgb: u32, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink: faded(rgb, alpha), caps: ui.CAP_ROUND } }
+
+// An arrow for a move, and a square for a size.
+priv fn draw_end(mut canvas: ui.canvas.Ctx, middle: (f32, f32), end: (f32, f32), is_arrow: bool, rgb: u32) {
+    let (dx, dy) = (end.0 - middle.0, end.1 - middle.1)
+    let reach = std.f32.hypot(dx, dy)
+    if reach < 6.0 { return }
+    let (ux, uy) = (dx / reach * 5.0, dy / reach * 5.0)
+    let (left, right) = ((end.0 - uy, end.1 + ux), (end.0 + uy, end.1 - ux))
+    if is_arrow {
+        canvas.tri_solid(point((end.0 + ux * 2.0, end.1 + uy * 2.0)), point(left), point(right), color(rgb), 0)
+        return
+    }
+    let (far_left, far_right) = ((left.0 + ux * 2.0, left.1 + uy * 2.0), (right.0 + ux * 2.0, right.1 + uy * 2.0))
+    canvas.tri_solid(point(left), point(right), point(far_right), color(rgb), 0)
+    canvas.tri_solid(point(left), point(far_right), point(far_left), color(rgb), 0)
+}
+
+priv fn GizmoLook.shows(look: GizmoLook, grip: Grip) -> bool { !look.is_alone || look.hot == .Some(grip) }
+
+fn draw_gizmo(mut canvas: ui.canvas.Ctx, view: camera.View, handle: Handle, place: HandlePlace, look: GizmoLook) {
+    let .Some(middle) = project_point(view, place.center) else { return }
+    let length = handle_length(view, place.center)
+    if handle == .Turn {
+        for axis in 0..3u64 {
+            if !look.axes[axis] || !look.shows(.Axis(axis)) { continue }
+            let ring = handle_ring(view, place, axis, length)
+            let rgb = if look.hot == .Some(.Axis(axis)) { look.hot_tint } else { AXIS_COLORS[axis] }
+            while ring.next_segment({ p => project_vec2(view, p) }) is .Some(segment) {
+                let a = ui.canvas.Pt.new(segment.start.x, segment.start.y)
+                let b = ui.canvas.Pt.new(segment.end.x, segment.end.y)
+                let is_strong = segment.is_front && !look.has_ranges
+                canvas.line(a, b, stroke(rgb, if is_strong { 3.0 } else { 1.0 }, if is_strong { 1.0 } else { 0.35 }))
+            }
+        }
+        return
+    }
+    for axis in 0..3u64 {
+        if !look.shows(.Plane(axis)) || !has_plane(view, handle, place, axis) { continue }
+        let .Some(corners) = plane_corners(view, place, axis, length) else { continue }
+        let rgb = if look.hot == .Some(.Plane(axis)) { look.hot_tint } else { AXIS_COLORS[axis] }
+        canvas.tri_solid(point(corners[0]), point(corners[1]), point(corners[2]), faded(rgb, 0.35), 0)
+        canvas.tri_solid(point(corners[0]), point(corners[2]), point(corners[3]), faded(rgb, 0.35), 0)
+        for i in 0..4u64 { canvas.line(point(corners[i]), point(corners[(i + 1) % 4]), stroke(rgb, 1.5)) }
+    }
+    for axis in 0..3u64 {
+        if !look.axes[axis] || !look.shows(.Axis(axis)) || !has_axis(view, handle, place, axis) { continue }
+        let .Some(end) = project_point(view, place.center.add(place.axes.mul_vec3(unit(axis)).scale(length))) else { continue }
+        let is_hot = look.hot == .Some(.Axis(axis))
+        let rgb = if is_hot { look.hot_tint } else { AXIS_COLORS[axis] }
+        canvas.line(point(middle), point(end), stroke(rgb, if is_hot { 4.0 } else { 3.0 }))
+        draw_end(mut canvas, middle, end, handle == .Move, rgb)
+    }
+    if !look.shows(.Middle) { return }
+    let ink = stroke(if look.hot == .Some(.Middle) { look.hot_tint } else { AMBER }, 3.0)
+    if handle == .Move { canvas.arc(point(middle), 5.0, 0.0, 6.2831, ink) } else { for (dx, dy) in [(-9.0f32, -9.0f32), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0)] { canvas.line(point((middle.0 + dx, middle.1 + dy)), point((middle.0 - dy, middle.1 + dx)), ink) } }
+}
+
+priv fn plane_point(ray: math.Ray, origin: math.Vec3, normal: math.Vec3) -> Option<math.Vec3> {
+    let along = ray.dir.dot(normal)
+    if along.abs() < 0.001 { return .None }
+    let distance = origin.sub(ray.origin).dot(normal) / along
+    if distance <= 0.0 { .None } else { .Some(ray.origin.add(ray.dir.scale(distance))) }
+}
+
+// The point of an axis that is nearest to the ray.
+fn axis_point(ray: math.Ray, origin: math.Vec3, axis: math.Vec3) -> Option<math.Vec3> {
+    let between = origin.sub(ray.origin)
+    let along = axis.dot(ray.dir)
+    let bottom = 1.0 - along * along
+    if bottom < 0.0005 { return .None }
+    .Some(origin.add(axis.scale((along * ray.dir.dot(between) - axis.dot(between)) / bottom)))
+}
+
+// A ring that one sees from its edge has no inside to point at.
+priv fn is_from_edge(view: camera.View, origin: math.Vec3, axis: math.Vec3) -> bool { axis.dot(view.cam.to_eye(origin)).abs() < PLANE_HIDE_THRESHOLD }
+
+// The point under the pointer that belongs to a grip: on an axis, on a plane, or on a level through the middle whose normal is `middle`.
+fn grip_point(view: camera.View, ray: math.Ray, handle: Handle, grip: Grip, place: HandlePlace, middle: math.Vec3) -> Option<math.Vec3> {
+    match grip {
+        .Axis(axis) => {
+            let direction = place.axes.mul_vec3(unit(axis))
+            if handle != .Turn { return axis_point(ray, place.center, direction) }
+            plane_point(ray, place.center, if is_from_edge(view, place.center, direction) { view.cam.to_eye(place.center) } else { direction })
+        }
+        .Plane(axis) => plane_point(ray, place.center, place.axes.mul_vec3(unit(axis)))
+        .Middle => plane_point(ray, place.center, middle)
+    }
+}
+
+// How far the pointer has turned a ring in degrees since it took it at `from`. `last` is the turn so far, which goes on after half a round.
+fn ring_degrees(view: camera.View, place: HandlePlace, axis: u64, from: math.Vec3, now: math.Vec3, last: f32) -> f32 {
+    let direction = place.axes.mul_vec3(unit(axis))
+    if is_from_edge(view, place.center, direction) {
+        // The part of the ring in front of the eye moves this way when it turns.
+        let way = direction.cross(view.cam.to_eye(place.center)).normalize_or_zero()
+        return now.sub(from).dot(way) / (handle_length(view, place.center) * RING_SIZE) * DEGREES
+    }
+    let (before, after) = (from.sub(place.center), now.sub(place.center))
+    let angle = std.f32.atan2(before.cross(after).dot(direction), before.dot(after)) * DEGREES
+    angle + ((last - angle) / 360.0).round() * 360.0
+}
+
+// One for each axis that a grip leaves free, and zero for the others.
+fn free_axes(grip: Grip) -> math.Vec3 { match grip { .Axis(axis) => unit(axis), .Plane(axis) => math.Vec3.ONE.sub(unit(axis)), .Middle => math.Vec3.ONE } }
+
+// The typed numbers go to the free axes in their order.
+fn typed_offset(free: math.Vec3, typed: [f32]) -> math.Vec3 {
+    let offset = math.Vec3.ZERO
+    let next = 0u64
+    for axis in 0..3u64 {
+        if free.dot(unit(axis)) < 0.5 || next >= typed.len { continue }
+        offset = offset.add(unit(axis).scale(typed[next]))
+        next += 1
+    }
+    offset
+}
+
+// The numbers that a person types while they drag, with a comma or a space between them. A half-written one does not count yet.
+fn typed_numbers(text: str) -> Vec<f32> {
+    let numbers: Vec<f32> = []
+    for part in text.replace(",", " ").replace(";", " ").split(" ") {
+        let digits = part.replace("-", "")
+        if digits == "" || digits == "." { continue }
+        let whole = if digits.starts_with(".") { "0$digits" } else if digits.ends_with(".") { "${digits}0" } else { digits.clone() }
+        if number_of(whole) is .Some(number) { numbers.push(if part.starts_with("-") { -number } else { number }) }
+    }
+    numbers
+}
+
+// The text after a key of a person who types numbers into a drag, or `.None` for a key that is no part of a number.
+fn typed_text(typed: str, kind: ui.InputKind) -> Option<str> {
+    match kind {
+        .Text { text } => if "0123456789.,;-".contains(text) { .Some("$typed$text") } else { .None }
+        .Key { key: .Space, .. } => .Some("$typed ")
+        .Key { key: .Backspace, .. } => if typed == "" { .None } else { .Some("${typed[0..typed.len() - 1]}") }
+        _ => .None
+    }
+}
