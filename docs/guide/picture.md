@@ -1155,7 +1155,8 @@ It leaves out:
 - The halo, bloom, the glow of lamps, reflections and mirrors.
 - The exposure, the film with its tone curve and colour table, depth of field and motion blur.
 - Antialiasing. Edges stay hard.
-- Glass and everything else that shows through, decals, outlines, worn edges and grime.
+- Glass and other transparent surfaces, decals, worn edges, surface wear, grime and the ground map.
+- Outlines, scans, cutaways and the ring around a hidden player. Solid models stay whole.
 - Normal maps, occlusion maps and light through skin or wax.
 - All that is no model: terrain, grass, trees, water, particles, rain and snow, lines, and what a game draws itself into the shadow, surface or scene pass. Such a game still runs, but nobody sees these draws.
 
