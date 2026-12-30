@@ -183,6 +183,8 @@ Use editor action `show` with name `weather`. Action `weather` with name `storm`
 
 The person-only `level_weather` command accepts `{"preset":"storm","seconds":6}` or `{}` to remove the pair. A full `level` reply includes `weather`. The preset is `clear` or `storm`. Seconds must be finite and in [0, 60]. Only games offering the command can keep weather.
 
+The person-only `level_ground` command accepts `{"ground":{...}}` with the entry of [the level file](guide/picture.md#puddles-lanes-and-slabs-on-a-flat-floor), or `{}` to remove it. With `"is_preview":true` the game shows it and the level stays as it is. A full `level` reply includes `ground`.
+
 Send `preview_weather` to the game with `{"target":"storm"}` to start a transition. Target `clear` changes back gradually. Target `reset` immediately hands the picture back to the game. Use `weather` to read the last rendered scene. When `active` is false the game is drawing its own scene without a weather reading. For active weather, `towards_storm` identifies the target, `seconds` gives the whole duration, `progress` the completed fraction and `preview` the override status. An optional `seconds` on `preview_weather` adjusts the pace at the current fraction. Zero finishes immediately. Omit the time on reset.
 
 The reply reports elapsed simulation seconds, transition progress, cloud cover, horizontal wind in XZ, rainfall in mm/h, streak count and XYZ velocity, fog contribution and total mist density per metre, wetness, and the magnitude of the direct light colour. Speeds are in m/s. Use `hold` and `step` for repeatable observations. A look consumes no step.
@@ -253,7 +255,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_weather`, `level_ground`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents

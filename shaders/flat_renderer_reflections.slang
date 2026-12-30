@@ -59,7 +59,9 @@ float4 reflection_fs(Full in) : SV_Target {
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
     float pool;
-    surface = weathered(worn(edged(surface, pixel), pixel), sky.all, ground_at(uint2(pixel)), pool);
+    float2 floor_water;
+    surface = worn(edged(surface, pixel), pixel, floor_water);
+    surface = weathered(surface, sky.all, ground_at(uint2(pixel)), floor_water, pool);
     float strength = reflection.puddles_only != 0 ? pool : 1;
     if (strength <= 0) return lit;
     float3 to_eye = direction_to_eye(surface.position);

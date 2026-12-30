@@ -63,6 +63,7 @@ These files must compile without an edit. So every public call that they use kee
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
 | Worn edges and grime in joints | `flat_renderer_edges.slang` | `edged`. A model instance asks for them with `SURFACE_TAKES_EDGE_BANDS` in the alpha of the material target |
 | Wear on open faces | `flat_renderer_wear.slang`, `wear_patterns.slang` | `worn`. A model instance asks for it with `SURFACE_TAKES_WEAR` in the alpha of the material target |
+| Water, worn lanes and slabs on flat ground | `flat_renderer_ground.slang` | `walked_on`, for ground that `on_ground_map` finds |
 | Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
 | The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
@@ -186,6 +187,8 @@ Fragment buffers:
 | 23 | Light from the surroundings on a matt surface | `environment_light` | `surroundings`, for `flat_renderer` |
 | 24 | Screen trace and room boxes | `flat_renderer` | `flat_renderer_reflections` |
 | 24 | The face of the cube map that is drawn | `flat_renderer` | `flat_renderer_surroundings` |
+| 27 | Place of the ground map, size of a slab, dry zones | `flat_renderer` | `flat_renderer_ground` |
+| 27 | `surrounding_lights`: the light cards and the generated city, in passes that read nothing else from this slot | `flat_renderer` | `flat_renderer_surrounding_lights` |
 | 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines`, `flat_renderer_antialiasing`, `flat_renderer_depth_of_field`, `flat_renderer_motion_blur`, `flat_renderer_bloom`, `flat_renderer_film` |
 
 Fragment textures:
@@ -224,6 +227,8 @@ Fragment textures:
 | 64 | Lost bumps of the normal map of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 | 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
+| 44 | Patterns of wear, a layer each for concrete, metal, ground and dirt | `flat_renderer` | `flat_renderer_wear` |
+| 45 | Map of flat ground: water, wear and slabs | `flat_renderer` | `flat_renderer_ground` |
 | 46, 47 | Prefiltered room cube array and opaque light | `flat_renderer` | `flat_renderer_reflections` |
 | 40, 41 | What a surface mirrors of its surroundings, the table of its reflectance | `environment_light` | `surroundings`, for `flat_renderer` |
 

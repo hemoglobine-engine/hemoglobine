@@ -210,6 +210,8 @@ bodies.wake_area(gone.min, gone.max)
 
 The optional top-level field `"weather": {"preset":"storm","seconds":6}` in `level.json` chooses the initial air and the transition time offered by the Weather tab. The preset is `clear` or `storm`. Use a finite time from 0 to 60 seconds. Omit the field to leave existing levels unchanged. The initial preset takes effect immediately, and ground water accumulates as the game steps.
 
+The optional top-level field `"ground"` holds puddles, one walked lane and slabs for a flat floor. [Puddles, lanes and slabs on a flat floor](picture.md#puddles-lanes-and-slabs-on-a-flat-floor) describes it.
+
 In the rules' `show` function use `let _ = shown.change_weather("storm", seconds)` on the `game_rules.Shown` you return. The method returns false for invalid input. The first timed change in a level without weather starts from Clear. Repeating a request lets it continue. Omitting the request leaves the running weather alone. Use a new request to change back. A request changes the round only. The level stores the starting choice, never a snapshot of a running transition.
 
 ## Trees, grass, a lake and weather

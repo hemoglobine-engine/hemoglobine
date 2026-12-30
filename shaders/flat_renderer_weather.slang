@@ -46,15 +46,19 @@
     return surface_optics[pixel];
 }
 
-[ForceInline] SurfacePoint weathered(SurfacePoint surface, float open_sky, float4 ground, out float pool) {
+// `floor_water` is the share of a puddle on flat ground with a map, and 0 where a dry zone keeps all water away.
+[ForceInline] SurfacePoint weathered(SurfacePoint surface, float open_sky, float4 ground, float2 floor_water, out float pool) {
     pool = 0;
     float exposed = smoothstep(0.3, 0.8, open_sky);
     if (settings.wetness > 0 && exposed > 0 && !under_cover(surface.position, skylight.texel)) {
         float2 standing = 0;
         if (ground.y > 0) standing = standing_water(surface.position.xz, ground) * exposed;
+        standing.y = max(standing.y, floor_water.x * exposed);
         pool = standing.y;
         float water = max(standing.x, pool);
-        float wetness = max(water, settings.wetness * exposed * saturate(0.4 + 0.6 * surface.normal.y));
+        float film = settings.wetness * exposed * saturate(0.4 + 0.6 * surface.normal.y);
+        if (floor_water.y < 1) film *= floor_water.y;
+        float wetness = max(water, film);
         // Roughness estimates porosity. At full saturation retain 0.2 of
         // diffuse and apply half the gloss change (Lagarde, Water drop 3b).
         float absorbed = (1 - 0.2) * surface.roughness * (1 - surface.metallic) * wetness;
@@ -73,5 +77,5 @@
 
 [ForceInline] SurfacePoint weathered(SurfacePoint surface, float open_sky) {
     float pool;
-    return weathered(surface, open_sky, float4(0), pool);
+    return weathered(surface, open_sky, float4(0), float2(0, 1), pool);
 }
