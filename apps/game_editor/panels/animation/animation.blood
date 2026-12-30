@@ -39,6 +39,7 @@ struct AnimationPanel {
     // The folder of `clips`, or the one that the worker reads.
     assets: str = ""
     project: str = ""
+    preparing: u64 = 0
     offers_engine_library: bool = false
     uses_engine_library: bool = false
     clips: Vec<clip_editor.ClipEditor> = []
@@ -65,7 +66,7 @@ struct AnimationPanel {
 
 enum AnimationMsg {
     Frame, GaitSpeed(f32), Search(str), Choose(u64), NextClip(bool), Play, Reverse, Bind, GamePose(str), Speed(f32), Frames(f32), Time(f32), Key(u64), NextKey(bool), Lanes(ui.DragEvent)
-    Value { number: authoring.Number, value: f32 }, PassThrough, InsertKey, DeleteKey, ClearKey, Undo, Redo, Approve, GiveToGame, RebuildPlan, DiscardPlan, MotionGoal { index: u64, value: f64 }
+    Value { number: authoring.Number, value: f32 }, PassThrough, Loop(bool), Extend, InsertKey, DeleteKey, ClearKey, Undo, Redo, Approve, GiveToGame, RebuildPlan, DiscardPlan, MotionGoal { index: u64, value: f64 }
     View(BodyView), Clothes, Controls, Partner, Pointer(ui.InputEvent)
     NewClipName(str), PickAction, UseAction(str), AddNamedClip(str), AddClip, OpenEngineLibrary, PickBody, Body(str), Axis(u64), Joint(rig_clips.Change)
     Channel(str), ApplyCorrection, AddNamedEdit(str), AddEdit, ChooseEdit(u64), EditDegrees(f32), EditFrame { which: clip_corrections.EditFrame, value: f32 }, DeleteEdit, KeepCorrection, RemoveCorrection
@@ -207,6 +208,8 @@ priv fn AnimationPanel.change_clip(mut panel: AnimationPanel, move msg: Animatio
         .Lanes(event) => panel.drag_on_lanes(event, lanes)
         .Value { number, value } => panel.clips[0].set_value(number, value)
         .PassThrough => panel.clips[0].toggle_pass_through()
+        .Loop(loops) => panel.clips[0].set_loop(loops)
+        .Extend => panel.clips[0].extend()
         .InsertKey => panel.clips[0].insert_key()
         .DeleteKey => panel.clips[0].delete_key()
         .ClearKey => { panel.clips[0].selected_key = .None }
@@ -216,7 +219,10 @@ priv fn AnimationPanel.change_clip(mut panel: AnimationPanel, move msg: Animatio
         .MotionGoal { index, value } => panel.clips[0].adjust_goal(index, value)
         .RebuildPlan => panel.clips[0].preview_plan(false)
         .DiscardPlan => panel.clips[0].preview_plan(true)
-        .GiveToGame => panel.clips[0].give_to_game(panel.clips[0].selected_clip)
+        .GiveToGame => {
+            panel.clips[0].give_to_game(panel.clips[0].selected_clip)
+            if !panel.clips[0].entry().waits_for_game() { panel.desk.reopen(panel.assets) }
+        }
         correction => panel.correct(move correction, panel.clips[0].kit.rig, now)
     }
 }
@@ -292,7 +298,7 @@ priv fn AnimationPanel.add_clip(mut panel: AnimationPanel) needs { std.sys.Fs } 
     }
 }
 
-priv fn Editor.open_clips(mut editor: Editor, bench: workbench.Workbench, worker: AnimationWorker) needs { std.sys.Fs } {
+priv fn Editor.open_clips(mut editor: Editor, mut bench: workbench.Workbench, worker: AnimationWorker) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let project = if editor.project is .Some(i) { editor.projects[i].folder.clone() } else { "" }
     if editor.panels.animation.assets != "" && editor.panels.animation.project == project && editor.panels.animation.pending == "" { return }
     let body = if editor.panels.animation.project == project { std.mem.take(mut editor.panels.animation.pending) } else { clip_editor.HUMAN.clone() }
@@ -309,12 +315,13 @@ priv fn Editor.open_clips(mut editor: Editor, bench: workbench.Workbench, worker
     let assets = if project == "" || uses_engine { engine } else { "$project/assets" }
     if !editor.panels.animation.flush_clips() { return }
     // Switching bodies in the same library keeps the shortcuts usable while the worker loads.
-    if assets != editor.panels.animation.assets {
+    let changed_project = assets != editor.panels.animation.assets
+    if changed_project {
         editor.panels.animation.bodies.clear()
         editor.panels.animation.creatures.clear()
     }
     editor.panels.animation.close_clips()
-    editor.panels.animation.project = move project
+    editor.panels.animation.project = project.clone()
     editor.panels.animation.offers_engine_library = offers && !uses_engine
     editor.panels.animation.uses_engine_library = uses_engine
     editor.panels.animation.assets = assets.clone()
@@ -322,6 +329,12 @@ priv fn Editor.open_clips(mut editor: Editor, bench: workbench.Workbench, worker
     editor.panels.animation.problem = ""
     editor.panels.animation.pending = ""
     editor.panels.animation.batch += 1
+    if changed_project && project != "" && (std.sys.Fs.exists("$project/tools/character_preview/package.blood") ?? false) {
+        let program = "$project/out/character_preview"
+        let compiler = bench.blood_path()
+        editor.panels.animation.preparing = bench.start_job("Preparing the character models", [compiler, "build", "character_preview.main", "-o", program])
+        return
+    }
     let _ = worker.folders.send(ClipFolder { assets: move assets, body: move body, batch: editor.panels.animation.batch })
 }
 
@@ -391,8 +404,28 @@ priv fn AnimationPanel.update_correction(mut panel: AnimationPanel, reopens: boo
 }
 
 // Runs after each message. It brings the work to the worker and the results back.
-fn Editor.update_animation(mut editor: Editor, bench: workbench.Workbench, worker: AnimationWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { platform.Rt, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Clock } {
-    if editor.shows_body() { editor.open_clips(bench, worker) }
+fn Editor.update_animation(mut editor: Editor, mut bench: workbench.Workbench, worker: AnimationWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { platform.Rt, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let owner = if editor.project is .Some(i) { editor.projects[i].folder.clone() } else { "" }
+    if editor.panels.animation.project != "" && owner != editor.panels.animation.project {
+        if !editor.panels.animation.flush_clips() { return }
+        if editor.panels.animation.preparing != 0 { bench.stop_job(editor.panels.animation.preparing) }
+        editor.close_animation()
+        let generation = editor.panels.animation.batch + 1
+        editor.panels.animation = AnimationPanel { batch: generation }
+        let _ = worker.folders.send(ClipFolder { assets: "", body: "", batch: generation })
+    }
+    if editor.shows_body() { editor.open_clips(mut bench, worker) }
+    if editor.panels.animation.preparing != 0 {
+        let .Some(i) = bench.find_job(editor.panels.animation.preparing) else { return }
+        if bench.jobs[i].is_running() { return }
+        editor.panels.animation.preparing = 0
+        if bench.jobs[i].state != .Passed {
+            editor.panels.animation.problem = "Cannot prepare the project character models. ${bench.jobs[i].output}"
+        } else {
+            let _ = worker.folders.send(ClipFolder { assets: editor.panels.animation.assets.clone(), body: editor.panels.animation.body.clone(), batch: editor.panels.animation.batch })
+        }
+        runner.invalidate(.Main)
+    }
     if worker.loaded.try_recv().ok() is .Some(loaded) {
         if loaded.assets == editor.panels.animation.assets && loaded.batch == editor.panels.animation.batch {
             let LoadedClips { clips, pairs, watcher, problem, body, bodies, creatures, rigs, .. } = move loaded
@@ -431,8 +464,10 @@ fn Editor.update_animation(mut editor: Editor, bench: workbench.Workbench, worke
     }
     let now = std.sys.Clock.now().to_f64() * 1.0e-9
     editor.panels.animation.now = now
+    let playing = editor.panels.animation.clips[0].is_playing
     editor.panels.animation.clips[0].advance(now)
     let received = has_news
+    if playing && !editor.panels.animation.clips[0].is_playing { has_news = true }
     let reopens = false
     if editor.shows_body() { for path in editor.panels.animation.watcher.take_changed_files(now) {
         if path.ends_with("/$PAIRS_FILE") {

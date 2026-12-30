@@ -6,6 +6,7 @@ struct LoadedClips { assets: str, batch: u64, body: str, bodies: Vec<str> = [], 
 
 // Reads clips, solves them and draws the body, so that the window never waits. What a person changes has threads of its own beside the long list.
 struct AnimationWorker {
+    renderer: std.sync.Mutex<PreviewLink> = std.sync.Mutex.new<PreviewLink>(PreviewLink {})
     engine: str
     folders: std.sync.Channel<ClipFolder>
     loaded: std.sync.Channel<LoadedClips>
@@ -48,8 +49,10 @@ fn AnimationWorker.stop(worker: AnimationWorker) {
     worker.drawn.close()
 }
 
-fn AnimationWorker.release(move worker: AnimationWorker) {
-    let AnimationWorker { folders, loaded, drafts, solves, background, results, gaits, gait_results, pictures, drawn, .. } = move worker
+fn AnimationWorker.release(move worker: AnimationWorker) needs { std.sys.Process } {
+    let AnimationWorker { renderer, folders, loaded, drafts, solves, background, results, gaits, gait_results, pictures, drawn, .. } = move worker
+    let project = std.sync.Mutex.into_inner<PreviewLink>(move renderer)
+    PreviewLink.release(move project)
     std.sync.Channel.release(move folders)
     std.sync.Channel.release(move loaded)
     std.sync.Channel.release(move drafts)
@@ -70,14 +73,15 @@ fn AnimationWorker.send(worker: AnimationWorker, move job: clip_editor.Job) {
     }
 }
 
-fn AnimationWorker.run_folders(worker: AnimationWorker) needs { CharacterPreview, std.sys.Fs } {
+fn AnimationWorker.run_folders(worker: AnimationWorker) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     loop {
         let folder = try { worker.folders.recv()? } catch { std.sync.ChannelClosed {} => return }
-        let _ = worker.loaded.send(folder.load())
+        if folder.assets == "" { worker.renderer.with({ mut link => link.close() }); continue }
+        let _ = worker.loaded.send(worker.renderer.with({ mut link => folder.load(mut link) }))
     }
 }
 
-priv fn ClipFolder.load(folder: ClipFolder) -> LoadedClips needs { CharacterPreview, std.sys.Fs } {
+priv fn ClipFolder.load(folder: ClipFolder, mut link: PreviewLink) -> LoadedClips needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let loaded = LoadedClips { assets: folder.assets.clone(), batch: folder.batch, body: folder.body.clone(), clips: [], watcher: file_watch.FileWatcher.new() }
     try {
         loaded.bodies = rig_clips.bodies(folder.assets)?
@@ -85,19 +89,21 @@ priv fn ClipFolder.load(folder: ClipFolder) -> LoadedClips needs { CharacterPrev
             loaded.problem = "Add a skeleton under assets/skeletons to start animating this project."
             return loaded
         }
-        let custom = std.sys.Fs.exists("${folder.assets}/../tools/editor/package.blood")?
+        let custom = link.open(folder.assets)?
         let project: Option<ProjectRig> = .None
         if custom {
             let supported: Vec<str> = []
             for name in loaded.bodies {
                 let source = armature.Skeleton.load("${folder.assets}/skeletons/$name.json")?
-                let .Some(rig) = CharacterPreview.rig(folder.assets, source)? else { continue }
+                let reply = link.ask(folder.assets, PreviewRequestData { body: name.clone() })?
+                let .Some(data) = reply.rig else { continue }
+                let rig = data.unpack(source)?
                 let _ = animation.armature_scale(source, rig.skeleton)?
                 if rig.bind.global.len() != source.bones.len() || rig.bind.local.len() != source.bones.len() { fail data_tables.make_error("The project bind pose does not match $name") }
                 supported.push(name.clone())
                 if name == loaded.body || project.is_none() { project = .Some(move rig) }
             }
-            if supported.is_empty() { fail data_tables.make_error("No project character renderer is connected. Open the editor built for this project.") }
+            if supported.is_empty() { fail data_tables.make_error("The project renderer has no model for any skeleton in this folder.") }
             loaded.bodies = move supported
             loaded.creatures = loaded.bodies.clone()
             if loaded.creatures.contains(clip_editor.HUMAN) {
@@ -119,7 +125,6 @@ priv fn ClipFolder.load(folder: ClipFolder) -> LoadedClips needs { CharacterPrev
                 loaded.watcher.add_folder("$base/built", ".sources")?
             }
             let library = rig_clips.Library.load(folder.assets, body)?
-            if !custom { project = CharacterPreview.rig(folder.assets, library.rig)? }
             if project is .Some(rig) {
                 library.use_rig(rig.skeleton, rig.bind, rig.game_clips)?
             }
@@ -137,7 +142,6 @@ priv fn ClipFolder.load(folder: ClipFolder) -> LoadedClips needs { CharacterPrev
         if std.sys.Fs.exists("${folder.assets}/animation/built")? { loaded.watcher.add_folder("${folder.assets}/animation/built", ".clip")? }
         loaded.clips.push(clip_editor.ClipEditor.load(folder.assets, folder.batch)?)
         let pairs = load_pairs(folder.assets)?
-        if !custom { project = CharacterPreview.rig(folder.assets, loaded.clips[0].kit.rig)? }
         if project is .Some(rig) {
             loaded.clips[0].use_rig(rig.skeleton)?
             loaded.clips[0].bind_pose = .Some(rig.bind.clone())
@@ -192,11 +196,11 @@ fn AnimationWorker.run_background(worker: AnimationWorker) needs { std.sys.Fs } 
     }
 }
 
-fn AnimationWorker.run_pictures(worker: AnimationWorker) needs { CharacterPreview, platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+fn AnimationWorker.run_pictures(worker: AnimationWorker) needs { std.sys.Process, std.sys.Clock, platform.Rt, std.sys.Fs, std.tasks.Tasks } {
     let studio = BodyStudio {}
     loop {
         let picture = try { worker.pictures.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let _ = worker.drawn.send(studio.draw(move picture))
+        let _ = worker.drawn.send(studio.draw(move picture, worker.renderer))
     }
     studio.free()
 }
