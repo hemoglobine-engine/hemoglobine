@@ -1,14 +1,26 @@
 namespace corpse_slide
 
 fn Body.step<W: interfaces.WorldQueries>(mut body: Body, fall: Fall, config: Config, mut scratch: Scratch, world: W, dt: f32) {
+    let asked = scratch.questions
+    // The first pose already stands on the world. A flat shoe facing up
+    // a ramp can have its tip well above the floor below the ankle.
+    if body.steps == 0 {
+        fall.read_marks(0.0, mut scratch.marks)
+        let hips = scratch.marks[0]
+        let foot = math.Vec3.new(hips.x, 0.0, hips.z)
+        let floor = body.root.point(foot)
+        if scratch.support_height(fall, config, world, floor, foot, body.root.q, body.direction) is .Some(height) {
+            body.root.p.y += std.f32.max(0.0, height - floor.y)
+        }
+    }
     body.previous_root = body.root
     body.previous_seconds = body.seconds
     body.steps += 1
     if body.delay > 0.5 * dt {
         body.delay -= dt
+        body.questions += scratch.questions - asked
         return
     }
-    let asked = scratch.questions
     body.seconds += dt
     let half_life = turn_half_life(dt)
     fall.read_marks(body.seconds, mut scratch.marks)
@@ -20,13 +32,32 @@ fn Body.step<W: interfaces.WorldQueries>(mut body: Body, fall: Fall, config: Con
     let below = scratch.ask_ground(world, config, from, floor.y)
 
     let reach = way_of_turn(body.speed, half_life)
-    let height = body.meet_world(fall, config, mut scratch, world, from, below ?? (floor.y - LOST_GROUND), below.is_some(), floor.y, reach)
+    body.meet_world(fall, config, mut scratch, world, from, below ?? (floor.y - LOST_GROUND), reach)
     body.choose_turn(fall, scratch, reach)
     let turn = body.next_turn(fall, scratch, half_life, dt)
     let wanted = body.brake(config, dt)
     let way = body.keep_outside(scratch, wanted, half_life, dt)
+    // The hit supplies an impulse. Apply the acceleration budget to
+    // subsequent changes of speed, starting with the actual entry velocity.
+    if body.previous_seconds == 0.0 { body.last_move = math.Vec3.new(way.x, 0.0, way.y) }
+    // Query the proposed pose. During one turn the end of a foot can
+    // cross a tread even when the point under the hips has not moved.
+    let along = body.limit_move(math.Vec3.new(way.x, body.last_move.y, way.y), dt)
+    let move_by = math.Vec3.new(along.x, 0.0, along.z)
+    // Spend the vertical part of the step on support first. If that
+    // shortens the horizontal step, sample the accepted tread again.
+    // No source. Three refinements suffice for a slope under MAX_TILT.
+    let height = floor.y
+    for _ in 0..3 {
+        height = scratch.support_height(fall, config, world, floor.add(move_by), foot, turn, body.direction) ?? (floor.y - LOST_GROUND)
+        let up = std.f32.clamp(height - floor.y, 0.0, MAX_MOVE)
+        let room = std.f32.sqrt(std.f32.max(MAX_MOVE * MAX_MOVE - up * up, 0.0))
+        if move_by.length() <= room { break }
+        move_by = move_by.normalize_or_zero().scale(room)
+    }
     let rise = body.rise(height - floor.y, config, dt)
-    let move_by = body.limit_move(math.Vec3.new(way.x, rise, way.y), dt)
+    let room = std.f32.sqrt(std.f32.max(MAX_MOVE * MAX_MOVE - move_by.length_sq(), 0.0))
+    move_by.y = std.f32.clamp(rise, -room, room)
 
     let turned = armature.to_rotation_vector(turn.mul(body.root.q.conjugate())).length()
     body.last_move = move_by
@@ -44,15 +75,12 @@ fn Body.step<W: interfaces.WorldQueries>(mut body: Body, fall: Fall, config: Con
 // The recorded fall is over and the slide as well. Only the ground and the walls still move the body.
 priv fn Body.has_stopped(body: Body, fall: Fall) -> bool { body.seconds >= fall.seconds && body.speed <= 0.0 }
 
-// Asks the world about each mark of the shown pose and of the last pose. It fills the sides and the supports, and gives back the height that the floor of the body needs.
-priv fn Body.meet_world<W: interfaces.WorldQueries>(body: Body, fall: Fall, config: Config, mut scratch: Scratch, world: W, from: math.Vec2, ground: f32, is_held: bool, floor: f32, reach: f32) -> f32 {
+// Asks the world about the sides of the shown and the last pose, and about
+// the ground to which the last pose will tilt.
+priv fn Body.meet_world<W: interfaces.WorldQueries>(body: Body, fall: Fall, config: Config, mut scratch: Scratch, world: W, from: math.Vec2, ground: f32, reach: f32) {
     scratch.planes.clear()
     scratch.supports.clear()
     let is_over = body.seconds >= fall.seconds
-    let hips = scratch.marks[0]
-    let foot = math.Vec3.new(hips.x, 0.0, hips.z)
-    let height = std.f32.NEG_INFINITY
-    let lifted = std.f32.NEG_INFINITY
     for is_shown in [true, false] {
         // From its end on, the shown pose is the last pose.
         if !is_shown && is_over { break }
@@ -61,26 +89,44 @@ priv fn Body.meet_world<W: interfaces.WorldQueries>(body: Body, fall: Fall, conf
             let radius = fall.marks[i].radius
             let at = to_2d(body.root.point(mark))
             // A wall counts as soon as the mark could reach it while the body still turns.
-            let ahead = scratch.walk(world, config, from, ground, at.add(body.direction.scale(reach)), radius)
+            let ahead = scratch.walk(world, config, from, ground, at.add(body.direction.scale(reach)), radius, body.direction)
             if ahead.side is .Some(side) {
                 let gap = side.gap - side.normal.dot(body.direction) * reach - WALL_ROOM
                 scratch.planes.push(Plane { side: Side { normal: side.normal, gap }, is_shown })
             }
-            let way = scratch.walk(world, config, from, ground, at, radius)
-            if (is_over || !is_shown) && way.is_held { scratch.supports.push(Support { beside: at.sub(from), height: way.ground }) }
-            if !is_shown { continue }
-            // Each mark keeps the height over the ground that it has over the floor of the record, up to its radius. The line from the hips to it does the same.
-            lifted = std.f32.max(lifted, std.f32.min(mark.y, radius) - mark.y)
-            for ground_there in scratch.floors {
-                let point = hips.lerp(mark, ground_there.share)
-                let room = std.f32.min(point.y, std.f32.lerp(fall.marks[0].radius, radius, ground_there.share))
-                height = std.f32.max(height, ground_there.height + room - body.root.turn(point.sub(foot)).y)
+            if is_over || !is_shown {
+                let way = if reach == 0.0 { ahead } else { scratch.walk(world, config, from, ground, at, radius, body.direction) }
+                if way.is_held && way.side.is_none() { scratch.supports.push(Support { beside: at.sub(from), height: way.ground }) }
             }
-            if i == 0 && is_held { height = std.f32.max(height, ground + std.f32.min(mark.y, radius) - mark.y) }
         }
     }
-    // Without any ground the body goes down.
-    if height == std.f32.NEG_INFINITY { floor - LOST_GROUND } else { height - lifted }
+}
+
+// FEET-4 and FEET-12. Find the lowest placement of the whole recorded
+// pose that clears each reachable tread. A sole rests directly on the
+// floor. A joint keeps its room in the recording, up to the ball radius.
+priv fn Scratch.support_height<W: interfaces.WorldQueries>(mut scratch: Scratch, fall: Fall, config: Config, world: W, floor: math.Vec3, foot: math.Vec3, turn: math.Quat, direction: math.Vec2) -> Option<f32> {
+    let hips = scratch.marks[0]
+    // For a tilted pose the hips no longer project onto the pivot. Walk
+    // the same world segment whose height is interpolated below.
+    let origin = to_2d(floor)
+    let from = origin.add(to_2d(turn.mul_vec3(hips.sub(foot))))
+    let below = scratch.ask_ground(world, config, from, floor.y)
+    let height = std.f32.NEG_INFINITY
+    for i in 0..fall.marks.len() {
+        let mark = scratch.marks[i]
+        let ball = fall.marks[i]
+        let at = origin.add(to_2d(turn.mul_vec3(mark.sub(foot))))
+        let _ = scratch.walk(world, config, from, below ?? floor.y, at, ball.radius, direction)
+        for there in scratch.floors {
+            if at == from && below.is_none() { continue }
+            let point = hips.lerp(mark, there.share)
+            let radius = std.f32.lerp(fall.marks[0].radius, if ball.on_sole { 0.0 } else { ball.radius }, there.share)
+            let room = std.f32.clamp(point.y, 0.0, radius)
+            height = std.f32.max(height, there.height + room - turn.mul_vec3(point.sub(foot)).y)
+        }
+    }
+    if height == std.f32.NEG_INFINITY { .None } else { .Some(height) }
 }
 
 // The first wall decides once how the body comes to lie along it.
@@ -150,10 +196,14 @@ priv fn Body.keep_outside(body: Body, scratch: Scratch, way: math.Vec2, half_lif
     kept
 }
 
-// The change of the height. Up it goes at once, and down only as fast as things fall.
+// While the floor carries the body it follows the slope in both directions.
+// A drop beyond one whole move is a fall.
 priv fn Body.rise(mut body: Body, wanted: f32, config: Config, dt: f32) -> f32 {
-    if wanted >= 0.0 { return wanted }
-    body.fall_speed = if body.fall_speed > 0.0 || wanted < -1.0e-4 { std.f32.min(body.fall_speed + config.gravity * dt, -wanted / dt) } else { 0.0 }
+    if wanted >= 0.0 || body.fall_speed == 0.0 && wanted >= -MAX_MOVE {
+        body.fall_speed = 0.0
+        return wanted
+    }
+    body.fall_speed = std.f32.min(body.fall_speed + config.gravity * dt, -wanted / dt)
     -std.f32.min(body.fall_speed * dt, -wanted)
 }
 

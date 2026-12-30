@@ -680,6 +680,7 @@ The room shows it. `samples/room/run.sh --model FILE` opens a file at the start.
 | `glb_contents` | `path` | Lists the parts, materials, pictures and clips |
 | `open_model` | `path`, and optionally `position`, `turn`, `clip`, `seconds` | Shows a `.glb`, or a converted `.body` or `.character` to compare. `seconds` holds the clip at a moment |
 | `play_clip` | `clip`, and optionally `seconds` | Plays a clip of the open character by its name |
+| `set_material` | `name`, `base_color`, `emission`, `metallic`, `roughness` | Sets the four values on the open character and returns the count of matching parts in `changed`. Both colours are linear RGB triples. Reopening the model restores its original materials |
 | `close_model` | | Takes the model out of the scene |
 
 After an error the scene stays as it was, the answer has the sentence, and the log and the lower edge of the picture show it.
