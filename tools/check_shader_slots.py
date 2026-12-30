@@ -170,14 +170,21 @@ def vulkan(folder):
 
 def pipeline_pairs():
     # Follow the two backend choices (UI fragment and decal descriptor) and
-    # expand the one wrapper with a variable fragment. Reject unknown forms.
+    # expand each wrapper at its call sites. Reject unknown forms.
     choice = r'(?:"\w+"|platform\.PipelineDescriptor\s*\{[^{}]*\})'
     backend = re.compile(rf'if gpu\.takes_spirv\(\)\s*\{{\s*({choice})\s*\}}\s*else\s*\{{\s*{choice}\s*\}}')
     descriptor = re.compile(r'platform\.PipelineDescriptor\s*\{')
-    fields = re.compile(r'\s*vertex_function:\s*"(\w+)",\s*fragment_function:\s*"(\w*|\$fragment_function)"\s*,')
-    fullscreen = re.compile(r'(?<!fn )\bfullscreen_pipeline\s*\(')
-    pairs, fragments = set(), set()
-    helper = None
+    fields = re.compile(r'\s*vertex_function:\s*([^,]+),\s*fragment_function:\s*([^,]+),')
+    # (descriptor file, vertex expression, fragment expression). A quoted
+    # vertex is fixed by the wrapper, otherwise both stages come from the call.
+    wrappers = {
+        "fullscreen_pipeline": ("rendering/flat_renderer/finishing.blood", '"full_vs"', '"$fragment_function"'),
+        "overlay_pipeline": ("rendering/flat_renderer/cutout.blood", "vertex.clone()", "fragment.clone()"),
+        "flow_pipeline": ("environment/water_view/flow_map.blood", "vertex_function.clone()", "fragment_function.clone()"),
+        "look_pipeline": ("environment/water_view/look.blood", '"lake_vs"', "fragment_function.clone()"),
+    }
+    calls = re.compile(r'(?<!fn )\b(' + '|'.join(wrappers) + r')\s*\(')
+    pairs, found, used = set(), set(), set()
     for path in MODULES.rglob("*.blood"):
         # Handwritten, native Metal only. There is no Slang character module.
         if path == MODULES / "rendering/character_renderer/renderer.blood":
@@ -187,21 +194,28 @@ def pipeline_pairs():
             functions = fields.match(source, match.end())
             if not functions:
                 sys.exit(f"{path}: unrecognized PipelineDescriptor, update pipeline_pairs")
-            vertex, fragment = functions.groups()
-            if fragment == "$fragment_function":
-                if helper or path != MODULES / "rendering/flat_renderer/finishing.blood":
-                    sys.exit(f"{path}: unexpected pipeline helper")
-                helper = vertex
+            vertex, fragment = (value.strip() for value in functions.groups())
+            if re.fullmatch(r'"\w+"', vertex) and re.fullmatch(r'"\w*"', fragment):
+                pairs.add((vertex[1:-1], fragment[1:-1]))
+                continue
+            signature = (path.relative_to(MODULES).as_posix(), vertex, fragment)
+            for name, expected in wrappers.items():
+                if signature == expected and name not in found:
+                    found.add(name)
+                    break
             else:
-                pairs.add((vertex, fragment))
-        for match in fullscreen.finditer(source):
-            call = re.match(r'gpu,\s*library,\s*"(\w+)"\s*,', source[match.end():])
+                sys.exit(f"{path}: unexpected shader pair {vertex}, {fragment}")
+        for match in calls.finditer(source):
+            name = match[1]
+            used.add(name)
+            vertex = wrappers[name][1]
+            stages = r'"(\w+)"' if vertex.startswith('"') else r'"(\w+)"\s*,\s*"(\w+)"'
+            call = re.match(r'\s*[\w.]+\s*,\s*\w+\s*,\s*' + stages + r'\s*[,)]', source[match.end():])
             if not call:
-                sys.exit(f"{path}: unrecognized fullscreen_pipeline invocation")
-            fragments.add(call[1])
-    if fragments and not helper:
-        sys.exit("Missing fullscreen_pipeline descriptor")
-    pairs.update((helper, fragment) for fragment in fragments)
+                sys.exit(f"{path}: unrecognized {name} invocation")
+            pairs.add((vertex[1:-1], call[1]) if vertex.startswith('"') else call.groups())
+    if used != found:
+        sys.exit(f"Unmatched pipeline helpers: {sorted(used ^ found)}")
     return pairs
 
 
