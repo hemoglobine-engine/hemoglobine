@@ -21,14 +21,29 @@ The skills in `.claude/skills` say how to work with it: `hemoglobine`, `hemoglob
 What stands in a file needs no running game and no picture. `check_levels` reads the levels of the project and computes what is wrong, in the process of the MCP server:
 
 ```
-FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json)
+FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json) [can be repaired]
 ```
 
 It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. A placed model with a scale below 0.1 or above 10 in its width, height or depth is a fault too, also inside of a prefab, where its final scale in the level counts. Plain shapes can have any scale. Each lamp needs a placed model within 2 m, counted from the lamp to the nearest side of the box around the model. Plain shapes do not count, and the sun needs none. A character that names a clip that its file does not have is a fault too, and the fault lists the clips that exist. With a `terrain.json` beside the level, float and sink count from the sculpted height under the object. `kinds.json` beside the level says how large each kind is and what it looks like. `rules_game` reads the same file through `levels.KindTable`. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, `count`, and `budget` for the most triangles and lamps of a level. Without a `budget` a level can have 1,048,576 triangles in its placed models and 1,024 lamps, and each report shows both counts. A walker goes over flat ground only.
 
 An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. Nobody can mark a fault as accepted. It counts until it is mended.
 
-`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
+Each fault says if the engine can repair it or if a person must decide, and why. The tool `repair_levels`, the button **Repair all** on the page Problems and `tools/check_scenes.sh --repair` make the same repair:
+
+| Fault | Repair |
+|---|---|
+| `float`, `sink` | the thing goes straight down or up until it stands |
+| `overlap` | the thing at fault moves sideways by the shortest way, plus 1 cm. One that has sunk into what is below it goes up. When a large thing stands on a smaller one, the large one goes up |
+| `field` | the thing moves back inside of the field |
+| `scale` | the scale becomes 1 |
+| `clip` | the name of the missing clip goes |
+| missing models and kinds, twins, the rules of `rules.json`, budgets, lamps without a fixture | none. A person must decide |
+
+What belongs to a prefab or stands by a relation is not moved, and the answer names it. A repair plans all changes together, saves once and checks again, and it leaves no fault that was not there before. A thing whose own repair does not help keeps its place, and the others are mended. While a fault hides a part of the level, such as a missing model or a prefab that nobody can read, or while a layer is not loaded, no thing is dropped or pushed, because it may stand on what is missing. With `dry_run`, or `--dry-run`, it lists each change with its old and its new value and saves nothing. A running game that edits the level makes the changes itself, so nothing that it has not saved is lost, and one undo takes the whole repair back. It does not save the repair while it holds other changes.
+
+The page Problems shows the change below each fault with a button **Repair**, and **Show changes** lists what **Repair all** would do to a level. Without a running game **Undo** and **Take back** in Problems restore the file as long as nobody else has changed it.
+
+`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one, and 2 when it cannot check. With `--repair` it counts what is left after the repair, and 2 also means that a level could not be repaired. `--repair --dry-run` ends with the code of the real repair. `--json` gives the changes and what is left as data.
 
 `tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
 
@@ -86,7 +101,7 @@ A clip that plays with a second person shows both bodies while the tab Animation
 
 The button with the dashed circle and the key W show what the walls of a level push: the ball around each hand, as `grip.hand_ball` measures it from the skeleton. An agent does the same with the action `animation_wall_shapes`, and `wall_shapes` in the answer of `state` gives each shape as two ends and a radius in metres. `samples/animation` publishes `hand_walls` with the overlap of each hand, and with `--track` the joints of each step as `track`. `--through-walls` leaves the hands where the clips put them and only measures, so one build shows the same way before and after.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. `repair` presses Repair all for the level that `name` gives, or Repair for the object in `name`, and refuses while a change from outside waits for a person. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
 Use `open_file` with a path from `files` as `name` to expand a folder or read text. For a compiler jump, pass `open_file` the exact location after a compiler arrow (`--> `) in `problems`. The `code` state reports the file, line count, highlighted line (zero for a file opened without a target) and whether the view is shown. Use `show` with `code` or `game` to switch between source and stage. Only a person can open an external editor.
 
@@ -233,7 +248,9 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 | Work | The agent says | The engine |
 |---|---|---|
-| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person put it there |
+| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person or a repair put it there |
+| Level, `place` with `dry_run` | the same | does all of this and saves nothing. The answer lists each change with its old and its new value, says if the file would change, and gives the same list as JSON. The real call makes exactly these changes, and a call that it would refuse is refused with the same words |
+| Level, `repair_levels` | the level, when the project has several | plans the repair of all simple faults, saves once and checks again. The answer lists each change, also as JSON, and names each fault that is left with the reason. `dry_run` gives the same list and saves nothing |
 | Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy without the tests of the person, then runs those tests and checks the level. It replaces the files only when all of it passed, and starts no game |
 | Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict. It tries values from 0.02 to 200, and saves none when a file of the game changed meanwhile |
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
@@ -263,7 +280,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_weather`, `level_ground`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_weather`, `level_ground`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent. `repair_levels` moves a thing only to mend a fault that the checks have measured, and it lists each change |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents
