@@ -548,6 +548,26 @@ Each attempt is a run of its own without a window, so a crash ends only that att
 
 The game must play `--play` and `--script`, and its runs must repeat exactly. In a game of your own, print a line when the event happens, as Crates does for its wall. `replay.Minimizer` holds the search for a tool of your own.
 
+### Let a bot cross a level
+
+A bot shows whether a player gets to a place, and leaves a recording of its way:
+
+```sh
+samples/room/run.sh --bot 4.5,4.6 --record out/way.replay --script "wait 600"
+```
+
+It opens the door of Room, plans a way to X 4.5 and Z 4.6 around the walls and the furniture, and walks it. At the end it prints one of three results, its place and the number of its steps:
+
+- `reached`: it stands at the goal, within the radius of its body.
+- `stuck`: 45 steps brought it less than 5 cm forward.
+- `no path`: no way leads to the goal. The bot says so before it walks, and goes to the nearest place that it can reach.
+
+A run that ends before the bot has a result, for example because its script is too short, prints the place of the bot and ends with status 1.
+
+With `--bot-shuts-door` the door falls shut after the bot has planned its way. `--play out/way.replay` brings the figure to the same place without the bot. Without `--script` the run has a window.
+
+In a game of your own, make the tiles with `build_tiles` of a `static_world` view and give them to `pathfinding.WalkBot.plan`. Call `step` with the place of the body before each fixed step. It answers 0 for standing still, or 1 to 8 for a direction of `pathfinding.walk_direction`. Turn that into the input number of the game, as `samples/room/level_bot.blood` does, so the bot moves the body as a player does.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
