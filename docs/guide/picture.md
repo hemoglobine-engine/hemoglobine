@@ -164,6 +164,62 @@ app.renderer.instances.update(hovered) { mut instance => instance.outline = .Som
 - A frame without an outline costs nothing, and a frame without a flash and without emissive light costs nothing.
 - `samples/tactics` has outlines and a flash, and the lanterns of `samples/short_story` give light.
 
+### See the player behind a house
+
+A model that a game marks can open around a point and along a way. Everything else stays whole. Call `load_cutout` once, mark the models, and set `cutout` before `begin_scene_pass` in each frame.
+
+```blood
+app.renderer.load_cutout(app.shaders)?
+app.renderer.instances.update(house) { mut instance => instance.opens = .Building }
+app.renderer.instances.update(table) { mut instance => instance.opens = .Prop }
+let _ = app.renderer.model_draws.set_material_opens(house_model, "floor", false)
+
+app.renderer.cutout = .Some(model_renderer.Cutout { focus: middle_of_body, ground_height: feet.y, radius: 180.0, edge_width: 60.0 })
+```
+
+- `radius` and `edge_width` are pixels of the window. `radius` lies at the middle of the edge. Take them from `View.pixels_per_meter` if the opening must grow with the body.
+- Only what stands between the camera and `focus` opens. What lies on the ground at `ground_height` stays, and so does everything lower.
+- The surface gets darker toward the edge, down to half of its brightness. The edge has no grain, and it needs no temporal smoothing.
+- An opened model keeps its whole shadow. Still water, room captures and probes also show it whole.
+- A character, a model with a pose and a model with `is_moving` never open, whatever `opens` says.
+- `set_material_opens` works by the name of a material in the model. A model without materials opens as one surface.
+
+A parallel view can also keep a way free. `CutoutPath.along` paints it from points on the ground.
+
+```blood
+let way = model_renderer.CutoutPath.along(points, half_width, edge_width, ground_height, height, prop_height)
+app.renderer.set_cutout_path(.Some(move way))
+```
+
+- The way opens what hides it from the ground up to `height` metres. It needs a `cutout` in the frame. With a `radius` of 0 only the way opens.
+- A `.Prop` stays whole below `prop_height`, so a table on the way keeps its legs. The round opening treats a prop like a building.
+- The way and the round opening add up, so both have one outline.
+- In a perspective view the way opens nothing. A game with its own shapes fills `CutoutPath.field` itself.
+
+For scenery that must not open, set `app.renderer.hidden_ring` to a `flat_renderer.HiddenRing` around the middle of the body. The thin oval appears only while something hides that point, and only in front of what hides it. Where the wall has opened, there is no ring.
+
+`model_draws.opened_count()` says how many models opened in the last frame. Only these take the longer shader. A frame without `cutout` costs nothing.
+
+In Room, start `--third --at 0.7,-3.6 --yaw 0 --pitch -12 --far 9 --shot house.png` with and without `--cutout`, `--ring` and `--whole-material NAME`. `--isometric 5 --cutout-path` shows the way around the house. In the editor, open the command `cutout` of the running game, choose what opens, and then choose **Isometric**.
+
+## Scan of hidden characters
+
+A scan shows the parts of a character that something else hides, as a grid with a bright rim and one line that sweeps down the picture. What is visible keeps its look. Turn the scan on for the whole picture and for each character:
+
+```blood
+app.renderer.instances.update(guard) { mut instance => instance.scan = .Some(model_renderer.Scan { opacity: 0.8, density: 2.0 }) }
+app.renderer.characters[player].scan = .Some(model_renderer.Scan {})
+let settings = flat_renderer.RenderSettings { scan: .Some(flat_renderer.ScanFill { color: math.Vec3.new(0.2, 0.9, 1.0) }) }
+```
+
+- `Scan` belongs to one character: `opacity` from 0 to 1, and `density` for its grid. A density of 2 has lines twice as close.
+- `ScanFill` holds for all scanned characters: `color`, `grid_spacing` in window pixels, `speed` in sweeps per second, and `rim` for the brightness of the edge of the body.
+- The grid stands still on the screen while the character moves. The line follows the time of the scene, so it stops when the game stops.
+- A character does not count as hidden by itself, for example an arm behind the own chest. Everything with the same `owner_id` is one character, so give a held weapon the same `owner_id` and a scan too. Another character in front does count.
+- Without `RenderSettings.scan`, or without a scanned character in the view, the scan runs no pass and makes no texture.
+- An object thinner than about three pixels of the scene hides nothing for the scan.
+- Try `samples/room` with `--scan`, and `samples/animation` with `--scan` for `character_renderer`.
+
 ## Lamps
 
 ```blood

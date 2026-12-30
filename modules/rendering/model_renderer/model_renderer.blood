@@ -44,6 +44,8 @@ pub struct Renderer {
     priv plain_textured_pipeline: platform.Pipeline
     priv shadow_pipeline: platform.Pipeline
     priv material_draws: MaterialDraws
+    // Only after `load_cutout`.
+    priv cutout_draws: Option<CutoutDraws> = .None
     priv depth_state: platform.DepthState
     priv transparent_depth_state: platform.DepthState
     priv next_group_id: u64 = 0
@@ -86,11 +88,16 @@ pub struct Renderer {
     priv outlined_instances: Vec<OutlinedInstance> = []
     priv outline_indices: Vec<u32> = []
     priv outlines: Vec<OutlineData> = []
+    priv scans: Vec<ScanData> = []
+    // The place in `scans` for each row of the blocks up to the last one with a scan.
+    priv scan_indices: Vec<u32> = []
     priv instance_buffers: platform.RingBuffer
     priv bone_buffers: platform.RingBuffer
     priv visible_buffers: platform.RingBuffer
     priv outline_buffers: platform.RingBuffer
     priv outline_index_buffers: platform.RingBuffer
+    priv scan_buffers: platform.RingBuffer
+    priv scan_index_buffers: platform.RingBuffer
     priv row_contents: [BufferContent; 3] = [BufferContent {}; 3]
     priv bone_contents: [BufferContent; 3] = [BufferContent {}; 3]
 }
@@ -116,7 +123,7 @@ pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Rende
     Renderer {
         surface_pipeline: faces, textured_pipeline: textured, plain_pipeline: plain, plain_textured_pipeline: plain_textured, shadow_pipeline: shade, material_draws, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: []
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
-        outline_buffers: gpu.create_ring_buffer(room), outline_index_buffers: gpu.create_ring_buffer(room)
+        outline_buffers: gpu.create_ring_buffer(room), outline_index_buffers: gpu.create_ring_buffer(room), scan_buffers: gpu.create_ring_buffer(room), scan_index_buffers: gpu.create_ring_buffer(room)
     }
 }
 
@@ -505,6 +512,8 @@ priv fn place_bones(mut blocks: [InstanceBlock], frame_number: u64, mut moved: V
 priv fn Renderer.collect_special_instances(mut renderer: Renderer, instances: Instances, mut dynamic_casters: shadows.DynamicCasters) {
     renderer.emissive_count = 0
     renderer.outlined_instances.clear()
+    renderer.scans.clear()
+    renderer.scan_indices.clear()
     dynamic_casters.clear()
     for number in 0..renderer.blocks.len() {
         let bits = renderer.blocks[number].bits
@@ -563,6 +572,26 @@ pub fn Renderer.prepare_outlines(mut renderer: Renderer, view: camera.View) {
             })
         }
         renderer.outline_indices[index] = (renderer.outlines.len() - 1).to_u32()
+    }
+}
+
+// How many instances have a scan, after `prepare_scans`.
+pub fn Renderer.scan_count(renderer: Renderer) -> u64 { renderer.scans.len() }
+
+// Call it after `begin_frame` and before `upload`, in a frame that shows the scans.
+pub fn Renderer.prepare_scans(mut renderer: Renderer, instances: Instances, mut owners: ScanOwners) {
+    for number in 0..renderer.blocks.len() {
+        let rest = renderer.blocks[number].drawn & renderer.blocks[number].bits.scanned
+        while rest != 0 {
+            let row = rest.trailing_zeros()
+            rest &= rest - 1
+            let index = number * ROWS_PER_BLOCK + row
+            let instance: view ModelInstance = instances.slots[index].instance
+            let .Some(scan) = instance.scan else { continue }
+            while renderer.scan_indices.len() <= index { renderer.scan_indices.push(0) }
+            renderer.scan_indices[index] = renderer.scans.len().to_u32()
+            renderer.scans.push(scan.shader_data(owners.number(instance.owner_id)))
+        }
     }
 }
 
@@ -832,12 +861,14 @@ pub fn Renderer.upload_on_workers(mut renderer: Renderer) needs { platform.Rt, s
     std.tasks.par_for_chunks_mut(mut renderer.lists[0..renderer.list_count], lists_per_task, { _, mut lists =>
         for i in 0..lists.len() { visible_buffer.write_u32(lists[i].first_visible * 4, lists[i].visible_instances) }
     })
-    if renderer.outlines.is_empty() {
-        if renderer.trace_work { renderer.work.upload_ns = std.perf.now_ns() - started }
-        return
+    if !renderer.outlines.is_empty() {
+        renderer.outline_buffers.next_buffer(renderer.outlines.len() * platform.shader_size<OutlineData>()).write_values(0, renderer.outlines)
+        renderer.outline_index_buffers.next_buffer(renderer.outline_indices.len() * 4).write_u32(0, renderer.outline_indices)
     }
-    renderer.outline_buffers.next_buffer(renderer.outlines.len() * platform.shader_size<OutlineData>()).write_values(0, renderer.outlines)
-    renderer.outline_index_buffers.next_buffer(renderer.outline_indices.len() * 4).write_u32(0, renderer.outline_indices)
+    if !renderer.scans.is_empty() {
+        renderer.scan_buffers.next_buffer(renderer.scans.len() * platform.shader_size<ScanData>()).write_values(0, renderer.scans)
+        renderer.scan_index_buffers.next_buffer(renderer.scan_indices.len() * 4).write_u32(0, renderer.scan_indices)
+    }
     if renderer.trace_work { renderer.work.upload_ns = std.perf.now_ns() - started }
 }
 
@@ -848,6 +879,11 @@ pub fn Renderer.bind_outlines(renderer: Renderer, pass: platform.RenderPass) nee
     pass.set_vertex_buffer(OUTLINE_SLOT, renderer.outline_buffers.current_buffer(), 0)
     pass.set_vertex_buffer(OUTLINE_INDEX_SLOT, renderer.outline_index_buffers.current_buffer(), 0)
     pass.set_fragment_buffer(OUTLINE_SLOT, renderer.outline_buffers.current_buffer(), 0)
+}
+
+pub fn Renderer.bind_scans(renderer: Renderer, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_vertex_buffer(SCAN_INDEX_SLOT, renderer.scan_index_buffers.current_buffer(), 0)
+    pass.set_fragment_buffer(SCAN_SLOT, renderer.scan_buffers.current_buffer(), 0)
 }
 
 priv fn Renderer.bind_instances(renderer: Renderer, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
@@ -1073,7 +1109,7 @@ pub fn Renderer.draw_single_model(mut renderer: Renderer, pass: platform.RenderP
 
 // `list` comes from a view with the filter `Transparent`. A caller with models that have materials gives `material_pipelines`, and binds what `BLURRED_LIGHT_SLOT` asks for.
 pub fn Renderer.draw_transparent(
-    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, model_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline, range: DrawRange = DrawRange {}, material_pipelines: Option<BlendedPipelines> = .None
+    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, model_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline, range: DrawRange = DrawRange {}, material_pipelines: Option<BlendedPipelines> = .None, cut: Option<CutPipelines> = .None
 ) needs { platform.Rt } {
     assert list < renderer.list_count
     let draw_list: view DrawList = renderer.lists[list]
@@ -1081,6 +1117,11 @@ pub fn Renderer.draw_transparent(
     if range.first >= end { return }
     pass.set_depth_state(renderer.transparent_depth_state)
     renderer.bind_instances(pass, view)
+    let whole_model = if cut is .Some(own) { own.transparent } else { model_pipeline }
+    let textured_model = if cut is .Some(own) { own.textured_transparent } else { textured_pipeline }
+    let glass = if cut is .Some(own) { own.glass } else { glass_pipeline }
+    let opening: Option<BlendedPipelines> = if cut is .Some(own) { .Some(own.blended) } else { .None }
+    if cut.is_some() { renderer.bind_cutout(pass) }
     let bound_group: Option<u64> = .None
     let bindings = MaterialBindings {}
     for k in range.first..end {
@@ -1093,17 +1134,17 @@ pub fn Renderer.draw_transparent(
         }
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), (draw_list.first_visible + call.first) * 4)
         if material_pipelines is .Some(pipelines) && !call.is_glass && !renderer.entries[level.model].materials.is_empty() {
-            renderer.draw_blended_materials(pass, level, draw_list.visible_instances[call.first], pipelines, mut bindings)
+            renderer.draw_blended_materials(pass, level, draw_list.visible_instances[call.first], pipelines, opening, mut bindings)
             continue
         }
-        pass.set_pipeline(if call.is_glass { glass_pipeline } else { model_pipeline })
+        pass.set_pipeline(if call.is_glass { glass } else { whole_model })
         pass.set_cull_mode(if call.is_glass { .None } else { .Front })
         if call.is_glass {
             pass.draw(.Triangles, 0, 3, call.count, 0)
             continue
         }
         if renderer.entries[level.model].model.has_textures() {
-            renderer.draw_texture_ranges(pass, level.model, level.lod, 1, model_pipeline, textured_pipeline)
+            renderer.draw_texture_ranges(pass, level.model, level.lod, 1, whole_model, textured_model)
             continue
         }
         pass.draw_indexed(buffers.indices, level.first_index, level.index_count, 1)
