@@ -1,0 +1,254 @@
+namespace glb
+
+// The maps of the materials as the import makes them (`tools/textures.py` names the sources of each step), but as plain pixels and not as compressed blocks.
+// A colour is averaged as light. The bumps that a smaller level of a normal map has lost make the same level of the surface rougher.
+
+priv const COLOR_STEPS: u64 = 4096
+// Below this a transparent point still has a colour of its own, as in `tools/textures.py`.
+priv const LEAST_WEIGHT: f32 = 1.0e-5
+priv const LEAST_LENGTH: f32 = 1.0e-6
+
+struct Picture { name: str, width: u64, height: u64, pixels: Vec<u8> }
+
+// How the textures of a material come from the pictures of the file. Equal recipes share one texture.
+@derive(Copy, Eq) enum Recipe {
+    // `cutoff_bits` is a f32: 0 blends, and nothing means opaque.
+    Color { picture: u64, cutoff_bits: Option<u32> }
+    // Occlusion in red, roughness in green and metal in blue. `roughness_bits` and `scale_bits` are f32.
+    Surface { occlusion: Option<u64>, metal_roughness: Option<u64>, roughness_bits: u32, bumps: Option<u64>, scale_bits: u32 }
+    Bumps { picture: u64 }
+    Channel { picture: u64, channel: u64 }
+}
+
+// Rows of points with `channels` numbers each.
+priv struct Plane { width: u64, height: u64, channels: u64, values: Vec<f32> }
+
+priv fn to_light(value: f32) -> f32 { if value <= 0.04045 { value / 12.92 } else { std.f32.pow((value + 0.055) / 1.055, 2.4) } }
+priv fn to_screen(light: f32) -> f32 { if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f32.pow(light, 1.0 / 2.4) - 0.055 } }
+priv fn to_byte(share: f32) -> u8 { (std.f32.clamp(share, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8() }
+
+fn is_png(bytes: [u8]) -> bool { bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47 }
+fn is_jpeg(bytes: [u8]) -> bool { bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 }
+
+// The decoder reads other formats too, and glTF knows only these two.
+fn decode_picture(name: str, bytes: [u8]) -> Picture fails { data_tables.DataError } {
+    if !is_png(bytes) && !is_jpeg(bytes) { fail data_tables.make_error("the picture $name is neither PNG nor JPEG.") }
+    let decoded = image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch { _ => fail data_tables.make_error("the picture $name is damaged.") }
+    let side = model_renderer.MAX_TEXTURE_SIDE
+    if decoded.w == 0 || decoded.h == 0 || decoded.w > side || decoded.h > side { fail data_tables.make_error("the picture $name has ${decoded.w} x ${decoded.h} pixels, and $side is the longest side.") }
+    Picture { name: name.clone(), width: decoded.w.to_u64(), height: decoded.h.to_u64(), pixels: move decoded.pixels }
+}
+
+// The bytes of a picture as they lie in the file. A picture as base64 text is inside of the file too.
+struct PictureFile { name: str, bytes: Vec<u8> }
+
+fn Source.picture_file(source: Source, index: u64) -> PictureFile fails { data_tables.DataError } {
+    let row = source.row("images", index, "the file")?
+    let name = text_of(row, "name")
+    if name == "" { name = "picture $index" }
+    if row.get("bufferView").is_some() {
+        let bytes = source.view_bytes(source.whole(row, "bufferView", "the picture $name")?, "the picture $name")?.to_vec()
+        return PictureFile { name, bytes }
+    }
+    let address = text_of(row, "uri")
+    let comma = address.find(",") catch { NotFound { .. } => fail source.damage("The picture $name has no bytes.") }
+    if !address[..comma].ends_with(";base64") { fail source.damage("The picture $name has no base64 text.") }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(address[comma + 1..].clone()), .Standard) catch { _ => fail source.damage("The base64 text of the picture $name does not read.") }
+    PictureFile { name, bytes }
+}
+
+// Only what a material uses is decoded, on all cores. The others leave an empty row, so the numbers of the file stay right. Call it before `choose_textures`, which gives the maps other numbers.
+fn Source.decode_pictures(source: Source, surfaces: [Surface]) -> Vec<Picture> needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let used: Vec<bool> = Vec.filled(source.count("images")?, false)
+    for surface in surfaces { for map in surface.maps { if map is .Some(layer) { used[layer.picture] = true } } }
+    let files: Vec<PictureFile> = []
+    for i in 0..used.len() { files.push(if used[i] { source.picture_file(i)? } else { PictureFile { name: "", bytes: [] } }) }
+    let results = std.tasks.par_map_dynamic(files, 1, { file => try { if file.bytes.is_empty() && file.name == "" { Picture { name: "", width: 0, height: 0, pixels: [] } } else { decode_picture(file.name, file.bytes)? } } })
+    let out: Vec<Picture> = []
+    for result in move results {
+        if result is .Err(error) { fail source.error(error.message) }
+        out.push(result?)
+    }
+    out
+}
+
+// Averages `count` equal stretches of `size` points. A stretch can begin and end inside a point.
+priv fn averaged(values: [f32], size: u64, count: u64, runs: u64, run_step: u64, step: u64, channels: u64, mut out: Vec<f32>, out_run_step: u64, out_step: u64) {
+    let length = size.to_f64() / count.to_f64()
+    for i in 0..count {
+        let from = i.to_f64() * length
+        let to = if i + 1 == count { size.to_f64() } else { (i + 1).to_f64() * length }
+        let first = from.to_u64()
+        let last = std.num.min(std.f64.ceil(to).to_u64(), size)
+        for run in 0..runs { for channel in 0..channels {
+            let sum: f64 = 0.0
+            for k in first..last {
+                let share = std.f64.min(to, (k + 1).to_f64()) - std.f64.max(from, k.to_f64())
+                sum += values[run * run_step + k * step + channel].to_f64() * share
+            }
+            out[run * out_run_step + i * out_step + channel] = (sum / (to - from)).to_f32()
+        } }
+    }
+}
+
+priv fn Plane.resized(plane: Plane, width: u64, height: u64) -> Plane {
+    let c = plane.channels
+    let rows = if height == plane.height { plane.values.clone() } else {
+        let out: Vec<f32> = Vec.filled(plane.width * height * c, 0.0)
+        averaged(plane.values, plane.height, height, plane.width, c, plane.width * c, c, mut out, c, plane.width * c)
+        out
+    }
+    if width == plane.width { return Plane { width, height, channels: c, values: move rows } }
+    let out: Vec<f32> = Vec.filled(width * height * c, 0.0)
+    averaged(rows, plane.width, width, height, plane.width * c, c, c, mut out, width * c, c)
+    Plane { width, height, channels: c, values: move out }
+}
+
+priv fn Plane.next(plane: Plane) -> Option<Plane> {
+    if plane.width == 1 && plane.height == 1 { return .None }
+    .Some(plane.resized(std.num.max(plane.width / 2, 1), std.num.max(plane.height / 2, 1)))
+}
+
+fn Recipe.make(recipe: Recipe, name: str, pictures: [Picture]) -> model_renderer.TextureImage {
+    match recipe {
+        .Color { picture, cutoff_bits } => color_texture(name, pictures[picture], if cutoff_bits is .Some(bits) { .Some(std.f32.from_bits(bits)) } else { .None })
+        .Surface { occlusion, metal_roughness, roughness_bits, bumps, scale_bits } => surface_texture(name, pictures, occlusion, metal_roughness, std.f32.from_bits(roughness_bits), bumps, std.f32.from_bits(scale_bits))
+        .Bumps { picture } => bump_texture(name, pictures[picture])
+        .Channel { picture, channel } => channel_texture(name, pictures[picture], channel)
+    }
+}
+
+priv fn finish(name: str, format: platform.PixelFormat, width: u64, height: u64, move data: Vec<u8>) -> model_renderer.TextureImage {
+    model_renderer.TextureImage.from_levels(name, format, width, height, move data)
+}
+
+// The largest level keeps the bytes of the picture. A mask keeps the same share of its points on each level (Castano, "Computing Alpha Mipmaps", 2010).
+priv fn color_texture(name: str, picture: Picture, cutoff: Option<f32>) -> model_renderer.TextureImage {
+    let light = [to_light(i.to_f32() / 255.0) for i in 0..256]
+    let screen = [to_byte(to_screen(i.to_f32() / (COLOR_STEPS - 1).to_f32())) for i in 0..COLOR_STEPS]
+    let points = picture.width * picture.height
+    let plane = Plane { width: picture.width, height: picture.height, channels: 4, values: Vec.with_capacity(points * 4) }
+    let data = picture.pixels.clone()
+    let kept: u64 = 0
+    let edge = cutoff ?? 0.0
+    for i in 0..points {
+        let covers = if cutoff.is_none() { 1.0f32 } else { picture.pixels[i * 4 + 3].to_f32() / 255.0 }
+        if cutoff.is_none() { data[i * 4 + 3] = 255 }
+        if covers >= edge { kept += 1 }
+        let weight = std.f32.max(covers, LEAST_WEIGHT)
+        for k in 0..3 { plane.values.push(light[picture.pixels[i * 4 + k].to_u64()] * weight) }
+        plane.values.push(weight)
+    }
+    let share = if edge > 0.0 { kept.to_f64() / points.to_f64() } else { 0.0 }
+    while true {
+        let .Some(smaller) = plane.next() else { break }
+        plane = move smaller
+        let scale = if share > 0.0 { edge / plane.edge_of(share) } else { 1.0f32 }
+        for i in 0..plane.width * plane.height {
+            let weight = plane.values[i * 4 + 3]
+            for k in 0..3 { data.push(screen[(std.f32.clamp(plane.values[i * 4 + k] / weight, 0.0, 1.0) * (COLOR_STEPS - 1).to_f32() + 0.5).to_u64()]) }
+            data.push(if cutoff.is_none() { 255 } else { to_byte(weight * scale) })
+        }
+    }
+    finish(name, .Rgba8Srgb, picture.width, picture.height, move data)
+}
+
+// The cutoff with which this share of the level stays.
+priv fn Plane.edge_of(plane: Plane, share: f64) -> f32 {
+    let points = plane.width * plane.height
+    let order: Vec<f32> = [plane.values[i * 4 + 3] for i in 0..points]
+    order.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let count = std.num.max((share * points.to_f64()).round().to_u64(), 1)
+    std.f32.max((order[count - 1] + order[std.num.min(count, points - 1)]) * 0.5, 1.0 / 255.0)
+}
+
+priv fn normals_in(picture: Picture, scale: f32) -> Plane {
+    let points = picture.width * picture.height
+    let plane = Plane { width: picture.width, height: picture.height, channels: 3, values: Vec.with_capacity(points * 3) }
+    for i in 0..points {
+        let n = math.Vec3.new(picture.pixels[i * 4].to_f32() / 127.5 - 1.0, picture.pixels[i * 4 + 1].to_f32() / 127.5 - 1.0, picture.pixels[i * 4 + 2].to_f32() / 127.5 - 1.0)
+        n.x *= scale
+        n.y *= scale
+        let long = std.f32.max(n.length(), LEAST_LENGTH)
+        for x in [n.x / long, n.y / long, n.z / long] { plane.values.push(x) }
+    }
+    plane
+}
+
+priv fn Plane.vector(plane: Plane, i: u64) -> math.Vec3 { math.Vec3.new(plane.values[i * 3], plane.values[i * 3 + 1], plane.values[i * 3 + 2]) }
+
+// x in red and y in green, each as a length of 1 again.
+priv fn bump_texture(name: str, picture: Picture) -> model_renderer.TextureImage {
+    let plane = normals_in(picture, 1.0)
+    let data: Vec<u8> = []
+    while true {
+        for i in 0..plane.width * plane.height {
+            let n = plane.vector(i)
+            let long = n.length()
+            for x in [n.x, n.y] { data.push(to_byte(if long > LEAST_LENGTH { x / long * 0.5 + 0.5 } else { 0.5 })) }
+        }
+        let .Some(smaller) = plane.next() else { break }
+        plane = move smaller
+    }
+    finish(name, .Rg8, picture.width, picture.height, move data)
+}
+
+priv fn Picture.channel(picture: Picture, channel: u64) -> Plane {
+    Plane { width: picture.width, height: picture.height, channels: 1, values: [picture.pixels[i * 4 + channel].to_f32() / 255.0 for i in 0..picture.width * picture.height] }
+}
+
+priv fn channel_texture(name: str, picture: Picture, channel: u64) -> model_renderer.TextureImage {
+    let plane = picture.channel(channel)
+    let data: Vec<u8> = []
+    while true {
+        for value in plane.values { data.push(to_byte(value)) }
+        let .Some(smaller) = plane.next() else { break }
+        plane = move smaller
+    }
+    finish(name, .R8, picture.width, picture.height, move data)
+}
+
+// Roughness is averaged as its fourth power, the square of alpha (Olano and Baker, "LEAN Mapping", 2010). With `bumps` it has the factor in it.
+priv fn surface_texture(name: str, pictures: [Picture], occlusion: Option<u64>, metal_roughness: Option<u64>, roughness: f32, bumps: Option<u64>, scale: f32) -> model_renderer.TextureImage {
+    let width: u64 = 0
+    let height: u64 = 0
+    // A bumpy material without a picture for its roughness gets one from the bumps alone.
+    let sizes: [Option<u64>; 2] = if occlusion.is_some() || metal_roughness.is_some() { [occlusion, metal_roughness] } else { [bumps, .None] }
+    for given in sizes {
+        if given is .Some(index) {
+            width = std.num.max(width, pictures[index].width)
+            height = std.num.max(height, pictures[index].height)
+        }
+    }
+    let plane = Plane { width, height, channels: 3, values: Vec.filled(width * height * 3, 1.0) }
+    for (given, from, to) in [(occlusion, 0u64, 0u64), (metal_roughness, 1u64, 1u64), (metal_roughness, 2u64, 2u64)] {
+        let .Some(index) = given else { continue }
+        let values = pictures[index].channel(from).resized(width, height)
+        for i in 0..width * height { plane.values[i * 3 + to] = values.values[i] }
+    }
+    for i in 0..width * height {
+        let squared = plane.values[i * 3 + 1] * roughness * plane.values[i * 3 + 1] * roughness
+        plane.values[i * 3 + 1] = squared * squared
+    }
+    let normals: Option<Plane> = if bumps is .Some(index) { .Some(normals_in(pictures[index], scale)) } else { .None }
+    let data: Vec<u8> = []
+    while true {
+        let shorter: Option<Plane> = if normals is .Some(before) { .Some(before.resized(plane.width, plane.height)) } else { .None }
+        for i in 0..plane.width * plane.height {
+            let alpha = plane.values[i * 3 + 1]
+            if shorter is .Some(mean) { alpha = rougher(alpha, std.f32.clamp(mean.vector(i).length(), LEAST_LENGTH, 1.0)) }
+            for x in [plane.values[i * 3], std.f32.sqrt(std.f32.sqrt(alpha)), plane.values[i * 3 + 2]] { data.push(to_byte(x)) }
+            data.push(255)
+        }
+        normals = move shorter
+        let .Some(smaller) = plane.next() else { break }
+        plane = move smaller
+    }
+    finish(name, .Rgba8, width, height, move data)
+}
+
+// Toksvig, "Mipmapping Normal Maps", 2005, with the power of the highlight as 2 / alpha^2 - 2 (Walter and others, 2007).
+priv fn rougher(squared_alpha: f32, length: f32) -> f32 {
+    let more = 2.0 * (1.0 - length) / length * (1.0 - squared_alpha)
+    (squared_alpha + more) / (1.0 + more)
+}

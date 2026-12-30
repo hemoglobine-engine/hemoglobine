@@ -6,7 +6,7 @@
 # An error or a warning of Forma stops the work.
 # A .glb or a .gltf comes from Blender or from a model pack. Its textures go into TO/textures, compressed as .dds. docs/guide/picture.md says what the engine reads of it.
 # FROM/<name>.import.json keeps the scale, up axis, texture limit and detail of an editor import.
-# A glTF skin also produces TO/<name>.character with its rig and clips.
+# A glTF skin also produces TO/<name>.character with its rig and clips. tools/gltf_steps.py adds the keys of bones that switch without a blend and names these bones.
 # FROM/<name>.subdivision.json makes a smooth surface from a .forma, .glb or .gltf. docs/model_format.md names its keys.
 # It needs uv, for a .forma also Forma ($FORMA, or forma on the PATH), and for textures basisu (brew install basis_universal). A model is made again only when its file, a file that a .gltf names, Forma, tools/levels.py or what that imports changed.
 set -euo pipefail
@@ -37,9 +37,14 @@ for n in "${names[@]}"; do
 	if [ "${sources[0]}" != "$n.forma" ]; then
 		file="$from/${sources[0]}"
 		input=$(uv run -q --script "$here/levels.py" --hash "$file")
-		hash=$( (echo "$levels"; echo "$limit"; echo "$input") | shasum -a 256 | cut -c1-64)
+		# Only a file with step keys depends on their tool. Every other model keeps its hash and its bytes.
+		steps=
+		[[ $input != *" skin" ]] || steps=$(uv run -q --script "$here/gltf_steps.py" "$file")
+		hash=$( (echo "$levels"; echo "$limit"; echo "$input"; [ -z "$steps" ] || cat "$here/gltf_steps.py") | shasum -a 256 | cut -c1-64)
 		if ! is_made "$n" "$hash" || [[ $input == *" skin" && ! -f "$to/$n.character" ]]; then
 			uv run -q --script "$here/levels.py" "$file" "$to/$n.body" "$hash" gltf "$limit"
+			# Without its step keys the character is not finished, so the next run must make it again.
+			[ -z "$steps" ] || uv run -q --script "$here/gltf_steps.py" "$file" "$to/$n.character" || { rm -f "$to/$n.body"; fail "could not keep the step keys of $n"; }
 		fi
 		continue
 	fi

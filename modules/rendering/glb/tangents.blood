@@ -1,0 +1,206 @@
+namespace glb
+
+// The tangents of a surface as MikkTSpace makes them (Morten Mikkelsen, mikktspace.c, with its default angle of 180 degrees). `tools/tangents.py` does the same for a converted model, and the names of the steps are those of mikktspace.c.
+
+// The smallest normal f32, FLT_MIN.
+priv const SMALLEST: f64 = 1.1754943508222875e-38
+priv const NO_GROUP: u32 = 0xffff_ffff
+
+@derive(Copy) struct Tangent { along: math.DVec3, side: f64 }
+
+@derive(Copy, Eq, Hash) priv struct PointKey { first: u64, second: u64, third: u64, fourth: u64 }
+@derive(Copy) priv struct Edge { points: u64, corner: u32, is_forward: bool }
+
+fn unit(v: math.DVec3) -> math.DVec3 {
+    let long = v.length()
+    if long > SMALLEST { v.scale(1.0 / long) } else { v }
+}
+
+// The part of v in the plane of the normal n, with the length 1.
+priv fn along(v: math.DVec3, n: math.DVec3) -> math.DVec3 { unit(v.sub(n.scale(v.dot(n)))) }
+
+// Some tangent for a normal (Duff and others, "Building an Orthonormal Basis, Revisited", JCGT 2017).
+fn across(n: math.DVec3) -> math.DVec3 {
+    let sign = std.f64.copysign(1.0, n.z)
+    let a = -1.0 / (sign + n.z)
+    math.DVec3.new(1.0 + sign * n.x * n.x * a, sign * n.x * n.y * a, -sign * n.x)
+}
+
+// Two numbers as f32 in one word. The sum makes the same zero of 0 and -0.
+fn pair(a: f64, b: f64) -> u64 { (a + 0.0).to_f32().to_bits().to_u64() | (b + 0.0).to_f32().to_bits().to_u64() << 32 }
+priv fn after(corner: u32) -> u32 { corner - corner % 3 + (corner + 1) % 3 }
+
+// Points that are equal in all numbers count as one.
+priv fn joined_points(places: [math.DVec3], normals: [math.DVec3], uvs: [math.DVec2], corners: [u32]) -> Vec<u32> {
+    let known: Map<PointKey, u32> = Map.with_capacity(places.len())
+    let same: Vec<u32> = Vec.with_capacity(places.len())
+    for i in 0..places.len() {
+        let key = PointKey { first: pair(places[i].x, places[i].y), second: pair(places[i].z, normals[i].x), third: pair(normals[i].y, normals[i].z), fourth: pair(uvs[i].x, uvs[i].y) }
+        if known.lookup(key) is .Some(number) { same.push(number) } else {
+            let number = known.len().to_u32()
+            known.insert(key, number)
+            same.push(number)
+        }
+    }
+    [same[corner.to_u64()] for corner in corners]
+}
+
+// The pairs of corners that lie at one point in two triangles with a common edge.
+// Of several triangles at one edge the first that runs forward meets the first that runs backward, and so on.
+priv fn neighbours(points: [u32]) -> Vec<(u32, u32)> {
+    let edges: Vec<Edge> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let corner = i.to_u32()
+        let start = points[i].to_u64()
+        let end = points[after(corner).to_u64()].to_u64()
+        edges.push(Edge { points: std.num.min(start, end) << 32 | std.num.max(start, end), corner, is_forward: start < end })
+    }
+    // The triangles at one edge keep their order.
+    edges.sort_by { a, b => if a.points < b.points || a.points == b.points && a.corner < b.corner { .Less } else { .Greater } }
+    let pairs: Vec<(u32, u32)> = []
+    let first: u64 = 0
+    while first < edges.len() {
+        let end = first
+        while end < edges.len() && edges[end].points == edges[first].points { end += 1 }
+        let forward: Vec<u32> = [edge.corner for edge in edges[first..end] if edge.is_forward]
+        let backward: Vec<u32> = [edge.corner for edge in edges[first..end] if !edge.is_forward]
+        for i in 0..std.num.min(forward.len(), backward.len()) {
+            pairs.push((backward[i], after(forward[i])))
+            pairs.push((after(backward[i]), forward[i]))
+        }
+        first = end
+    }
+    pairs
+}
+
+priv fn root_of(mut roots: Vec<u32>, corner: u32) -> u32 {
+    let at = corner
+    while roots[at.to_u64()] != at {
+        roots[at.to_u64()] = roots[roots[at.to_u64()].to_u64()]
+        at = roots[at.to_u64()]
+    }
+    at
+}
+
+// Gives the triangles without an area on the texture to the first group that reaches them, in the order of `Build4RuleGroups`.
+// Such a triangle takes the orientation of that group, and it can join two groups.
+priv fn join_flat(mut groups: Vec<u32>, links: [(u32, u32)], is_flat: [bool], keeps: [bool]) {
+    if links.is_empty() { return }
+    let near: Map<u32, Vec<u32>> = Map.new()
+    for (a, b) in links {
+        near.push_entry(a, b)
+        near.push_entry(b, a)
+    }
+    let doors: Map<u32, Vec<u32>> = Map.new()
+    let touched: Vec<u32> = near.keys_view().to_vec()
+    for corner in touched { if !is_flat[(corner / 3).to_u64()] { doors.push_entry(groups[corner.to_u64()], corner) } }
+    let order: Vec<u32> = doors.keys_view().to_vec()
+    order.sort()
+    let joined: Map<u32, u32> = Map.new()
+    let owners: Map<u32, u32> = Map.new()
+    let turned: Map<u32, bool> = Map.new()
+    for group in order {
+        if joined.contains(group) { continue }
+        joined.insert(group, group)
+        let way = keeps[(group / 3).to_u64()]
+        let reached: Vec<u32> = doors.lookup(group) ?? []
+        while reached.try_pop() is .Some(corner) {
+            let others: Vec<u32> = near.lookup(corner) ?? []
+            for other in others {
+                let triangle = (other / 3).to_u64()
+                if is_flat[triangle] {
+                    if owners.contains(other) { continue }
+                    if turned.lookup(other / 3) is .Some(known) { if known != way { continue } } else { turned.insert(other / 3, way) }
+                    owners.insert(other, group)
+                    reached.push(other)
+                    continue
+                }
+                let next = groups[other.to_u64()]
+                if joined.contains(next) || keeps[triangle] != way { continue }
+                joined.insert(next, group)
+                reached.append_copy(doors.lookup(next) ?? [])
+            }
+        }
+    }
+    for i in 0..groups.len() {
+        if is_flat[i / 3] { groups[i] = owners.lookup(i.to_u32()) ?? NO_GROUP } else if joined.lookup(groups[i]) is .Some(group) { groups[i] = group }
+    }
+}
+
+// The point of a corner, counted in the good triangles.
+priv fn point_at(corners: [u32], good: [u32], i: u64) -> u64 { corners[good[i / 3].to_u64() * 3 + i % 3].to_u64() }
+
+// The tangent of each corner, and 1 or -1 for its bitangent, which is `cross(normal, tangent) * side`. The first three lists have a row for each point.
+// v grows downwards in glTF and a normal map has green upwards, so the side is the opposite of that of mikktspace.c.
+fn make_tangents(places: [math.DVec3], normals: [math.DVec3], uvs: [math.DVec2], corners: [u32]) -> Vec<Tangent> {
+    let out: Vec<Tangent> = Vec.filled(corners.len(), Tangent { along: math.DVec3.X, side: 1.0 })
+    let all_points = joined_points(places, normals, uvs, corners)
+    // InitTriInfo. A triangle with two corners in one place waits until the end.
+    let good: Vec<u32> = []
+    let across_of: Vec<math.DVec3> = []
+    let keeps: Vec<bool> = []
+    let is_flat: Vec<bool> = []
+    for triangle in 0..corners.len() / 3 {
+        let (a, b, c) = (corners[triangle * 3].to_u64(), corners[triangle * 3 + 1].to_u64(), corners[triangle * 3 + 2].to_u64())
+        if places[a] == places[b] || places[a] == places[c] || places[b] == places[c] { continue }
+        let d1 = places[b].sub(places[a])
+        let d2 = places[c].sub(places[a])
+        let (s1, t1) = (uvs[b].x - uvs[a].x, uvs[b].y - uvs[a].y)
+        let (s2, t2) = (uvs[c].x - uvs[a].x, uvs[c].y - uvs[a].y)
+        let area = s1 * t2 - t1 * s2
+        let right = d1.scale(t2).sub(d2.scale(t1))
+        let down = d2.scale(s1).sub(d1.scale(s2))
+        let size = std.f64.max(area.abs(), SMALLEST)
+        good.push(triangle.to_u32())
+        keeps.push(area > 0.0)
+        is_flat.push(area.abs() <= SMALLEST || right.length() / size <= SMALLEST || down.length() / size <= SMALLEST)
+        across_of.push(unit(right).scale(if area > 0.0 { 1.0 } else { -1.0 }))
+    }
+    if good.is_empty() { return out }
+    let points: Vec<u32> = Vec.with_capacity(good.len() * 3)
+    for triangle in good { for k in 0..3 { points.push(all_points[triangle.to_u64() * 3 + k]) } }
+    // Build4RuleGroups: the corners round one point that hang together by edges and have the same orientation. A group has the number of its first corner.
+    let groups: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    let flat_links: Vec<(u32, u32)> = []
+    for (a, b) in neighbours(points) {
+        let (first, second) = ((a / 3).to_u64(), (b / 3).to_u64())
+        if is_flat[first] || is_flat[second] {
+            flat_links.push((a, b))
+            continue
+        }
+        if keeps[first] != keeps[second] { continue }
+        let (one, other) = (root_of(mut groups, a), root_of(mut groups, b))
+        groups[std.num.max(one, other).to_u64()] = std.num.min(one, other)
+    }
+    for i in 0..groups.len() { groups[i] = root_of(mut groups, i.to_u32()) }
+    for i in 0..groups.len() { if is_flat[i / 3] && flat_links.is_empty() { groups[i] = NO_GROUP } }
+    join_flat(mut groups, flat_links, is_flat, keeps)
+    // EvalTspace: each triangle counts with its angle at the point.
+    let total: Vec<math.DVec3> = Vec.filled(points.len(), math.DVec3.ZERO)
+    for i in 0..points.len() {
+        if is_flat[i / 3] { continue }
+        let base = i - i % 3
+        let here = places[point_at(corners, good, i)]
+        let normal = normals[point_at(corners, good, i)]
+        let before = along(places[point_at(corners, good, base + (i + 2) % 3)].sub(here), normal)
+        let next = along(places[point_at(corners, good, base + (i + 1) % 3)].sub(here), normal)
+        let angle = std.f64.acos(std.f64.clamp(before.dot(next), -1.0, 1.0))
+        let group = groups[i].to_u64()
+        total[group] = total[group].add(along(across_of[i / 3], normal).scale(angle))
+    }
+    // DegenEpilogue: a triangle without an area takes the tangents of the first good triangles at its points.
+    let first_at: Map<u32, u32> = Map.with_capacity(points.len())
+    let found: Vec<Tangent> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let group = groups[i]
+        found.push(if group == NO_GROUP { Tangent { along: math.DVec3.X, side: 1.0 } } else { Tangent { along: unit(total[group.to_u64()]), side: if keeps[(group / 3).to_u64()] { -1.0 } else { 1.0 } } })
+        if !first_at.contains(points[i]) { first_at.insert(points[i], i.to_u32()) }
+    }
+    let is_good: Vec<bool> = Vec.filled(corners.len() / 3, false)
+    for i in 0..good.len() {
+        is_good[good[i].to_u64()] = true
+        for k in 0..3 { out[good[i].to_u64() * 3 + k] = found[i * 3 + k] }
+    }
+    for i in 0..corners.len() { if !is_good[i / 3] { if first_at.lookup(all_points[i]) is .Some(twin) { out[i] = found[twin.to_u64()] } } }
+    out
+}

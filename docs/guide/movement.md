@@ -34,6 +34,26 @@ if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
 
 The walking body sweeps each horizontal move to the first blocking side, then sweeps the remaining distance along that side. This also applies to pushes, paths, slides, currents and rule walkers. A rise within step height is checked at the foot radius. A high step blocks at the body radius. Custom `Environment` implementations with obstacles should supply `sweep` for continuous collision detection and keep `push_out` for overlap recovery. The sweep takes a unit direction and a distance in metres. In an empty environment its default returns `.None`.
 
+### Contact classes
+
+`MoveEvent.contacts`, `CharacterBody.contacts` and the rule walker's `Moved.contacts` hold the first four distinct contacts of the last step. Read `items[0]` through `items[count - 1]` in encounter order. Each item gives a unit `normal` pointing away from the surface and its `id` in the world, or `.None` on terrain. The sweep records sides and steps as it reaches them. The controller also records overlap corrections deeper than 0.1 mm, head impacts and the final supporting floor.
+
+The `kind` is `.Ground` on flat support, `.Slope` up to the world's walkable limit, `.Steep` above it, `.Ceiling` from 30 degrees downward and `.Wall` on the remaining sides. Room and Hills publish `player_contacts` for the harness's `values` command. In a game, call `app.publish("player_contacts", moved.contacts.report())` while `app.has_harness()` to expose the same ordered list.
+
+`MoveEvent` and the rule walker's `Moved` also answer two questions about the step:
+
+- `hit_wall` is true while a wall, a step that is too high, ground that is too steep or the edge of a rule level blocks the body. A step that the body climbs leaves it false, unless a wall stands behind the step.
+- `hit_head` is true when a jump ends under a ceiling, and when a sideways move meets a thing that hangs down in front of the upper half of the body.
+
+```blood
+let moved = state.guard.step(world, movement, input, seconds)
+if moved.hit_wall { state.bump_count += 1 }
+```
+
+### How deep a body sticks
+
+`world.for_body(move_config, body_height).penetration(feet)?` returns the deepest overlap of the standing body with a solid or with the ground, in metres. Ask it at any place, also before the next step pushes the body out. A body that stands free or touches a wall gets 0, apart from rounding. A step that the body can climb counts only as far as its top lies above the feet. The question moves nothing. A size or a place that no body can have fails with `static_world.BodyError`, whose `message` names the problem. Room and Hills publish the depth as `player_penetration`.
+
 A body with `turn_rate` gains speed on a path, rounds the corners and slows for a sharp turn and for the end. It stays on the path where the inside of a corner is not free. `corner_radius` is how far before a corner the turn starts. `MoveEvent.distance` always counts the length of the path.
 
 A person of the game with an own position and an own path takes the same motion from `PathMotion`, without a `CharacterBody`:
@@ -198,6 +218,22 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
 - A `Contact` holds a hand, a foot or a site at a place in the world. Give the place anew in each step, and the hand follows it. When the place is out of reach, the hand stays behind and no bone gets longer.
 - With `root_motion`, an action moves the body. Read `body.position` after `step`.
 - A `HeldProp` holds a prop with one hand or two. `animations.two_handed_prop` takes the places of the hands from a clip. When the prop of the game has another shape than the one in the clip, give the result and a `grip.Prop` with the shapes to `animations.fit_hold`: it lays both palms on the surface and closes the fingers until they touch. Do that once when the prop is loaded, it takes about 1 ms for each hand. In a step the fingers only take the stored angles. When the next hold has the same `id`, the hands go over to it.
+- A hand that swings into a wall comes out of it along the normal of the wall, and the arm bends after it. Tell the animator the walls with the second method of `Ground`:
+
+  ```blood
+  fn find_walls(level: Level, center: math.Vec3, radius: f32, mut hits: Vec<interfaces.WorldHit>) {
+      interfaces.WorldQueries.find_overlaps(level.world, .Sphere { radius }, center, interfaces.SOLID_LAYER, mut hits)
+  }
+  ```
+
+  Without it no hand is moved, and a hand that touches nothing keeps its pose exactly. `body.output.hand_walls` has one row for each hand: `pushed`, the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. The push changes the picture only: `body.position` and the next step know nothing of it. A hand that a `Contact` holds stays where the contact puts it. `body.keeps_out_of_walls = false` turns the push off and still measures `depth`.
+- A weapon stays out of the same walls when its `HeldProp` has a `stick`, the rounded stick around it:
+
+  ```blood
+  rifle.stick = .Some(grip.Prop.load("$assets/props/rifle.json")?.stick())
+  ```
+
+  The smallest turn upward that clears the wall raises it, up to 83 degrees. When no turn is enough, or the arms cannot make it, the weapon is pulled back. Both hands keep their grips. `body.output.weapon_wall` tells the `choice` (`Free`, `Raised` or `PulledBack`), the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. Without `find_walls` or without a `stick` the weapon keeps its pose. `body.keeps_out_of_walls = false` turns this off as well.
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
@@ -213,6 +249,27 @@ if body.lies_still() {
 ```
 
 `push` is a shove that the body answers and recovers from. When it throws the hips more than half a meter off, the body falls. `go_limp` is a death or a knockout. For `get_up`, set the position and the facing of the request to those of `place`, and play the clip as an action from the same step on. While the body is limp, `Ground.touch_sphere` tells what it meets. Without your own version it knows only the height of the ground, so write one when the body must meet walls and furniture. `rigid_bodies.touch_solid` answers it for one solid.
+
+A game chooses for each death. When the body dies in a recorded animation instead, `corpse_slide` keeps that fall as it is and moves only the body as a whole:
+
+```blood
+let slides = corpse_slide.Slides.new()
+let fall = slides.add_fall(corpse_slide.Fall.new(clip, human, corpse_slide.find_marks(human))?)
+
+// At the death. The hit has a direction along the floor and a speed.
+let id = slides.start(fall, feet, yaw, corpse_slide.Hit { direction: math.Vec2.new(0.0, -1.0), speed: 2.4 })
+
+// In each fixed step. `world` answers interfaces.WorldQueries, as static_world.StaticWorld does.
+slides.step(world, app.steps.seconds)
+
+// In each frame, for a body that does not rest yet.
+if slides.find(id) is .Some(body) {
+    corpse_slide.recorded_pose(clip, human, 1.0, body.seconds_between(fraction), mut recorded)
+    human.place(recorded, body.root_between(fraction), mut shown)
+}
+```
+
+The body slides on for 0.3 to 1.6 metres, from a speed of 1.5 to 3.4 metres a second. Up to eight marks stay outside of the walls and above the ground. `find_marks` takes the hips, the head, the hands, the heels and the toes from the skeleton, and a game may give its own. At a wall the body turns until it lies along it. On a slope or on stairs it tilts with the ground, by at most 20 degrees. After 0.25 seconds without motion `is_resting` is true for good: the body asks the world nothing more, and a game keeps its last picture. So a floor that goes away later does not move it. There is room for 48 bodies, and a new one takes the place of the oldest. Then `find` gives nothing for the old handle. `save` and `restore` keep the bodies in a saved game. The key K in `samples/animation` shows it.
 
 ## Crates, balls and barrels
 

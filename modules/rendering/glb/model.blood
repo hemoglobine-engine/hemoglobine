@@ -1,0 +1,312 @@
+namespace glb
+
+// A still model with the numbers that `tools/gltf_model.py` and `tools/levels.py` write into a `.body` file with `detail` as `full`. The renderer draws both in the same way.
+// It has one level of detail, because the import makes the coarser ones with a program that no game carries.
+
+priv const MOST_PARTS: u64 = 128
+// Each place counts in 65535 steps across the box: docs/model_format.md, "The body".
+priv const BOX_STEPS: f64 = 65535.0
+priv const SMALLEST_SIDE: f64 = 1.0e-9
+// A tangent that lies along its normal says nothing. The limit is that of `tools/gltf_model.py`, which has no source either.
+const LOST_TANGENT: f64 = 1.0e-3
+// Room for rounding in a rotation, as in `baked_thickness` of `tools/gltf_model.py`.
+priv const EVEN_SCALE: f64 = 1.0e-6
+
+// `textures` has a picture for each of `mesh.pictures`. Give both to `load_models` of the renderer.
+pub struct StillModel { pub mesh: models.Model, pub textures: Vec<model_renderer.TextureImage> }
+
+@derive(Copy) priv struct Corner {
+    place: math.DVec3
+    normal: math.DVec3
+    along: math.DVec3
+    side: f64
+    first_uv: math.DVec2 = math.DVec2.ZERO
+    second_uv: math.DVec2 = math.DVec2.ZERO
+    color: math.DVec3
+    surface: u64
+    part: u64
+}
+
+// The corners of all triangles, and the materials in the order in which the scene names them.
+// A material has one row for each thickness, because the scale of its node changes that number. `kinds` has the number in the file and the bits of the thickness.
+priv struct Shape { corners: Vec<Corner> = [], surfaces: Vec<Surface> = [], kinds: Vec<(Option<u64>, u32)> = [], has_loose_uvs: bool = false, lacks_uvs: bool = false }
+
+priv fn flat_normal(a: math.DVec3, b: math.DVec3, c: math.DVec3) -> math.DVec3 { unit(b.sub(a).cross(c.sub(a))) }
+
+// Three flat normals for each triangle.
+priv fn flat_normals(places: [math.DVec3]) -> Vec<math.DVec3> {
+    let out: Vec<math.DVec3> = Vec.with_capacity(places.len())
+    for triangle in 0..places.len() / 3 {
+        let normal = flat_normal(places[triangle * 3], places[triangle * 3 + 1], places[triangle * 3 + 2])
+        for _ in 0..3 { out.push(normal) }
+    }
+    out
+}
+
+// glTF gives the thickness in the space of the mesh, and the distance of the absorption in that of the world.
+priv fn Source.scaled_thickness(source: Source, thickness: f32, turn: math.DMat3, user: str) -> f32 fails { data_tables.DataError } {
+    let size = std.f64.cbrt(turn.determinant().abs())
+    let square = turn.transpose().mul(turn)
+    let room = size * size * EVEN_SCALE * 2.0
+    let is_even = (square.x_axis.x - size * size).abs() <= room && (square.y_axis.y - size * size).abs() <= room && (square.z_axis.z - size * size).abs() <= room &&
+        square.x_axis.y.abs() <= room && square.x_axis.z.abs() <= room && square.y_axis.z.abs() <= room
+    let scaled = (thickness.to_f64() * size).to_f32()
+    if !is_even || !scaled.is_finite() || scaled <= 0.0 { fail source.error("$user has a thickness, and its node has an uneven scale. Apply the scale before the export.") }
+    scaled
+}
+
+// The row of this material in `shape.surfaces`.
+priv fn Source.find_surface(source: Source, mut shape: Shape, primitive: std.json.DocNode, turn: math.DMat3, user: str) -> u64 fails { data_tables.DataError } {
+    let number: Option<u64> = if primitive.get("material").is_some() { .Some(source.whole(primitive, "material", user)?) } else { .None }
+    let surface = if number is .Some(index) {
+        let node = source.row("materials", index, user)?
+        let name = text_of(node, "name")
+        source.surface(.Some(node), if name == "" { "the material $index" } else { "the material $name" })?
+    } else { source.surface(.None, "the default material")? }
+    if surface.material.thickness > 0.0 { surface.material.thickness = source.scaled_thickness(surface.material.thickness, turn, user)? }
+    let kind = (number, surface.material.thickness.to_bits())
+    if shape.kinds.find_index({ known => known.0 == kind.0 && known.1 == kind.1 }) is .Some(row) { return row }
+    shape.kinds.push(kind)
+    shape.surfaces.push(move surface)
+    shape.surfaces.len() - 1
+}
+
+fn Source.uv_set(source: Source, attributes: std.json.DocNode, set: UvSet, count: u64, user: str) -> Vec<math.DVec2> fails { data_tables.DataError } {
+    let key = "TEXCOORD_${set.number}"
+    if attributes.get(key).is_none() { fail source.error("$user has no $key, and a map of its material needs it. Export this set of texture coordinates.") }
+    let values = source.accessor(source.whole(attributes, key, user)?, ["VEC2"], [FLOAT, UNSIGNED_BYTE, UNSIGNED_SHORT], user, .Some(count))?
+    if values.kind != FLOAT && !values.is_normalized { fail source.damage("$user has the wrong kind of numbers as $key.") }
+    let flat = source.values(values, user)?
+    let out: Vec<math.DVec2> = Vec.with_capacity(count)
+    for i in 0..count {
+        let uv = set.moved.apply(math.DVec2.new(flat[i * 2], flat[i * 2 + 1]))
+        if !uv.to_f32().is_finite() { fail source.damage("$user has texture coordinates outside of any picture.") }
+        out.push(uv)
+    }
+    out
+}
+
+priv fn Source.point_colors(source: Source, attributes: std.json.DocNode, count: u64, user: str) -> Vec<math.DVec3> fails { data_tables.DataError } {
+    let values = source.accessor(source.whole(attributes, "COLOR_0", user)?, ["VEC3", "VEC4"], [FLOAT, UNSIGNED_BYTE, UNSIGNED_SHORT], user, .Some(count))?
+    if values.kind != FLOAT && !values.is_normalized { fail source.damage("$user has the wrong kind of numbers as COLOR_0.") }
+    let flat = source.values(values, user)?
+    [math.DVec3.new(flat[i * values.width], flat[i * values.width + 1], flat[i * values.width + 2]).clamp(math.DVec3.ZERO, math.DVec3.ONE) for i in 0..count]
+}
+
+// `surface` in tools/gltf_model.py.
+priv fn Source.add_primitive(source: Source, mut shape: Shape, primitive: std.json.DocNode, stand: Stand, user: str) fails { data_tables.DataError } {
+    let attributes = primitive.get("attributes") ?? fail source.damage("$user has no `attributes`.")
+    let own = source.vectors(source.whole(attributes, "POSITION", user)?, user)?
+    let count = own.len()
+    let corners = source.corners(primitive, count, user)?
+    let index = source.find_surface(mut shape, primitive, stand.turn, user)?
+    // A mirror turns each triangle over.
+    let is_mirrored = stand.turn.determinant() < 0.0
+    if is_mirrored { for triangle in 0..corners.len() / 3 { corners.swap(triangle * 3, triangle * 3 + 2) } }
+    let back = stand.turn.try_inverse() ?? fail source.error("$user stands in a node that is flat. Give the node a scale above zero before the export.")
+    let places = [stand.turn.mul_vec3(own[corner.to_u64()]).add(stand.at) for corner in corners]
+    let has_normals = attributes.get("NORMAL").is_some()
+    let given: Vec<math.DVec3> = if has_normals { source.vectors(source.whole(attributes, "NORMAL", user)?, user, .Some(count))? } else { [] }
+    // A normal goes with the inverse of the turn, so an uneven scale does not tilt it.
+    let normals: Vec<math.DVec3> = if has_normals { [unit(back.transpose().mul_vec3(given[corner.to_u64()])) for corner in corners] } else { flat_normals(places) }
+    let colors: Vec<math.DVec3> = []
+    if attributes.get("COLOR_0").is_some() {
+        colors = source.point_colors(attributes, count, user)?
+        shape.surfaces[index].material.has_vertex_colors = true
+    }
+    // A model without a picture keeps its first set too, for the tangents.
+    let known = shape.surfaces[index].sets.clone()
+    if known.is_empty() {
+        if attributes.get("TEXCOORD_0").is_some() {
+            known.push(UvSet { number: 0, moved: UvMove {} })
+            shape.has_loose_uvs = true
+        } else { shape.lacks_uvs = true }
+    }
+    let uvs: Vec<Vec<math.DVec2>> = []
+    for set in known { uvs.push(source.uv_set(attributes, set, count, user)?) }
+    let tangents = source.corner_tangents(attributes, own, given, corners, known, uvs, shape.surfaces[index].maps[NORMAL], is_mirrored, user)?
+    for i in 0..corners.len() {
+        let point = corners[i].to_u64()
+        let normal = normals[i]
+        let along = if tangents.is_empty() { math.DVec3.ZERO } else { unit(stand.turn.mul_vec3(tangents[i].along)) }
+        if normal.cross(along).length() < LOST_TANGENT { along = across(normal) }
+        shape.corners.push(Corner {
+            place: places[i], normal, along, side: if tangents.is_empty() { 1.0 } else { tangents[i].side }
+            first_uv: if uvs.len() > 0 { uvs[0][point] } else { math.DVec2.ZERO }, second_uv: if uvs.len() > 1 { uvs[1][point] } else { math.DVec2.ZERO }
+            color: if colors.is_empty() { math.DVec3.ONE } else { colors[point] }, surface: index, part: stand.top
+        })
+    }
+}
+
+// In the space of the mesh. The list is empty for a surface without texture coordinates.
+fn Source.corner_tangents(source: Source, attributes: std.json.DocNode, own: [math.DVec3], normals: [math.DVec3], corners: [u32], sets: [UvSet], uvs: [Vec<math.DVec2>], normal_map: Option<MapUse>, is_mirrored: bool, user: str) -> Vec<Tangent> fails { data_tables.DataError } {
+    let is_plain = sets.len() > 0 && sets[0].number == 0 && sets[0].moved.a == 1.0 && sets[0].moved.b == 0.0 && sets[0].moved.d == 0.0 && sets[0].moved.e == 1.0
+    if !normals.is_empty() && attributes.get("TANGENT").is_some() && (normal_map.is_some() || is_plain) {
+        let flat = source.values(source.accessor(source.whole(attributes, "TANGENT", user)?, ["VEC4"], [FLOAT], user, .Some(own.len()))?, user)?
+        let out: Vec<Tangent> = Vec.with_capacity(corners.len())
+        for corner in corners {
+            let at = corner.to_u64() * 4
+            if flat[at + 3].abs() != 1.0 { fail source.damage("$user has a tangent whose fourth number is not 1 or -1.") }
+            out.push(Tangent { along: math.DVec3.new(flat[at], flat[at + 1], flat[at + 2]), side: if is_mirrored { -flat[at + 3] } else { flat[at + 3] } })
+        }
+        return out
+    }
+    if uvs.is_empty() { return [] }
+    // The normal map says on which set its bumps lie, and how they lie there.
+    let points = if normal_map is .Some(map) { [map.places.apply(uv) for uv in uvs[map.set]] } else { uvs[0].clone() }
+    if !normals.is_empty() { return make_tangents(own, normals, points, corners) }
+    let places = [own[corner.to_u64()] for corner in corners]
+    let apart = [points[corner.to_u64()] for corner in corners]
+    let numbers = [i.to_u32() for i in 0..corners.len()]
+    make_tangents(places, flat_normals(places), apart, numbers)
+}
+
+priv fn wrap_of(edge: u64) -> models.WrapMode { if edge == 1 { .MirroredRepeat } else if edge == 2 { .ClampToEdge } else { .Repeat } }
+
+priv fn material_map(layer: Option<MapUse>) -> Option<models.MaterialMap> {
+    let .Some(map) = layer else { return .None }
+    let m = map.places
+    .Some(models.MaterialMap { picture: map.picture, coordinate_set: map.set, wrap_u: wrap_of(map.edge_u), wrap_v: wrap_of(map.edge_v), transform: [m.a.to_f32(), m.b.to_f32(), m.c.to_f32(), m.d.to_f32(), m.e.to_f32(), m.f.to_f32()] })
+}
+
+fn Surface.finished(surface: Surface) -> models.Material {
+    let material = surface.material.clone()
+    material.base_color_map = material_map(surface.maps[BASE_COLOR])
+    material.metallic_roughness_map = material_map(surface.maps[SURFACE])
+    material.normal_map = material_map(surface.maps[NORMAL])
+    material.occlusion_map = material_map(surface.maps[OCCLUSION])
+    material.emission_map = material_map(surface.maps[EMISSION])
+    material.transmission_map = material_map(surface.maps[TRANSMISSION])
+    material.specular_map = material_map(surface.maps[SPECULAR])
+    material.specular_color_map = material_map(surface.maps[SPECULAR_COLOR])
+    material.thickness_map = material_map(surface.maps[THICKNESS])
+    material
+}
+
+// A place in the box, a normal of three signed bytes, two octahedral directions and the texture coordinates: what makes two points equal.
+@derive(Copy, Eq, Hash) priv struct PointWords { place: u64, normal: u32, tint: u32, frame: u64, first_uv: u64, second_uv: u64 }
+
+priv fn signed_byte(value: f64) -> u32 { (value * 127.0).round().to_i64().to_u32() & 255 }
+
+// Two numbers of 16 bits for each direction (Cigolle and others, "A Survey of Efficient Representations for Independent Unit Vectors", JCGT 2014).
+fn octahedral(v: math.DVec3) -> (i64, i64) {
+    let sum = std.f64.max(v.x.abs() + v.y.abs() + v.z.abs(), 1.0e-20)
+    let x = v.x / sum
+    let y = v.y / sum
+    if v.z < 0.0 {
+        let folded = (1.0 - y.abs()) * if x < 0.0 { -1.0f64 } else { 1.0f64 }
+        y = (1.0 - x.abs()) * if y < 0.0 { -1.0f64 } else { 1.0f64 }
+        x = folded
+    }
+    ((x * 32767.0).round().to_i64(), (y * 32767.0).round().to_i64())
+}
+
+fn two_halves(x: i64, y: i64) -> u32 { x.to_u32() & 0xffff | (y.to_u32() & 0xffff) << 16 }
+priv fn uv_word(uv: math.DVec2) -> u64 { pair(uv.x, uv.y) }
+
+// `with_materials` in tools/levels.py, for the finest level.
+priv fn Source.build(source: Source, move shape: Shape, names: Vec<str>, pictures: Vec<Picture>) -> StillModel needs { std.tasks.Tasks } {
+    let Shape { corners, surfaces, has_loose_uvs, lacks_uvs, .. } = move shape
+    let recipes = Recipes {}
+    for surface in mut surfaces { surface.choose_textures(mut recipes) }
+    // The materials with one base colour texture stand together, and those without one come first.
+    let keys: Vec<u64> = [(if surfaces[i].maps[BASE_COLOR] is .Some(map) { map.picture + 1 } else { 0u64 }) << 32 | i for i in 0..surfaces.len()]
+    keys.sort()
+    let order = [key & 0xffff_ffff for key in keys]
+    let ranks: Vec<u64> = Vec.filled(order.len(), 0)
+    for i in 0..order.len() { ranks[order[i]] = i }
+    let set_count: u64 = if has_loose_uvs && !lacks_uvs { 1 } else { 0 }
+    for surface in surfaces { set_count = std.num.max(set_count, surface.sets.len()) }
+    let low = corners[0].place
+    let high = low
+    for corner in corners {
+        low = low.min(corner.place)
+        high = high.max(corner.place)
+    }
+    let side = high.sub(low).max(math.DVec3.splat(SMALLEST_SIDE))
+    let (lo, hi) = (low.to_f32(), high.to_f32())
+    let span = hi.sub(lo)
+    let half = span.scale(0.5)
+    let step = math.Vec3.new(span.x / 65535.0, span.y / 65535.0, span.z / 65535.0)
+    let center = lo.add(hi).scale(0.5)
+    let lod_end = std.f32.max(span.x, std.f32.max(span.y, span.z)) / model_renderer.MIN_SIZE_FRACTION
+    let foot = [models.pack_half2x16(-center.x, -center.y), models.pack_half2x16(-center.z, lod_end)]
+    let mesh = models.Model {
+        name: source.name.clone(), bounds_min: lo, bounds_max: hi, center, lod_end, vertices: [], indices: Vec.with_capacity(corners.len())
+        lods: [models.Lod { start: 0.0, first_index: 0, index_count: corners.len() }], shadow_lod: .None, lines: [], panes: [], pieces: [], tints: [], part_names: names.clone()
+        materials: [surfaces[i].finished() for i in order], pictures: recipes.names.clone()
+    }
+    // The triangles of one material and one part follow each other, in the order of the file.
+    let triangles: Vec<u64> = [(ranks[corners[i * 3].surface] * MOST_PARTS + corners[i * 3].part) << 32 | i for i in 0..corners.len() / 3]
+    triangles.sort()
+    let known: Map<PointWords, u32> = Map.with_capacity(corners.len())
+    let counts: Vec<u64> = Vec.filled(order.len(), 0)
+    for key in triangles {
+        let triangle = key & 0xffff_ffff
+        counts[ranks[corners[triangle * 3].surface]] += 3
+        // The front faces turn clockwise in the engine.
+        for k in [2u64, 1, 0] {
+            let corner = corners[triangle * 3 + k]
+            let surface: view Surface = surfaces[corner.surface]
+            let share = corner.place.sub(low).div(side)
+            let place = [(share.x * BOX_STEPS).round().to_u32(), (share.y * BOX_STEPS).round().to_u32(), (share.z * BOX_STEPS).round().to_u32()]
+            // A point without a normal is on a triangle without an area.
+            let normal = if corner.normal.length() > 0.5 { corner.normal } else { math.DVec3.Y }
+            let (normal_x, normal_y) = octahedral(normal)
+            let (along_x, along_y) = octahedral(corner.along)
+            let sided_y = along_y - (along_y & 1) + (if corner.side > 0.0 { 1 } else { 0 })
+            // The colour of a vertex multiplies the factor of its material, and the light of its own stays as it is.
+            let tint = surface.tint
+            if surface.material.has_vertex_colors && tint >> 24 < 128 {
+                let base = surface.material.base_color
+                tint = tint & 0xff000000 | pack_screen(math.DVec3.new(base[0].to_f64(), base[1].to_f64(), base[2].to_f64()).mul(corner.color))
+            }
+            let words = PointWords {
+                place: place[0].to_u64() | place[1].to_u64() << 16 | place[2].to_u64() << 32 | corner.part << 48
+                normal: signed_byte(normal.x) | signed_byte(normal.y) << 8 | signed_byte(normal.z) << 16, tint
+                frame: two_halves(normal_x, normal_y).to_u64() | two_halves(along_x, sided_y).to_u64() << 32
+                first_uv: if set_count > 0 { uv_word(corner.first_uv) } else { 0 }, second_uv: if set_count > 1 { uv_word(corner.second_uv) } else { 0 }
+            }
+            if known.lookup(words) is .Some(number) {
+                mesh.indices.push(number)
+                continue
+            }
+            let number = known.len().to_u32()
+            known.insert(words, number)
+            mesh.indices.push(number)
+            for bits in [
+                (place[0].to_f32() * step.x - half.x).to_bits(), (place[1].to_f32() * step.y - half.y).to_bits(), (place[2].to_f32() * step.z - half.z).to_bits()
+                words.normal, corner.part.to_u32() << 24, 0, 0, foot[0], foot[1]
+            ] { mesh.vertices.push(bits) }
+            mesh.tints.push(tint)
+            mesh.tangent_frames.push(words.frame.to_u32())
+            mesh.tangent_frames.push((words.frame >> 32).to_u32())
+            if set_count > 0 { for x in [corner.first_uv.x, corner.first_uv.y] { mesh.texture_coordinates.push(x.to_f32()) } }
+            if set_count > 1 { for x in [corner.second_uv.x, corner.second_uv.y] { mesh.second_texture_coordinates.push(x.to_f32()) } }
+        }
+    }
+    let first_index: u64 = 0
+    for material in 0..counts.len() {
+        mesh.material_ranges.push(models.MaterialRange { material, first_index, index_count: counts[material] })
+        first_index += counts[material]
+    }
+    mesh.find_texture_ranges()
+    StillModel { mesh, textures: recipes.make_all(pictures) }
+}
+
+// Nothing of the model is there until all of it is read, so a file with a fault leaves no half model.
+fn Source.read_model(source: Source) -> StillModel needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let names = source.part_names()?
+    if names.len() > MOST_PARTS { fail source.error("it has ${names.len()} parts, and $MOST_PARTS is the most. Join some of them.") }
+    let shape = Shape {}
+    for stand in source.stands()? {
+        let node = source.row("nodes", stand.node, "the scene")?
+        if node.get("mesh").is_none() { continue }
+        let user = "the part ${names[stand.top]}"
+        let rows = source.primitives(source.row("meshes", source.whole(node, "mesh", user)?, user)?, user)?
+        for i in 0..rows.len() { if rows.at(i) is .Some(primitive) { source.add_primitive(mut shape, primitive, stand, user)? } }
+    }
+    if shape.corners.is_empty() { fail source.error("it has no triangles in its scene.") }
+    let pictures = source.decode_pictures(shape.surfaces)?
+    source.build(move shape, names, pictures)
+}

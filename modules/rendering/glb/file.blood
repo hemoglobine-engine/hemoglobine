@@ -1,0 +1,123 @@
+namespace glb
+
+// A GLB file (Khronos, "glTF 2.0") that a running game opens by its path. No other program and no converted file has a part in it.
+// The import in `tools/` makes the same numbers from the same file, and adds levels of detail and compressed textures.
+
+// A larger file does not come into memory. The length in the header of a GLB file has 32 bits.
+priv const MOST_BYTES: u64 = 0xffff_ffff
+
+// The file is read, checked and accepted. Nothing of it is on the graphics card.
+pub struct File { pub name: str, priv bytes: Vec<u8>, priv blocks: Blocks, priv has_skins: bool = false }
+
+@derive(std.Json) pub struct ClipEntry {
+    pub name: str
+    pub seconds: f64
+    // The count of keys that switch and never blend.
+    pub step_keys: u64
+}
+
+@derive(std.Json) pub struct PictureEntry { pub name: str, pub kind: str, pub width: u64, pub height: u64, pub bytes: u64 }
+
+// What a person or an agent wants to know before the model is loaded. A file without a skeleton has no clips here, because a still model plays none.
+@derive(std.Json) pub struct Contents { pub name: str, pub parts: Vec<str>, pub materials: Vec<str>, pub pictures: Vec<PictureEntry>, pub has_skeleton: bool, pub bones: u64, pub clips: Vec<ClipEntry>, pub triangles: u64 }
+
+priv fn name_of(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    let last = parts[parts.len() - 1].clone()
+    if last.ends_with(".glb") { last[..last.len() - 4].clone() } else { last }
+}
+
+// The error names the file and says in one sentence what is wrong with it.
+pub fn File.open(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let bytes = models.read_stream_bytes(path, MOST_BYTES)? ?? fail data_tables.make_error("$path is no file, or it is larger than a GLB file can be.")
+    File.decode(name_of(path), move bytes)?
+}
+
+pub fn File.decode(name: str, move bytes: Vec<u8>) -> File fails { data_tables.DataError } {
+    let blocks = find_blocks(name, bytes)?
+    let file = File { name: name.clone(), bytes: move bytes, blocks }
+    let has_skins = file.check()?
+    file.has_skins = has_skins
+    file
+}
+
+// Tells if the file has a skeleton, or why the game does not take it.
+priv fn File.check(file: File) -> bool fails { data_tables.DataError } {
+    let text = file.text()?
+    let root = text.root()
+    let tables = find_tables(root, TABLES)
+    let source = file.source(root, tables)
+    if !source.root.is_object() { fail source.damage("Its JSON text is no object.") }
+    source.refuse_unsupported()?
+    source.has_skeleton()?
+}
+
+// The parsed text may point into the bytes, so each call makes its own. The text is a small part of the file.
+priv fn File.text(file: File) -> std.json.Doc from { file } fails { data_tables.DataError } { parse_text(file.name, file.bytes.view_of()[file.blocks.text_at..file.blocks.text_at + file.blocks.text_bytes])? }
+
+priv fn File.source(file: File, root: std.json.DocNode, tables: Tables) -> Source from { file, root, tables } {
+    let at = file.blocks.numbers_at
+    Source { name: file.name.clone(), root, tables, numbers: file.bytes.view_of()[at..at + file.blocks.number_bytes] }
+}
+
+pub fn File.has_skeleton(file: File) -> bool { file.has_skins }
+
+// Reads the headers of the pictures and the times of the clips, and decodes neither.
+pub fn File.contents(file: File) -> Contents fails { data_tables.DataError } {
+    let text = file.text()?
+    let root = text.root()
+    let tables = find_tables(root, TABLES)
+    let source = file.source(root, tables)
+    let out = Contents { name: file.name.clone(), parts: source.part_names()?, materials: [], pictures: [], has_skeleton: source.has_skeleton()?, bones: 0, clips: [], triangles: 0 }
+    for i in 0..source.count("materials")? {
+        let name = text_of(source.row("materials", i, "the file")?, "name")
+        out.materials.push(if name == "" { "material $i" } else { name })
+    }
+    for i in 0..source.count("images")? { out.pictures.push(source.picture_entry(i)?) }
+    let stands = source.stands()?
+    for stand in stands { out.triangles += source.triangles_of(stand)? }
+    if out.has_skeleton {
+        let bones = source.bones(stands)?
+        out.bones = bones.len()
+        for clip in source.bone_clips(bones)? { out.clips.push(ClipEntry { name: clip.name.clone(), seconds: clip.seconds, step_keys: clip.step_keys() }) }
+    }
+    out
+}
+
+// The still model with its materials and pictures. The mesh of a character comes in the pose in which it was modelled.
+pub fn File.load_model(file: File) -> StillModel needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let text = file.text()?
+    let root = text.root()
+    let tables = find_tables(root, TABLES)
+    file.source(root, tables).read_model()?
+}
+
+// The skeleton, all named clips with their step keys, and the skin with the values, names and pictures of its materials.
+pub fn File.load_character(file: File) -> SkinnedModel needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let text = file.text()?
+    let root = text.root()
+    let tables = find_tables(root, TABLES)
+    file.source(root, tables).read_character()?
+}
+
+priv fn Source.picture_entry(source: Source, index: u64) -> PictureEntry fails { data_tables.DataError } {
+    let picture = source.picture_file(index)?
+    let kind = if is_png(picture.bytes) { "PNG" } else if is_jpeg(picture.bytes) { "JPEG" } else { fail source.error("the picture ${picture.name} is neither PNG nor JPEG.") }
+    let header = image.inspect(picture.bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch { _ => fail source.error("the picture ${picture.name} is damaged.") }
+    PictureEntry { name: picture.name.clone(), kind, width: header.w.to_u64(), height: header.h.to_u64(), bytes: picture.bytes.len() }
+}
+
+priv fn Source.triangles_of(source: Source, stand: Stand) -> u64 fails { data_tables.DataError } {
+    let node = source.row("nodes", stand.node, "the scene")?
+    if node.get("mesh").is_none() { return 0 }
+    let rows = source.primitives(source.row("meshes", source.whole(node, "mesh", "the scene")?, "the scene")?, "the scene")?
+    let corners: u64 = 0
+    for i in 0..rows.len() {
+        let .Some(primitive) = rows.at(i) else { continue }
+        let index = if primitive.get("indices").is_some() { source.whole(primitive, "indices", "the scene")? } else {
+            source.whole(primitive.get("attributes") ?? fail source.damage("the scene has a mesh without `attributes`."), "POSITION", "the scene")?
+        }
+        corners += source.whole(source.row("accessors", index, "the scene")?, "count", "the scene")?
+    }
+    corners / 3
+}

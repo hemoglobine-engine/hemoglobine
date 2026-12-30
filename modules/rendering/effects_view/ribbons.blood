@@ -1,0 +1,68 @@
+namespace effects_view
+
+pub const RIBBON_POINT_LIMIT: u64 = 4096
+
+// Trails through points in space, as pieces of the same strip that draws the ground marks.
+// The counts are points, with a separate limit for each blend mode.
+pub struct RibbonBatch {
+    pub counts: EffectCounts = EffectCounts {}
+    priv rows: Vec<StreakData> = []
+}
+
+pub fn RibbonBatch.clear(mut batch: RibbonBatch) {
+    batch.rows.clear()
+    batch.counts.reset()
+}
+
+// Across a piece, square to the way to the eye. Along the line of sight the band has no such side, so it takes the one of the picture.
+priv fn band_side(view: camera.View, from: math.Vec3, to: math.Vec3, joint: math.Vec3) -> Option<math.Vec3> {
+    let .Some(along) = to.sub(from).try_normalize() else { return .None }
+    let side = along.cross(view.cam.to_eye(joint))
+    if side.dot(side) < 1.0e-8 { side = along.cross(view.cam.up) }
+    side.try_normalize()
+}
+
+// The edge that two pieces share at point `i`, so that a bend has no gap and no overlap. `last` is the side of the piece before.
+// A side turns to the half that `last` points to, so a band never crosses itself between two points, and the edge grows by the root of two at most.
+priv fn joint_edge(view: camera.View, points: [effects.RibbonPoint], i: u64, last: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let at = points[i].position
+    let before: Option<math.Vec3> = if i > 0 { band_side(view, points[i - 1].position, at, at) } else { .None }
+    let after: Option<math.Vec3> = if i + 1 < points.len() { band_side(view, at, points[i + 1].position, at) } else { .None }
+    let a = same_half(before ?? (after ?? last), last)
+    let b = same_half(after ?? a, a)
+    (a.add(b).scale(1.0 / (1.0 + a.dot(b))), b)
+}
+
+priv fn same_half(side: math.Vec3, last: math.Vec3) -> math.Vec3 { if side.dot(last) < 0.0 { side.scale(-1.0) } else { side } }
+
+// Refuses the whole trail when it has fewer than two points, an invalid number, or more points than the mode has left.
+pub fn RibbonBatch.add(mut batch: RibbonBatch, view: camera.View, points: [effects.RibbonPoint], look: effects.RibbonLook, mode: effects.Blend) -> bool {
+    let fits = points.len() <= RIBBON_POINT_LIMIT
+    if points.len() < 2 || !look.valid() || (fits && points.any({ p => !p.valid() || !view_depth(view, p.position).is_finite() })) {
+        batch.counts.refused += 1
+        return false
+    }
+    if !batch.counts.reserve(mode, points.len(), RIBBON_POINT_LIMIT) { return false }
+    let color = platform.float4_from(look.color, if mode == .Add { 0.0 } else { 1.0 })
+    let (edge, side) = joint_edge(view, points, 0, view.cam.right)
+    for i in 1..points.len() {
+        let (next_edge, next_side) = joint_edge(view, points, i, side)
+        let (start, end) = (points[i - 1], points[i])
+        batch.rows.push(StreakData {
+            start: platform.float4_from(start.position, start.width * 0.5), end: platform.float4_from(end.position, end.width * 0.5)
+            start_edge: platform.float4_from(edge, start.opacity), end_edge: platform.float4_from(next_edge, end.opacity)
+            color, softness: look.soft_distance, depth: (view_depth(view, start.position) + view_depth(view, end.position)) * 0.5, flags: 0, reserved: 0.0
+        })
+        edge = next_edge
+        side = next_side
+    }
+    true
+}
+
+fn RibbonBatch.count(batch: RibbonBatch) -> u64 { batch.rows.len() }
+
+fn RibbonBatch.upload(mut batch: RibbonBatch, mut buffers: platform.RingBuffer) needs { platform.Rt } {
+    if batch.rows.is_empty() { return }
+    batch.rows.sort_by { a, b => if a.depth > b.depth { .Less } else if a.depth < b.depth { .Greater } else { .Equal } }
+    buffers.next_buffer(batch.rows.len() * platform.shader_size<StreakData>()).write_values(0, batch.rows)
+}

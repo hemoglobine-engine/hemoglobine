@@ -8,7 +8,18 @@ pub const BoneTransform.REST: BoneTransform = BoneTransform { position: math.Vec
 
 @derive(Copy) pub struct Clip { priv index: u32 }
 
-priv struct ClipHeader { name: str, duration: f32, loops: bool, frame_count: u32 }
+priv struct ClipHeader { name: str, duration: f32, loops: bool, frame_count: u32, first_step: u64 = 0, step_count: u64 = 0 }
+
+@derive(Copy, Eq) pub enum StepPath { Position, Rotation }
+
+// Keys that switch and never blend, the STEP keys of glTF 2.0 (3.11). Each value holds until the time of the next key, and that time already has the next value.
+// Before the first key its value holds too. A position has three numbers for each key and a rotation the four of a unit quaternion, in the units of `BoneTransform`.
+pub struct StepTrack { pub joint: u64, pub path: StepPath, pub times: Vec<f32>, pub values: Vec<f32> }
+
+// The places in `Rig.steps` of one bone in one clip.
+@derive(Copy) priv struct BoneSteps { position: u32 = NO_STEPS, rotation: u32 = NO_STEPS }
+
+priv const NO_STEPS: u32 = 0xffff_ffff
 
 pub struct Rig {
     pub bone_names: Vec<str>
@@ -20,10 +31,13 @@ pub struct Rig {
     priv animated: Vec<bool>
     priv rotated: Vec<bool>
     priv key_data: Vec<f32>
+    priv bone_steps: Vec<BoneSteps> = []
+    priv steps: Vec<StepTrack> = []
 }
 
 @derive(std.Json) priv struct BoneData { name: str, parent: i64, rest_pos: Vec<f32>, rest_rot: Vec<f32> }
-@derive(std.Json) priv struct ClipData { name: str, duration: f32, @std.Json(rename: "loop") loops: bool, frames: u32, moving: Vec<u64> }
+@derive(std.Json) priv struct ClipData { name: str, duration: f32, @std.Json(rename: "loop") loops: bool, frames: u32, moving: Vec<u64>, steps: Vec<StepData> = [] }
+@derive(std.Json) priv struct StepData { joint: u64, path: str, keys: u64 }
 @derive(std.Json) priv struct RigData { version: u32, bones: Vec<BoneData>, clips: Vec<ClipData> }
 
 pub fn Rig.load(path: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError, RigError } {
@@ -64,12 +78,28 @@ pub fn Rig.decode(path: str, file: [u8]) -> Rig fails { RigError } {
         next = rig.add_clip(ClipHeader { name: clip.name.clone(), duration: clip.duration, loops: clip.loops, frame_count: clip.frames }, clip.moving, next)
     }
     if next > rig.key_data.len() { fail RigError { message: "$path has too few poses" } }
+    // The step keys come after the poses of all clips: the times of a track, then its values.
+    let from = next
+    for i in 0..rig_text.clips.len() {
+        let tracks: Vec<StepTrack> = []
+        for item in rig_text.clips[i].steps {
+            let kind: StepPath = if item.path == "rotation" { .Rotation } else { .Position }
+            let size = kind.size()
+            if item.path != "position" && item.path != "rotation" || item.keys > (floats - from) / (1 + size) { fail RigError { message: "$path has invalid step keys: ${rig_text.clips[i].name}" } }
+            let values = from + item.keys
+            tracks.push(StepTrack { joint: item.joint, path: kind, times: rig.key_data.slice(from, values), values: rig.key_data.slice(values, values + item.keys * size) })
+            from = values + item.keys * size
+        }
+        rig.add_steps(i, move tracks)?
+    }
+    rig.key_data.truncate(next)
     rig
 }
 
 pub struct Joint { pub name: str, pub parent: Option<u64> = .None, pub rest_transform: BoneTransform }
 pub struct JointTrack { pub joint: u64, pub keys: Vec<BoneTransform> }
-pub struct ClipDefinition { pub name: str, pub duration: f32, pub loops: bool = true, pub tracks: Vec<JointTrack> }
+// A bone can have a track in `steps` beside its track of poses, for its position, its rotation or both. The steps win.
+pub struct ClipDefinition { pub name: str, pub duration: f32, pub loops: bool = true, pub tracks: Vec<JointTrack>, pub steps: Vec<StepTrack> = [] }
 
 pub fn Rig.from_joints(joints: [Joint], clips: [ClipDefinition]) -> Rig fails { RigError } {
     let rig = Rig { bone_names: [], parents: [], rest_pose: [], model_rest_pose: [], clips: [], track_offsets: [], animated: [], rotated: [], key_data: [] }
@@ -94,6 +124,7 @@ pub fn Rig.from_joints(joints: [Joint], clips: [ClipDefinition]) -> Rig fails { 
             for key in made.tracks[k].keys { rig.push_key(key) }
         }
         next = rig.add_clip(ClipHeader { name: made.name.clone(), duration: made.duration, loops: made.loops, frame_count: frames.to_u32() }, moving, next)
+        rig.add_steps(rig.clips.len() - 1, made.steps.clone())?
     }
     rig
 }
@@ -114,6 +145,7 @@ priv fn Rig.add_clip(mut rig: Rig, move head: ClipHeader, moving: [u64], from: u
         for own in moving { if own == b { moves = true } }
         rig.track_offsets.push(next.to_u32())
         rig.animated.push(moves)
+        rig.bone_steps.push(BoneSteps {})
         let keys = if moves { head.frame_count.to_u64() } else { 1 }
         let turned = false
         for k in 0..keys {
@@ -125,6 +157,59 @@ priv fn Rig.add_clip(mut rig: Rig, move head: ClipHeader, moving: [u64], from: u
     }
     rig.clips.push(move head)
     next
+}
+
+priv fn StepPath.size(path: StepPath) -> u64 { if path == .Rotation { 4 } else { 3 } }
+
+priv fn StepTrack.is_valid(track: StepTrack) -> bool {
+    if track.times.is_empty() || track.values.len() != track.times.len() * track.path.size() { return false }
+    for i in 0..track.times.len() { if !std.f32.is_finite(track.times[i]) || i > 0 && track.times[i] <= track.times[i - 1] { return false } }
+    for value in track.values { if !std.f32.is_finite(value) { return false } }
+    true
+}
+
+// After `add_clip`, which makes room for the steps of each bone.
+priv fn Rig.add_steps(mut rig: Rig, clip: u64, move tracks: Vec<StepTrack>) fails { RigError } {
+    let first = clip * rig.bone_names.len()
+    rig.clips[clip].first_step = rig.steps.len()
+    rig.clips[clip].step_count = tracks.len()
+    for track in move tracks {
+        if track.joint >= rig.bone_names.len() || !track.is_valid() { fail RigError { message: "${rig.clips[clip].name} has invalid step keys" } }
+        let k = first + track.joint
+        let place = rig.steps.len().to_u32()
+        let taken = if track.path == .Rotation { rig.bone_steps[k].rotation } else { rig.bone_steps[k].position }
+        if taken != NO_STEPS { fail RigError { message: "${rig.clips[clip].name} has two step tracks for ${rig.bone_names[track.joint]}" } }
+        if track.path == .Rotation {
+            rig.bone_steps[k].rotation = place
+            // As in `add_clip`.
+            for i in 0..track.times.len() { if track.rotation(i).dot(rig.rest_pose[track.joint].rotation).abs() < 0.999999 { rig.rotated[k] = true } }
+        } else { rig.bone_steps[k].position = place }
+        rig.steps.push(move track)
+    }
+}
+
+// The last key that is not later than this moment, or the first one.
+priv fn StepTrack.key_at(track: StepTrack, seconds: f32) -> u64 {
+    let low: u64 = 0
+    let high = track.times.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if track.times[middle] <= seconds { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn StepTrack.position(track: StepTrack, key: u64) -> math.Vec3 { vec3(track.values[key * 3], track.values[key * 3 + 1], track.values[key * 3 + 2]) }
+
+priv fn StepTrack.rotation(track: StepTrack, key: u64) -> math.Quat {
+    let at = key * 4
+    math.Quat { x: track.values[at], y: track.values[at + 1], z: track.values[at + 2], w: track.values[at + 3] }
+}
+
+// The bones of a clip that switch on purpose, with the time of each switch. A check of a motion needs them, because every other jump is a fault.
+pub fn Rig.step_tracks(rig: Rig, clip: Clip) -> [StepTrack] {
+    let head = rig.clips.view_of()[clip.index.to_u64()]
+    rig.steps.view_of()[head.first_step..head.first_step + head.step_count]
 }
 
 pub fn Rig.clip_names(rig: Rig) -> Vec<str> { [clip.name.clone() for clip in rig.clips] }
@@ -160,7 +245,11 @@ pub fn Rig.find_bone(rig: Rig, name: str) -> Option<u64> {
     .None
 }
 
-pub fn Rig.is_bone_animated(rig: Rig, clip: Clip, bone: u64) -> bool { rig.animated[clip.index.to_u64() * rig.bone_names.len() + bone] }
+pub fn Rig.is_bone_animated(rig: Rig, clip: Clip, bone: u64) -> bool { rig.moves(clip.index.to_u64() * rig.bone_names.len() + bone) }
+
+@inline priv fn BoneSteps.is_empty(steps: BoneSteps) -> bool { steps.position == NO_STEPS && steps.rotation == NO_STEPS }
+
+@inline priv fn Rig.moves(rig: Rig, track: u64) -> bool { rig.animated[track] || !rig.bone_steps[track].is_empty() }
 
 pub fn Rig.is_bone_rotated(rig: Rig, clip: Clip, bone: u64) -> bool { rig.rotated[clip.index.to_u64() * rig.bone_names.len() + bone] }
 
@@ -173,7 +262,8 @@ pub fn Rig.duration(rig: Rig, clip: Clip) -> f32 { rig.clips[clip.index.to_u64()
     BoneTransform { position: vec3(d[0], d[1], d[2]), rotation: math.Quat { x: d[3], y: d[4], z: d[5], w: d[6] } }
 }
 
-@derive(Copy) pub struct SampleTime { first_track: u64, frame: u64 = 0, next_frame: u64 = 0, fraction: f32 = 0.0 }
+// `seconds` lies inside the clip. The step keys read it, and the poses the frames.
+@derive(Copy) pub struct SampleTime { first_track: u64, seconds: f32 = 0.0, frame: u64 = 0, next_frame: u64 = 0, fraction: f32 = 0.0 }
 
 pub fn Rig.sample_time(rig: Rig, clip: Clip, time: f32) -> SampleTime {
     let h = rig.clips.view_of()[clip.index.to_u64()]
@@ -183,11 +273,26 @@ pub fn Rig.sample_time(rig: Rig, clip: Clip, time: f32) -> SampleTime {
     let last = h.frame_count.to_u64() - 1
     let x = t / h.duration * last.to_f32()
     let i = std.num.min(x.to_u64(), last)
-    SampleTime { first_track: first, frame: i, next_frame: std.num.min(i + 1, last), fraction: saturate(x - i.to_f32()) }
+    SampleTime { first_track: first, seconds: t, frame: i, next_frame: std.num.min(i + 1, last), fraction: saturate(x - i.to_f32()) }
 }
 
 pub fn Rig.sample_at(rig: Rig, moment: SampleTime, bone: u64) -> BoneTransform {
     let k = moment.first_track + bone
+    let own = rig.blended_pose(moment, k)
+    let steps = rig.bone_steps[k]
+    if steps.is_empty() { return own }
+    if steps.position != NO_STEPS {
+        let track: view StepTrack = rig.steps[steps.position.to_u64()]
+        own.position = track.position(track.key_at(moment.seconds))
+    }
+    if steps.rotation != NO_STEPS {
+        let track: view StepTrack = rig.steps[steps.rotation.to_u64()]
+        own.rotation = track.rotation(track.key_at(moment.seconds))
+    }
+    own
+}
+
+@inline priv fn Rig.blended_pose(rig: Rig, moment: SampleTime, k: u64) -> BoneTransform {
     let from = rig.track_offsets[k].to_u64()
     if !rig.animated[k] { return rig.read_key(from) }
     let a = rig.read_key(from + moment.frame * 7)
@@ -198,7 +303,7 @@ pub fn Rig.sample_at(rig: Rig, moment: SampleTime, bone: u64) -> BoneTransform {
 
 pub fn Rig.sample(rig: Rig, clip: Clip, time: f32, bone: u64) -> BoneTransform {
     let k = clip.index.to_u64() * rig.bone_names.len() + bone
-    if rig.animated[k] { rig.sample_at(rig.sample_time(clip, time), bone) } else { rig.read_key(rig.track_offsets[k].to_u64()) }
+    if rig.moves(k) { rig.sample_at(rig.sample_time(clip, time), bone) } else { rig.read_key(rig.track_offsets[k].to_u64()) }
 }
 
 @derive(Copy) pub struct BoneBlend { position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, weight: f32 = 0.0 }

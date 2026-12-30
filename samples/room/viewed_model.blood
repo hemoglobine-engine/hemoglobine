@@ -1,0 +1,224 @@
+namespace room
+
+// A model that somebody opens by its path while the room runs: a GLB straight from disk, or a converted `.body` or `.character` beside it to compare. `docs/guide/picture.md` has the commands.
+
+priv const VIEWED_GROUP: str = "viewed model"
+// So far from the eyes stands a model without a place in the command, in metres. No source.
+priv const VIEWED_DISTANCE: f32 = 2.0
+
+const GLB_CONTENTS: str = "glb_contents"
+const OPEN_MODEL: str = "open_model"
+const PLAY_CLIP: str = "play_clip"
+const CLOSE_MODEL: str = "close_model"
+
+@std.Json(deny_unknown_fields) @derive(std.Json) struct ContentsQuery { path: str }
+@std.Json(deny_unknown_fields) @derive(std.Json) struct OpenQuery { path: str, position: Vec<f32> = [], turn: f32 = 0.0, clip: str = "", seconds: Option<f32> = .None }
+@std.Json(deny_unknown_fields) @derive(std.Json) struct ClipQuery { clip: str, seconds: Option<f32> = .None }
+@std.Json(deny_unknown_fields) @derive(std.Json) struct CloseQuery {}
+
+// `problem` is why the last file did not open. The model before it stays then.
+@derive(std.Json) pub struct ViewedState { pub path: str, pub kind: str, pub clips: Vec<str>, pub clip: str, pub seconds: f32, pub opened: u64, pub problem: str }
+
+// `held` is a moment at which the clip stands still.
+priv struct ViewedCharacter { skin: character_mesh.Imported, stand: skeleton.BoneTransform, clip: Option<skeleton.Clip> = .None, clip_name: str = "", seconds: f32 = 0.0, held: bool = false }
+
+pub struct ViewedModel {
+    priv path: str = ""
+    priv group: str = ""
+    priv instance: Option<model_renderer.InstanceHandle> = .None
+    priv character: Vec<ViewedCharacter> = []
+    // The place of the character on the graphics card. The next one takes it over.
+    priv slot: Option<u64> = .None
+    priv opened: u64 = 0
+    priv problem: str = ""
+}
+
+fn viewed_model_commands() -> [harness.CommandInfo; 4] {
+    let path = harness.Parameter { name: "path", kind: .Text, about: "The file, from the folder of the game or from the root of the disk on.", is_required: true }
+    let seconds = harness.Parameter { name: "seconds", kind: .Number, about: "Holds the clip at this moment. Without it the clip plays again and again." }
+    [
+        harness.CommandInfo { name: GLB_CONTENTS, about: "Lists the parts, materials, pictures and clips of a GLB file, and loads none of it.", parameters: [path.clone()], changes_game: false }
+        harness.CommandInfo { name: OPEN_MODEL, about: "Shows a GLB file straight from disk, or a converted .body or .character. A file with a fault leaves the scene as it is, and the answer says what is wrong.", parameters: [
+            path.clone(), harness.Parameter { name: "position", kind: .Point, about: "Where it stands. Without it, ${VIEWED_DISTANCE} m before the player." }
+            harness.Parameter { name: "turn", kind: .Number, about: "Degrees around the vertical axis." }
+            harness.Parameter { name: "clip", kind: .Text, about: "The clip of a character that plays. Without it, the first one." }, seconds.clone()
+        ] }
+        harness.CommandInfo { name: PLAY_CLIP, about: "Plays another clip of the open character by its name, from its beginning.", parameters: [harness.Parameter { name: "clip", kind: .Text, about: "The name in the file.", is_required: true }, seconds.clone()] }
+        harness.CommandInfo { name: CLOSE_MODEL, about: "Takes the open model out of the scene." }
+    ]
+}
+
+priv fn split_path(path: str) -> (str, str) {
+    let parts = std.text.split(path, "/")
+    let last = parts[parts.len() - 1].clone()
+    let folder = if parts.len() == 1 { "." } else { path[..path.len() - last.len() - 1].clone() }
+    (folder, last)
+}
+
+// Reads all of the file and puts it on the graphics card before anything of the scene changes.
+fn ViewedModel.open(mut viewed: ViewedModel, mut app: application.App, query: OpenQuery, at: math.Vec3) -> Option<str> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        viewed.load(mut app, query, at)?
+        viewed.problem = ""
+        viewed.opened += 1
+        viewed.path = query.path.clone()
+        app.log.write(.Info, "Opened the model ${query.path}")
+        return .None
+    } catch {
+        data_tables.DataError { message } | platform.GpuError { message } | skeleton.RigError { message } => { viewed.problem = message.clone() }
+        std.sys.IoError { kind, path } => { viewed.problem = "$path: ${kind.message()}" }
+    }
+    app.log.write(.Error, viewed.problem)
+    .Some(viewed.problem.clone())
+}
+
+priv fn ViewedModel.load(mut viewed: ViewedModel, mut app: application.App, query: OpenQuery, at: math.Vec3) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, platform.GpuError, skeleton.RigError } {
+    let rotation = math.Quat.from_rotation_y(query.turn * std.f32.PI / 180.0)
+    let is_glb = query.path.ends_with(".glb")
+    if !is_glb && !query.path.ends_with(".body") && !query.path.ends_with(".character") { fail data_tables.make_error("${query.path} is no .glb, .body or .character file.") }
+    if is_glb {
+        let file = glb.File.open(query.path)?
+        if file.has_skeleton() {
+            let glb.SkinnedModel { skin, textures } = file.load_character()?
+            viewed.show_character(mut app, move skin, textures, query, at, rotation)?
+        }
+        else {
+            let glb.StillModel { mesh, textures } = file.load_model()?
+            viewed.show_still(mut app, move mesh, textures, at, rotation)?
+        }
+        return
+    }
+    if query.path.ends_with(".character") {
+        // The import leaves the pictures to the .body, so a converted character shows its material values alone.
+        viewed.show_character(mut app, character_mesh.Imported.load(query.path)?, [], query, at, rotation)?
+        return
+    }
+    let (folder, name) = split_path(query.path)
+    let meshes: Vec<models.Model> = [model_renderer.load_model(folder, name.replace(".body", ""))?]
+    let textures = model_renderer.load_material_textures(folder, meshes)?
+    if meshes.try_pop() is .Some(mesh) { viewed.show_still(mut app, move mesh, textures, at, rotation)? }
+}
+
+priv fn ViewedModel.show_still(mut viewed: ViewedModel, mut app: application.App, move mesh: models.Model, textures: Vec<model_renderer.TextureImage>, at: math.Vec3, rotation: math.Quat) needs { platform.Rt } fails { platform.GpuError } {
+    let group = "$VIEWED_GROUP ${viewed.opened}"
+    let handles = app.renderer.load_models(group, [move mesh], textures, true)?
+    viewed.clear(mut app)
+    viewed.group = group
+    let instance = app.renderer.instances.add(model_renderer.ModelInstance { model: handles[0], position: at, rotation })
+    app.label(instance, VIEWED_GROUP)
+    viewed.instance = .Some(instance)
+}
+
+priv fn ViewedModel.show_character(mut viewed: ViewedModel, mut app: application.App, move skin: character_mesh.Imported, textures: [model_renderer.TextureImage], query: OpenQuery, at: math.Vec3, rotation: math.Quat) needs { platform.Rt } fails { data_tables.DataError, skeleton.RigError, platform.GpuError } {
+    if !app.renderer.character_draws.available() { fail data_tables.make_error("${query.path} is a character, and characters need Metal.") }
+    let shown = ViewedCharacter { skin, stand: skeleton.BoneTransform { position: at, rotation } }
+    let names = shown.skin.rig.clip_names()
+    if query.clip != "" { shown.play(query.clip, query.seconds)? } else if !names.is_empty() { shown.play(names[0], query.seconds)? }
+    // A character that stands there now is drawn from the slot, so it leaves only after the new one is ready.
+    let slot = app.renderer.character_draws.import_pictured_skin(app.renderer.gpu, shown.skin, textures, viewed.slot)?
+    viewed.clear(mut app)
+    viewed.slot = .Some(slot)
+    viewed.character.push(move shown)
+    app.renderer.characters.push(character_renderer.CharacterInstance { model: viewed.slot ?? 0, matrices: [] })
+    app.label_character(app.renderer.characters.len() - 1, VIEWED_GROUP)
+}
+
+priv fn ViewedCharacter.play(mut shown: ViewedCharacter, name: str, seconds: Option<f32>) fails { skeleton.RigError } {
+    shown.clip = .Some(shown.skin.rig.get_clip(name)?)
+    shown.clip_name = name.clone()
+    shown.seconds = seconds ?? 0.0
+    shown.held = seconds.is_some()
+}
+
+priv fn ViewedModel.clear(mut viewed: ViewedModel, mut app: application.App) needs { platform.Rt } {
+    if viewed.group != "" { app.renderer.unload_models(viewed.group) }
+    viewed.group = ""
+    viewed.instance = .None
+    viewed.character.clear()
+    // The room shows nobody else in the pass of the characters.
+    app.renderer.characters.clear()
+    viewed.path = ""
+}
+
+fn ViewedModel.close(mut viewed: ViewedModel, mut app: application.App) needs { platform.Rt } {
+    viewed.clear(mut app)
+    viewed.problem = ""
+}
+
+// Moves the clip on and gives the renderer the bones. `dt` is 0 while the game pauses.
+fn ViewedModel.show(mut viewed: ViewedModel, mut app: application.App, dt: f32) {
+    for shown in mut viewed.character {
+        if !shown.held { shown.seconds += dt }
+        let pose: Vec<skeleton.BoneTransform> = if shown.clip is .Some(clip) {
+            let length = shown.skin.rig.duration(clip)
+            if !shown.held && length > 0.0 { shown.seconds = std.f32.rem_euclid(shown.seconds, length) }
+            shown.skin.rig.model_pose(clip, shown.seconds)
+        } else { shown.skin.rig.model_rest_pose.clone() }
+        for bone in mut pose { bone = shown.stand.compose(bone) }
+        shown.skin.matrices(pose, mut app.renderer.characters[0].matrices)
+    }
+    if app.has_harness() { app.publish("viewed_model", viewed.state()) }
+    if viewed.problem != "" { let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, viewed.problem, game_ui.semibold(14.0), app.canvas.draw_list.theme.error, .Left) }
+}
+
+fn ViewedModel.state(viewed: ViewedModel) -> ViewedState {
+    let state = ViewedState { path: viewed.path.clone(), kind: if viewed.instance.is_some() { "still" } else if viewed.character.is_empty() { "none" } else { "character" }, clips: [], clip: "", seconds: 0.0, opened: viewed.opened, problem: viewed.problem.clone() }
+    for shown in viewed.character {
+        state.clips = shown.skin.rig.clip_names()
+        state.clip = shown.clip_name.clone()
+        state.seconds = shown.seconds
+    }
+    state
+}
+
+// On the floor of the player, before the eyes.
+fn view_point(app: application.App, game: Game) -> math.Vec3 {
+    let back = app.renderer.view.cam.back
+    let ahead = math.Vec3.new(-back.x, 0.0, -back.z).normalize_or_zero()
+    game.current.position.add(ahead.scale(VIEWED_DISTANCE))
+}
+
+fn ViewedModel.take_commands(mut viewed: ViewedModel, mut app: application.App, game: Game) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for command in app.take_commands() {
+        if command.name == GLB_CONTENTS {
+            match command.decode<ContentsQuery>() {
+                .Err(reason) => app.refuse(command, reason)
+                .Ok(query) => {
+                    try { app.answer(command, glb.File.open(query.path)?.contents()?) } catch {
+                        data_tables.DataError { message } => app.refuse(command, message)
+                        std.sys.IoError { kind, path } => app.refuse(command, "$path: ${kind.message()}")
+                    }
+                }
+            }
+        } else if command.name == OPEN_MODEL {
+            match command.decode<OpenQuery>() {
+                .Err(reason) => app.refuse(command, reason)
+                .Ok(query) => {
+                    let at = if query.position.len() == 3 { inspection.to_point(query.position) } else { view_point(app, game) }
+                    if viewed.open(mut app, query, at) is .Some(reason) { app.refuse(command, reason) } else { app.answer(command, viewed.state()) }
+                }
+            }
+        } else if command.name == PLAY_CLIP {
+            match command.decode<ClipQuery>() {
+                .Err(reason) => app.refuse(command, reason)
+                .Ok(query) => {
+                    if viewed.character.is_empty() { app.refuse(command, "No character is open.") }
+                    else {
+                        try {
+                            viewed.character[0].play(query.clip, query.seconds)?
+                            app.answer(command, viewed.state())
+                        } catch { skeleton.RigError { message } => app.refuse(command, message) }
+                    }
+                }
+            }
+        } else if command.name == CLOSE_MODEL {
+            match command.decode<CloseQuery>() {
+                .Err(reason) => app.refuse(command, reason)
+                .Ok(_) => {
+                    viewed.close(mut app)
+                    app.answer(command, viewed.state())
+                }
+            }
+        } else { app.refuse(command, "The room has no command ${command.name}.") }
+    }
+}
