@@ -64,7 +64,7 @@ float4 emission_fs(EmissionVertex in) : SV_Target { return fogged(instance_light
 
 // For flat_renderer_debug_views.slang.
 [shader("fragment")]
-float4 glow_alone_fs(EmissionVertex in) : SV_Target { return float4(in.emissive, 0); }
+float4 glow_alone_fs(EmissionVertex in) : SV_Target { return float4(rebuilt_light(in.emissive, in.position, in.flags), 0); }
 
 struct TransparentV { float4 at : SV_Position; float3 p : POSITION; float3 n : NORMAL; float3 color : COLOR; nointerpolation float material : MATERIAL; nointerpolation float opacity : OPACITY; nointerpolation uint flags : FLAGS; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
 

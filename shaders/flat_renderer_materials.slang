@@ -62,7 +62,7 @@ float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace
 [shader("fragment")]
 float4 material_glow_alone_fs(MaterialLightVertex in) : SV_Target {
     float4 color = base_color(in.uv, in.tint);
-    float3 light = in.emissive + material_light(in.uv, in.position);
+    float3 light = rebuilt_light(in.emissive + material_light(in.uv, in.position), in.position, in.flags);
     if (is_cut_out(color.a)) discard;
     return float4(light, 0);
 }
