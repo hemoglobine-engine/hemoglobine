@@ -1,8 +1,8 @@
 # Animation and characters
 
-For Dwar production motion, start with [the animation compendium](#the-animation-compendium). Every pose, interval and transition must follow the supplied compendium. Measure bodies, props and the requested interaction on the actual rig. The older goal editor and style learner described below remain available for inspecting older material. They do not supply Dwar motion.
+For Dwar production motion, start with [the animation compendium](#the-animation-compendium). Every pose, interval and transition must follow the supplied compendium. Measure bodies, props and the requested interaction on the actual rig. The [editor](#the-goal-editor) is the place where such motion is made. The style learner described below serves older material and does not supply Dwar motion.
 
-An author never writes the angle of a joint. The author writes goals: which hand holds which thing, which foot stands, where the weight is, and when. One solver makes the poses. A clip is solved, or it is impossible as it is written.
+An author writes goals: which hand holds which thing, which foot stands, where the weight is, and when. One solver makes the poses. A joint that no goal holds can also be turned on its rings in the editor. Its key then keeps the angle, and no angle is ever written for a single frame. A clip is solved, or it is impossible as it is written.
 
 ## Decisions
 
@@ -28,7 +28,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 `samples/animation` shows it in the first and in the third person. The editor plays and corrects the clips in the animation tab of a body, and `samples/studio` is the tool of the command line that builds, checks and measures them.
 
-## Legacy goal editor
+## The goal editor
 
 **A bone moves only if a key names it.** Each other bone keeps the exact angles of the key before, in each frame.
 
@@ -127,13 +127,26 @@ Open the editor (`tools/editor.sh`) and choose a body in the group **Animations*
 Keyframe controls apply to clips with editable keys. Measured clips have separate corrections and, for eligible gaits, a speed slider. The build takes a clip from [the animation compendium](#the-animation-compendium) if there is a request for it, even beside a file with keyframes of the same name. The editor shows such a clip and the handles on its body, but it has no keyframes to change, so a pull does nothing and old keyframes cannot get into the game. All human clips of the engine come from the compendium today. A new file in `assets/animation/clips` without a request of the same name can change by hand.
 
 1. Choose a clip in the list **Clips**, or begin one from the starting pose. The human body has its handles in every pose, also in a project without clips. A pull in the starting pose writes a new clip with two keys: the first holds the starting pose and the second the pull. It takes the name that stands in the field **New clip**, or else `new_animation`. The body moves a little when the clip begins, because the solver puts its weight over the feet.
-   Pull a blue handle on the body: a hand, an elbow, a foot, the hips or the look target. Or drag a keyframe in the lane **Keyframes**, or change a value in the inspector. A pull between two keyframes makes a new one. ⌘Z or the undo button in the bar takes a step back.
+   Pull a blue handle on the body: a hand, an elbow, a foot, the hips or the look target. Or choose a joint and use its [arrows and rings](#move-and-turn-a-joint). Or drag a keyframe in the lane **Keyframes**, or change a value in the inspector. A pull between two keyframes makes a new one. ⌘Z or the undo button in the bar takes a step back.
 2. A draft shows at once. The solved clip follows after some seconds. The editor saves the source by itself. **Give to game** in the “…” menu of the inspector writes the solved clip into `assets/animation/built`, and the game plays it at its next start. A clip that the body cannot meet stays out of the game, and the section **Problems** of the inspector says why.
 3. Choose **Approve clip** in the “…” menu of the inspector when it is good. The editor approves it as soon as it is solved. The clip becomes an example, and it keeps the style of that moment for ever.
 4. Run `samples/studio/run.sh learn`. It compares the first version of each approved clip with the approved one. It changes the numbers of `style.json` that explain the difference: delays, ease, stiffness of each group, the relaxed posture.
 5. Run `samples/studio/run.sh build`. All other clips now have the new style.
 
-A click on the body or on a row of the list gives the keyboard to the clip: Space plays and stops, ← and → go one frame, ↑ and ↓ choose another clip, `,` and `.` go to the next keyframe, K inserts one and Backspace deletes it, B takes the clothes off, H hides the handles, and 1 to 5 choose the view. A drag beside the handles turns the camera, with Shift it moves it, and the wheel goes nearer.
+A click on the body or on a row of the list gives the keyboard to the clip: Space plays and stops, ← and → go one frame, ↑ and ↓ choose another clip, `,` and `.` go to the next keyframe, K inserts one and Backspace deletes it, B takes the clothes off, H hides the handles, Q, G and E choose the kind of handle, L switches their axes, and 1 to 9 choose the view. A drag beside the handles turns the camera, with Shift it moves it, and the wheel goes nearer.
+
+### Move and turn a joint
+
+Each joint with a range in the skeleton file has a dot on the body, on a human as on an animal. The spine and the neck have one dot each, because their bones move together. The dots of the fingers show while their hand is chosen. A click chooses the joint, and it stays chosen until Escape.
+
+- **Move** (G) shows an arrow for each axis, three planes and a grip in the middle. Hands, elbows, feet, the hips and the look target move. All other joints only turn, and the text over the picture says so.
+- **Rotate** (E) shows rings. With **Axes: Local** there is one ring for each axis of the joint, with its name: Flex, Side or Twist. The thick arc is the way that the joint can go in this pose, and the short amber line is where it stands. With **Axes: World** there are three rings along the axes of the world, and the joint follows as far as its own axes allow.
+- During a drag only the held axis shows, with the amount as text. Type a number instead of pulling, and end it with Enter. X, Y and Z choose the axis, also before the drag. Escape brings back what was there before the drag.
+- A drag stops at the range of the joint and at the first touch of two shapes of the body. The handle turns red, the two shapes get a red outline, and the text names the reason.
+
+The section **Joint** of the inspector shows the angles of the chosen joint with a slider each. The ranges come from the skeleton file of the open project and from nowhere else. A value of an older clip that lies outside of its range stands at the end of its slider and in **Problems**. **Problems** also lists each moment where the clip breaks a rule: a joint past its range, two shapes that go through each other, a foot that slides. A click on a row goes to the time. **Body shapes** in the menu of the view shows the shapes that must not touch.
+
+When a file refuses the edits, for example because it is read-only, **Problems** says so. The edits stay in the window, which tries again and asks before it closes.
 
 A source, a prop, a style or a built clip that another program changes shows at once while the animation is in front. An agent corrects a clip in its source file or builds it again, and shows it in the editor with the action `animation`.
 

@@ -201,8 +201,15 @@ Use the `editor` tool with `{"action":"show","name":"animation"}`. Read `animati
 | `animation` | Set `name` to one of `clip_names` or use `body/BODY` with a skeleton from `bodies`. |
 | `animation_creature` | Set `name` to a member of `creatures`. Wait for that body to load before choosing a clip. |
 | `animation_add` | Give a new clip name in `name`. Start with a lowercase letter and use lowercase letters, digits and underscores. The editor saves the source and selects it. Omit `text` for keyframes. On the human rig, use `rest` for `idle`, `limp_stand` or `crouch_idle`, or `gait` for a locomotion action. Both use the project’s measurements. |
-| `animation_view`, `animation_clothes` | Use a camera name from `views` for the first action. The second toggles clothing on a human. |
-| `animation_controls`, `animation_partner` | Toggle the handles of the human body, in any pose, or the second body of a paired clip. |
+| `animation_view`, `animation_clothes` | Use a camera name from `views` for the first action. The second toggles clothing on a human. `side_left` and `side_right` look from the left and the right of the body. `side` is the same place as `side_right`. `hand_l` and `hand_r` go with a hand and are near enough to judge its fingers. |
+| `animation_camera` | Send any of `heading=90 pitch=10 distance=2 target=hand_l` as `text`. Heading 0 looks from behind and 90 from the right of the body. The camera goes with the joint in `target`, and `target=body` gives it back to the whole body. Read `camera`. |
+| `animation_controls`, `animation_partner` | Toggle the handles of the body, in any pose, or the second body of a paired clip. |
+| `animation_wall_shapes` | Without `text`, toggle what the walls push. With `text` `body`, toggle the outlines of all shapes of the body. |
+| `animation_select` | Choose a joint from `joints`, or `look` on a human, with `text`. Without `text` the joint is let go, as with Escape. The chosen joint stays in `selected`, and `joint` holds its place, its angles and their ranges. |
+| `animation_handle`, `animation_space` | Send `select`, `move` or `turn`, and `world` or `local`. The first is the kind of handle, and the second its axes. |
+| `animation_check` | Run the gates on the shown clip now. Read `faults` and `limb_ranges`. |
+| `animation_export` | Send `motion=/whole/path.json` to write the frames for `check.py` of the compendium, or `hands=/whole/path.json` for `check_hands.py`. |
+| `animation_sheet` | Send a side and a file, such as `front=/whole/path.png`. The sides are `front`, `side_left`, `side_right`, `hand_l`, `hand_r` and `top`. The sheet holds ten moments of the clip, each with its time in seconds, in cells of 800 by 1000 pixels. A `.json` with the same name stands beside it for the [picture review](picture_review.md). Wait until `sheet.state` is `done`. The time, the view and the chosen joint stay as they are. |
 | `animation_bind`, `animation_game` | Toggle bind pose when `can_bind`, or project playback when `can_show_game`. For project playback, `name` may be a route from `routes`. |
 | `animation_play`, `animation_reverse` | Toggle playback or its direction when `can_play`. |
 | `animation_time`, `animation_frame`, `animation_speed` | Send `text` with seconds from zero through `duration`, a frame step of `-1` or `1`, or a speed factor of `0.1`, `0.25` or `1`. Seeking pauses the clip. |
@@ -214,13 +221,17 @@ For the following actions, set `name` to the selected `clip`. Key and edit numbe
 | `animation_key` | Send a key number from `key_times`, `insert` at the current time or `delete` on a selected key. For both `keys` and `joints`, `loop` adds a one-second return to the first pose. `once` removes the automatic return. Read `loops` for the current mode. `extend` adds one second and selects the new key before any return. For `keys`, `pass` toggles pass-through and `clear` clears the selection. |
 | `animation_value` | For a selected human key, use `key=value` from `values`. Time and hold use seconds. Bend, turn, twist and side use degrees. Crouch and weight use the ranges shown. |
 | `animation_targets` | For a selected human key, send JSON with a hand pose, a gaze target or control movements. For example, `{"right":{"pose":"reach","gesture":"point"}}` uses the project's arm and hand definitions. |
-| `animation_joint` | For `joints`, send an axis from `axes` to see its value and limits. Send `axis=value` to set it at the current frame, adding a key if needed. Use metres for root translation and degrees for rotations. |
+| `animation_joint` | For `joints`, send an axis from `axes` to see its value and limits. Send `axis=value` to set it at the current frame, adding a key if needed. Use metres for root translation and degrees for rotations. For `keys`, send a joint from `joints` with its axis, such as `hand_l.flex`, to choose it, or `hand_l.flex=12` to turn it to 12 degrees. |
+| `animation_move` | Move the chosen joint along the axes of the present `space`: `x=0.05`, `xy=0.05,0.02` or `xyz=0.01,0,0.02` in metres. It writes the same bytes as a drag of the same way, as one step of undo. |
+| `animation_turn` | Turn the chosen joint by degrees about one of its axes, `flex=5`, `side=-3` or `twist=2`, or about an axis of the world, `x=10`, `y=10` or `z=10`. |
 | `animation_gait` | Set gait speed in metres per second between `gait.least` and `gait.most`. |
 | `animation_undo`, `animation_redo` | Use the selection's history when `undo_steps` or `redo_steps` is positive. |
 | `animation_goal` | Stage `key=value` from `motion_goals` when `can_rebuild`. A goal change invalidates the previous solve. |
 | `animation_rebuild`, `animation_discard` | Preview the staged motion goals or restore the saved clip. Wait for the solve to finish and check `error` and `issues`. |
 | `animation_correction` | When `can_correct`, use `add=axis`, `select=index`, `degrees=value` or `delete`. To change timing, send a frame field from `correction_values` such as `full_from_frame=6`. Values run through `last_frame`. |
 | `animation_publish`, `animation_apply_correction` | Save playback when `can_publish`, or apply the pending correction when `can_apply_correction`. |
+
+After a move or a turn, `applied` says what the body did: metres along X, Y and Z of the world, or degrees of flex, side and twist. `blocked_by` is `limit`, `contact`, `axis` or empty, and `blocked_reason` says it in a sentence. A blocked action is no failure. `faults` lists what the gates found in the clip, each with its kind, its text, what it is about, its time span, its worst time and its value beside the limit. A clip with a fault does not go to the game. `unsaved` is true while an edit is only in the window, and `save_problem` says why a file refused it.
 
 A loop includes its return key in `key_times`. For human keys, edit the first pose to change the return pose. For joints, changing either endpoint updates both. The return key stays while looping. In Once mode playback stops on the final pose, or on the first pose when reversed.
 
