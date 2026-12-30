@@ -108,6 +108,25 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
     return has_map(EMISSION_MAP) ? emission * sample_map(emission_map, EMISSION_MAP, place_on_map(EMISSION_MAP, uv)).rgb : emission;
 }
 
+// The share of the emission that shows now at a place in the world. The rhythm follows the clock of the scene, and the phase shifts it.
+// SANG (MIT, sang/gpu_wgsl_geometry.blood, `skin_glow_emissive`). Breathe goes from 0.4 to 1 and takes 2 pi / 2.4 = 2.6 s. Flow sends a band from 0.18 to 1 through the model. Overdrive flickers by 0.32.
+[ForceInline] float glow_share(float3 position) {
+    uint mode = uint(material_data.glow.x);
+    float phase = material_data.glow.y;
+    if (mode == GLOW_BREATHE) return 0.70 + 0.30 * sin(view.time * 2.4 + phase);
+    if (mode == GLOW_FLOW) {
+        float band = 0.5 + 0.5 * sin(dot(position, float3(1.4, 4.6, 1.0)) - view.time * 3.6 + phase);
+        return 0.18 + 0.82 * band * band;
+    }
+    return 1.0 + 0.32 * sin(view.time * 24.0 + phase);
+}
+
+// A steady material keeps the bits of its emission.
+[ForceInline] float3 moving_emission(float4 uv, float3 position) {
+    float3 emission = emission_of(uv);
+    return uint(material_data.glow.x) == GLOW_STEADY ? emission : emission * glow_share(position);
+}
+
 [ForceInline] float transmission_of(float4 uv) {
     return has_map(TRANSMISSION_MAP) ? material_data.transmission * sample_map(transmission_map, TRANSMISSION_MAP, place_on_map(TRANSMISSION_MAP, uv)).r : material_data.transmission;
 }
