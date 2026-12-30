@@ -220,6 +220,30 @@ let settings = flat_renderer.RenderSettings { scan: .Some(flat_renderer.ScanFill
 - An object thinner than about three pixels of the scene hides nothing for the scan.
 - Try `samples/room` with `--scan`, and `samples/animation` with `--scan` for `character_renderer`.
 
+### A material that glows by itself
+
+One material of a model can breathe, flow or flicker without further calls, for example a rune, a screen or a power core.
+
+```blood
+let refused = app.renderer.set_material_glow(gate, "rune", models.MaterialGlow { color: math.Vec3.new(0.1, 0.6, 1.0), mode: .Breathe, phase: 1.5 })
+```
+
+| Mode | Brightness of the set colour |
+|---|---|
+| `Steady` | Always 100 percent |
+| `Breathe` | Between 40 and 100 percent, once in 2.6 seconds |
+| `Flow` | A bright band moves through the model, between 18 and 100 percent |
+| `Overdrive` | A quick flicker between 68 and 132 percent |
+
+- The material is named as in the source file of the model. All instances of the model show the glow, and the other materials stay as they are.
+- `color` is linear and takes the place of the emission in the file. `RenderSettings.glow_strength` multiplies it, and an emission texture still does too.
+- `phase` shifts the rhythm by an angle in radians, so two materials with one mode need not move together. The clock is that of the view.
+- The answer is `.None`, or the reason of a refusal. An unknown material, a negative colour and a number that is not finite are refused and change nothing. `models.GlowMode.from_name` gives `.None` for an unknown name.
+- Call it when the glow changes, not in each frame.
+- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The Material panel sets both beside the emission, and its sphere shows the movement. To preview a saved material through the editor session, use `do` with action `show`, name `material` and the project-relative path in `text`. Opening the preview preserves unsaved edits and never writes the file.
+- Diffuse probes take the full colour without the movement when they are built.
+- `samples/flooded_ruin/run.sh --measure --glow` shows each mode on its flame model.
+
 ## Lamps
 
 ```blood
@@ -726,6 +750,7 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
 | Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
 | Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |
+| None | `glow_mode`, `glow_phase` | [How the emission moves](#a-material-that-glows-by-itself): `steady`, `breathe`, `flow` or `overdrive`, and a shift in radians |
 | Alpha and face visibility | `alpha_mode`, `alpha_cutoff`, `double_sided` | Opaque, mask or blend. A positive transmission switches to the glass pass |
 | Transmission | `transmission`, `transmission_map` | Factor times linear BC4 red. Default zero |
 | Index of refraction and specular factors | `ior`, `specular`, `specular_color` | Defaults 1.5, 1 and white. Shared colours use sRGB hex |
