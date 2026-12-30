@@ -81,6 +81,9 @@ game.widgets.end(mut app.canvas)
 - While `is_typing` is true, a key writes text. Call `app.update_actions` with an empty list of contexts for the actions of the game.
 - The arrows and the stick move the focus. `Confirm` presses, and `Cancel` closes a drop-down or the top window. `NextPage` and `PreviousPage` go to the next window. When `is_cancel_used` is true, do not open the pause menu with the same press.
 - `panel` draws a background that belongs to the interface, for example a bar at the top. A control on no panel also keeps its clicks from the world.
+- `Style.panel_frost` turns panels and windows into frosted glass, from 0 to 1. The colour of the panel fades by this share, and a blurred copy of the world shows in its place. Bright lamps in the copy are dimmed, so light text stays readable. `Window.frost` and the last argument of `panel` set it for one panel alone.
+- `menus.Style.background_frost` does the same for the background of a menu, and `ListScreen.frost` and `EndScreen.frost` for their panels. A panel that a game draws itself takes `Canvas.draw_frosted_rect`. Borders, texts and pictures keep their full strength.
+- The copy shows only the world, and no panel that lies below. The engine blurs once in a frame for all frosted panels, and not at all without one. The Speed tab lists it as `interface blur`.
 - A window is as high as the number that `end_window` gets. The player drags it by its title, and a click brings it to the front. The order of the calls does not matter.
 - `begin_list` gives the visible rows and their rectangles, and `end_list` ends the clip. `picked` is the row of a click or of `Confirm`, and `List.selected` is the chosen row.
 - `begin_table` takes a function that compares two items in a column. It sorts again while values change, and equal items keep the order of their numbers. `Table.item(row)` gives the item in a row, and `Table.selected` is an item, not a row.
