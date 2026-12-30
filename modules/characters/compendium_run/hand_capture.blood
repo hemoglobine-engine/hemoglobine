@@ -4,9 +4,201 @@ namespace compendium_run
 // `pivot` and `slides` mean what CHECK-7 says: the hand may turn on a round bar, or it slides on purpose.
 pub struct HandHold { pub hand: str, pub thing: str, pub from: f32 = 0.0, pub to: f32 = std.f32.INFINITY, pub pivot: bool = false, pub slides: bool = false }
 
+// A shape that no finger may enter. `owner` is the name of its prop or thing. A held one moves with the hand of `Clip.held[held]`, the others stand at `at`.
+struct ThingShape { name: str, owner: str, shape: grip.Shape, held: Option<u64> = .None, at: armature.Transform = armature.Transform.IDENTITY }
+
+// `mark` is fixed to the shape and lies in the middle of the grip, in the space of the shape's owner.
+struct Grasp { hold: HandHold, thing: u64, mark: math.Vec3 }
+
+@derive(std.Json) priv struct CheckedHold { hand: str, thing: str, from: u64, to: u64, pivot: bool, slides: bool }
+
+fn is_held(from: f32, to: f32, time: f32, end: f32) -> bool { time >= from && (time < to || to >= end) }
+
+struct HandScene { things: Vec<ThingShape> = [], grasps: Vec<Grasp> = [], untested: Vec<str> = [] }
+
+fn HandScene.is_there(scene: HandScene, clip: animation.Clip, thing: u64, time: f32) -> bool {
+    let .Some(i) = scene.things[thing].held else { return true }
+    is_held(clip.held[i].from, clip.held[i].to, time, clip.duration())
+}
+
+priv fn HandScene.place(scene: HandScene, rig: armature.Skeleton, clip: animation.Clip, thing: u64, pose: armature.Pose) -> armature.Transform {
+    let .Some(i) = scene.things[thing].held else { return scene.things[thing].at }
+    pose.global[rig.hands[clip.held[i].hand.to_u64()].bone.to_u64()].mul(clip.held[i].transform())
+}
+
+// A part that sits on another prop of the same hand, such as the magazine of a rifle, is in no grip of its own.
+priv fn is_attached(clip: animation.Clip, props: [grip.Prop], part: u64) -> bool {
+    let own: view animation.Held = clip.held[part]
+    for i in 0..clip.held.len() {
+        let base: view animation.Held = clip.held[i]
+        if i == part || base.hand != own.hand || base.from > own.from || base.to < own.to { continue }
+        for prop in props { if prop.name == base.prop && prop.attachments.any({ a => a.prop == own.prop }) { return true } }
+    }
+    false
+}
+
+priv fn side_of_hand(rig: armature.Skeleton, hand: u64) -> str { if rig.bones[rig.hands[hand].bone.to_u64()].name.ends_with("_r") { "r" } else { "l" } }
+
+// CHECK-7: one mark for each name. Two grips of one shape need the shape twice, since each hand has its own point on it.
+priv fn HandScene.add_grasp(mut scene: HandScene, hold: HandHold, thing: u64, palm: math.Vec3) {
+    let own: view ThingShape = scene.things[thing]
+    let axis = own.shape.b.sub(own.shape.a)
+    let share = if axis.length_sq() > 0.0 { std.f32.clamp(palm.sub(own.shape.a).dot(axis) / axis.length_sq(), 0.0, 1.0) } else { 0.0f32 }
+    let mark = own.shape.a.lerp(own.shape.b, share)
+    let place = thing
+    if scene.grasps.any({ other => other.thing == thing }) {
+        let twin = ThingShape { name: "${own.name}_grip_${scene.grasps.len()}", owner: own.owner.clone(), shape: own.shape, held: own.held, at: own.at }
+        place = scene.things.len()
+        scene.things.push(move twin)
+    }
+    scene.grasps.push(Grasp { hold: hold.clone(), thing: place, mark })
+}
+
+// The nearest of the shapes that a grip can mean. `distance` measures from the palm, in the space of the shape's owner.
+priv fn HandScene.nearest(scene: HandScene, can_be: (u64) -> bool, distance: (u64) -> f32) -> Option<u64> {
+    let (best, least): (Option<u64>, f32) = (.None, std.f32.INFINITY)
+    for i in 0..scene.things.len() {
+        if !can_be(i) { continue }
+        let far = distance(i)
+        if far < least {
+            best = .Some(i)
+            least = far
+        }
+    }
+    best
+}
+
+fn HandScene.of(rig: armature.Skeleton, clip: animation.Clip, props: [grip.Prop], solids: [ik.Solid], names: [str], holds: [HandHold]) -> HandScene fails { data_tables.DataError } {
+    let scene = HandScene {}
+    for i in 0..clip.held.len() {
+        let held: view animation.Held = clip.held[i]
+        if held.hand.to_u64() >= rig.hands.len() { fail data_tables.make_error("${clip.name}: no hand ${held.hand} holds ${held.prop}") }
+        let known = props.find_index({ own => own.name == held.prop }) ?? fail data_tables.make_error("${clip.name} holds ${held.prop}, and the project has no prop of this name")
+        let prop: view grip.Prop = props[known]
+        if prop.shapes.is_empty() { fail data_tables.make_error("CHECK-7: ${prop.name} has no shape") }
+        let first = scene.things.len()
+        for k in 0..prop.shapes.len() { scene.things.push(ThingShape { name: "${prop.name}_${i}_$k", owner: prop.name.clone(), shape: prop.shapes[k], held: .Some(i) }) }
+        let count = scene.things.len()
+        for k in 0..prop.guards.len() { scene.things.push(ThingShape { name: "${prop.name}_${i}_guard_$k", owner: prop.name.clone(), shape: prop.guards[k], held: .Some(i) }) }
+        if is_attached(clip, props, i) { continue }
+        let palm = held.transform().inverse().point(rig.sites[rig.hands[held.hand.to_u64()].palm.to_u64()].local.p)
+        let .Some(near) = scene.nearest({ k => k >= first && k < count }, { k => scene.things[k].shape.distance(palm) }) else { continue }
+        scene.add_grasp(HandHold { hand: side_of_hand(rig, held.hand.to_u64()), thing: prop.name.clone(), from: held.from, to: held.to }, near, palm)
+    }
+    for solid in solids {
+        if solid.thing.to_u64() >= names.len() { fail data_tables.make_error("${clip.name}: a solid thing of the scene has no name") }
+        let name = names[solid.thing.to_u64()].clone()
+        let part = scene.things.filter({ own => own.owner == name && own.held.is_none() }).len()
+        let shape = match solid.shape {
+            .Stick { a, b, radius } => grip.Shape { a, b, radius, half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false }
+            .Box(half) => grip.Shape { a: math.Vec3.ZERO, b: math.Vec3.ZERO, radius: 0.0, half, turn: math.Quat.IDENTITY, is_box: true }
+        }
+        scene.things.push(ThingShape { name: "${name}_$part", owner: move name, shape, at: solid.at })
+    }
+    let pose = rig.rest_pose()
+    for hold in holds {
+        let hand = rig.hands.find_index({ own => rig.bones[own.bone.to_u64()].name == "hand_${hold.hand}" }) ?? fail data_tables.make_error("${clip.name}: ${hold.hand} is no hand, use l or r")
+        // The clip tells the grip of the hand that carries the prop.
+        if clip.held.any({ own => own.hand.to_u64() == hand && own.prop == hold.thing }) { continue }
+        clip.pose_at(rig, hold.from, mut pose)
+        let palm = rig.site_at(pose, rig.hands[hand].palm).p
+        let .Some(near) = scene.nearest({ k => scene.things[k].owner == hold.thing && scene.is_there(clip, k, hold.from) }, { k => scene.things[k].shape.distance(scene.place(rig, clip, k, pose).inverse().point(palm)) })
+            else { fail data_tables.make_error("${clip.name}: ${hold.thing} has no shape at ${hold.from} s") }
+        scene.add_grasp(hold, near, scene.place(rig, clip, near, pose).inverse().point(palm))
+    }
+    scene
+}
+
+priv fn shape_text(place: armature.Transform, shape: grip.Shape) -> str {
+    if !shape.is_box { return "{\"capsule\": [${point_text(place.point(shape.a))}, ${point_text(place.point(shape.b))}, ${shape.radius.to_f64()}]}" }
+    let q = place.q.mul(shape.turn).normalize_or_identity()
+    let axes = [point_text(q.mul_vec3(axis)) for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]]
+    "{\"box\": [${point_text(place.point(shape.a.lerp(shape.b, 0.5)))}, ${std.text.join(axes, ", ")}, ${point_text(shape.half)}]}"
+}
+
+priv fn hand_text(rig: armature.Skeleton, side: Side, hand: compendium_hand.Hand, pose: armature.Pose) -> str {
+    let parts: Vec<str> = [joint_text("shoulder", pose, side.upper_arm), joint_text("elbow", pose, side.lower_arm), joint_text("wrist", pose, side.hand)]
+    for i in 0..hand.digits.len() {
+        let bones = hand.digits[i].bones
+        let points = [point_text(pose.global[bone.to_u64()].p) for bone in bones]
+        points.push(point_text(rig.tip(pose, bones[2])))
+        parts.push("\"${compendium_hand.DIGITS[i]}\": [${std.text.join(points, ", ")}]")
+    }
+    "\"${side.name}\": {${std.text.join(parts, ", ")}}"
+}
+priv fn joint_text(name: str, pose: armature.Pose, bone: u32) -> str { "\"$name\": ${point_text(pose.global[bone.to_u64()].p)}" }
+
+// The frames in which a hand holds its thing, each run by itself: a loop comes back to the grip in every cycle.
+priv fn HandScene.holds(scene: HandScene, playback: Playback) -> Vec<CheckedHold> {
+    let out: Vec<CheckedHold> = []
+    for grasp in scene.grasps {
+        let start: Option<u64> = .None
+        for frame in 0..=playback.frames {
+            let time = playback.time(frame)
+            let holds = frame < playback.frames && is_held(grasp.hold.from, grasp.hold.to, time, playback.clip.duration()) && scene.is_there(playback.clip, grasp.thing, time)
+            if holds {
+                if start.is_none() { start = .Some(frame) }
+            } else if start is .Some(first) {
+                out.push(CheckedHold { hand: grasp.hold.hand.clone(), thing: scene.things[grasp.thing].name.clone(), from: first, to: frame - 1, pivot: grasp.hold.pivot, slides: grasp.hold.slides })
+                start = .None
+            }
+        }
+    }
+    out
+}
+
 // The text of `hands.json` for `check_hands.py`, from the clip as the game plays it on this rig. `props` are the shapes of all props that a hand can
 // hold, and the clip says which of them it holds and when. `solids` stand in the world, and `names` gives the name of each `ik.Solid.thing`.
 // `holds` adds the grips that no clip can tell: the second hand on a prop, and a hand on a thing of the scene.
+// `not_tested` in the file names the gates that have no data. The checker does not read it.
 pub fn hands_capture(rig: armature.Skeleton, clip: animation.Clip, props: [grip.Prop], solids: [ik.Solid], names: [str], options: CaptureOptions, holds: [HandHold] = []) -> str fails { data_tables.DataError } {
-    fail data_tables.make_error("${clip.name} cannot be captured yet")
+    let marks = Landmarks.of(rig)?
+    let playback = Playback.of(captured_clip(rig, clip, options)?, options.fps.to_f64(), options.margin.to_f64())
+    if playback.frames < LEAST_FRAMES { fail data_tables.make_error("${clip.name} has ${playback.frames} frames, and check_hands.py needs $LEAST_FRAMES") }
+    let hands = [compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?]
+    let own: view animation.Clip = playback.clip
+    let scene = HandScene.of(rig, own, props, solids, names, holds)?
+    let checked = scene.holds(playback)
+    // USE-5: the middle of the spine capsule that lies in the chest.
+    let trunk = rig.capsules.find_index({ c => c.bone == marks.spine[2] })
+    // GATE-39 looks for the thing in every frame before the grip. A prop that appears in the hand has no place before that.
+    let sees = rig.eye != armature.NONE && !scene.grasps.any({ grasp => scene.things[grasp.thing].held is .Some(i) && own.held[i].from > 0.0 })
+    if !sees { scene.untested.push("GATE-39: the clip does not say where a prop is before the hand takes it") }
+    if scene.things.is_empty() || trunk.is_none() { scene.untested.push("GATE-42: the hands hold no prop and the scene has no solid thing") }
+    if checked.is_empty() { scene.untested.push("GATE-36 and GATE-37: no hand holds a thing") }
+    if !own.touches.is_empty() { scene.untested.push("HAND-6: ${own.touches.len()} contacts of a hand with the scene are no grip round a thing") }
+    scene.untested.push("GATE-43, GATE-44 and GATE-45: no camera of the first person")
+    let pose = rig.rest_pose()
+    let frames: Vec<str> = []
+    for frame in 0..playback.frames {
+        playback.pose(rig, frame, mut pose)
+        let time = playback.time(frame)
+        let parts: Vec<str> = [hand_text(rig, marks.sides[i], hands[i], pose) for i in 0..hands.len()]
+        let there = [i for i in 0..scene.things.len() if scene.is_there(own, i, time)]
+        if !there.is_empty() {
+            let things = ["${std.json.encode(scene.things[i].name)}: ${shape_text(scene.place(rig, own, i, pose), scene.things[i].shape)}" for i in there]
+            let points = ["${std.json.encode(scene.things[grasp.thing].name)}: ${point_text(scene.place(rig, own, grasp.thing, pose).point(grasp.mark))}" for grasp in scene.grasps if there.contains(grasp.thing)]
+            parts.push("\"things\": {${std.text.join(things, ", ")}}, \"marks\": {${std.text.join(points, ", ")}}")
+            if trunk is .Some(k) {
+                let c = rig.capsules[k]
+                parts.push("\"trunk\": ${point_text(pose.global[c.bone.to_u64()].point(c.a.lerp(c.b, 0.5)))}")
+            }
+        }
+        if sees {
+            // The rig has no eyes that move, so the head says where the person looks.
+            let eye = animation.eye(rig, pose)
+            parts.push("\"look\": {\"eye\": ${point_text(eye.p)}, \"at\": ${point_text(eye.point(math.Vec3.NEG_Z))}}")
+        }
+        frames.push("{${std.text.join(parts, ", ")}}")
+    }
+    let radius = if trunk is .Some(k) { "\"trunk_radius\": ${std.f32.lerp(rig.capsules[k].ra, rig.capsules[k].rb, 0.5).to_f64()}, " } else { "" }
+    """
+{"fps": ${playback.fps()}, "axes": {"left": [-1, 0, 0], "up": [0, 1, 0], "forward": [0, 0, -1], "units_per_metre": 1},
+"finger_radius": ${hands[0].radius.to_f64()}, "palm_skin": ${hands[0].palm_skin.to_f64()}, $radius
+"holds": ${std.json.encode(checked)},
+"not_tested": ${std.json.encode(scene.untested)},
+"frames": [
+${std.text.join(frames, ",\n")}
+]}
+"""
 }
