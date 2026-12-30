@@ -1076,8 +1076,9 @@ A debug view shows one ingredient of the picture alone, so that a surface with a
 | Metal, Roughness | Black for 0 and white for 1. A byte divided by 255 is the value. |
 | Shadow map | The four maps of the sun side by side, from the nearest cascade on the left. What stands nearer to the sun is darker, and white throws no shadow. The greys of each map cover as many meters towards the sun as the map is wide. |
 | Sun shadow | White where the sun reaches a surface and black where another thing or the surface itself is in the way. Clouds do not count. The sky is white. |
+| Stored lamp light | The diffuse light from the [stored lamps](#stored-lamp-light) multiplied by the surface colour. The sky and places without stored light are black. |
 
-Depth, isometric depth, shadow map, base colour and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
+Depth, isometric depth, shadow map, base colour, stored lamp light and glow go through the sRGB curve, so convert a byte to linear before you measure. The views read what solid surfaces have stored: glass, water, smoke and other things that the scene pass draws are not in them. Roughness is what the light uses: a model with materials of its own, with or without maps, gets a higher value where it bends a lot within one pixel, which steadies its small bright spots. Compare a flat part with the number of the material.
 
 ### Bounced light
 
