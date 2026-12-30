@@ -21,4 +21,68 @@ The corner is the minimum X and Z. Both size components must be positive. The fl
 
 In the **Level** panel, search by name, edit the water height, floor or rim, and press Enter or **Set**. These changes support undo, redo and save.
 
-Game code chooses how to render each entry. Iterate over `level.waters`, look up `level.find_basin(water.basin)` and use the returned index in `level.basins`. The rectangle runs from `basin.corner` to `basin.corner.add(basin.size)` at `water.height`. See `Land.from_level` in `samples/flooded_ruin/place.blood`. Run the sample with `--water` to print the loaded values. Terrain painting is independent.
+Game code chooses how to render each entry. For each `entry` in `level.waters`, look up `level.find_basin(entry.basin)` and use the returned index in `level.basins`. The rectangle runs from `basin.corner` to `basin.corner.add(basin.size)` at `entry.height`. See `Land.from_level` in `samples/flooded_ruin/place.blood`. Run the sample with `--water` to print the loaded values. Terrain painting is independent.
+
+## Shore foam
+
+A pale line runs along the whole shore of painted lakes, painted rivers and lakes of a game, with full waves or without. It is strongest at the water edge and ends at a chosen depth of the water. That depth is the width of the line. It starts at 0.35 metres, and 0 removes the line. So a flat beach has a broad line and a steep bank a narrow one. Noise makes parts of the line weaker, but at least a quarter of its strength stays, so it never has a gap.
+
+`water.Foam` holds the width and the linear color of one body of water:
+
+```blood
+lake.style.shore_foam = water.Foam { width: 0.6, red: 0.9, green: 0.85, blue: 0.7 }
+```
+
+`water.WaterLook` belongs to all water of a game. Its `foam_irregularity` goes from 0, an almost even line, to 1, and starts at 0.15. Give each lake the same look with `lake.look = look`. `LakeStyle.foam` scales the strength of all foam, also of the foam on the crests of full waves.
+
+For painted water, use **Terrain → Rivers and lakes**. Select a lake or a river and change **Foam width**, **Foam red**, **Foam green** and **Foam blue**. **Foam irregularity** below **All water** counts for every body. The picture changes at once, each click is one step of Undo, and **Save** keeps the values in `terrain.json`: `foam` in each entry of `stack.waters`, and `stack.water_look`. A file without them gets the starting values.
+
+`samples/forest` takes `--foam METRES` and `--foam-irregularity SHARE`, with and without `--waves`.
+
+## Generated water pictures
+
+`water` makes pictures of water from a size and a seed. All four sides join, so one picture covers any surface. The same arguments always give the same bytes.
+
+```sh
+blood build water_pictures.main --release -o out/water_pictures
+out/water_pictures waves 256 7 0.05 out/waves.png
+out/water_pictures current 256 7 0.5 out/current.png
+out/water_pictures loop 32 256 7 0.05 out/loop
+```
+
+- `water.wave_picture(size, seed, strength)` holds the tilt of small waves. `strength` is the greatest height that a crest can have, as a share of the side of the water that the picture covers.
+- `water.wave_loop(count, size, seed, strength)` holds the same waves in motion. The last picture leads back to the first one. Take 16 pictures or more. To export a loop one picture at a time, use `water.WaveLoop.new(count, size, seed, strength)` and call `picture(i)` for each index from 0 through `count - 1`, as the command line does.
+- `water.current_picture(size, seed, base_speed)` holds a current with smooth bends. `base_speed` goes from 0 to 1, and the speed changes by up to 0.3 around it. The result never leaves 0 to 1.
+
+Each picture is RGBA with 8 bits. A byte of a direction holds 128 + 127 * value, so 128 is 0. The waves hold the normal: red is x, green is z and blue is up. The current holds its direction in red (x) and green (z), and its speed in blue as byte / 255. Still water has blue 0.
+
+A lake can take its small waves from these pictures:
+
+```blood
+let ripples = water_view.RipplePictures.new(app.renderer.gpu, app.shaders, water.wave_loop(32, 256, seed, strength), 256)?
+lake.draw_pictures(ripples, scene_pass.pass, app.renderer.view, wind, conditions.rain)
+```
+
+`draw_pictures` replaces `lake.draw`. A list with one wave picture works too. Its waves then drift in two layers. The side in pixels must be a power of two. The argument `tile_meters` is the side of the water that one picture covers. The waves have the height of the picture at full wind, and weaker wind lowers them.
+
+`samples/forest` takes `--ripple-picture` for one picture and `--ripple-loop` for the loop. `--waves` has its own waves and comes first.
+
+## Flow maps
+
+A flow map is a picture that says where the water runs. It holds a direction and a speed for each place, as `water.current_picture` makes them. The small waves of a lake then travel in that direction:
+
+```blood
+let flow = water_view.FlowMap.load(app.renderer.gpu, app.shaders, "assets/current.png", corner, meters)?
+lake.current = .Some(flow.current)
+```
+
+`corner` is the place of the first pixel, with the smallest X and Z. One copy of the picture covers `meters.x` by `meters.y`, and more copies join it on all sides. `FlowMap.new` takes the pixels themselves. Keep the map as long as a lake draws with it, and call `flow.free()` after that. `draw`, `draw_pictures` and `draw_waves` all use it. A lake without a map looks as before.
+
+The ripples come in two copies that run half a cycle apart. In a cycle a copy moves with the water, fades in, fades out and starts again when nobody sees it. So the ripples never stretch, however long the game runs. Two settings of `water.WaterLook` belong to all water of a game:
+
+- `flow_cycle_speed` is the number of cycles in a second, from 0 to 4. It starts at 0.35. One cycle carries the ripples by one metre where the speed of the map is 1, so faster cycles make faster water. With 0 the ripples stay in place. The argument `cycle_meters` of the map changes the metre.
+- `flow_two_copies` switches the second copy off. Then the small waves fade out once in each cycle, and the water costs less.
+
+For painted water, put a PNG into the project and name it in `terrain.json` as `flow_map` in `stack`. It covers the terrain once. A painted river adds its own steady current, one metre in each cycle downstream, and its streaks run as before. **Flow cycles** and **Second copy of the ripples** stand below **All water** in **Terrain → Rivers and lakes**. The picture changes at once, and **Save** keeps both in `stack.water_look`.
+
+`samples/forest` takes `--flow-map FILE.png`, `--flow-cycles NUMBER` and `--one-flow-copy`, also with `--waves`. The file covers the lake once.
