@@ -118,6 +118,26 @@ Watch the game as you move the sliders. Choose **Keep in level** to record all t
 
 New projects start with fog on. An older file keeps its original mist or game settings until you choose fog. [Volumetric fog](picture.md#volumetric-fog) explains how to use the saved choice in a custom game.
 
+### Light cards in a level
+
+A light card is a glowing rectangle that only reflections and the light on real materials show. Up to 24 of them stand in the light part of the level file:
+
+```json
+"light": {
+  "cards": [
+    {"name": "Sign", "direction": {"heading": 90, "elevation": 12}, "half_size": {"width": 14, "height": 4}, "color": {"red": 4, "green": 0.6, "blue": 2.4}}
+  ]
+}
+```
+
+- `heading` counts degrees from north over east, and `elevation` up from the horizon. `half_size` is half of the width and of the height in degrees. The colour is linear and can be brighter than 1.
+- A card without a name, a direction, a half size or a colour is refused, and so is a size of zero or less, a name that stands twice, and card 25. The message names the card. `check_levels` finds the same faults without a game.
+- A level with at least one card also shows the skyline of the [night city](picture.md#night-city-in-reflections) with its fixed ready values, unless `light.city` holds other ones. Without cards and city nothing changes.
+
+Open **Light → Light cards**, choose **plus** for a new card, and pick a card in the list to turn, size and colour it. The game shows each change at once, and half a second later it stands in the level as one undo step. The bin removes the chosen card. Save the level to keep them.
+
+A rules game reads the cards by itself, also one with `uses_own_light`. A custom game passes its settings through `application.with_surroundings(settings, level.light)` before it draws.
+
 ### Keep a selection through edits
 
 The last selected item supplies the active axes. Undo, redo and label changes keep the IDs in the order you chose, even when the Level panel lists objects and groups in another order. Surface snapping includes the objects carried by a group and skips those same objects when looking for a surface to land on. A refused delete leaves the selection available for repair.
