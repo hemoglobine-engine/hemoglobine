@@ -112,6 +112,8 @@ def measure_refusals(tunes, song, more):
     damaged = bytearray(data)
     damaged[len(data) // 2] ^= 0xFF
     made = {"cut_off.ogg": (data[:len(data) * 6 // 10], "cut off"), "empty.ogg": (b"", "empty"), "damaged.ogg": (bytes(damaged), "damaged"), "text.ogg": (b"no music\n" * 100, "no Ogg file")}
+    made["partial_chain.ogg"] = (data + data[:12], "cut off")
+    made["bad_tail.ogg"] = (data + b"bad trailing bytes" * 4, "damaged")
     for name, (content, words) in made.items():
         (OUT / name).write_bytes(content)
     for path, words in [(OUT / name, words) for name, (_, words) in made.items()] + more:

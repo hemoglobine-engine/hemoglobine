@@ -59,7 +59,9 @@ static int check_pages(FILE *file, uint64_t *place) {
                 if (ferror(file)) problem = OGG_NOT_READ;
                 else if (at == 0 && sync.fill == 0) problem = OGG_EMPTY;
                 else if (begun == 0) problem = OGG_NO_PAGES;
-                else if (ended < begun) { problem = is_lost ? OGG_DAMAGED : OGG_CUT_OFF; if (!is_lost) *place = at; }
+                // An end page does not excuse a bad page or a partial header in the next link.
+                else if (is_lost || ended > begun) problem = OGG_DAMAGED;
+                else if (ended < begun || sync.fill > sync.returned) { problem = OGG_CUT_OFF; *place = at; }
                 break;
             }
             ogg_sync_wrote(&sync, (long)count);
