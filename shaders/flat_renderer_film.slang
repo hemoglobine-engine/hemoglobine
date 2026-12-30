@@ -124,13 +124,18 @@ float4 show_graded_fs(Full in) : SV_Target { return on_screen(in_film_table(expo
 // Exposed light still distinguishes intensities that the SDR shoulder merges.
 // Reinhard on the excess above paper, scaled to the available extra range:
 // at zero excess the gain is one, at infinity it tends to headroom.
-[ForceInline] float4 linear_output(float3 light, float3 color, float2 pixel) {
-    float3 base = to_linear(saturate(on_screen(color, pixel).rgb));
+[ForceInline] float highlight_gain(float3 light) {
     float room = film.display.y - 1;
     float excess = max(max(light.r, max(light.g, light.b)) - 1, 0.0);
-    float gain = room > 0 ? 1 + room * (excess / (room + excess)) : 1;
+    return room > 0 ? 1 + room * (excess / (room + excess)) : 1;
+}
+
+[ForceInline] float4 linear_color(float3 color, float gain, float2 pixel) {
+    float3 base = to_linear(saturate(on_screen(color, pixel).rgb));
     return float4(base * gain * film.display.x, 1);
 }
+
+[ForceInline] float4 linear_output(float3 light, float3 color, float2 pixel) { return linear_color(color, highlight_gain(light), pixel); }
 
 [shader("fragment")]
 float4 show_linear_fs(Full in) : SV_Target {
@@ -142,6 +147,28 @@ float4 show_linear_fs(Full in) : SV_Target {
 float4 show_graded_linear_fs(Full in) : SV_Target {
     float3 light = exposed_light(in.at.xy);
     return linear_output(light, in_film_table(light), in.at.xy);
+}
+
+// With FXAA the last step has two halves. The first gives the colours without noise, and the gain of an HDR screen in the alpha. The second adds the noise to the picture with smooth edges, which stands in the place of the light.
+[shader("fragment")]
+float4 film_colors_fs(Full in) : SV_Target {
+    float3 light = exposed_light(in.at.xy);
+    return float4(to_srgb(direct_curve(light)), highlight_gain(light));
+}
+
+[shader("fragment")]
+float4 film_graded_colors_fs(Full in) : SV_Target {
+    float3 light = exposed_light(in.at.xy);
+    return float4(in_film_table(light), highlight_gain(light));
+}
+
+[shader("fragment")]
+float4 film_noise_fs(Full in) : SV_Target { return on_screen(lit_picture[uint2(in.at.xy)].rgb, in.at.xy); }
+
+[shader("fragment")]
+float4 film_noise_linear_fs(Full in) : SV_Target {
+    float4 color = lit_picture[uint2(in.at.xy)];
+    return linear_color(color.rgb, color.a, in.at.xy);
 }
 
 // A linear inspection target uses 1 for paper. The uncompressed original

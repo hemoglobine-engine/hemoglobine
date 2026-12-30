@@ -209,3 +209,4 @@ float4 glass_fs(GlassV in) : SV_Target {
 #include "flat_renderer_halo.slang"
 #include "flat_renderer_bloom.slang"
 #include "flat_renderer_film.slang"
+#include "flat_renderer_fxaa.slang"
