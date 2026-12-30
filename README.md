@@ -8,8 +8,8 @@ Hemoglobine is an early 3D game engine written in [Blood](https://github.com/ano
 - **Editor** — edit levels, assets and code alongside a live game preview. Inspect the same session through MCP.
 - **Rendering** — use Metal on Apple silicon, Vulkan on Windows x64 or export halftone games to the web. Character rendering requires Metal.
 
-**[Download Hemoglobine Editor for Apple silicon](https://github.com/hemoglobine-engine/hemoglobine/releases/download/editor-preview-1/Hemoglobine-Editor-arm64.zip)** · macOS 15+ · ad hoc signed, unnotarized
+**[Mac editor downloads and changelog](https://github.com/hemoglobine-engine/hemoglobine/releases)** · Apple silicon · macOS 15+ · ad hoc signed, unnotarized
 
-Unzip and open the app. It includes the engine, samples, Blood 0.0.26 and Slang. To build it from source, run [`tools/editor.sh --app`](docs/development.md#build-the-mac-editor).
+Download `Hemoglobine-Editor-arm64.zip` from the newest preview. Unzip and open the app. It includes the engine, samples, Blood and Slang. For an existing game, follow the upgrade steps in the release notes. To build it from source, run [`tools/editor.sh --app`](docs/development.md#build-the-mac-editor).
 
 [Play Snake](https://hemoglobine.dev/#snake) · [Play Vespers](https://hemoglobine.dev/#vespers) · [Start a game](docs/new_game.md) · [Developer guide](docs/development.md) · [Modules](docs/modules.md)

@@ -9,3 +9,7 @@ Before starting any task, read these three files in full, in order. From the rep
 3. [Workflow](docs/animation-compendium/core/workflow.md)
 
 Use the entry point to load the relevant chapters for animation work. Resolve compendium commands and paths from `docs/animation-compendium/`. Skip a second read if the full text is already in this session.
+
+## Editor releases
+
+Use the [release pipeline](docs/development.md#release-the-mac-editor). Run `tools/release.py prepare` to build the committed revision and draft the changelog. Check each feature and upgrade step against the diff before publishing through `tools/release.py publish TAG`. Creating a release directly on GitHub skips the changelog.

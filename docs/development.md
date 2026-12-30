@@ -214,3 +214,21 @@ On Apple silicon, install [Blood 0.0.26](https://github.com/anomalyco/blood/rele
 Run `tools/editor.sh --app` from a Git checkout to build `out/Hemoglobine Editor.app`. The packager includes the tracked workspace files, both compilers and their notices. The first launch installs a writable copy under `~/Library/Application Support/Hemoglobine/SDKs/`. Each new bundle keeps earlier workspaces intact. Building games can require Apple's command line tools and internet access to fetch locked packages.
 
 For development, `tools/editor.sh` opens the checkout directly and `tools/editor.sh --build` builds only the editor executable.
+
+## Release the Mac editor
+
+Use the Mac and SDKs above, Python 3.9+, Git, and signed-in copies of the GitHub CLI (`gh`) and Codex CLI (`codex`). The release target is [hemoglobine-engine/hemoglobine](https://github.com/hemoglobine-engine/hemoglobine/releases). Use the script for each preview. Creating a release by hand on GitHub bypasses these checks.
+
+1. Commit the engine changes. Run `tools/release.py prepare` from the engine checkout. This reads GitHub and writes only local files. It chooses the next numbered preview after the highest published `editor-preview-N`. An existing tag or draft for that number stops the run.
+2. Read `out/releases/editor-preview-N/release.md` and compare each claim with the changed file named in `changes.json`. Check the affected games, replacement calls, save precautions and verification steps. For corrections edit `changes.json`, then run `tools/release.py review editor-preview-N` and read the result again. Replace `N` with the number printed by the script.
+3. Once the reviewed commit is on GitHub at the tip of `main`, run `tools/release.py publish editor-preview-N`. This creates the tag at that exact commit and publishes a GitHub prerelease. The release body contains this preview’s changes. The downloads include the editor ZIP, `SHA256SUMS` and a cumulative `CHANGELOG.md` with older previews below the new one.
+
+Preparation checks the committed tree in a temporary clone. Local edits, ignored files and old builds stay out. It checks the engine, editor and Hello sample, builds the app, verifies the SDK, then extracts the ZIP and checks the files and signature. Codex reads the changes between the previous release and that same commit in a read-only session. It writes features, fixes and project-specific migration steps. The script checks source paths against the diff, formats the notes and supplies the pin and rebuild commands. A changed path alone cannot prove a claim. Check the diff before publishing.
+
+The release opens with **New features**. Check each changed area against the previous preview. List every distinct addition with its area, feature name and a sentence of up to 35 words explaining what someone can do. For example, **Cutscene contact sheets** — The Timeline panel shows six frames from a saved cutscene without advancing the game. There is no cap on the number of features.
+
+Fixes and migration steps have their own 600-word limit, with up to 5 fixes and 16 migration items. Group related edits and keep the steps that prevent broken builds or lost data. If a draft fails validation, correct `changes.json` and run `review` again. The ZIP stays the same.
+
+If the commit or previous release changes, move the old output folder aside and prepare again. If an upload stops halfway, inspect GitHub Releases for a draft before retrying. The script never replaces a tag or deletes a draft.
+
+Run `python3 -B -m unittest tools.test_release` to test the release flow without a build, Codex session or GitHub access.
