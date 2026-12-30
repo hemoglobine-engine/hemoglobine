@@ -204,6 +204,8 @@ A **Character** key moves an imported character of the level: its place on the g
 
 **Look at selection** makes the character follow a level item with its gaze, also while the item moves. **Look in a direction** takes a yaw that counts like **Turn**, so the same number looks straight ahead, and a pitch above the horizon. The eyes take a small turn alone, then the head, the chest, and last the hips and feet. Hips and feet turn only while the character stands. A rig without eye bones looks with the head. Planted feet and the gaze need a body with two legs and known bone names. The log names what a body cannot do. If a character or a clip is missing, **Play** and **Save** name the key, the clip and the clips that the file has.
 
+**Contact sheet** asks the running game of the project for six pictures of the saved cutscene, taken from the middles of six equal parts, and shows each with its time below it. Save the timeline first. The game goes on where it was.
+
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
 
 A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before **Play** and **Save**.
