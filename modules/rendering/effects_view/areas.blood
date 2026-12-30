@@ -1,0 +1,110 @@
+namespace effects_view
+
+// For each blend mode in one frame. It is FX_MAX_DECALS of SANG (sang/gpu_fx.blood).
+pub const AREA_LIMIT: u64 = 1024
+
+priv const AREA_SLOT: u64 = 1
+priv const NORMAL_SLOT: u64 = 0
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct AreaData {
+    center: simd<f32, 4>
+    along: simd<f32, 4>
+    across: simd<f32, 4>
+    color: simd<f32, 4>
+    shape: u32
+    seed: u32
+    fill: f32
+    see_through: u32
+}
+
+pub fn area_shader_header() -> platform.ShaderHeader {
+    let slots = "${platform.slang_buffer("AreaData", "areas", AREA_SLOT)}\n${platform.slang_texture("Texture2D<float4>", "surface_normals", NORMAL_SLOT)}"
+    platform.ShaderHeader { shader: "ground_areas", slang: "${platform.shader_struct<AreaData>()}\n$slots\n" }
+}
+
+// The marked areas of one frame. `add` takes or refuses a whole batch.
+pub struct GroundAreas {
+    pub counts: EffectCounts = EffectCounts {}
+    // The option that shows the areas with `see_through` at half strength through fixed scenery.
+    pub shows_hidden: bool = false
+    priv pipeline: platform.Pipeline
+    priv hidden_pipeline: platform.Pipeline
+    priv depth_in_front: platform.DepthState
+    priv depth_behind: platform.DepthState
+    priv buffers: platform.RingBuffer
+    priv rows: Vec<AreaData> = []
+    priv has_see_through: bool = false
+}
+
+// Needs `ground_areas` in the shader files and `area_shader_header` in the shader headers.
+pub fn GroundAreas.new(gpu: platform.Gpu, shaders: shader_library.Shaders, color_format: platform.PixelFormat) -> GroundAreas needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("ground_areas")?
+    GroundAreas {
+        pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "ground_area_vs", fragment_function: "ground_area_fs", color_formats: [color_format], depth_format: .Some(.Depth32F), blend: .PremultipliedAlpha })?
+        hidden_pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "hidden_area_vs", fragment_function: "hidden_area_fs", color_formats: [color_format], depth_format: .Some(.Depth32F), blend: .PremultipliedAlpha })?
+        depth_in_front: gpu.create_depth_state(.GreaterEqual, false)
+        depth_behind: gpu.create_depth_state(.Less, false)
+        buffers: gpu.create_ring_buffer(4096) // Initial bytes as in particle_renderer.blood.
+    }
+}
+
+pub fn GroundAreas.clear(mut areas: GroundAreas) {
+    areas.rows.clear()
+    areas.has_see_through = false
+    areas.counts.reset()
+}
+
+pub fn GroundAreas.count(areas: GroundAreas) -> u64 { areas.rows.len() }
+
+priv fn area_shape_id(shape: effects.AreaShape) -> u32 {
+    match shape { .Disc => 0, .Ring => 1, .Cone => 2, .Line => 3, .Burn => 4 }
+}
+
+// The step from the middle to an edge. Seen from above it keeps its length, and it rises with the ground.
+priv fn on_slope(x: f32, z: f32, slope: math.Vec2) -> math.Vec3 { math.Vec3.new(x, slope.x * x + slope.y * z, z) }
+
+// Areas that overlap are blended in the order in which they were added.
+pub fn GroundAreas.add(mut areas: GroundAreas, batch: [effects.GroundArea], mode: effects.Blend) -> bool {
+    if batch.len() <= AREA_LIMIT && batch.any({ area => !area.valid() }) {
+        areas.counts.refused += 1
+        return false
+    }
+    if !areas.counts.reserve(mode, batch.len(), AREA_LIMIT) { return false }
+    for area in batch {
+        let (sin, cos) = std.f32.sin_cos(area.turn)
+        let half = area.half_size
+        if area.see_through { areas.has_see_through = true }
+        areas.rows.push(AreaData {
+            center: platform.float4_from(area.center, 1.0)
+            along: platform.float4_from(on_slope(cos * half.x, -sin * half.x, area.slope), 0.0)
+            across: platform.float4_from(on_slope(sin * half.y, cos * half.y, area.slope), 0.0)
+            color: platform.float4_from(area.color.scale(area.opacity), if mode == .Add { 0.0 } else { area.opacity })
+            shape: area_shape_id(area.shape), seed: area.seed, fill: area.fill, see_through: if area.see_through { 1 } else { 0 }
+        })
+    }
+    true
+}
+
+pub fn GroundAreas.upload(mut areas: GroundAreas) needs { platform.Rt } {
+    if areas.rows.is_empty() { return }
+    areas.buffers.next_buffer(areas.rows.len() * platform.shader_size<AreaData>()).write_values(0, areas.rows)
+}
+
+// `normals` is `flat_renderer.Renderer.normal_texture()`. Its alpha is negative where a character is in front.
+pub fn GroundAreas.draw(areas: GroundAreas, pass: platform.RenderPass, view: camera.View, normals: platform.TextureRef) needs { platform.Rt } {
+    if areas.rows.is_empty() { return }
+    pass.set_cull_mode(.None)
+    pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
+    pass.set_vertex_buffer(AREA_SLOT, areas.buffers.current_buffer(), 0)
+    // The two depth tests are opposites, so no pixel of an area is drawn twice.
+    if areas.shows_hidden && areas.has_see_through {
+        pass.set_depth_state(areas.depth_behind)
+        pass.set_pipeline(areas.hidden_pipeline)
+        pass.set_fragment_texture(NORMAL_SLOT, normals)
+        pass.draw(.TriangleStrip, 0, 4, areas.rows.len(), 0)
+    }
+    pass.set_depth_state(areas.depth_in_front)
+    pass.set_pipeline(areas.pipeline)
+    pass.draw(.TriangleStrip, 0, 4, areas.rows.len(), 0)
+}

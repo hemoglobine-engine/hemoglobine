@@ -9,7 +9,8 @@ const MATERIAL_SLOT: u64 = 16
 const MATERIAL_CORNER_SLOT: u64 = 17
 // Keep the original six slots and the rough-glass input at 30. The
 // additional maps use free fragment slots in the material passes.
-priv const MAP_SLOTS: [u64; 9] = [24, 25, 26, 27, 28, 29, 31, 21, 22]
+// The last one is the picture of the lost bumps, which lies like the normal map.
+priv const MAP_SLOTS: [u64; 10] = [24, 25, 26, 27, 28, 29, 31, 21, 22, 64]
 // What lies behind a rough glass, as mip levels of the picture. The caller of `draw_transparent` binds it.
 pub const BLURRED_LIGHT_SLOT: u64 = 30
 pub const TRANSMITTED_LIGHT_SLOT: u64 = 23
@@ -20,6 +21,7 @@ priv const JOINS_OCCLUSION: u32 = 1 << 18
 priv const IS_BLENDED: u32 = 1 << 19
 priv const SECOND_SAMPLER_BIT: u32 = 9
 priv const HAS_VERTEX_COLORS: u32 = 1 << 20
+priv const HAS_LOST_BUMPS: u32 = 1 << 21
 
 priv const MAP_COUNT: u64 = 9
 priv const OCCLUSION_MAP: u64 = 3
@@ -61,13 +63,13 @@ pub fn material_shader_header() -> platform.ShaderHeader {
     let structs = "${platform.shader_struct<MaterialData>()}\n${platform.shader_struct<MaterialCorner>()}"
     let buffers = "${platform.slang_constants("MaterialData", "material_data", MATERIAL_SLOT)}\n${platform.slang_buffer("MaterialCorner", "material_corners", MATERIAL_CORNER_SLOT)}"
     let maps: Vec<str> = []
-    for name in ["base_color_map", "normal_map", "surface_map", "occlusion_map", "emission_map", "transmission_map", "specular_map", "specular_color_map", "thickness_map"] {
+    for name in ["base_color_map", "normal_map", "surface_map", "occlusion_map", "emission_map", "transmission_map", "specular_map", "specular_color_map", "thickness_map", "lost_bumps_map"] {
         maps.push(platform.slang_texture("Texture2D<float4>", name, MAP_SLOTS[maps.len()]))
     }
     maps.push(platform.slang_texture("Texture2D<float4>", "blurred_light", BLURRED_LIGHT_SLOT))
     maps.push(platform.slang_texture("Texture2D<float4>", "opaque_light_copy", TRANSMITTED_LIGHT_SLOT))
     let samplers = "${platform.slang_sampler("SamplerState", "material_sampler", MATERIAL_SAMPLER_SLOT)}\n${platform.slang_sampler("SamplerState", "second_material_sampler", MATERIAL_SAMPLER_SLOT + 1)}"
-    let flags = "static const uint MATERIAL_JOINS_OCCLUSION = $JOINS_OCCLUSION, MATERIAL_IS_BLENDED = $IS_BLENDED, MATERIAL_SAMPLER_BIT = $SECOND_SAMPLER_BIT, MATERIAL_HAS_VERTEX_COLORS = $HAS_VERTEX_COLORS;"
+    let flags = "static const uint MATERIAL_JOINS_OCCLUSION = $JOINS_OCCLUSION, MATERIAL_IS_BLENDED = $IS_BLENDED, MATERIAL_SAMPLER_BIT = $SECOND_SAMPLER_BIT, MATERIAL_HAS_VERTEX_COLORS = $HAS_VERTEX_COLORS, MATERIAL_HAS_LOST_BUMPS = $HAS_LOST_BUMPS;"
     platform.ShaderHeader { shader: "materials", slang: "$structs\n$buffers\n${std.text.join(maps, "\n")}\n$samplers\n$flags\n" }
 }
 
@@ -84,8 +86,10 @@ fn MaterialKind.shows_through(kind: MaterialKind) -> bool { kind is .Blended | .
     is_rough_glass: bool
     is_volume: bool
     is_colorless: bool
+    // False for a material that stays whole although its instance opens.
+    opens: bool = true
     first_byte: u64
-    maps: [platform.TextureRef; 9]
+    maps: [platform.TextureRef; 10]
     samplers: [u64; 2]
 }
 
@@ -164,8 +168,8 @@ fn has_emission(model: models.Model) -> bool {
     false
 }
 
-priv fn is_same_place(a: models.MaterialMap, b: models.MaterialMap) -> bool {
-    if a.picture != b.picture || a.coordinate_set != b.coordinate_set || sampler_number(a) != sampler_number(b) { return false }
+fn lies_equally(a: models.MaterialMap, b: models.MaterialMap) -> bool {
+    if a.coordinate_set != b.coordinate_set || sampler_number(a) != sampler_number(b) { return false }
     for i in 0..a.transform.len() { if a.transform[i] != b.transform[i] { return false } }
     true
 }
@@ -184,6 +188,7 @@ priv fn new_material_data(material: models.Material) -> MaterialData {
     let samplers = find_samplers(material) ?? [0, 0]
     let flags: u32 = if material.alpha_mode == .Blend { IS_BLENDED } else { 0 }
     if material.has_vertex_colors { flags |= HAS_VERTEX_COLORS }
+    if material.lost_bumps_picture.is_some() { flags |= HAS_LOST_BUMPS }
     let places: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
     for number in 0..MAP_COUNT {
         let .Some(map) = maps[number] else { continue }
@@ -193,7 +198,7 @@ priv fn new_material_data(material: models.Material) -> MaterialData {
             places[2 * number - 2] = platform.float4(row[0], row[1], row[2], map.coordinate_set.to_f32())
             places[2 * number - 1] = platform.float4(row[3], row[4], row[5], 0.0)
         }
-        if number == OCCLUSION_MAP { if maps[SURFACE_MAP] is .Some(surface) { if is_same_place(map, surface) {
+        if number == OCCLUSION_MAP { if maps[SURFACE_MAP] is .Some(surface) { if map.picture == surface.picture && lies_equally(map, surface) {
             flags |= JOINS_OCCLUSION
             continue
         } } }
@@ -232,9 +237,10 @@ fn push_material_corners(mut corners: Vec<MaterialCorner>, model: models.Model) 
 fn MaterialDraws.bound_materials(draws: MaterialDraws, model: models.Model, pictures: [platform.TextureRef], first_number: u64) -> Vec<BoundMaterial> {
     let all: Vec<BoundMaterial> = []
     for material in model.materials {
-        let maps = [draws.no_map.as_ref(); 9]
+        let maps = [draws.no_map.as_ref(); 10]
         let own_maps = material_maps(material)
         for number in 0..MAP_COUNT { if own_maps[number] is .Some(map) { maps[number] = pictures[map.picture] } }
+        if material.lost_bumps_picture is .Some(picture) { maps[MAP_COUNT] = pictures[picture] }
         let color = material.base_color
         let kind = kind_of(material)
         all.push(BoundMaterial {
@@ -249,7 +255,7 @@ fn MaterialDraws.bound_materials(draws: MaterialDraws, model: models.Model, pict
 }
 
 // What the draws before have left bound in this part of a pass.
-struct MaterialBindings { priv numbers: Option<platform.ResourceId> = .None, priv first_byte: u64 = 0, priv maps: [Option<platform.ResourceId>; 9] = [.None; 9], priv samplers: [Option<u64>; 2] = [.None; 2] }
+struct MaterialBindings { priv numbers: Option<platform.ResourceId> = .None, priv first_byte: u64 = 0, priv maps: [Option<platform.ResourceId>; 10] = [.None; 10], priv samplers: [Option<u64>; 2] = [.None; 2] }
 
 // `maps` has a bit for each map that the shader of the pass names, in the order of their slots.
 fn MaterialBindings.bind(mut bindings: MaterialBindings, draws: MaterialDraws, pass: platform.RenderPass, buffers: MaterialBuffers, material: BoundMaterial, maps: u32) needs { platform.Rt } {
@@ -264,7 +270,7 @@ fn MaterialBindings.bind(mut bindings: MaterialBindings, draws: MaterialDraws, p
         pass.set_fragment_sampler(MATERIAL_SAMPLER_SLOT + number, draws.samplers[material.samplers[number]])
         bindings.samplers[number] = .Some(material.samplers[number])
     }
-    for number in 0..MAP_COUNT {
+    for number in 0..material.maps.len() {
         let map = material.maps[number]
         if maps >> number.to_u32() & 1 == 0 || bindings.maps[number] == .Some(map.resource_id()) { continue }
         pass.set_fragment_texture(MAP_SLOTS[number], map)
