@@ -1,0 +1,90 @@
+namespace water_view
+
+// SANG tiles its small waves 0.35 times per metre.
+pub const RIPPLE_TILE_METERS: f32 = 1.0 / 0.35
+
+// The pictures of `water.wave_picture` or `water.wave_loop` on the graphics card, for `Lake.draw_pictures`. Several lakes can share them.
+pub struct RipplePictures {
+    // The side of the water that one picture covers.
+    pub tile_meters: f32
+    pictures: Vec<platform.Texture>
+    pipeline: platform.Pipeline
+    priv loop_seconds: f32
+}
+
+// Two samples of the pictures: repeats per metre, a shift in repeats along x and z, and the share in the slope.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct RippleData { first: simd<f32, 4>, second: simd<f32, 4> }
+
+// One picture is a still wave picture, and more are a loop. `size` is the side of each in pixels, a power of two: only then does each smaller mip level repeat too.
+pub fn RipplePictures.new(gpu: platform.Gpu, shaders: shader_library.Shaders, pictures: Vec<Vec<u8>>, size: u64, tile_meters: f32 = RIPPLE_TILE_METERS) -> RipplePictures needs { platform.Rt } fails { platform.GpuError } {
+    if pictures.is_empty() || size == 0 || (size & (size - 1)) != 0 || !tile_meters.is_finite() || tile_meters <= 0.0 {
+        fail platform.GpuError { message: "ripple pictures need at least one picture, a side that is a power of two and a positive tile size" }
+    }
+    for picture in pictures {
+        if picture.len() != size * size * 4 { fail platform.GpuError { message: "a ripple picture has ${picture.len()} bytes and not ${size * size * 4}" } }
+    }
+    let descriptor = platform.PipelineDescriptor {
+        vertex_function: "lake_vs", fragment_function: "picture_lake_fs", color_formats: [flat_renderer.SCENE_COLOR_FORMAT], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha
+    }
+    let pipeline = gpu.create_pipeline(shaders.library("lake")?, descriptor)?
+    let textures: Vec<platform.Texture> = []
+    for picture in pictures { textures.push(upload_with_levels(gpu, picture, size)) }
+    RipplePictures { tile_meters, pictures: textures, pipeline, loop_seconds: water.wave_loop_seconds(tile_meters) }
+}
+
+pub fn RipplePictures.free(move ripples: RipplePictures) needs { platform.Rt } { for picture in move ripples.pictures { picture.free() } }
+
+// Which two pictures show the moment, and how.
+fn RipplePictures.moment(ripples: RipplePictures, seconds: f32, wind: math.Vec2) -> (u64, u64, RippleData) {
+    let count = ripples.pictures.len()
+    let repeats = 1.0 / ripples.tile_meters
+    // The wind changes the height as in `ripple_slope` of the lake shader. The picture has the height for the full wind.
+    let share = (0.02 + 0.07 * wind.length()) / 0.09
+    if count == 1 {
+        // A picture that only slides looks like a sheet. So a second, finer layer of it crosses the first one, each at the speed of its own waves. Scale and directions from SANG. The slopes of two layers add up as squares.
+        let half = share * std.f32.sqrt(0.5)
+        return (0, 0, RippleData { first: ripples.layer(1.0, math.Vec2.new(1.0, 0.35), seconds, half), second: ripples.layer(3.2, math.Vec2.new(-1.1, 0.55), seconds, half) })
+    }
+    let place = std.f32.rem_euclid(seconds / ripples.loop_seconds, 1.0) * count.to_f32()
+    let first = std.num.min(place.floor().to_u64(), count - 1)
+    let blend = place - first.to_f32()
+    (first, (first + 1) % count, RippleData { first: platform.float4(repeats, 0.0, 0.0, share * (1.0 - blend)), second: platform.float4(repeats, 0.0, 0.0, share * blend) })
+}
+
+priv fn RipplePictures.layer(ripples: RipplePictures, scale: f32, direction: math.Vec2, seconds: f32, share: f32) -> simd<f32, 4> {
+    let tile = ripples.tile_meters / scale
+    // The pattern moves along `direction` when the place in the picture moves against it.
+    let shift = direction.normalize_or_zero().scale(-water.wave_drift_speed(tile) * seconds / tile)
+    platform.float4(1.0 / tile, std.f32.rem_euclid(shift.x, 1.0), std.f32.rem_euclid(shift.y, 1.0), share)
+}
+
+priv fn upload_with_levels(gpu: platform.Gpu, picture: Vec<u8>, size: u64) -> platform.Texture needs { platform.Rt } {
+    let texture = gpu.create_texture(.Rgba8, size, size, false, true)
+    texture.write_level(0, size, size, picture)
+    let pixels = picture.clone()
+    let side = size
+    let level: u64 = 0
+    while side > 1 {
+        pixels = halve_tilts(pixels, side)
+        side /= 2
+        level += 1
+        texture.write_level(level, side, side, pixels)
+    }
+    texture
+}
+
+// The mean of four normals. It is shorter where they differ, and the shader divides by its height, so the slope stays the mean.
+priv fn halve_tilts(pixels: [u8], size: u64) -> Vec<u8> {
+    let half = size / 2
+    let out: Vec<u8> = Vec.with_capacity(half * half * 4)
+    for row in 0..half { for col in 0..half {
+        let corner = (row * 2 * size + col * 2) * 4
+        for channel in 0..4 {
+            let sum: u32 = 2
+            for at in [corner, corner + 4, corner + size * 4, corner + size * 4 + 4] { sum += pixels[at + channel].to_u32() }
+            out.push((sum / 4).to_u8())
+        }
+    } }
+    out
+}
