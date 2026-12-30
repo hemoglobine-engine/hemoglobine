@@ -119,6 +119,8 @@ Start a rules game with saved terrain. Choose **Terrain → Rivers and lakes**. 
 
 Choose **New lake** and click inside a depression. **Level** sets the surface elevation in world metres. Each click moves one grid interval. **Fine level** moves a tenth of a metre. Lowering the surface to the seed's height empties the lake. Above a saddle the water can spread into a neighbouring valley, all the way to the map edge.
 
+**Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam). **Flow cycles** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps).
+
 Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. **Finish water** leaves the draft in Terrain and returns the game to its saved ground. **Save** keeps the [water shapes](world.md#painted-water) for play.
 
 ### Grass and scatter
@@ -458,7 +460,7 @@ These values belong to the state:
 | Part | Room | Crates |
 |---|---|---|
 | Clock | Step count and pause sign | Step count and pause sign |
-| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, date and hour | Thrown balls and their count, health and stage of the wall |
+| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, keys that wait for a step, date and hour | Thrown balls and their count, clicks and keys that wait for a step, health and stage of the wall |
 | Character | Place, speed, facing, ground, slide, jump timers and path | The same |
 | Bodies | None. The door and the furniture are fixed solids | Every body, joint, contact and sensor visit, the pieces and bonds of the wall, and the nodes of the net. With `--course` also the bodies of the course |
 | Random numbers | The room, the conversations, the water fight and the shuffled songs | None |
@@ -468,10 +470,105 @@ These values stay out:
 
 - The debug displays: the frame counter, the profiler, `--develop`, and the switches for physics traces and solver timings.
 - Picture settings: resolution, quality, accessibility options and the size of the window.
-- Values that serve only the picture: the previous poses between two steps, sparks, camera smoothing, notices and open sounds.
+- Values that serve only the picture: the previous poses between two steps, the phase and weight of a stride, sparks, camera smoothing, notices and open sounds.
 - Values that each step computes again before it reads them, such as the bounds and pairs of the bodies.
 
-A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `Controller`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+
+### Compare two runs step by step
+
+Room, Crates and Driving write one number for each fixed step with `--fingerprints FILE`:
+
+```sh
+samples/crates/run.sh --script "wait 1; keys D 2; wait 1" --fingerprints out/first.txt
+samples/crates/run.sh --script "wait 1; keys D 2; wait 1" --fingerprints out/second.txt
+cmp samples/crates/out/first.txt samples/crates/out/second.txt
+```
+
+A line holds the count of the step, which begins at 1, and its fingerprint in 16 hexadecimal digits. A frame that plays several steps writes a line for each of them. A fingerprint mixes the state after the step, the count of the step and the fingerprint before it. The chain begins with the start number of the random numbers. When one step differs, that line and the lines after it differ.
+
+This command names the first step at which two runs part, and it starts no game:
+
+```sh
+blood build first_divergence.main -o out/first_divergence
+out/first_divergence samples/crates/out/first.txt samples/crates/out/second.txt
+```
+
+It prints `No difference in 240 steps.` or `The runs differ first at step 100.` When one run stopped earlier and all shared steps agree, it names the first step that the shorter run lacks. The step numbers are those of the lists. The exit status is 0 without a difference, 1 with one and 2 when a list does not read.
+
+The same start number, inputs and starting state give the same list on the same build and Mac. Another build or another Mac can give another list.
+
+In a game of your own, compute one number from the state of the rules with `checksum.StateHash`. Take `CharacterBody.fingerprint` for a figure and `RigidBodies.checksum` for the bodies. A `StateHash` is also an `interfaces.StateSink`, so `RigidBodies.visit_state` can add sleep and impulses, which the checksum leaves out. Include the random numbers, and leave out what only the picture uses. Call `add` of a `replay.Fingerprints` after each fixed step, and `save` at the end:
+
+```blood
+let fingerprints = replay.Fingerprints.from_arguments(seed)
+for _ in 0..app.steps.count {
+    rules.step(app.steps.seconds)
+    if fingerprints.enabled() { fingerprints.add(rules.state_number()) }
+}
+```
+
+`samples/crates/fingerprint.blood` shows the number of a whole game. Values that change with the length of a frame, such as a camera that turns, belong to the input of a step and not to its state.
+
+### Record a run and play it again
+
+Room and Crates write their input into a small file and play it later:
+
+```sh
+samples/room/run.sh --record out/walk.replay
+samples/room/run.sh --play out/walk.replay
+samples/room/run.sh --play out/walk.replay --script "wait 3600" --fingerprints out/walk.txt
+```
+
+A replay starts from the fresh game, so begin a recording with it too and give both runs the same `--hour`. It plays in a window, or without one beside a long `--script`, and ends after its last step. The keys and the mouse do nothing meanwhile.
+
+The file holds the start number of the random numbers and one input number of 32 bits for each fixed step. A script, a bot and a person go through the same `replay.InputTape`. The game moves by the number that `next` returns, also in a live run, so the replay takes the same path. The game decides what a number means: `samples/room/step_input.blood` keeps the walking direction, the look direction and the pressed action in it, and `samples/crates/step_input.blood` the walking direction, and the direction of a throw or the place of an explosion.
+
+A replay holds steps and no screens. A screen that changes nothing, such as the map or the menu, leaves no trace in it. The recording ends at the last step before the state changes in another way, and the program says so at the end: things moved in the backpack, a note, a talk, a night on the sofa, the water fight, a radio that plays behind a screen, a new game or a loaded save.
+
+The engine refuses a file that is foreign, cut, of the wrong size, damaged or of an unknown version, and a file larger than 64 MiB. It names the reason and starts no run. A failed write leaves the older file as it was.
+
+While a recording runs, a file with the ending `.part` beside it takes each input number before its step is played. A complete recording removes that file. After a crash it stays, and its last number belongs to the step that crashed. The next recording with the same path keeps it as `walk.replay.1.part` and says so at the end.
+
+### Shorten a replay that fails
+
+This command shortens a replay as long as the game fails in the same way:
+
+```sh
+blood build minimize_replay.main -o out/minimize_replay
+cd samples/crates
+../../out/minimize_replay out/long.replay out/short.replay --failure "The wall broke" -- out/crates
+```
+
+The words after `--` start the game. The failure is a text that the game prints as an error. With `--crash` instead, it is the crash in which the replay ends, and the first file can be the `.part` file of a crashed recording.
+
+1. The command finds the failing step and saves the replay up to it in `out/short.replay.cut`.
+2. It takes out connected pieces, halves first and single steps at the end. The order of the rest and the start number stay.
+3. It prints the number of steps before and after, and writes the short replay.
+
+Each attempt is a run of its own without a window, so a crash ends only that attempt. It counts only with the same failure, the same exit status and the same place of the crash. The place is the function and the expression of a trap, or the signal and the functions of its backtrace. At the end no single step can go without the failure. A shorter replay can still exist. `--jobs N` plays N attempts at the same time, and `--seconds N` stops an attempt that takes too long. Such an attempt is played once more alone. If it takes too long again, the command says so, writes the shortest replay so far and ends with status 3.
+
+The game must play `--play` and `--script`, and its runs must repeat exactly. In a game of your own, print a line when the event happens, as Crates does for its wall. `replay.Minimizer` holds the search for a tool of your own.
+
+### Let a bot cross a level
+
+A bot shows whether a player gets to a place, and leaves a recording of its way:
+
+```sh
+samples/room/run.sh --bot 4.5,4.6 --record out/way.replay --script "wait 600"
+```
+
+It opens the door of Room, plans a way to X 4.5 and Z 4.6 around the walls and the furniture, and walks it. At the end it prints one of three results, its place and the number of its steps:
+
+- `reached`: it stands at the goal, within the radius of its body.
+- `stuck`: 45 steps brought it less than 5 cm forward.
+- `no path`: no way leads to the goal. The bot says so before it walks, and goes to the nearest place that it can reach.
+
+A run that ends before the bot has a result, for example because its script is too short, prints the place of the bot and ends with status 1.
+
+With `--bot-shuts-door` the door falls shut after the bot has planned its way. `--play out/way.replay` brings the figure to the same place without the bot. Without `--script` the run has a window.
+
+In a game of your own, make the tiles with `build_tiles` of a `static_world` view and give them to `pathfinding.WalkBot.plan`. Call `step` with the place of the body before each fixed step. It answers 0 for standing still, or 1 to 8 for a direction of `pathfinding.walk_direction`. Turn that into the input number of the game, as `samples/room/level_bot.blood` does, so the bot moves the body as a player does.
 
 ## Tools for development
 
@@ -479,8 +576,9 @@ A game of your own calls `app.write_state(config, { mut file => game.visit_state
 - In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
 - End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
-- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own. The tab Speed of the editor [records the P50, P95 and P99](../harness.md#percentiles-of-processor-times) of each part on the CPU.
 - Choose **Speed → Measure**, then drag over the graph. **Lost game time** gives the selected frame’s discarded game time in nanoseconds. In a harness `profile` with `history`, read `frames[].game_time`. For each frame, `carried_ns + elapsed_ns = steps × step_ns + kept_ns + dropped_ns`. Elapsed game time includes clock scaling and excludes pauses, loading and suspended intervals. When more whole steps are due than the frame limit, the clock discards the entire excess, including the fractional step.
+- `tools/check_clock.sh` checks one rule of the engine: a held clock plays only the steps that somebody asks for. Run it in **Terminal**, from a sample as `../../tools/check_clock.sh` and from your own project as `engine/tools/check_clock.sh`. It visits every state that pause, resume, hold, let go, step and frame can reach, then compares each action with the engine’s clock. **PROVEN** gives the number of states. **BROKEN** gives the actions that lead to the fault. `--limit 5` stops after five states and says **STOPPED EARLY**, which is no proof. `--planted-fault` shows a broken copy of the rule.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
