@@ -1,0 +1,110 @@
+namespace tunes
+
+// Two tools for one sound file, without a window and without a device. `--decode IN OUT` turns the file into a plain WAV file.
+// `--play IN FOLDER` writes what the player makes of it, faster than it sounds. `measure_ogg.py` runs both and measures the files.
+priv const FILE_STEP_FRAMES: u64 = 800
+// No source for the places: a jump into the middle, and a region whose length is no whole number of blocks.
+priv const JUMP_TIME: f64 = 2.5
+priv const REGION: game_audio.FileLoop = game_audio.FileLoop { first_frame: 100_000, end_frame: 150_001 }
+
+struct FileTake { player: game_audio.Player, stream: game_audio.StreamId, sound: Vec<f32> }
+
+fn is_file_command(arguments: [str]) -> bool { arguments.len() == 3 && (arguments[0] == "--decode" || arguments[0] == "--play") }
+
+fn run_file_command(arguments: [str]) -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    try { if arguments[0] == "--decode" { decode_file(arguments[1], arguments[2])? } else { play_file(arguments[1], arguments[2])? } } catch {
+        platform.AudioError { message } => {
+            std.sys.Stdio.eprintln("tunes: cannot play $message")
+            return 1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("tunes: cannot read or write $path")
+            return 1
+        }
+    }
+    0
+}
+
+// The samples stay the 32-bit floats of the decoder, at the rate and with the channels of the file, so nothing is rounded.
+priv fn decode_file(source: str, target: str) needs { platform.Rt, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, platform.AudioError } {
+    let file = platform.AudioFile.open(source)?
+    let left: Vec<f32> = Vec.filled(platform.AUDIO_BLOCK_FRAMES, 0.0)
+    let right: Vec<f32> = Vec.filled(platform.AUDIO_BLOCK_FRAMES, 0.0)
+    let samples: Vec<f32> = Vec.with_capacity(file.frame_count * file.channels.to_u64())
+    let (frames, all_frames, rate, channels) = (0u64, file.frame_count, file.sample_rate, file.channels)
+    loop {
+        let count = file.read(mut left, mut right)
+        if count == 0 { break }
+        for i in 0..count {
+            samples.push(left[i])
+            if channels == 2 { samples.push(right[i]) }
+        }
+        frames += count
+    }
+    file.free()
+    std.sys.Fs.write(target, encode_float_wav(samples, rate.to_u64().to_u32(), channels))?
+    std.sys.Stdio.eprintln("tunes: $source: $frames of $all_frames frames, $rate Hz, $channels channels")
+}
+
+// The header of a WAV file with the format 3, which is floats (Microsoft, mmreg.h, WAVE_FORMAT_IEEE_FLOAT).
+priv fn encode_float_wav(samples: [f32], rate: u32, channels: u32) -> Vec<u8> {
+    let size = (4 * samples.len()).to_u32()
+    let wav = std.bytes.Bytes.with_capacity(4 * samples.len() + 44)
+    wav.push_str("RIFF")
+    wav.push_u32_le(size + 36)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(3)
+    wav.push_u16_le(channels.to_u16())
+    wav.push_u32_le(rate)
+    wav.push_u32_le(4 * channels * rate)
+    wav.push_u16_le((4 * channels).to_u16())
+    wav.push_u16_le(32)
+    wav.push_str("data")
+    wav.push_u32_le(size)
+    for sample in samples { wav.push_u32_le(sample.to_bits()) }
+    std.bytes.Bytes.into_vec(move wav)
+}
+
+priv fn FileTake.open() -> FileTake needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.AudioError } {
+    let setup = game_audio.Setup.new()
+    let stream = setup.add_stream(game_audio.StreamConfig {})
+    let player = game_audio.Player.open(platform.AudioStartup.begin(false), setup)?
+    FileTake { player: move player, stream, sound: [] }
+}
+
+priv fn FileTake.run(mut take: FileTake, seconds: f64) needs { platform.Rt } fails { platform.AudioError } {
+    for _ in 0..(seconds / STEP.to_f64() + 0.5).to_u64() {
+        take.player.step(STEP)
+        for problem in take.player.take_file_problems() { fail platform.AudioError { message: problem.clone() } }
+        take.player.render(FILE_STEP_FRAMES, mut take.sound)?
+    }
+}
+
+// Each take goes a little over two turns of its loop.
+priv fn play_file(source: str, folder: str) needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.AudioError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let whole = FileTake.open()?
+    whole.player.play_stream(whole.stream, source, 0.0, true)
+    whole.run(0.5)?
+    let duration = whole.player.stream_status(whole.stream).duration
+    whole.run(2.2 * duration)?
+    std.sys.Fs.write("$folder/whole.wav", game_audio.encode_wav(whole.sound))?
+
+    let jump = FileTake.open()?
+    jump.player.play_stream(jump.stream, source)
+    jump.run(1.0)?
+    jump.player.play_stream(jump.stream, source, JUMP_TIME)
+    jump.run(0.2)?
+    let position = jump.player.stream_status(jump.stream).position
+    jump.run(0.8)?
+    std.sys.Fs.write("$folder/jump.wav", game_audio.encode_wav(jump.sound))?
+
+    let part = FileTake.open()?
+    part.player.prepare_stream(part.stream, source, 0, .Some(REGION))
+    part.run(0.5)?
+    if !part.player.start_stream_at(part.stream, part.player.sound_frame()) { fail platform.AudioError { message: "$source: the region does not start" } }
+    part.run(6.0)?
+    std.sys.Fs.write("$folder/region.wav", game_audio.encode_wav(part.sound))?
+    std.sys.Stdio.eprintln("tunes: $source: $duration s, 0.2 s after the jump to $JUMP_TIME s it is at $position s")
+}
