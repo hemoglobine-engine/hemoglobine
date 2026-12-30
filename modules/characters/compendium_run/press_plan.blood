@@ -1,0 +1,128 @@
+namespace compendium_run
+
+@derive(std.Json) pub struct PressTargets {
+    pub lx: f32, pub ly: f32, pub lz: f32, pub lnx: f32, pub lny: f32, pub lnz: f32
+    pub rx: f32, pub ry: f32, pub rz: f32, pub rnx: f32, pub rny: f32, pub rnz: f32
+}
+
+priv fn drive(t: f64, load: f64, end: f64, settle: f64) -> f32 {
+    share(t, load, end) * (1.0 - share(t, end, settle))
+}
+
+priv fn Body.press_stance(body: Body, mut pose: armature.Pose, prints: [armature.Transform; 2], press: f32, load: f32) {
+    let leg = body.sheet.thigh + body.sheet.shank
+    let stride = (body.sheet.toe_fwd - body.sheet.ankle_fwd).to_f32()
+    pose.root.z += stride * (load - press) * 0.5
+    pose.root.y -= (body.sheet.ankle_up.to_f32() * load)
+    body.rig.globals(mut pose)
+    let lower = 0.0f64
+    for i in 0..2 {
+        let hip = pose.global[body.sides[i].thigh.to_u64()].p
+        let delta = hip.sub(prints[i].p)
+        let rise = std.f64.sqrt(std.f64.max(0.0, leg * leg * MAX_REACH * MAX_REACH - (delta.x * delta.x + delta.z * delta.z).to_f64()))
+        lower = std.f64.max(lower, delta.y.to_f64() - rise)
+    }
+    pose.root.y -= lower.to_f32()
+    body.rig.globals(mut pose)
+    for i in 0..2 {
+        let side = body.sides[i]
+        let hip = to_book(pose.global[side.thigh.to_u64()].p)
+        let ankle = to_book(prints[i].p)
+        let bent = two_bone(hip, ankle, body.sheet.thigh, body.sheet.shank, to_book(prints[i].q.mul_vec3(math.Vec3.NEG_Z)))
+        body.leg_angles(mut pose, i, hip, bent, 0.0, 0.0, 0.0)
+        body.turn_bone(mut pose, side.foot, prints[i].q)
+    }
+}
+
+priv fn Body.press_lean(body: Body, pose: armature.Pose, goals: [armature.Transform; 2]) -> f32 {
+    let limit = (0.98 * (body.sheet.upper_arm + body.sheet.forearm)).to_f32()
+    let lean = 0.0f32
+    for i in 0..2 {
+        let arm = pose.global[body.sides[i].upper_arm.to_u64()].p.sub(pose.root)
+        let (lo, hi) = (0.0f32, (40.0 * DEGREE).to_f32())
+        for _ in 0..CONTACT_ROUNDS {
+            let mid = (lo + hi) * 0.5
+            let point = pose.root.add(math.Quat.from_rotation_x(-mid).mul_vec3(arm))
+            if point.distance(goals[i].p) > limit { lo = mid } else { hi = mid }
+        }
+        lean = std.f32.max(lean, hi)
+    }
+    lean
+}
+
+pub fn Body.plan_press(body: Body, gait: WalkGait, mut clip: animation.Clip, source: PressTargets, scale: f32) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let contact = (clip.event_time("contact") ?? fail data_tables.make_error("Missing press contact")).to_f64()
+    let release = (clip.event_time("release") ?? fail data_tables.make_error("Missing press release")).to_f64()
+    let end = clip.duration().to_f64()
+    let delay = (release - contact) * 0.5
+    let wind = release * 0.5
+    let rest = body.resting_pose(gait, .None)?
+    let prints = [armature.Transform.IDENTITY; 2]
+    let hands = [compendium_hand.Hand.of(rig, side.name)? for side in body.sides]
+    let goals = [armature.Transform.IDENTITY; 2]
+    let points = [math.Vec3.new(source.lx, source.ly * scale, source.lz * scale), math.Vec3.new(source.rx, source.ry * scale, source.rz * scale)]
+    let normals = [math.Vec3.new(source.lnx, source.lny, source.lnz), math.Vec3.new(source.rnx, source.rny, source.rnz)]
+    for i in 0..2 {
+        let side = body.sides[i]
+        prints[i] = rest.global[side.foot.to_u64()]
+        prints[i].p.z += (body.sheet.toe_fwd - body.sheet.ankle_fwd).to_f32() * (if i == 0 { -1.0 } else { 1.0 })
+        let palm = normals[i].normalize_or_zero().scale(-1.0)
+        let fingers = math.Vec3.Y.sub(palm.scale(palm.y))
+        let frame = compendium_hand.Frame.of(hands[i].right, points[i], fingers, palm)
+        goals[i] = frame.wrist(hands[i].rest)
+        goals[i].p = points[i].sub(goals[i].turn(rig.sites[rig.hands[i].palm.to_u64()].local.p))
+    }
+    let pairs = body.rest_pairs()
+    let loaded = rest.clone()
+    body.press_stance(mut loaded, prints, 1.0, 0.0)
+    let lean = body.press_lean(loaded, goals)
+    let stand = Standing {}
+    for k in 0..clip.count {
+        let time = k.to_f64() * clip.step.to_f64()
+        let pose = rest.clone()
+        let load = drive(time, 0.0, wind, contact)
+        let thrust = drive(time, wind, contact - delay, end - delay * 2.0)
+        body.press_stance(mut pose, prints, thrust, load)
+        let chest = drive(time, wind + delay, contact, end - delay)
+        let spine = body.spine[0]
+        let head = pose.global[body.neck.to_u64()].q
+        body.turn_bone(mut pose, spine, math.Quat.from_rotation_x(-lean * chest).mul(pose.global[spine.to_u64()].q))
+        body.turn_bone(mut pose, body.neck, head)
+        let lift = drive(time, delay, wind + delay, end)
+        let reach = std.f64.pow(std.f64.clamp((time - wind - delay) / (contact - wind - delay), 0.0, 1.0), 0.8)
+        let push = share(reach, 0.0, 1.0) * (1.0 - share(time, release, end))
+        let weight = std.f32.max(lift, push)
+        for i in 0..2 {
+            let side = body.sides[i]
+            let wrist = side.hand.to_u64()
+            let start = rest.global[wrist]
+            let shoulder = pose.global[side.upper_arm.to_u64()].p
+            let out = math.Vec3.new(-SIDES[i].0.to_f32(), 0.0, 0.0)
+            let guard = shoulder.sub(math.Vec3.Z.scale(body.sheet.forearm.to_f32())).sub(math.Vec3.Y.scale(body.sheet.upper_arm.to_f32() * 0.5))
+            let target = start.p.lerp(guard, lift).lerp(goals[i].p, push)
+            let pole = out.scale(0.5).add(math.Vec3.Z.scale(0.5)).sub(math.Vec3.Y.scale(0.7))
+            let arm = two_bone(to_book(shoulder), to_book(target), body.sheet.upper_arm, body.sheet.forearm, to_book(pole))
+            let u = arm.middle.sub(to_book(shoulder)).unit()
+            let v = arm.end.sub(arm.middle).unit()
+            let upper = side.upper_arm.to_u64()
+            let lower = side.lower_arm.to_u64()
+            body.place_arm(mut pose, i, u, std.f64.atan2(u.cross(v).length(), u.dot(v)), v)
+            pose.local[upper] = rest.local[upper].slerp(pose.local[upper], weight)
+            pose.local[lower] = rest.local[lower].slerp(pose.local[lower], weight)
+            rig.globals_under(mut pose, side.upper_arm)
+            body.turn_bone(mut pose, side.hand, start.q.slerp(goals[i].q, weight))
+            body.open_brace(mut pose, hands[i])
+            for digit in hands[i].digits { for bone in digit.bones {
+                let j = bone.to_u64()
+                pose.local[j] = rest.local[j].slerp(pose.local[j], weight)
+            } }
+        }
+        rig.globals(mut pose)
+        stand.breathe(body, mut pose)?
+        stand.advance(clip.step.to_f64())
+        let values = rig.angles_of(pose)
+        body.clear_rest(mut pose, RestKey { time: time.to_f32() }, pairs, mut values)
+        for j in 0..clip.width { clip.angles[k * clip.width + j] = values[j] }
+    }
+}
