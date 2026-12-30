@@ -282,6 +282,7 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 ```
 
 - `position` is the middle of the shape, as for the shapes of the renderer. The height of a cylinder and of a capsule lies along its y axis. Turn it with `rotation` to lay it down.
+- `BodyConfig.gravity_scale` multiplies world gravity for one body. It defaults to 1, including in older saves. Use 0 for weightlessness, 0.5 for half gravity or a negative value to rise. Nonfinite values count as 1. Try `samples/crates/run.sh --gravity`.
 - `push` moves what is in the way of a character. It gives back where the character then stands. Set the position of the character to it, or the character walks into heavy bodies.
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
