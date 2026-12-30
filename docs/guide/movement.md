@@ -31,6 +31,7 @@ if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
 - A body that falls or jumps against an edge grabs it when `ledge_config` is set and the player steers at it. The jump key or the direction takes it up, and the opposite direction lets go. `is_hanging` and `ledge_climb_progress` are for the animation.
 - A body slides on a solid that is steeper than `static_world.Config.max_slope`. With `lies_down: false` it stays on its feet, can jump, and takes its speed along.
 - `CharacterBody.step` does all of this but the ledges. `advance` moves only along the ground.
+- `world.set_walk_bounds(min, max)` gives a `StaticWorld` a limit on the floor plan, and `world.remove_walk_bounds()` takes it away. The whole width of a body stays inside, on the ground and in the air, and it slides along the edge as along a wall. A body outside comes in with its next step. On an axis where the limit is narrower than the body, it stands in the middle. `has_room` and `can_stand` refuse places outside. The walker of game rules follows the same rule at the edge of its field. Try `samples/hills/run.sh --jump`.
 - `body.fingerprint()` and `hero.fingerprint()` give the whole state as one number. See [Comparing a character between two runs](#comparing-a-character-between-two-runs).
 
 The walking body sweeps each horizontal move to the first blocking side, then sweeps the remaining distance along that side. This also applies to pushes, paths, slides, currents and rule walkers. A rise within step height is checked at the foot radius. A high step blocks at the body radius. Custom `Environment` implementations with obstacles should supply `sweep` for continuous collision detection and keep `push_out` for overlap recovery. The sweep takes a unit direction and a distance in metres. In an empty environment its default returns `.None`.
@@ -43,7 +44,7 @@ The `kind` is `.Ground` on flat support, `.Slope` up to the world's walkable lim
 
 `MoveEvent` and the rule walker's `Moved` also answer two questions about the step:
 
-- `hit_wall` is true while a wall, a step that is too high, ground that is too steep or the edge of a rule level blocks the body. A step that the body climbs leaves it false, unless a wall stands behind the step.
+- `hit_wall` is true while a wall, a step that is too high, ground that is too steep, the edge of a rule level or a limit from `set_walk_bounds` blocks the body. A step that the body climbs leaves it false, unless a wall stands behind the step.
 - `hit_head` is true when a jump ends under a ceiling, and when a sideways move meets a thing that hangs down in front of the upper half of the body.
 
 ```blood
