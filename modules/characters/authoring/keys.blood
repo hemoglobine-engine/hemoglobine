@@ -23,6 +23,7 @@ pub struct KeyState {
     pub look: LookKey
     pub angles: Vec<f32>
     pub named: Vec<bool>
+    pub pins: Vec<Pin> = []
     pub hips: math.Vec3 = math.Vec3.ZERO
     pub flies: bool = false
     pub lead: Option<math.Vec2> = .None
@@ -34,7 +35,7 @@ pub struct HeldPose { pub prop: u64, pub hand: u64, pub from: f32, pub to: f32, 
 
 pub struct TakenGrip { pub name: str, pub hand: u64, pub prop: u64, pub grip: str, pub pose: grip.HandPose }
 
-pub struct Plan { pub keys: Vec<KeyState>, pub held: Vec<HeldPose>, pub taken: Vec<TakenGrip>, pub scene: Vec<ScenePoint> = [], pub bars: Vec<BarGrip> = [], pub bar_ways: Vec<BarWay> = [], pub length: f32, pub posture: Vec<f32>, pub crouch: f32, pub loops: bool = false, pub parts: Vec<u64> = [], pub travel: Travel = Travel {}, pub arcs: Vec<Arc> = [], pub rolls: Vec<ChosenRoll> = [] }
+pub struct Plan { pub keys: Vec<KeyState>, pub held: Vec<HeldPose>, pub taken: Vec<TakenGrip>, pub scene: Vec<ScenePoint> = [], pub bars: Vec<BarGrip> = [], pub bar_ways: Vec<BarWay> = [], pub length: f32, pub posture: Vec<f32>, pub crouch: f32, pub loops: bool = false, pub parts: Vec<u64> = [], pub travel: Travel = Travel {}, pub arcs: Vec<Arc> = [], pub rolls: Vec<ChosenRoll> = [], pub solids: Vec<ik.Solid> = [], pub things: Vec<str> = [], pub solid_speeds: Vec<math.Vec3> = [] }
 
 const DEGREE: f32 = 0.017453292
 const KEY_PRIOR: f32 = 3.5
@@ -95,6 +96,7 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
     place_feet(kit, posture.feet, mut now)?
     now.body.crouch = standing_crouch(kit.rig, now, angles[1])
     let keys: Vec<KeyState> = []
+    let parts = dof_parts(kit.rig)?
     let looks = false
     for i in 0..source.keys.len() {
         let key: view Key = source.keys[i]
@@ -105,7 +107,8 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
         now.airborne = key.airborne
         now.falls = key.falls
         now.lag = key.lag
-        if i > 0 { now.named = key.names(kit)? }
+        if i > 0 { now.named = key.names(kit, parts)? }
+        now.pins = key.pins_after(kit, parts, now.pins, "${source.name} at ${digits(key.time)} s")?
         looks = looks || key.look.is_some()
         if looks && (now.named[SPINE_PART] || now.named[HIPS_PART]) { now.named[HEAD_PART] = true }
         for f in 0..now.steps.len() { now.steps[f] = (0.12, 0.92) }
@@ -167,7 +170,8 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
         taken.push(TakenGrip { name: hand.grip.clone(), hand: h, prop: own, pose: grip.fit(kit.rig, h, kit.props[own], name, kit.gestures)?.pose.clone(), grip: name })
     } }
     let travel = Travel.of(keys[keys.len() - 1], source)
-    let plan = Plan { keys: move keys, held: move held, taken: move taken, scene: move scene, length, posture: move angles, crouch: posture.crouch, loops: source.loops, parts: dof_parts(kit.rig)?, travel }
+    let (solids, things) = source.solids()
+    let plan = Plan { keys: move keys, held: move held, taken: move taken, scene: move scene, length, posture: move angles, crouch: posture.crouch, loops: source.loops, parts: move parts, travel, solids: move solids, things: move things, solid_speeds: source.solid_speeds() }
     plan.fit_bars(kit)?
     plan.choose_bar_ways(kit)?
     plan.choose_rolls(kit)?
@@ -294,12 +298,13 @@ fn Target.move_away(mut target: Target, rig: armature.Skeleton, hand: u64, far: 
     target.to = target.to.with(armature.Transform { p: back, q: math.Quat.IDENTITY })
 }
 
-pub fn add_foot(rig: armature.Skeleton, foot: u64, pose: FootPose, mut problem: ik.Problem, weight: f32) {
+// `toe` is the share of the goal of the toes. A key that keeps their joint leaves them none.
+pub fn add_foot(rig: armature.Skeleton, foot: u64, pose: FootPose, mut problem: ik.Problem, weight: f32, toe: f32 = 1.0) {
     if weight <= 0.0 { return }
     let s = sole(rig, foot, pose)
     let f: view armature.Foot = rig.feet[foot]
     problem.goals.push(ik.Goal.new(ik.Anchor { bone: f.bone, local: armature.Transform.IDENTITY }, ik.Anchor.world(s.foot), 200.0 * weight, 9.0 * weight).held(weight >= 1.0))
-    if f.toe != armature.NONE { problem.goals.push(ik.Goal.new(ik.Anchor { bone: f.toe, local: armature.Transform.IDENTITY }, ik.Anchor.world(s.toe), 130.0 * weight, 4.0 * weight).held(weight >= 1.0)) }
+    if f.toe != armature.NONE && toe > 0.0 { problem.goals.push(ik.Goal.new(ik.Anchor { bone: f.toe, local: armature.Transform.IDENTITY }, ik.Anchor.world(s.toe), 130.0 * weight * toe, 4.0 * weight * toe).held(weight >= 1.0 && toe >= 1.0)) }
 }
 
 pub fn Plan.shape_fingers(plan: Plan, kit: Kit, state: KeyState, mut angles: [f32]) fails { data_tables.DataError } {
@@ -346,7 +351,8 @@ pub fn Plan.lower_problem(plan: Plan, kit: Kit, state: KeyState, move reference:
     let problem = ik.Problem { reference: move reference, prior: kit.priors(KEY_PRIOR), balance: if state.airborne { 0.0 } else if state.pass { 8.0 } else { 40.0 }, floor: if state.airborne { .None } else { .Some(0.0) }, exact: true }
     for f in 0..state.feet.len() {
         let foot = state.feet[f]
-        if foot.planted() && !state.stood[f] { touch_ground(rig, f, foot, mut problem) } else { add_foot(rig, f, foot, mut problem, if foot.free { 0.0 } else if foot.planted() { 1.0 } else { NOT_HELD }) }
+        let toe = !state.is_pinned(toe_bend(rig, f))
+        if foot.planted() && !state.stood[f] { touch_ground(rig, f, foot, mut problem, toe) } else { add_foot(rig, f, foot, mut problem, if foot.free { 0.0 } else if foot.planted() { 1.0 } else { NOT_HELD }, if toe { 1.0 } else { 0.0 }) }
         if foot.planted() { support_of(rig, f, foot, mut problem.support) }
     }
     for rest in state.rests {
@@ -355,7 +361,7 @@ pub fn Plan.lower_problem(plan: Plan, kit: Kit, state: KeyState, move reference:
     }
     for h in 0..state.hands.len() { if state.hands[h] is .Some(goal) { plan.target(kit, h, goal.data, state.time)?.support(goal.bears, mut problem.support) } }
     let body: view BodyState = state.body
-    let hips = armature.Transform { p: state.hips, q: turn_of(rig, body, 0.0, 0.0, 0.0) }
+    let hips = armature.Transform { p: state.hips, q: state.hip_turn(rig) }
     let high = if state.flies || hip_range(rig, state, state.hips).is_some() { HIPS_HEIGHT } else { 0.0 }
     let flat = if state.flies || state.over_knees(rig).is_some() { HIPS_IN_AIR } else if state.lead.is_some() { HIPS_LED } else { 0.0 }
     problem.goals.push(ik.Goal {
@@ -370,6 +376,8 @@ pub fn Plan.lower_problem(plan: Plan, kit: Kit, state: KeyState, move reference:
         problem.center = 9.0 * problem.centering
         problem.center_at = .Some(weight_at(rig, state.feet, state.right_share(rig)))
     }
+    plan.add_solids(state.time, mut problem)
+    state.keep_pins(rig, mut problem)
     problem
 }
 
@@ -384,6 +392,8 @@ pub fn Plan.upper_problem(plan: Plan, kit: Kit, state: KeyState) -> ik.Problem f
     } }
     for rest in state.rests { rest.add(mut problem, 1.0) }
     plan.add_props(kit, state.time, mut problem)
+    plan.add_solids(state.time, mut problem)
+    state.keep_pins(rig, mut problem)
     problem
 }
 
@@ -486,7 +496,7 @@ priv fn Plan.solve_lower(mut plan: Plan, kit: Kit, i: u64, named: [bool], before
     if !state.flies { state.place_hips(rig, plan.posture[1]) }
     let lies = state.lies()
     let half = plan.half_dofs(rig, false)
-    let free = [half[d] && named[plan.parts[d]] && (lies || !plan.follows_numbers(d)) for d in 0..half.len()]
+    let free = [half[d] && named[plan.parts[d]] && (lies || !plan.follows_numbers(d)) && !state.is_fixed(rig, d.to_u32()) for d in 0..half.len()]
     let start = plan.numbers(rig, state, named, before)?
     let reference = [a for a in start]
     for d in 0..reference.len() { if free[d] && plan.parts[d] >= LIMB_PARTS { reference[d] = plan.posture[d] } }
@@ -507,6 +517,7 @@ priv fn Plan.solve_lower(mut plan: Plan, kit: Kit, i: u64, named: [bool], before
         angles = solve_best(rig, mut solver, free, plan.lower_problem(kit, state, reference.clone())?, angles)
         state.hips = math.Vec3.new(angles[0], angles[1], angles[2])
     }
+    keep_in_cones(rig, state.pins, mut angles)
     plan.keys[i].hips = if state.flies { state.hips } else { math.Vec3.new(angles[0], angles[1], angles[2]) }
     let pose = rig.rest_pose()
     rig.apply(angles, mut pose)
@@ -547,10 +558,13 @@ priv fn Plan.solve_upper(mut plan: Plan, kit: Kit, i: u64, named: [bool], mut an
     let free = [half[d] && named[plan.parts[d]] for d in 0..half.len()]
     let problem = plan.upper_problem(kit, state)?
     plan.pose_arms(kit, state, mut free, mut problem.reference)?
+    state.keep_pins(rig, mut problem)
+    for pin in state.pins { if state.is_fixed(rig, pin.dof) { free[pin.dof.to_u64()] = false } }
     for d in 0..angles.len() { if named[plan.parts[d]] && (!half[d] || !free[d]) && plan.is_upper(d) { angles[d] = problem.reference[d] } }
     let solver = ik.Solver.new(rig, free)
     let found = solve_best(rig, mut solver, free, problem, angles)
     for d in 0..angles.len() { angles[d] = found[d] }
+    keep_in_cones(rig, state.pins, mut angles)
     let pose = rig.rest_pose()
     rig.apply(angles, mut pose)
     for h in 0..state.hands.len() { if state.hands[h] is .Some(goal) { if goal.data.extension >= 0.0 && named[LIMB_PARTS + h] {
@@ -570,13 +584,13 @@ priv fn Plan.carry_passing(mut plan: Plan) {
         while next < plan.keys.len() && plan.keys[next].passing[h] { next += 1 }
         if next >= plan.keys.len() { break }
         let u = minimum_jerk((plan.keys[k].time - plan.keys[k - 1].leaves) / std.f32.max(plan.keys[next].time - plan.keys[k - 1].leaves, 0.01))
-        for d in 0..plan.parts.len() { if plan.parts[d] == LIMB_PARTS + h { plan.keys[k].angles[d] = std.f32.lerp(plan.keys[k - 1].angles[d], plan.keys[next].angles[d], u) } }
+        for d in 0..plan.parts.len() { if plan.parts[d] == LIMB_PARTS + h && !plan.keys[k].is_pinned(d.to_u32()) { plan.keys[k].angles[d] = std.f32.lerp(plan.keys[k - 1].angles[d], plan.keys[next].angles[d], u) } }
     } }
 }
 
 fn Plan.passes(plan: Plan, k: u64, dof: u64) -> bool {
     let part = plan.parts[dof]
-    part >= LIMB_PARTS && part < LIMB_PARTS + plan.keys[k].passing.len() && plan.keys[k].passing[part - LIMB_PARTS]
+    part >= LIMB_PARTS && part < LIMB_PARTS + plan.keys[k].passing.len() && plan.keys[k].passing[part - LIMB_PARTS] && !plan.keys[k].is_pinned(dof.to_u32())
 }
 
 priv fn arm_depth(rig: armature.Skeleton, hand: u64, angles: [f32]) -> f32 {
@@ -600,7 +614,7 @@ priv fn Plan.lay_arm(mut plan: Plan, kit: Kit, i: u64, hand: u64, mut angles: Ve
         plan.keys[k].hands[hand] = .None
     }
     let half = plan.half_dofs(rig, true)
-    let free = [half[d] && plan.parts[d] == part for d in 0..half.len()]
+    let free = [half[d] && plan.parts[d] == part && !plan.keys[i].is_fixed(rig, d.to_u32()) for d in 0..half.len()]
     let problem = plan.upper_problem(kit, plan.keys[i].clone())?
     problem.floor = .Some(0.0)
     problem.reference = [a for a in angles]
@@ -668,9 +682,36 @@ pub fn Plan.add_props(plan: Plan, kit: Kit, time: f32, mut problem: ik.Problem) 
     problem.held.clear()
     for h in plan.held {
         if time < h.from || time > h.to { continue }
-        let bone = kit.rig.hands[h.hand].bone
-        let ignore = if kit.props[h.prop].mass < 0.02 { kit.rig.layers.find_index({ name => name == "head" }) ?? 0 } else { 0xffff_ffffu64 }
-        let gripped_by = if plan.touches(kit, h.prop, 1 - h.hand, time) { kit.rig.hands[1 - h.hand].bone } else { ik.NONE }
-        for c in kit.props[h.prop].capsules(bone, h.pose.held, 0) { problem.held.push(ik.Held { capsule: c, ignore: ignore.to_u32(), gripped_by }) }
+        for own in plan.shapes_of(kit, h, plan.touches(kit, h.prop, 1 - h.hand, time)) { problem.held.push(own) }
     }
+}
+
+// The shapes of a held prop as the solver takes them. The other hand may touch the prop while it grips it.
+priv fn Plan.shapes_of(plan: Plan, kit: Kit, held: HeldPose, gripped: bool) -> Vec<ik.Held> {
+    let ignore = if kit.props[held.prop].mass < 0.02 { kit.rig.layers.find_index({ name => name == "head" }) ?? 0 } else { 0xffff_ffffu64 }
+    let gripped_by = if gripped { kit.rig.hands[1 - held.hand].bone } else { ik.NONE }
+    [ik.Held { capsule: c, ignore: ignore.to_u32(), gripped_by } for c in kit.props[held.prop].capsules(kit.rig.hands[held.hand].bone, held.pose.held, 0)]
+}
+
+// The name of each held prop, its shapes as `add_props` gives them, and the time from and to which they stay so.
+// A prop that the other hand takes on the way comes once for each part of its time.
+pub fn Plan.held_shapes(plan: Plan, kit: Kit) -> Vec<(str, Vec<ik.Held>, f32, f32)> {
+    let out: Vec<(str, Vec<ik.Held>, f32, f32)> = []
+    for h in plan.held {
+        let (from, to) = (std.f32.max(h.from, 0.0), std.f32.min(h.to, plan.length))
+        if from > to { continue }
+        let edges: Vec<f32> = [from, to]
+        for t in plan.grip_edges() { if t > from && t < to { edges.push(t) } }
+        edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let begins = from
+        let gripped = plan.touches(kit, h.prop, 1 - h.hand, (edges[0] + edges[1]) * 0.5)
+        for i in 1..edges.len() {
+            let next = i + 1 < edges.len() && plan.touches(kit, h.prop, 1 - h.hand, (edges[i] + edges[i + 1]) * 0.5)
+            if i + 1 < edges.len() && next == gripped { continue }
+            out.push((kit.props[h.prop].name.clone(), plan.shapes_of(kit, h, gripped), begins, edges[i]))
+            begins = edges[i]
+            gripped = next
+        }
+    }
+    out
 }
