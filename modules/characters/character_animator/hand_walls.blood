@@ -26,6 +26,7 @@ priv struct HandGuard {
     hand: u64
     arm: u64
     ball: grip.HandBall
+    pad: f32
     middle: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     skin: Vec<SkinBall> = []
     hits: Vec<interfaces.WorldHit> = []
@@ -58,7 +59,21 @@ priv fn HandGuards.measure(mut guards: HandGuards, skeleton: armature.Skeleton) 
     for i in 0..skeleton.hands.len() {
         let .Some(arm) = animation.limb_of(skeleton, skeleton.hands[i].bone) else { continue }
         let ball = grip.hand_ball(skeleton, i)
-        if ball.radius > 0.0 { guards.list.push(HandGuard { hand: i, arm, ball }) }
+        // Include the full finger segments to their named tips, using
+        // the fitted radius at the middle of the index pad (HAND-2).
+        let pad: f32 = 0.0
+        for finger in skeleton.hands[i].fingers {
+            if finger.name != "index" || finger.bones.is_empty() { continue }
+            let tip = finger.bones[finger.bones.len() - 1]
+            for c in skeleton.capsules {
+                if c.bone != tip { continue }
+                let point = skeleton.bones[tip.to_u64()].end.scale(0.5)
+                let (_, share) = body_measure.closest_shares(point, point, c.a, c.b)
+                pad = std.f32.lerp(c.ra, c.rb, share)
+                break
+            }
+        }
+        if ball.radius > 0.0 { guards.list.push(HandGuard { hand: i, arm, ball, pad }) }
     }
 }
 
@@ -73,6 +88,14 @@ priv fn HandGuard.read_skin(mut guard: HandGuard, skeleton: armature.Skeleton, p
     let bone = skeleton.hands[guard.hand].bone
     guard.middle = root.mul(pose.global[bone.to_u64()]).point(guard.ball.center)
     guard.skin.clear()
+    if guard.pad > 0.0 {
+        for finger in skeleton.hands[guard.hand].fingers {
+            for part in finger.bones {
+                guard.skin.push(SkinBall { at: root.point(pose.global[part.to_u64()].p), radius: guard.pad })
+                guard.skin.push(SkinBall { at: root.point(skeleton.tip(pose, part)), radius: guard.pad })
+            }
+        }
+    }
     for c in skeleton.capsules {
         if c.ra + c.rb <= 0.0 || !skeleton.under(c.bone, bone) { continue }
         let own = root.mul(pose.global[c.bone.to_u64()])
@@ -84,10 +107,28 @@ priv fn HandGuard.read_skin(mut guard: HandGuard, skeleton: armature.Skeleton, p
 }
 
 // The deepest place of the hand in a wall when the hand is moved by `shift`.
-priv fn HandGuard.deepest<G: Ground>(mut guard: HandGuard, ground: G, shift: math.Vec3) -> Option<interfaces.WorldHit> {
+priv fn HandGuard.deepest<G: Ground>(mut guard: HandGuard, ground: G, shift: math.Vec3, approach: bool = false) -> Option<interfaces.WorldHit> {
     ground.find_walls(guard.middle.add(shift), guard.ball.radius, mut guard.hits)
     if guard.hits.is_empty() { return .None }
     let best: Option<interfaces.WorldHit> = .None
+    // Begin braking inside the measured sphere. Along a flat face, blend
+    // the normal offset from zero slope at first touch to unit slope when
+    // the skin is one margin inside. The two tangents define a quadratic.
+    // Only ease the initial goal. Subsequent sweeps and reports use skin.
+    if approach {
+        for hit in guard.hits {
+            if hit.distance >= 0.0 { continue }
+            let extent: f32 = 0.0
+            for ball in guard.skin {
+                extent = std.f32.max(extent, guard.middle.sub(ball.at).dot(hit.normal) + ball.radius)
+            }
+            let margin = guard.ball.radius - extent
+            if margin <= 0.0 || -hit.distance >= 2.0 * margin { continue }
+            let distance = -hit.distance * hit.distance / (4.0 * margin)
+            if best is .Some(other) { if other.distance <= distance { continue } }
+            best = .Some(interfaces.WorldHit { distance, ..hit })
+        }
+    }
     for ball in guard.skin {
         ground.find_walls(ball.at.add(shift), ball.radius, mut guard.hits)
         for hit in guard.hits {
@@ -182,7 +223,7 @@ priv fn CharacterAnimator.way_out<G: Ground>(mut body: CharacterAnimator, skelet
     for _ in 0..PUSH_ROUNDS {
         let deepest: Option<interfaces.WorldHit> = .None
         for i in first..=last {
-            let .Some(hit) = body.guards.list[i].deepest(ground, shift) else { continue }
+            let .Some(hit) = body.guards.list[i].deepest(ground, shift, first == last && shift == math.Vec3.ZERO) else { continue }
             if deepest is .Some(other) { if other.distance <= hit.distance { continue } }
             deepest = .Some(hit)
         }
@@ -275,13 +316,11 @@ fn CharacterAnimator.clear_hands<G: Ground>(mut body: CharacterAnimator, skeleto
         if body.guards.list[i].is_near_wall(ground, hand) { is_near = true }
         body.guards.list[i].depth = 0.0
     }
-    let touches = false
     if is_near { for i in 0..count {
         body.guards.list[i].read_skin(skeleton, body.local_pose, root)
         let .Some(hit) = body.guards.list[i].deepest(ground, math.Vec3.ZERO) else { continue }
         body.guards.list[i].normal = hit.normal
         body.guards.list[i].depth = -hit.distance
-        touches = true
     } }
     if !body.keeps_out_of_walls {
         body.guards.release()
@@ -295,7 +334,7 @@ fn CharacterAnimator.clear_hands<G: Ground>(mut body: CharacterAnimator, skeleto
         let hand = root.mul(body.local_pose.global[skeleton.hands[body.guards.list[i].hand].bone.to_u64()])
         let goal = math.Vec3.ZERO
         let (first, last) = if joined { (0u64, 1u64) } else { (i, i) }
-        if touches { goal = body.way_out(skeleton, ground, root, first, last).scale(body.free_share(skeleton, first, last)) }
+        if is_near { goal = body.way_out(skeleton, ground, root, first, last).scale(body.free_share(skeleton, first, last)) }
         if body.is_first_step {
             body.guards.list[i].goal = goal
             body.guards.list[i].next = goal
