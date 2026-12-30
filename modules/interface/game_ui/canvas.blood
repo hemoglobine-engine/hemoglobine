@@ -22,6 +22,9 @@ priv struct DrawCommand {
     transform: Transform
     alpha: f32
     layer: u32
+    // Of a frosted panel: the share of its colour that gives way to the blurred world, and its opacity.
+    frost: f32 = 0.0
+    opacity: f32 = 1.0
 }
 
 pub const MIN_CANVAS_WIDTH: f32 = 900.0
@@ -46,6 +49,7 @@ pub struct Canvas {
     priv batch_start: u64
     priv clip_rect: Option<ClipRect>
     priv texture: Option<platform.TextureRef>
+    priv frost: f32 = 0.0
     priv glyphs: Vec<f32>
     priv truncated_text: str = ""
     priv is_truncating: bool = false
@@ -56,6 +60,9 @@ pub struct Canvas {
     priv sdf_texture: platform.Texture
     priv grain_texture: platform.TextureRef
     priv white_texture: platform.Texture
+    priv backdrop: Backdrop
+    // Tells if `blur_world` made a picture for this frame.
+    priv has_backdrop: bool = false
     priv vertex_buffers: Vec<platform.Buffer>
     priv buffer_index: u64
 }
@@ -80,6 +87,7 @@ pub fn Canvas.new(gpu: platform.Gpu, shaders: shader_library.Shaders, font: str,
         linear_pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "ui_vs", fragment_function: if gpu.takes_spirv() { "ui_blend_fs" } else { "ui_fs" }, color_formats: [.Rgba16F], blend: .Alpha })?
         pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "ui_vs", fragment_function: if gpu.takes_spirv() { "ui_blend_fs" } else { "ui_fs" }, color_formats: [.Bgra8], blend: .Alpha })?
         atlas_texture: gpu.create_texture(.R8, fonts.ATLAS_SIZE, fonts.ATLAS_SIZE, false, false), sdf_texture: gpu.create_texture(.R8, SDF_ATLAS_WIDTH, SDF_ATLAS_HEIGHT, false, false), grain_texture, white_texture: white,
+        backdrop: Backdrop.new(gpu, shaders.library("ui_backdrop")?)?
         vertex_buffers: move ring, buffer_index: 0
     }
 }
@@ -104,6 +112,8 @@ pub fn Canvas.begin(mut canvas: Canvas, w: u64, h: u64, retina: f32) {
     canvas.batch_start = 0
     canvas.clip_rect = .None
     canvas.texture = .None
+    canvas.frost = 0.0
+    canvas.has_backdrop = false
     canvas.layer = 0
     canvas.clear_text_records()
 }
@@ -114,6 +124,7 @@ priv fn Canvas.end_batch(mut canvas: Canvas) {
         canvas.commands.push(
             DrawCommand {
                 mesh: .None, first_vertex: canvas.batch_start, vertex_count: n - canvas.batch_start, clip: canvas.clip_rect, texture: canvas.texture, transform: Transform.from_scale(0.0, 0.0, 1.0), alpha: 1.0, layer: canvas.layer
+                frost: canvas.frost, opacity: canvas.draw_list.alpha
             }
         )
     }
@@ -160,6 +171,19 @@ pub fn Canvas.draw_image(mut canvas: Canvas, texture: platform.TextureRef, rect:
     canvas.draw_list.push_quad([x0, y0, x0 + rect.w * k, y0 + rect.h * k], uv, tint.fade(canvas.draw_list.alpha).pack(), KIND_IMAGE)
     canvas.end_batch()
     canvas.texture = .None
+}
+
+// A rectangle in `color`, such as the ground of a panel. `frost` goes from 0 to 1 and is the share of the colour that gives way to a blurred copy of the world.
+// At 0 it is `DrawList.draw_rect`. Above 0 the rectangle hides the sharp world. Only the world is in the copy, and no other part of the interface.
+pub fn Canvas.draw_frosted_rect(mut canvas: Canvas, rect: Rect, color: Color, frost: f32) {
+    if !(frost > 0.0) || canvas.draw_list.alpha <= 0.0 { return canvas.draw_list.draw_rect(rect.x, rect.y, rect.w, rect.h, color) }
+    canvas.end_batch()
+    let first = canvas.draw_list.vertex_count()
+    canvas.draw_list.draw_rect(rect.x, rect.y, rect.w, rect.h, color)
+    for i in first..canvas.draw_list.vertex_count() { canvas.draw_list.vertices[i].kind = KIND_FROSTED_RECT }
+    canvas.frost = std.f32.min(frost, 1.0)
+    canvas.end_batch()
+    canvas.frost = 0.0
 }
 
 pub fn Canvas.set_texture(mut canvas: Canvas, texture: platform.TextureRef) {
@@ -244,6 +268,7 @@ pub fn Canvas.render_cached_image(canvas: Canvas, gpu: platform.Gpu, draw_list: 
     pass.set_fragment_texture(GRAIN_SLOT, canvas.grain_texture)
     pass.set_fragment_texture(PICTURE_SLOT, skin)
     pass.set_fragment_texture(SDF_GLYPH_SLOT, canvas.sdf_texture)
+    pass.set_fragment_texture(BACKDROP_SLOT, canvas.white_texture)
     pass.set_vertex_buffer(VERTEX_SLOT, corners, 0)
     pass.set_vertex_value(PLACEMENT_SLOT, Placement {
         matrix: platform.float4(m, 0.0, 0.0, m), offset: platform.float2(off_x - left, off_y - top), target_size: platform.float2(w.to_f32(), h.to_f32()), tint: platform.float4(1.0, 1.0, 1.0, 1.0)
@@ -376,6 +401,14 @@ pub fn Canvas.end_lower_layer(mut canvas: Canvas) {
     canvas.lower_layer_end = canvas.commands.len()
 }
 
+// Blurs the world for the frosted panels of this frame. Call it when `world` is finished and before the pass that `flush` gets, which draws into the same picture.
+// It does nothing without such a panel. Without this call they look like panels with no frost.
+pub fn Canvas.blur_world(mut canvas: Canvas, gpu: platform.Gpu, frame: platform.Frame, world: platform.TextureRef) needs { platform.Rt } {
+    canvas.end_batch()
+    canvas.has_backdrop = canvas.commands.any({ command => command.frost > 0.0 })
+    if canvas.has_backdrop { canvas.backdrop.draw(gpu, frame, world) }
+}
+
 pub fn Canvas.flush(mut canvas: Canvas, gpu: platform.Gpu, pass: platform.RenderPass, w: u64, h: u64, linear_paper: f32 = 0.0) needs { platform.Rt } {
     canvas.end_batch()
     if canvas.flushed_count == 0 { canvas.upload(gpu) }
@@ -422,6 +455,7 @@ priv fn Canvas.submit(canvas: Canvas, pass: platform.RenderPass, from: u64, to: 
     pass.set_fragment_texture(GRAIN_SLOT, canvas.grain_texture)
     pass.set_fragment_texture(PICTURE_SLOT, canvas.white_texture)
     pass.set_fragment_texture(SDF_GLYPH_SLOT, canvas.sdf_texture)
+    pass.set_fragment_texture(BACKDROP_SLOT, if canvas.has_backdrop { canvas.backdrop.picture() } else { canvas.white_texture.as_ref() })
     let clipped = false
     let pictured = false
     let layer = canvas.next_layer(from, to, .None)
@@ -451,7 +485,8 @@ priv fn Canvas.submit(canvas: Canvas, pass: platform.RenderPass, from: u64, to: 
             if step.mesh is .Some(vertices) { pass.set_vertex_buffer(VERTEX_SLOT, vertices, 0) } else { pass.set_vertex_buffer(VERTEX_SLOT, canvas.vertex_buffers[canvas.buffer_index], 0) }
             pass.set_vertex_value(PLACEMENT_SLOT, Placement {
                 matrix: platform.float4(step.transform.a, step.transform.b, step.transform.c, step.transform.d), offset: platform.float2(step.transform.x, step.transform.y)
-                target_size: platform.float2(w.to_f32(), h.to_f32()), tint: platform.float4(1.0, 1.0, 1.0, step.alpha), display: std.simd.f32x4.splat(linear_paper)
+                target_size: platform.float2(w.to_f32(), h.to_f32()), tint: platform.float4(1.0, 1.0, 1.0, step.alpha)
+                display: platform.float4(linear_paper, if canvas.has_backdrop { step.frost } else { 0.0 }, step.opacity, 0.0)
             })
             pass.draw(.Triangles, step.first_vertex, step.vertex_count, 1, 0)
         }
