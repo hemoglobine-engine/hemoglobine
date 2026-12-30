@@ -244,6 +244,15 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
 - A `Contact` holds a hand, a foot or a site at a place in the world. Give the place anew in each step, and the hand follows it. When the place is out of reach, the hand stays behind and no bone gets longer.
 - With `root_motion`, an action moves the body. Read `body.position` after `step`.
 - A `HeldProp` holds a prop with one hand or two. `animations.two_handed_prop` takes the places of the hands from a clip. When the prop of the game has another shape than the one in the clip, give the result and a `grip.Prop` with the shapes to `animations.fit_hold`: it lays both palms on the surface and closes the fingers until they touch. Do that once when the prop is loaded, it takes about 1 ms for each hand. In a step the fingers only take the stored angles. When the next hold has the same `id`, the hands go over to it.
+- A hand that swings into a wall comes out of it along the normal of the wall, and the arm bends after it. Tell the animator the walls with the second method of `Ground`:
+
+  ```blood
+  fn find_walls(level: Level, center: math.Vec3, radius: f32, mut hits: Vec<interfaces.WorldHit>) {
+      interfaces.WorldQueries.find_overlaps(level.world, .Sphere { radius }, center, interfaces.SOLID_LAYER, mut hits)
+  }
+  ```
+
+  Without it no hand is moved, and a hand that touches nothing keeps its pose exactly. `body.output.hand_walls` has one row for each hand: `pushed`, the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. The push changes the picture only: `body.position` and the next step know nothing of it. A hand that a `Contact` holds stays where the contact puts it. `body.keeps_out_of_walls = false` turns the push off and still measures `depth`.
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
@@ -282,8 +291,12 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 ```
 
 - `position` is the middle of the shape, as for the shapes of the renderer. The height of a cylinder and of a capsule lies along its y axis. Turn it with `rotation` to lay it down.
+- `BodyConfig.gravity_scale` multiplies world gravity for one body. It defaults to 1, including in older saves. Use 0 for weightlessness, 0.5 for half gravity or a negative value to rise. Nonfinite values count as 1. Try `samples/crates/run.sh --gravity`.
+- `BodyConfig.locks` stops a body from moving along or turning around chosen axes of the world. All six switches are off by default, including in older saves. With `turn_x`, `turn_y` and `turn_z` a crate slides but never tips over. Movement locks keep the chosen coordinates of `Body.position` fixed under pressure, blasts, joints and moving solids. When the centre of mass of a hull or compound lies away from that origin, a free turn can move the centre of mass along a locked axis. The locked components of a velocity set by the game stay zero. `set_pose` can still move the body. A body with `move_y` rests on nothing, so level ground gives it no friction. Try `samples/crates/run.sh --locks`.
 - `push` moves what is in the way of a character. It gives back where the character then stands. Set the position of the character to it, or the character walks into heavy bodies.
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
+- `add_force` pushes a body at its centre of mass in newtons, and `add_torque` turns it in newton metres about the axes of the world. Both act evenly through the whole next `step` and end with it, so call them before each step for a lasting push, such as a rocket or a propeller. Several calls before one step add up. Both wake a sleeping body. A solid that the game moves ignores them. A save keeps what waits for the next step. Try `samples/crates/run.sh --forces`.
+- Two surfaces that touch mix their friction as the square root of the product, and their bounciness as the larger value. `Material.friction_rule` and `Material.bounciness_rule` choose another rule: `.Average`, `.Smaller`, `.Larger` or `.Product` of the two values. Give ice `.Smaller`, and it stays slippery under rubber. When both bodies choose, the rule of the one that was added first decides, also after a save. The level has `Config.world_friction_rule` and `Config.world_bounciness_rule`, and counts as added first. A chosen friction rule also mixes the rolling resistance. On the level, that of the body counts alone. Try `samples/crates/run.sh --mixing`.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
 - A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
 - Fast bodies sweep against each other and static shapes. For large turns and reversals, the engine checks the solver's substeps. It checks for separation and a second impact even if two parts touched at the start. A very brief separation between probes can still be missed.
