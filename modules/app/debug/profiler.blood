@@ -15,6 +15,9 @@ priv struct Span {
     allocations: u64 = 0
     frame_allocations: u64 = 0
     has_run: bool = false
+    // It ran since the last `begin_frame`. `has_run` counts from the last table.
+    ran_in_frame: bool = false
+    times: TimeRing = TimeRing {}
 }
 
 struct ProfilerRow { name: str, depth: u64, mean: str, worst: str, allocations: str }
@@ -42,6 +45,11 @@ pub struct Profiler {
     priv recording_end_ns: u64 = 0
     priv submit_start_ns: u64 = 0
     priv submit_end_ns: u64 = 0
+    priv keeps_times: bool = false
+    priv skips_frame: bool = false
+    priv times_session: u64 = 0
+    // How many parts have a recorded time.
+    priv part_count: u64 = 0
     cpu_rows: Vec<ProfilerRow> = []
     gpu_rows: Vec<ProfilerRow> = []
 }
@@ -50,7 +58,99 @@ pub fn Profiler.new() -> Profiler { Profiler {} }
 
 pub fn Profiler.is_enabled(profiler: Profiler) -> bool { profiler.enabled }
 
-pub fn Profiler.set_enabled(mut profiler: Profiler, on: bool) { if on != profiler.enabled { profiler = Profiler { enabled: on } } }
+// The recorded times stay with their parts until `clear_times`. Everything else begins again.
+pub fn Profiler.set_enabled(mut profiler: Profiler, on: bool) {
+    if on == profiler.enabled { return }
+    let fresh = Profiler { enabled: on, times_session: profiler.times_session, part_count: profiler.part_count }
+    if profiler.part_count > 0 {
+        fresh.frame.times = std.mem.replace(mut profiler.frame.times, TimeRing {})
+        fresh.spans = std.mem.take(mut profiler.spans)
+        fresh.recording_spans = std.mem.take(mut profiler.recording_spans)
+        for i in 0..fresh.spans.len() { fresh.spans[i].restart() }
+        for i in 0..fresh.recording_spans.len() { fresh.recording_spans[i].restart() }
+    }
+    profiler = move fresh
+}
+
+priv fn Span.restart(mut span: Span) {
+    let times = std.mem.replace(mut span.times, TimeRing {})
+    span = Span { name: span.name.clone(), parent: span.parent, depth: span.depth, times: move times }
+}
+
+// Records the time of each processor part in each frame. A recording that starts again goes on with the same samples.
+pub fn Profiler.record_times(mut profiler: Profiler, on: bool) {
+    if on == profiler.keeps_times { return }
+    if on { profiler.set_enabled(true) }
+    profiler.keeps_times = on
+    // The parts of the current frame may have run before the start.
+    profiler.skips_frame = on
+}
+
+// The next `begin_frame` stores no times, because the game waited before it.
+pub fn Profiler.skip_frame(mut profiler: Profiler) { profiler.skips_frame = profiler.keeps_times }
+
+pub fn Profiler.records_times(profiler: Profiler) -> bool { profiler.keeps_times }
+
+pub fn Profiler.clear_times(mut profiler: Profiler) {
+    profiler.times_session += 1
+    profiler.part_count = 0
+    profiler.frame.times = TimeRing {}
+    for i in 0..profiler.spans.len() { profiler.spans[i].times = TimeRing {} }
+    for i in 0..profiler.recording_spans.len() { profiler.recording_spans[i].times = TimeRing {} }
+}
+
+// The recorded times of each part that has one. It sorts, so only the answer to a question calls it.
+// With `since` it sorts nothing: each part brings only the samples after that mark, and `RecordedTimes.join` of the reader measures them.
+pub fn Profiler.recorded_times(profiler: Profiler, has_samples: bool, since: Option<TimesMark>) -> RecordedTimes {
+    let known: Vec<u64> = if since is .Some(mark) && mark.session == profiler.times_session { mark.counts.clone() } else { [] }
+    let times = RecordedTimes { is_recording: profiler.keeps_times, session: profiler.times_session }
+    if profiler.frame.times.count > 0 { times.parts.push(profiler.frame.part_times(known)) }
+    append_part_times(profiler.spans, .None, known, mut times.parts)
+    append_part_times(profiler.recording_spans, .None, known, mut times.parts)
+    if since.is_some() { return times }
+    for i in 0..times.parts.len() {
+        times.parts[i].measure()
+        if !has_samples { times.parts[i].samples.clear() }
+    }
+    times
+}
+
+// The order of `append_child_rows`.
+priv fn append_part_times(spans: [Span], parent: Option<u64>, known: [u64], mut parts: Vec<PartTimes>) {
+    for i in 0..spans.len() {
+        if spans[i].parent != parent { continue }
+        if spans[i].times.count > 0 { parts.push(spans[i].part_times(known)) }
+        append_part_times(spans, .Some(i), known, mut parts)
+    }
+}
+
+priv fn Span.part_times(span: Span, known: [u64]) -> PartTimes {
+    let id = span.times.id
+    let count = span.times.count
+    let old = if id < known.len() { std.num.min(known[id], count) } else { 0 }
+    PartTimes { id, name: span.name.clone(), depth: span.depth, count, worst_ns: span.times.worst_ns, samples: span.times.newest(count - old) }
+}
+
+priv fn Profiler.keep_times(mut profiler: Profiler) {
+    if profiler.skips_frame {
+        profiler.skips_frame = false
+        return
+    }
+    let count = profiler.part_count
+    profiler.frame.keep_time(mut count)
+    for i in 0..profiler.spans.len() { profiler.spans[i].keep_time(mut count) }
+    for i in 0..profiler.recording_spans.len() { profiler.recording_spans[i].keep_time(mut count) }
+    profiler.part_count = count
+}
+
+priv fn Span.keep_time(mut span: Span, mut part_count: u64) {
+    if !span.ran_in_frame { return }
+    if span.times.count == 0 {
+        span.times.id = part_count
+        part_count += 1
+    }
+    span.times.add((std.f64.max(span.frame_time, 0.0) * 1.0e9).round().to_u64())
+}
 
 // Each `begin` needs one `end` in the same frame.
 pub fn Profiler.begin(mut profiler: Profiler, name: str) needs { std.sys.Clock } {
@@ -141,6 +241,7 @@ pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, g
         if seconds > 0.0 { has_timing = true }
         profiler.gpu_spans[index].add(seconds)
     }
+    if profiler.keeps_times { profiler.keep_times() }
     if profiler.recording && profiler.serial > 0 {
         let record = FrameRecord {
             game_time: profiler.game_time, had_look: profiler.had_look, render: profiler.render.take(), number: profiler.serial, cpu_us: micros(frame_time), gpu_us: micros(gpu_time)
@@ -217,6 +318,7 @@ priv fn ProfilerRow.text(row: ProfilerRow) -> str { "${"  ".repeat(row.depth)}${
 priv fn Span.add(mut span: Span, seconds: f64) {
     span.frame_time += seconds
     span.has_run = true
+    span.ran_in_frame = true
 }
 
 priv fn Span.finish_frame(mut span: Span) {
@@ -224,6 +326,7 @@ priv fn Span.finish_frame(mut span: Span) {
     span.worst_time = std.f64.max(span.worst_time, span.frame_time)
     span.frame_time = 0.0
     span.frame_allocations = 0
+    span.ran_in_frame = false
 }
 
 priv fn Profiler.update_rows(mut profiler: Profiler) {
@@ -272,6 +375,14 @@ priv fn milliseconds_text(seconds: f64) -> str {
 pub fn Profiler.start_history(mut profiler: Profiler) -> u64 {
     profiler.recording = true
     profiler.serial + 1
+}
+
+// Ends the history but not the measuring, for a recording of times that goes on.
+pub fn Profiler.stop_history(mut profiler: Profiler) {
+    profiler.recording = false
+    profiler.history.clear()
+    profiler.serial = 0
+    profiler.render = .None
 }
 
 pub fn Profiler.keeps_history(profiler: Profiler) -> bool { profiler.enabled && profiler.recording }
