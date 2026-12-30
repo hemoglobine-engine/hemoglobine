@@ -1,0 +1,203 @@
+namespace minimize_replay
+
+priv const HELP: str = """
+minimize_replay REPLAY SHORT (--failure TEXT | --crash) [--jobs N] [--seconds N] -- GAME [OPTIONS]
+  Shortens the replay file REPLAY as long as GAME fails in the same way, and writes the result to SHORT.
+  Each attempt starts GAME anew without a window, with OPTIONS, --play and --script.
+  Leave --play, --script and --record out of OPTIONS. The minimizer supplies each attempt.
+  --failure TEXT  the failure is a line of the game's error output that holds TEXT
+  --crash         the failure is the crash in which REPLAY ends. REPLAY can also be
+                  the file with the ending .part that a crashed recording leaves
+  --jobs N        plays N attempts at the same time. 4 without this option
+  --seconds N     stops an attempt after N seconds. 120 without this option
+  SHORT.cut takes the replay up to the failing step, before the search takes steps out.
+  An attempt that ends in another way, or crashes in another place, does not count.
+  An attempt that takes too long is played once more alone. If it takes too long
+  again, the search ends, and SHORT takes the shortest replay so far.
+  Exit status: 0 with a short replay, 1 when REPLAY does not fail like that,
+  2 for a wrong call or file, 3 when an attempt took too long twice.
+"""
+
+// No source. A small picture makes the attempts quick, and no rule of a game reads it.
+priv const PICTURE: str = "320x200@1"
+priv const DEFAULT_JOBS: u64 = 4
+priv const DEFAULT_SECONDS: u64 = 120
+// What Blood prints when a program crashes: the line of a trap, or the line of a signal and a backtrace with a line for each function.
+priv const TRAP_MARK: str = "blood trap: "
+priv const SIGNAL_MARK: str = "blood crash: "
+priv const FRAME_MARK: str = "  #"
+
+priv struct Problem { message: str }
+
+priv struct Order {
+    replay: str
+    short: str
+    // Empty for a crash.
+    failure: str = ""
+    is_crash: bool = false
+    jobs: u64 = DEFAULT_JOBS
+    seconds: u64 = DEFAULT_SECONDS
+    game: Vec<str> = []
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(order) = Order.read(std.os.args()) else {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    try { return order.run()? } catch {
+        Problem { message } => std.sys.Stdio.eprintln("minimize_replay: $message")
+        std.sys.IoError { path, kind, .. } => std.sys.Stdio.eprintln("minimize_replay: $path: ${kind.message()}")
+    }
+    2
+}
+
+priv fn Order.read(words: [str]) -> Option<Order> {
+    let split = words.find_index({ word => word == "--" })?
+    if split < 3 || split + 1 == words.len() { return .None }
+    let order = Order { replay: words[0].clone(), short: words[1].clone(), game: [word.clone() for word in words[split + 1..]] }
+    // The game reads the first --play. A caller's replay would replace every attempt.
+    for option in order.game[1..] {
+        if option == "--play" || option == "--script" || option == "--record" { return .None }
+    }
+    let i: u64 = 2
+    while i < split {
+        if words[i] == "--crash" {
+            order.is_crash = true
+            i += 1
+            continue
+        }
+        if i + 1 == split { return .None }
+        let value = words[i + 1].clone()
+        match words[i] {
+            "--failure" => { order.failure = move value }
+            "--jobs" => { order.jobs = read_count(value)? }
+            "--seconds" => { order.seconds = read_count(value)? }
+            _ => { return .None }
+        }
+        i += 2
+    }
+    if order.is_crash == (order.failure != "") { .None } else { .Some(move order) }
+}
+
+priv fn read_count(text: str) -> Option<u64> { if (try { std.num.parse_u64(text)? }).ok() is .Some(count) && count > 0 { .Some(count) } else { .None } }
+
+priv fn Order.run(order: Order) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let recording = replay.Recording.recover(order.replay) catch { error => fail Problem { message: "${order.replay}: ${error.message()}" } }
+    // Keep the original replay available even if the same file has another name.
+    let source = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(order.replay))?
+    for path in [order.short.clone(), "${order.short}.cut"] {
+        if !std.sys.Fs.exists(path)? { continue }
+        let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if source.dev == target.dev && source.inode == target.inode && source.inode_hi == target.inode_hi {
+            fail Problem { message: "$path is the original replay. Give a different name for the short one." }
+        }
+    }
+    let (start_number, before) = (recording.start_number, recording.inputs.len())
+    let first = order.play([replay.Recording { start_number, inputs: recording.inputs.clone() }])?
+    let wanted: view std.sys.Output = first[0]
+    if wanted.timed_out { fail Problem { message: "The replay takes longer than ${order.seconds} seconds." } }
+    if !order.is_failure(wanted) {
+        say(if order.is_crash { "The game does not crash in this replay." } else { "The failure does not happen in this replay: ${order.failure}" })?
+        return 1
+    }
+    let runs: u64 = 1
+    let minimizer = replay.Minimizer.new(move recording)
+    let has_cut = false
+    loop {
+        if !has_cut && minimizer.has_failing_step() {
+            has_cut = true
+            minimizer.recording.save("${order.short}.cut")?
+            say("The failure happens in step ${minimizer.recording.inputs.len()} of $before. The replay up to it: ${order.short}.cut")?
+        }
+        if minimizer.is_done() { break }
+        let attempts = minimizer.next_attempts(order.jobs)
+        let outputs = order.play(attempts)?
+        runs += attempts.len()
+        let known = minimizer.recording.inputs.len()
+        let answers: Vec<bool> = []
+        for i in 0..attempts.len() {
+            if outputs[i].timed_out {
+                // The other attempts can have slowed it down.
+                let alone = order.play([replay.Recording { start_number, inputs: attempts[i].inputs.clone() }])?
+                runs += 1
+                if alone[0].timed_out {
+                    minimizer.recording.save(order.short)?
+                    say("An attempt with ${attempts[i].inputs.len()} steps took longer than ${order.seconds} seconds twice, so the search ends here. Give it more time with --seconds.")?
+                    say("The shortest replay so far has $known steps: ${order.short}. Single steps may still be needless.")?
+                    return 3
+                }
+                answers.push(order.is_same(alone[0], wanted))
+            } else { answers.push(order.is_same(outputs[i], wanted)) }
+            // The minimizer takes the first one that fails and drops the rest.
+            if answers[i] { break }
+        }
+        minimizer.take_answers(answers)
+        let length = minimizer.recording.inputs.len()
+        if length < known { std.sys.Stdio.eprintln("$length steps still fail") }
+    }
+    minimizer.recording.save(order.short)?
+    say("Before: $before steps. After: ${minimizer.recording.inputs.len()} steps. The game ran $runs times. The short replay: ${order.short}")?
+    0
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+
+// Plays each recording in a process of its own, so a crash ends only that attempt.
+priv fn Order.play(order: Order, recordings: [replay.Recording]) -> Vec<std.sys.Output> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = []
+    // Each file belongs to this batch. No caller's file can be mistaken for an attempt.
+    let paths: Vec<str> = []
+    defer { for i in 0..paths.len() { let _ = try std.sys.Fs.remove(paths[i]) } }
+    for i in 0..recordings.len() {
+        let file = std.fs_ops.TempFile.create("hemoglobine-replay")?
+        paths.push(file.path())
+        let written = try { file.write_all(recordings[i].encode())? }
+        std.fs_ops.TempFile.close(move file)?
+        written?
+        let command = std.sys.command("/usr/bin/env")
+        if std.sys.Env.var("HEMOGLOBINE_PICTURE").is_none() { std.sys.arg(mut command, "HEMOGLOBINE_PICTURE=$PICTURE") }
+        for word in order.game { std.sys.arg(mut command, word) }
+        // The replay ends the run. The script only keeps the window away, and one second for each step is long enough for it.
+        for word in ["--play", paths[i].clone(), "--script", "wait ${recordings[i].inputs.len() + 1}"] { std.sys.arg(mut command, word) }
+        std.sys.timeout(mut command, order.seconds * 1_000_000_000)
+        commands.push(move command)
+    }
+    std.sys.run_batch(commands, order.jobs)?
+}
+
+priv fn Order.is_failure(order: Order, output: std.sys.Output) -> bool {
+    if order.is_crash { output.status is .Signal { .. } || crash_place(output) != "" } else { output.stderr.contains(order.failure) }
+}
+
+// The same failure also ends the program in the same way, with the same exit status and in the same place.
+priv fn Order.is_same(order: Order, output: std.sys.Output, wanted: std.sys.Output) -> bool {
+    !output.timed_out && order.is_failure(output) && output.status == wanted.status && crash_place(output) == crash_place(wanted)
+}
+
+// What tells one crash from another: the name and the place of a trap, or the signal and the functions of the backtrace. The values behind the
+// place of a trap and all addresses can differ between two runs of the same crash.
+priv fn crash_place(output: std.sys.Output) -> str {
+    let names: Vec<str> = []
+    for line in output.stderr.lines() {
+        if line.contains(TRAP_MARK) { return text_before(line, ": index ") }
+        if line.contains(SIGNAL_MARK) { names.push(text_before(line, " addr=")) }
+        if names.is_empty() || !line.starts_with(FRAME_MARK) { continue }
+        let name = function_name(line)
+        // An endless recursion does not always end at the same depth.
+        if !names.contains(name) { names.push(name) }
+    }
+    std.text.join(names, ", ")
+}
+
+// `  #3 crates.Game.step (0x1042a8f10)` gives `crates.Game.step`. Without a name, a line holds only an address.
+priv fn function_name(line: str) -> str {
+    let text = text_before(line.trim(), " (0x")
+    let name = "${text[(text.find(" ") ?? text.len())..].trim()}"
+    if name == "" || name.starts_with("0x") { "?" } else { name }
+}
+
+priv fn text_before(text: str, mark: str) -> str {
+    let end = text.find(mark) ?? text.len()
+    "${text[..end]}"
+}
