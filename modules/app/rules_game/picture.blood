@@ -6,15 +6,23 @@ priv const GROUND_THICKNESS: f32 = 1.0
 priv const SHADOW_SHARE: f32 = 0.6
 
 // The instances of a game: its ground, one for each thing of the level in the order of `GameFiles.placed`, and one for each actor of this picture.
-struct Picture { models: KindModels, fixed: model_renderer.InstanceSet, things: Vec<(u64, model_renderer.InstanceHandle)>, actors: model_renderer.InstanceSet }
+// A thing that is a character has no instance and stands in `people`.
+struct Picture { models: KindModels, fixed: model_renderer.InstanceSet, things: Vec<(u64, Option<model_renderer.InstanceHandle>)>, people: Vec<Standing> = [], actors: model_renderer.InstanceSet }
 
-// The model of each kind, or nothing for a plain shape. Each load of the files has a number, so the models of two loads can be there at once.
-struct KindModels { number: u64, handles: Vec<Option<model_renderer.ModelHandle>> = [], priv groups: Vec<str> = [] }
+// A character of the level. `thing` counts through `GameFiles.placed`, and its place in the list is its place in `Renderer.characters`.
+@derive(Copy) struct Standing { thing: u64, clip: Option<skeleton.Clip> }
+
+// The skin gives the matrices, and `model` is its place on the graphics card.
+struct KindSkin { model: u64, skin: character_mesh.Imported }
+
+// The model or the skin of each kind, or nothing for a plain shape. Each load of the files has a number, so the models of two loads can be there at once.
+struct KindModels { number: u64, handles: Vec<Option<model_renderer.ModelHandle>> = [], skins: Vec<Option<KindSkin>> = [], priv groups: Vec<str> = [] }
 
 // It takes a moment. When a model has a fault, none of this load stays.
 fn KindModels.load(mut app: application.App, files: GameFiles, folder: str, number: u64, mut watched: Vec<OptionalWatch>) -> KindModels needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
     let models = KindModels { number }
     for look in files.kinds.looks {
+        let skin: Option<KindSkin> = .None
         let handle: Option<model_renderer.ModelHandle> = match look.body {
             .Shape { .. } => .None
             .Model { file } => {
@@ -36,10 +44,37 @@ fn KindModels.load(mut app: application.App, files: GameFiles, folder: str, numb
                 models.groups.push(group)
                 .Some(loaded[0])
             }
+            .Character { file } => {
+                let loaded = load_skin(mut app, "$folder/$file", mut watched) catch {
+                    std.sys.IoError { kind, path: place } => {
+                        models.unload(mut app)
+                        fail std.sys.IoError { kind, path: place }
+                    }
+                    platform.GpuError { message } => {
+                        models.unload(mut app)
+                        fail platform.GpuError { message }
+                    }
+                }
+                skin = move loaded
+                .None
+            }
         }
         models.handles.push(handle)
+        models.skins.push(move skin)
     }
     models
+}
+
+// Characters need Metal. Without it they are not visible, and the rest of the level is.
+priv fn load_skin(mut app: application.App, path: str, mut watched: Vec<OptionalWatch>) -> Option<KindSkin> needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    if app.has_harness() { watch_file(mut watched, path.clone()) }
+    if !app.renderer.character_draws.available() { return .None }
+    let skin = character_mesh.Imported.load(path) catch {
+        std.sys.IoError { kind, path: place } => fail std.sys.IoError { kind, path: place }
+        data_tables.DataError { message } => fail platform.GpuError { message }
+    }
+    let model = app.renderer.character_draws.import_skin(app.renderer.gpu, skin)
+    .Some(KindSkin { model, skin: move skin })
 }
 
 // A shared material reads its maps relative to the project. Embedded maps stay beside the model.
@@ -67,9 +102,12 @@ priv fn GameFiles.load_kind(files: GameFiles, mut app: application.App, group: s
     app.renderer.load_models(group, [move mesh], textures, true)?
 }
 
+// No instance and no character may name a model of this load any more.
 priv fn KindModels.unload(mut models: KindModels, mut app: application.App) needs { platform.Rt } {
     for group in models.groups { app.renderer.unload_models(group) }
     models.groups.clear()
+    for skin in models.skins { if skin is .Some(known) { app.renderer.character_draws.release(known.model) } }
+    models.skins.clear()
 }
 
 fn Picture.new(mut app: application.App, files: GameFiles, move models: KindModels) -> Picture {
@@ -84,30 +122,48 @@ fn Picture.new(mut app: application.App, files: GameFiles, move models: KindMode
         })
     }
     for placed in files.placed { picture.things.push((placed.id, picture.add_thing(mut app, files, placed))) }
+    picture.place_people(mut app, files)
     picture
 }
 
-priv fn Picture.add_thing(picture: Picture, mut app: application.App, files: GameFiles, placed: PlacedThing) -> model_renderer.InstanceHandle {
+priv fn Picture.add_thing(picture: Picture, mut app: application.App, files: GameFiles, placed: PlacedThing) -> Option<model_renderer.InstanceHandle> {
+    if files.kinds.looks[placed.look].body is .Character { .. } { return .None }
     let handle = app.renderer.instances.add(new_instance(files.kinds.looks[placed.look], picture.models.handles[placed.look], app.renderer.shapes, placed.position, placed.rotation, placed.scale))
     app.label(handle, placed.name)
-    handle
+    .Some(handle)
+}
+
+// Only the picture fills the list of the renderer, so each character keeps its place in it until the level changes.
+priv fn Picture.place_people(mut picture: Picture, mut app: application.App, files: GameFiles) {
+    let people: Vec<Standing> = []
+    app.renderer.characters.clear()
+    for i in 0..files.placed.len() {
+        let placed: view PlacedThing = files.placed[i]
+        let .Some(kind) = picture.models.skins[placed.look] else { continue }
+        let clip: Option<skeleton.Clip> = if placed.clip == "" { .None } else { kind.skin.find_clip(placed.clip) }
+        app.renderer.characters.push(character_renderer.CharacterInstance { model: kind.model, matrices: [], size: std.f32.max(placed.scale.x, std.f32.max(placed.scale.y, placed.scale.z)) })
+        app.label_character(people.len(), placed.name)
+        people.push(Standing { thing: i, clip })
+    }
+    picture.people = move people
 }
 
 // Shows the things as they stand now. `before` are those that the picture shows. What did not change keeps its instance.
 fn Picture.follow(mut picture: Picture, mut app: application.App, before: [PlacedThing], files: GameFiles) {
     let old_places: Map<u64, u64> = Map.new()
     for i in 0..before.len() { old_places.insert(before[i].id, i) }
-    let things: Vec<(u64, model_renderer.InstanceHandle)> = []
+    let things: Vec<(u64, Option<model_renderer.InstanceHandle>)> = []
     for placed in files.placed {
-        let kept: Option<model_renderer.InstanceHandle> = .None
+        let kept: Option<u64> = .None
         if old_places.lookup(placed.id) is .Some(i) { if before[i].stands_like(placed) {
-            kept = .Some(picture.things[i].1)
+            kept = .Some(i)
             let _ = old_places.remove(placed.id)
         } }
-        things.push((placed.id, if kept is .Some(handle) { handle } else { picture.add_thing(mut app, files, placed) }))
+        things.push((placed.id, if kept is .Some(i) { picture.things[i].1 } else { picture.add_thing(mut app, files, placed) }))
     }
-    for i in 0..before.len() { if old_places.contains(before[i].id) { app.renderer.instances.remove(picture.things[i].1) } }
+    for i in 0..before.len() { if old_places.contains(before[i].id) { if picture.things[i].1 is .Some(handle) { app.renderer.instances.remove(handle) } } }
     picture.things = move things
+    picture.place_people(mut app, files)
 }
 
 priv fn PlacedThing.stands_like(placed: PlacedThing, other: PlacedThing) -> bool { placed.look == other.look && placed.position == other.position && placed.rotation == other.rotation && placed.scale == other.scale }
@@ -115,8 +171,10 @@ priv fn PlacedThing.stands_like(placed: PlacedThing, other: PlacedThing) -> bool
 fn Picture.clear(mut picture: Picture, mut app: application.App) needs { platform.Rt } {
     picture.fixed.clear(mut app.renderer.instances)
     picture.actors.clear(mut app.renderer.instances)
-    for (_, handle) in picture.things { app.renderer.instances.remove(handle) }
+    for (_, thing) in picture.things { if thing is .Some(handle) { app.renderer.instances.remove(handle) } }
     picture.things.clear()
+    app.renderer.characters.clear()
+    picture.people.clear()
     picture.models.unload(mut app)
 }
 
@@ -128,13 +186,17 @@ priv fn new_instance(look: levels.KindLook, model: Option<model_renderer.ModelHa
             model_renderer.ModelInstance { model: handle, position: position.add(rotation.mul_vec3(math.Vec3.new(0.0, whole.y * 0.5, 0.0))), rotation, axis_scale: whole, tint: model_renderer.Tint.from_hex(look.color), edge_bands: look.edge_bands }
         }
         .Model { .. } => model_renderer.ModelInstance { model: model ?? shapes.box, position, rotation, axis_scale: scale, edge_bands: look.edge_bands }
+        // `Renderer.characters` draws it.
+        .Character { .. } => model_renderer.ModelInstance { model: shapes.box, position, rotation, axis_scale: scale, is_visible: false }
     }
 }
 
 // The actor as its kind or as a plain shape, in the size that the rules give it.
 priv fn Picture.actor_instance(picture: Picture, files: GameFiles, shapes: flat_renderer.Shapes, actor: game_rules.Actor, position: math.Vec3) -> model_renderer.ModelInstance {
     let rotation = math.Quat.from_rotation_y(actor.turn * std.f32.PI / 180.0)
-    let .Some(kind) = files.kinds.find(actor.look) else {
+    // The rules name no clip for an actor, so one with the look of a character is a plain shape.
+    let known: Option<u64> = if files.kinds.find(actor.look) is .Some(i) && !(files.kinds.looks[i].body is .Character { .. }) { .Some(i) } else { .None }
+    let .Some(kind) = known else {
         let shape = if actor.look == "ball" { shapes.sphere } else if actor.look == "cylinder" { shapes.cylinder } else { shapes.box }
         return model_renderer.ModelInstance { model: shape, position: position.add(math.Vec3.new(0.0, actor.size.y * 0.5, 0.0)), rotation, axis_scale: actor.size, tint: model_renderer.Tint.from_hex(ACTOR_COLOR), is_moving: true }
     }
@@ -153,7 +215,8 @@ priv fn share(part: f32, whole: f32) -> f32 { if whole > 0.0 { part / whole } el
 // The rules hide things, and so does a person who works on the level.
 fn Picture.show<S: std.Storable>(mut picture: Picture, mut app: application.App, files: GameFiles, editor: level_editor.Editor<str, std.json.Value>, round: Round<S>, land: Option<TerrainPicture>, fraction: f32) {
     for i in 0..picture.things.len() {
-        let (id, handle) = picture.things[i]
+        let (id, instance) = picture.things[i]
+        let .Some(handle) = instance else { continue }
         if files.placed[i].movement is .Some(track) {
             let placed: view PlacedThing = files.placed[i]
             let foot = files.world.movements[track].position
@@ -167,6 +230,26 @@ fn Picture.show<S: std.Storable>(mut picture: Picture, mut app: application.App,
         }
         let is_visible = !round.shown.hidden.contains(id) && !editor.is_hidden(levels.ItemId { number: id })
         if app.renderer.instances.get(handle).is_visible != is_visible { app.renderer.instances.update(handle) { mut thing => thing.is_visible = is_visible } }
+    }
+    // The clips run between the same two steps as the actors.
+    let seconds = (round.seconds + (fraction - 1.0).to_f64() * app.steps.seconds.to_f64()).to_f32()
+    for k in 0..picture.people.len() {
+        let person = picture.people[k]
+        let placed: view PlacedThing = files.placed[person.thing]
+        let .Some(kind) = picture.models.skins[placed.look] else { continue }
+        let position = if placed.movement is .Some(track) { files.world.movements[track].position } else { placed.position }
+        let is_held = if placed.movement is .Some(track) { files.world.movements[track].editing } else { false }
+        let acts = if is_held { Option<stage_character.Frame>.None } else { files.timeline.moment(placed.id, kind.skin, round.seconds.to_f32()) }
+        if acts is .Some(moment) {
+            kind.skin.place_pose(moment.pose, moment.root.position, moment.root.rotation, math.Vec3.splat(moment.root.size), mut app.renderer.characters[k].matrices)
+            app.renderer.characters[k].size = moment.root.size
+        } else {
+            kind.skin.place(person.clip, seconds, position, placed.rotation, placed.scale, mut app.renderer.characters[k].matrices)
+            app.renderer.characters[k].size = std.f32.max(placed.scale.x, std.f32.max(placed.scale.y, placed.scale.z))
+        }
+        let is_visible = !round.shown.hidden.contains(placed.id) && !editor.is_hidden(levels.ItemId { number: placed.id })
+        app.renderer.characters[k].is_visible = is_visible
+        app.renderer.characters[k].casts_shadow = is_visible
     }
     let shapes = app.renderer.shapes
     picture.actors.begin()
