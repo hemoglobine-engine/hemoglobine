@@ -40,6 +40,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
 ```zsh
 samples/hello/run.sh                                  # shows it
 tools/editor.sh                                       # "New project" starts with an empty level and a movable player
+tools/new_project.sh "My Game"                        # the same from a terminal
 ```
 
 [`docs/new_game.md`](new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
@@ -53,7 +54,7 @@ tools/editor.sh                                       # the editor: a native win
 tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
 ```
 
-The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Project creation, manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
 
 ## Modules
 
@@ -185,7 +186,7 @@ An agent that opens a picture must review it before it works on. [`docs/picture_
 
 ## Use it in a game
 
-"New project" in the editor does all of this for a new game. For a game that exists:
+"New project" in the editor and `tools/new_project.sh` do all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:
