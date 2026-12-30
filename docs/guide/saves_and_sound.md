@@ -58,6 +58,7 @@ The reader refuses newer versions, missing or conflicting fields, invalid JSON, 
 - `Cue.priority` protects a sound. When many sounds play, one of a higher priority keeps its loudness, and the others go down. It also keeps its voice.
 - `Cue.min_interval` and `Cue.max_voices` limit one sound, for example the hits of a shotgun or the steps of a crowd. Without them a sound has no limit of its own.
 - `game_audio.PrototypeSound` has made sounds for a first version: click, step, shot, hit, alarm, jump, bounce, pickup, success and fail. `game_audio.ToneSynth` makes others from a list of notes.
+- `game_audio.WaveformSynth` describes a whole sound with a few numbers: one of five waveforms (sine, square, saw, triangle or noise), a start and an end pitch, a length, a volume, an attack time and a fade. A second wave can bend the tone. Noise, a low pass and overdrive are optional. Use it as `.Waveform(game_audio.WaveformSynth { waveform: .Square, start_frequency: 988.0, end_frequency: 1319.0 })` in a sound effect, a loop or a playlist. The same recipe and seed always give the same samples, and each sound starts and ends in silence. `samples/tunes` writes one sound of each form with `--waves FOLDER`.
 - `game_audio.PrototypeLoop` has loops for an engine, a skid and rain. Give the engine to `Setup.add_engine_sound` with `PrototypeLoop.engine_sound()`, and the others to `Setup.add_loop` as `game_audio.LoopedSound { source: game_audio.PrototypeLoop.source(.Rain) }`.
 - `game_audio.Gearbox` makes an engine sound like a car. Call `gearbox.step(speed, throttle, seconds)` in each step, and pass `gearbox.engine_state(vehicle, sound, position)` to `app.set_engine_sounds`.
 - The player hears from the camera position and its right and up directions in `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
@@ -69,9 +70,25 @@ The reader refuses newer versions, missing or conflicting fields, invalid JSON, 
 - The app also offers the moving sound and wall calls above. Use `App.set_sound_zones` and `App.set_sound_opening` for rooms and doors, and `App.set_listening` for headphones.
 - For a moving file, give `game_audio.StreamConfig` a space or a group with a space. Call `app.place_stream(stream, place)` before `app.play_stream(stream, path)` and as it moves. `app.set_stream` changes the gain, speed and low pass. A stereo file stays stereo unless it has a place in space.
 - Pass `true` as the last argument of `app.play_stream(stream, path, position, true)` to loop a file. For an exact region use `app.prepare_stream` with a `game_audio.FileLoop` in frames of the original file. The first frame is included and the end frame is excluded. The file worker repeats short regions to fill its buffer without a gap.
+- On a Mac the engine decodes `.ogg` files with Ogg Vorbis itself, in small pieces while they play. They have one or two channels and any rate, and they seek and loop like the other music files. It reads the whole file once when it opens. The refusal of a damaged, cut off or empty file, and of one with more channels, has its own reason. Streams that follow each other in one file must have the same rate and channels.
+- The log names each music file that cannot open, with the reason. Without the app, `Player.take_file_problems` gives the same text.
+- A game that ships the engine names the copyright of the decoder. The texts are in `modules/foundation/platform/vorbis/libogg/COPYING` and `modules/foundation/platform/vorbis/libvorbis/COPYING`.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
+- `app.sound_cost()` gives the time that the last block of sound took, the longest time since the sound started, and the number of blocks that took longer to make than they play. It gives nothing without a sound output and before the first block. The tab Speed of the editor and the command `profile` show the same values.
 
 Call `setup.duck_under(music_group, speech_group)` to lower a group under dialogue. Both groups must already exist. The optional `game_audio.Ducking` settings use a threshold in dB, a positive reduction in dB and attack, hold and release times in seconds.
+
+### Speech that the game makes
+
+`setup.add_speech(.Some(music_group), .Some(ambience_group))` adds one channel for raw speech, such as a made voice. It returns the group of the channel, and `app.set_group_volume` sets its volume. While a line sounds, music goes down to 42% and ambience to 55% of their volume. Both fall within 200 ms and come back within 700 ms, and a silent place in the line does not bring them up.
+
+- `app.speak(samples)` takes the next piece, as mono samples at 48 kHz, and returns how many it took. Up to 4 seconds can wait. Give the rest again in a later frame. Pieces that come in time play as one line, and a piece that comes late leaves a gap.
+- `app.speech_left()` gives the seconds that still wait.
+- `app.cut_speech()` fades the line out within 50 ms and drops the rest of it. What you pass to `app.speak` after that call starts when the fade is over.
+- `app.pause_speech()` fades the line out within 30 ms, and `app.resume_speech()` goes on with the next sample. The channel stays paused after a cut.
+- `app.speech_loudness()` gives the loudness of the line from 0 to 1, for example to move a mouth. The volume of the group does not change it.
+
+Spoken files still play as streams or sounds. Lower other groups under them with `duck_under`.
 
 ### An impulse response for a group
 
