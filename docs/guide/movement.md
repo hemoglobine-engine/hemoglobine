@@ -244,6 +244,15 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
 - A `Contact` holds a hand, a foot or a site at a place in the world. Give the place anew in each step, and the hand follows it. When the place is out of reach, the hand stays behind and no bone gets longer.
 - With `root_motion`, an action moves the body. Read `body.position` after `step`.
 - A `HeldProp` holds a prop with one hand or two. `animations.two_handed_prop` takes the places of the hands from a clip. When the prop of the game has another shape than the one in the clip, give the result and a `grip.Prop` with the shapes to `animations.fit_hold`: it lays both palms on the surface and closes the fingers until they touch. Do that once when the prop is loaded, it takes about 1 ms for each hand. In a step the fingers only take the stored angles. When the next hold has the same `id`, the hands go over to it.
+- A hand that swings into a wall comes out of it along the normal of the wall, and the arm bends after it. Tell the animator the walls with the second method of `Ground`:
+
+  ```blood
+  fn find_walls(level: Level, center: math.Vec3, radius: f32, mut hits: Vec<interfaces.WorldHit>) {
+      interfaces.WorldQueries.find_overlaps(level.world, .Sphere { radius }, center, interfaces.SOLID_LAYER, mut hits)
+  }
+  ```
+
+  Without it no hand is moved, and a hand that touches nothing keeps its pose exactly. `body.output.hand_walls` has one row for each hand: `pushed`, the overlap of the clip in `depth` and what is left of it in `overlap`, in metres. The push changes the picture only: `body.position` and the next step know nothing of it. A hand that a `Contact` holds stays where the contact puts it. `body.keeps_out_of_walls = false` turns the push off and still measures `depth`.
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
@@ -288,6 +297,7 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
 - `add_force` pushes a body at its centre of mass in newtons, and `add_torque` turns it in newton metres about the axes of the world. Both act evenly through the whole next `step` and end with it, so call them before each step for a lasting push, such as a rocket or a propeller. Several calls before one step add up. Both wake a sleeping body. A solid that the game moves ignores them. A save keeps what waits for the next step. Try `samples/crates/run.sh --forces`.
 - Two surfaces that touch mix their friction as the square root of the product, and their bounciness as the larger value. `Material.friction_rule` and `Material.bounciness_rule` choose another rule: `.Average`, `.Smaller`, `.Larger` or `.Product` of the two values. Give ice `.Smaller`, and it stays slippery under rubber. When both bodies choose, the rule of the one that was added first decides, also after a save. The level has `Config.world_friction_rule` and `Config.world_bounciness_rule`, and counts as added first. A chosen friction rule also mixes the rolling resistance. On the level, that of the body counts alone. Try `samples/crates/run.sh --mixing`.
+- `Material.torsional_friction` brakes the spin of a body on the spot, such as a top. It works for every shape and is 0 by default. The brake grows with the pressure at the contact and with the distance from there to the centre of mass. It does not slow a ball that only rolls. Between two bodies the values mix by the friction rule, so without a chosen rule a body with 0 takes the brake away. On the level, the value of the body counts alone. `rolling_resistance` also brakes a spin on the spot, but only that of balls, capsules and cylinders. Set it to 0 to set the two apart. Try `samples/crates/run.sh --torsion`.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
 - A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
 - Fast bodies sweep against each other and static shapes. For large turns and reversals, the engine checks the solver's substeps. It checks for separation and a second impact even if two parts touched at the start. A very brief separation between probes can still be missed.
