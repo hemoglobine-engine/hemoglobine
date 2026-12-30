@@ -1,12 +1,19 @@
-"""CHECK-5 and WORK-12. Exercise the unchanged body checker on isolated copies."""
+"""CHECK-5 and WORK-12. Exercise the unchanged body checker on isolated copies, and plant the faults for the gates of the engine.
+
+  tools/compendium_faults.py --book BOOK WALK...           six faults in each walk and in the walk of the book
+  tools/compendium_faults.py --motion motion.json          the four faults of CHECK-5 in copies of one export of a walk
+  tools/compendium_faults.py --clip FILE.clip --out DIR    copies of a clip, each with one fault, and what the gate must say about it.
+                                                           With --gates STUDIO the gate answers at once, without an editor
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
-from compendium import check_motion, invoke, unpack
+from compendium import ROOT, check_motion, invoke, unpack
 
 
 def swap(motion):
@@ -85,12 +92,91 @@ def exercise(code, source, pool):
         print(f"{source.name} {name} FAIL {hit} {failures[hit]}", flush=True)
 
 
+def four(source):
+    """CHECK-5: swapped sides, all points 3 cm lower, one ankle moved by 10 % of the way, one lost frame of one leg."""
+    code = ROOT / "docs/animation-compendium/code"
+    missed = 0
+    for fault in (None, swap, lower, displace, omit):
+        motion = json.loads(source.read_bytes())
+        expected = fault(motion) if fault else ()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "motion.json"
+            path.write_text(json.dumps(motion, allow_nan=False))
+            failures = {gate: text for status, gate, text in check_motion(code, path, False) if status == "FAIL"}
+        if fault is None:
+            if failures:
+                raise ValueError(f"{source}: existing failures {list(failures)}, need a passing control")
+            continue
+        wanted = expected if isinstance(expected, tuple) else (expected,)
+        hit = next((gate for gate in wanted if gate in failures), None)
+        # Any FAIL shows that the file cannot pass with this fault. The gate that the rule means is named beside it.
+        missed += not failures
+        print(f"{'CAUGHT' if failures else 'MISSED'} {fault.__name__}: {hit or next(iter(failures), 'no gate')} {failures.get(hit) or next(iter(failures.values()), '')}, wanted {' or '.join(wanted)}", flush=True)
+    return 1 if missed else 0
+
+
+def answers(studio, path, kind, names):
+    """What `run.sh gates` says about one file, and whether it is the planted fault. None names a clean file."""
+    from animation_editor.collision import names_layer
+    done = subprocess.run([studio, "gates", path.resolve()], cwd=ROOT / "samples/studio", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    said = done.stdout.strip()
+    if kind is None:
+        return done.returncode == 0, said
+    hits = [line for line in said.splitlines() if kind in line and all(name in line or kind == "crossing" and names_layer(line, name) for name in names)]
+    return done.returncode == 1 and bool(hits), (hits or said.splitlines() or [f"exit {done.returncode}"])[0].strip()
+
+
+def plant_clip(source, skeleton, out, capsules, studio):
+    """One copy of the clip for each gate of the engine and for each class of pairs. Nothing here says that a gate works: that is what the editor or the game answers about the copies."""
+    from animation_editor import plant, shapes
+    from animation_editor.rig import Clip, Skeleton
+    rig = Skeleton(skeleton)
+    shapes.load(rig, ROOT / "out/plan-28/cache", capsules)
+    clean = Clip(source)
+    if clean.width != len(rig.dofs):
+        raise ValueError(f"{source} has {clean.width} joint angles and {skeleton} has {len(rig.dofs)}")
+    out.mkdir(parents=True, exist_ok=True)
+    cases = {case: (lambda clip, own=own: own(rig, clip)) for case, own in plant.PLANTS.items()}
+    for pair in plant.pair_classes(rig):
+        cases["cross_" + "_".join(pair)] = lambda clip, pair=pair: plant.crossing(rig, clip, pair)
+    missed = 0
+    if studio:
+        right, said = answers(studio, source, None, [])
+        if not right:
+            raise ValueError(f"{source} is no clean control: {said[:300]}")
+    for case, fault in cases.items():
+        copy = plant.copy_of(clean)
+        kind, names, at, value = fault(copy)
+        path = plant.write(copy, out, f"plan28_{case}")
+        weak = kind == "crossing" and value <= 0.01 * rig.height
+        missed += weak
+        if studio:
+            right, said = answers(studio, path, kind, names)
+            missed += not right
+            print(f"{'CAUGHT' if right else 'MISSED'} {case}: wanted {kind} {' '.join(names)} at {at:.3f} s, the gate says {said[:200]}", flush=True)
+            continue
+        print(f"{path} the gate must say {kind} {' '.join(names)} at {at:.3f} s, planted {value:.4g}{', LESS THAN THE LIMIT OF GATE-14' if weak else ''}", flush=True)
+    return 1 if missed else 0
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--book", type=Path, required=True)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--book", type=Path)
     parser.add_argument("--jobs", type=int, default=3)
-    parser.add_argument("walks", nargs="+", type=Path, help="CHECK-2 forward walks from the live animator or studio")
+    parser.add_argument("--motion", type=Path, help="a motion.json of a forward walk")
+    parser.add_argument("--clip", type=Path, help="a .clip that a gate finds clean. It is only read")
+    parser.add_argument("--skeleton", type=Path, default=ROOT / "assets/skeletons/humanoid.json")
+    parser.add_argument("--capsules", type=Path, help="the shapes of a body that only its own program can measure")
+    parser.add_argument("--gates", type=Path, help="the built studio, such as samples/studio/out/studio. Its command `gates` then judges each copy")
+    parser.add_argument("--out", type=Path, default=ROOT / "out/plan-28/planted")
+    parser.add_argument("walks", nargs="*", type=Path, help="CHECK-2 forward walks from the live animator or studio")
     args = parser.parse_args()
+    if args.motion:
+        return four(args.motion)
+    if args.clip:
+        return plant_clip(args.clip, args.skeleton, args.out, args.capsules, args.gates and args.gates.resolve())
+    if not args.book or not args.walks:
+        parser.error("give --book with walks, --motion or --clip")
     with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=args.jobs) as pool:
         code = unpack(args.book, Path(folder))
         reference = Path(folder) / "reference.json"
@@ -101,6 +187,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         sys.exit(f"CHECK-5 incomplete: {exc}")
