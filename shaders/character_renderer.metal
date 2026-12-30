@@ -61,6 +61,14 @@ fragment CharacterSurface character_fs(CharacterV in [[stage_in]]) {
     return o;
 }
 
+// The finished colour in one step, without the light pass. simple_path.slang holds the same light for the models: change both.
+fragment float4 character_lit_fs(CharacterV in [[stage_in]], constant View& v [[buffer(0)]], CHARACTER_LIGHT_ARGS) {
+    float glow = max(round(in.gloss * 255) - 128, 0.0) / 127;
+    float3 color = to_linear(in.tint);
+    color = saturate(color * (light.x + (1 - light.x) * saturate(dot(normalize(in.n), v.sun.xyz)) + glow));
+    return float4(light.y > 0 ? color * light.y : to_srgb(color), 1);
+}
+
 struct CharacterScanV { float4 at [[position]]; float distance; float3 p; float3 n; uint scan [[flat]]; };
 
 vertex CharacterScanV character_scan_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], CHARACTER_ARGS) {

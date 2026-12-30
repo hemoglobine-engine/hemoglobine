@@ -2,6 +2,7 @@
 // A direction, a metal, a roughness and a share of the sun are the bytes of the screen themselves: byte / 255 gives the value back. A colour and a distance go through the curve of the screen (SANG, sang/gpu_wgsl_post.blood, `debug_view`, which leaves that to an sRGB target), so a distance has more steps near the camera.
 #include "flat_renderer_data.slang"
 #include "flat_renderer_surface.slang"
+#include "flat_renderer_stored_light.slang"
 #include "fullscreen.slang"
 #include "shadows.slang"
 
@@ -57,6 +58,12 @@ static const float GLOW_SHARE_SHOWN = 0.25;
     if (kind == DEBUG_VIEW_BASE_COLOR) return to_srgb(surface.color);
     if (kind == DEBUG_VIEW_METAL) return float3(surface.metallic);
     if (kind == DEBUG_VIEW_ROUGHNESS) return float3(surface.roughness);
+    if (kind == DEBUG_VIEW_STORED_LIGHT) {
+        // SANG's volume view (sang/gpu_wgsl_lighting.blood, view 10) shows only the stored diffuse light on this surface.
+        ReflectedLight stored = { float3(0), float3(0) };
+        add_stored_light(stored, surface, direction_to_eye(surface.position));
+        return to_srgb(stored.diffuse * surface.color);
+    }
     return float3(sun_share(surface));
 }
 

@@ -22,6 +22,8 @@ static const uint SURFACE_GROUND = 16;
 static const uint SURFACE_CUT_RIM = 32;
 // Only water tracing a reflection in the opaque picture reads this bit.
 static const uint SURFACE_NO_WATER_MIRROR = 64;
+// The instance of a model takes the wear of open faces, see flat_renderer_wear.slang.
+static const uint SURFACE_TAKES_WEAR = 128;
 
 // For something that stands still in the world.
 [ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0), float4(0) }; }
