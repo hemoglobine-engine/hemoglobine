@@ -896,7 +896,7 @@ app.draw_particles(scene_pass)
 ## Models from Blender or from a model pack
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. For a model pack, keep the files that a `.gltf` refers to inside its folder.
-   To look at the file and its clips before you import it, press ⌘K in the editor, choose **Show viewer** and then **Choose…**, see [the editor](../harness.md#the-editor).
+   To look at the file and its clips before you import it, press ⌘K in the editor, choose **Viewer** and then **Choose…**, see [the editor](../harness.md#the-editor).
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
 3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. Install `basisu` with `brew install basis_universal`. To keep only mip levels that fit in 1024 by 1024 pixels, run `engine/tools/models.sh --max-texture-size 1024 models assets/models`. This applies to glTF imports.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.

@@ -12,8 +12,8 @@ const VALUE_WIDTH: f32 = 72.0
 const THUMB_SIZE: f32 = 14.0
 const AXES: [(str, u32); 3] = [("X", 0xf0716b), ("Y", 0x5fcf90), ("Z", 0x6fb0f5)]
 
-// What somebody types into a number or drags at its letter. `Put` sends the finished value and ends the typing.
-enum FieldMsg { Type { name: str, text: str }, Put(Vec<Msg>), Drop, Grab(f32), Fold(str) }
+// What somebody types into a number or drags at its letter. `Put` sends the finished value and ends the typing. `Finish` does the same with what stands in the field when it loses the keyboard.
+enum FieldMsg { Type { name: str, text: str, then: Vec<Msg> }, Put(Vec<Msg>), Finish, Drop, Grab(f32), Fold(str) }
 
 struct Fields {
     typing: Option<Draft> = .None
@@ -21,18 +21,53 @@ struct Fields {
     grabbed: f32 = 0.0
     // The sections that the person has folded or unfolded against their first state.
     folds: Vec<str> = []
+    // The colour in the open square of a light, and how strong the light was when it opened.
+    color: Option<(u32, f32)> = .None
+    // What the typing belongs to. A text for one thing never reaches another one.
+    owner: str = ""
+}
+
+fn Editor.finish_field(mut editor: Editor, mut bench: workbench.Workbench, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(draft) = editor.fields.typing.take() else { return }
+    for next in draft.then {
+        editor.track_document(next)
+        editor.pass_on(mut bench, next.clone(), mut commands)
+    }
+}
+
+// Drops a text that is left over from another object, key, layer or file.
+fn Editor.follow_field(mut editor: Editor) {
+    let p: view Panels = editor.panels
+    let clip = if p.animation.clips.is_empty() { "" } else { "${p.animation.clips[0].selected_clip}.${p.animation.clips[0].selected_key ?? 0}" }
+    let owner = "${editor.project ?? 0}|${editor.open_left}|${editor.open_right}|${editor.selected}|${p.level.shown_layer}|${p.material.opened}|${p.particles.opened}|${p.timeline.selected ?? std.u64.MAX}|$clip"
+    if owner == editor.fields.owner { return }
+    editor.fields.owner = move owner
+    editor.fields.typing = .None
 }
 
 fn Editor.receive_field(mut editor: Editor, mut bench: workbench.Workbench, move msg: FieldMsg, mut commands: ui.Cmds<Msg>) needs { platform.Rt, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     match move msg {
-        .Type { name, text } => { editor.fields.typing = .Some(Draft { name, text }) }
+        .Type { name, text, then } => { editor.fields.typing = .Some(Draft { name, text, then }) }
+        .Finish => editor.finish_field(mut bench, mut commands)
         .Put(messages) => {
             editor.fields.typing = .None
-            for next in messages { editor.pass_on(mut bench, next.clone(), mut commands) }
+            for next in messages {
+                editor.track_document(next)
+                editor.pass_on(mut bench, next.clone(), mut commands)
+            }
         }
         .Drop => { editor.fields.typing = .None }
         .Grab(value) => { editor.fields.grabbed = value }
         .Fold(name) => if editor.fields.folds.contains(name) { editor.fields.folds.retain({ other => other != name }) } else { editor.fields.folds.push(name) }
+    }
+}
+
+// True for what Enter and Escape send from a field of the inspector.
+fn Editor.ends_field(editor: Editor, msg: Msg) -> bool {
+    match msg {
+        .Field(.Put(_)) => editor.fields.typing.is_some()
+        .Field(.Drop) | .Object(.CommitItem(_) | .DropItem(_) | .Finish(_)) => true
+        _ => false
     }
 }
 
@@ -46,6 +81,9 @@ fn typed_number(text: str, like: str = "") -> Option<f32> {
     }
     let end: u64 = 0
     while end < words.len() && (words.byte(end) >= 0x30 && words.byte(end) <= 0x39 || words.byte(end) == 0x2e || end == 0 && (words.byte(end) == 0x2d || words.byte(end) == 0x2b)) { end += 1 }
+    // "0,5" and "100 000" are no numbers here. A part of them would be a wrong value.
+    let rest = words[end..].trim()
+    if rest.starts_with(",") || std.bytes.of_str(rest).any({ sign => sign >= 0x30 && sign <= 0x39 }) { return .None }
     let Some(value) = number_of(words[..end]) else { return .None }
     .Some(if words.ends_with("%") || like.ends_with("%") { value / 100.0 } else { value })
 }
@@ -63,6 +101,9 @@ fn trimmed(text: str) -> str {
     if text[end - 1..end] == "." { end -= 1 }
     if text[0..end] == "-0" { "0" } else { "${text[0..end]}" }
 }
+
+// A value counts as finished when the keyboard goes elsewhere, not only after Enter.
+fn finishes_typing(mut v: ui.View<Msg>) { v.on_input({ move event => if event.kind is .Blur { .Send(.Field(.Finish)) } else { .Pass } }) }
 
 // One line of the inspector: a name and its control.
 fn prop(mut v: ui.View<Msg>, key: str, label: str, draw: |mut ui.View<Msg>| -> ()) {
@@ -159,21 +200,29 @@ fn slider(mut v: ui.View<Msg>, key: str, label: str, value: f32, spec: ui.kit.Sl
 fn Editor.slider_width(editor: Editor) -> f32 { std.f32.max(editor.right_width - 25.0 - LABELS - VALUE_WIDTH - 10.0, 40.0) }
 
 // A number with a slider and a field. `shown` is its text with the unit, and Enter in the field takes what the person has typed.
-fn Editor.slider_row(editor: Editor, mut v: ui.View<Msg>, key: str, label: str, value: f32, low: f32, high: f32, step: f32, shown: str, on_change: |f32| -> Msg) {
+fn Editor.slider_row(editor: Editor, mut v: ui.View<Msg>, key: str, label: str, value: f32, low: f32, high: f32, step: f32, shown: str, on_change: |f32| -> Msg, typed: Option<(f32, f32)> = .None) {
     let spec = ui.kit.SliderSpec { min: low, max: high, step, width: editor.slider_width() }
     prop(mut v, key, label) { mut v =>
         slider(mut v, "slider", label, value, spec, on_change)
-        editor.number_field(mut v, key, label, shown, low, high, on_change)
+        // A typed number can go further than the slider reaches.
+        let (least, most) = typed ?? (low, high)
+        editor.number_field(mut v, key, label, shown, least, most, on_change)
     }
 }
 
 fn Editor.number_field(editor: Editor, mut v: ui.View<Msg>, key: str, label: str, shown: str, low: f32, high: f32, on_change: |f32| -> Msg) {
     let name = "${editor.open_right}.$key"
-    let text = if editor.fields.typing is .Some(typing) { if typing.name == name { typing.text.clone() } else { shown.clone() } } else { shown.clone() }
+    let is_typed = if editor.fields.typing is .Some(typing) { typing.name == name } else { false }
+    let text = if editor.fields.typing is .Some(typing) && is_typed { typing.text.clone() } else { shown.clone() }
     let style = v.style(ui.Style { font: ui.Font.aligned(SMALL_SIZE, ui.FACE_MONO, .Right), color: .Some(color(INK)), caret_ink: .Some(color(INK)), bg: .Some(color(WINDOW)), border: .Some(color(LINE)), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(6.0, 5.0) })
     v.col("value", ui.Box { w: .Fixed { pt: VALUE_WIDTH }, h: .Fixed { pt: ROW_HEIGHT } }) { mut v =>
-        v.field("field", label, text, ui.FieldSpec { h: .Fixed { pt: ROW_HEIGHT }, style }) { move typed => .Field(.Type { name: name.clone(), text: typed }) }
-        if typed_number(text, shown) is .Some(value) { v.on_key(.Enter, ui.Mods {}, .Field(.Put([on_change(std.f32.clamp(value, low, high))]))) }
+        v.field("field", label, text, ui.FieldSpec { h: .Fixed { pt: ROW_HEIGHT }, style }) { move typed =>
+            let then: Vec<Msg> = if typed_number(typed, shown) is .Some(value) { [on_change(std.f32.clamp(value, low, high))] } else { [] }
+            .Field(.Type { name: name.clone(), text: typed, then })
+        }
+        finishes_typing(mut v)
+        // Without typing, Enter leaves the value as it is. The shown text is a rounded one.
+        if !is_typed { v.on_key(.Enter, ui.Mods {}, .Field(.Drop)) } else if typed_number(text, shown) is .Some(value) { v.on_key(.Enter, ui.Mods {}, .Field(.Put([on_change(std.f32.clamp(value, low, high))]))) }
         v.on_key(.Escape, ui.Mods {}, .Field(.Drop))
     }
 }
@@ -250,11 +299,12 @@ fn menu_button(mut v: ui.View<Msg>, key: str, sign: str, label: str, is_on: bool
 }
 
 // A file that something uses, such as the model of an object. A click opens it.
-fn file_button(mut v: ui.View<Msg>, key: str, label: str, sign: str, name: str, move msg: Msg) {
+fn file_button(mut v: ui.View<Msg>, key: str, label: str, sign: str, name: str, move msg: Msg, menu: Option<MenuKind> = .None) {
     v.stack(key, ui.Box { h: .Fixed { pt: ROW_HEIGHT } }) { mut v =>
         let id = v.scope_id().child("open")
         let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(color(LIFTED)), hover_bg: .Some(color(HOVER)), pressed_bg: .Some(color(HOVER)), radius: 6.0, pad: ui.Insets.zero(), focus_for: id })
         v.button_box("open", "$label: $name", .Fill, .Fill, style, move msg)
+        if menu is .Some(kind) { opens_menu(mut v, kind.clone()) }
         v.row("face", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0) }), h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             v.decorative()
             symbol(mut v, "sign", sign, 14.0, 12.0, QUIET)
@@ -312,6 +362,7 @@ fn color_field(mut v: ui.View<Msg>, key: str, label: str, text: str, target: Col
         v.button_box("square", label, .Fixed { pt: ROW_HEIGHT }, .Fixed { pt: ROW_HEIGHT }, style, .Menu(.Open { menu: .Color(target.clone()), area: ui.Rect.zero() }))
         opens_menu(mut v, .Color(target.clone()))
         text_field(mut v, "text", label, text, true, on_text, move on_enter)
+        finishes_typing(mut v)
     }
 }
 

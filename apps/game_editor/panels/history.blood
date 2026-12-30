@@ -1,7 +1,8 @@
 namespace game_editor
 
 // The steps of the document that the person works on. The undo button shows them while it is held.
-struct HistoryPanel { shown: bool = false, owner: str = LEVEL }
+// `undo_waits` and `redo_waits` count the steps that somebody asked for while the last edit was still on its way.
+struct HistoryPanel { shown: bool = false, owner: str = LEVEL, undo_waits: u64 = 0, redo_waits: u64 = 0 }
 enum HistoryMsg { Show(bool), Undo, Redo, Jump(u64) }
 
 @derive(std.Json) struct HistoryState {
@@ -12,7 +13,19 @@ enum HistoryMsg { Show(bool), Undo, Redo, Jump(u64) }
     busy: bool = false
 }
 
+// Takes the steps back that waited for the game. Called with each tick.
+fn Editor.finish_undo(mut editor: Editor, bench: workbench.Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let (undo, redo) = (editor.panels.history.undo_waits, editor.panels.history.redo_waits)
+    if undo + redo == 0 || editor.history_state().busy { return }
+    if undo > 0 { editor.panels.history.undo_waits -= 1 } else { editor.panels.history.redo_waits -= 1 }
+    editor.receive_history(bench, if undo > 0 { .Undo } else { .Redo })
+}
+
 fn Editor.focus_document(mut editor: Editor, name: str) {
+    if editor.panels.history.owner != name {
+        editor.panels.history.undo_waits = 0
+        editor.panels.history.redo_waits = 0
+    }
     editor.panels.history.owner = match name {
         "objects" | "object" | "light" | "fog" | "weather" | "puddles" | "water" | "layer" | "level" => LEVEL
         "animation" | "pose" | "clip" => ANIMATION
@@ -39,7 +52,11 @@ fn Editor.track_document(mut editor: Editor, msg: Msg) {
         .Material(_) => editor.focus_document(MATERIAL)
         .Particles(_) => editor.focus_document(PARTICLES)
         .Terrain(_) => editor.focus_document(TERRAIN)
-        .Timeline(_) => editor.focus_document(TIMELINE)
+        .Timeline(_) => {
+            editor.focus_document(TIMELINE)
+            // A click on a key brings it back in place of a part of the world.
+            if editor.front_kind() == .Cutscene { editor.open_right = OBJECT }
+        }
         _ => {}
     }
 }
@@ -78,7 +95,8 @@ fn Editor.history_state(editor: Editor) -> HistoryState {
     if panel == LEVEL {
         if editor.repaired_file() is .Some(file) { return counted_history(panel, file, "Repair level", (1, 0)) }
         if p.level.list is .Some(level) && !editor.covers_game() && (!p.code.shown || editor.is_open(LEVEL) || editor.is_open(LIGHT) || editor.is_open(OBJECT) || editor.is_open(WEATHER)) {
-            let busy = p.level.freshness != .Current || editor.stage.drag.is_some()
+            // An edit on its way to the game is no step of the list yet, and the list is older than that edit until it comes again.
+            let busy = p.level.freshness != .Current || editor.stage.drag.is_some() || editor.sends_level_edit()
             if level.history.is_empty() && (level.can_undo || level.can_redo) {
                 // A game built before History can only tell us about the adjacent steps.
                 let state = counted_history(panel, level.file, "Level edit", (if level.can_undo { 1 } else { 0 }, if level.can_redo { 1 } else { 0 }))
@@ -128,7 +146,14 @@ fn Editor.receive_history(mut editor: Editor, bench: workbench.Workbench, move m
     if editor.keep_cards() && msg is .Undo && editor.history_state().panel == LEVEL { return editor.receive_level(.Undo) }
     let state = editor.history_state()
     if state.panel == "" { return editor.refuse("Choose an editable document first.") }
-    if state.busy { return editor.refuse("Wait for the current edit to finish.") }
+    if state.busy {
+        match msg {
+            .Undo => { editor.panels.history.undo_waits += 1 }
+            .Redo => { editor.panels.history.redo_waits += 1 }
+            _ => editor.refuse("Wait for the current edit to finish.")
+        }
+        return
+    }
     // Keep the session's edit permissions. It may already edit Level and Dialogue.
     if (editor.is_headless || editor.serves_agent) && state.panel != LEVEL && state.panel != DIALOGUE {
         return editor.refuse("Only a person in the editor can change this document.")
