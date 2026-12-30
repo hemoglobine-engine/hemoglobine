@@ -73,6 +73,8 @@ ID is a number, a name such as `"Crate 12"`, or `new` for what the last `add` or
 | 4 | the level is broken |
 | 5 | the edit is refused |
 
+If a running game stops answering after an edit was sent, the JSON refusal reports `changes_file` as `null`. Inspect the file and the game before retrying. A game can use `level_commands.run_validating` to check the proposed level in both modes before a batch edit is saved. Flooded Ruin uses this to keep its required starting point.
+
 `tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
 
 ## What the harness promises
