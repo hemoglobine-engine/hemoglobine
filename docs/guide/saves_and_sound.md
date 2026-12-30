@@ -74,6 +74,18 @@ The reader refuses newer versions, missing or conflicting fields, invalid JSON, 
 
 Call `setup.duck_under(music_group, speech_group)` to lower a group under dialogue. Both groups must already exist. The optional `game_audio.Ducking` settings use a threshold in dB, a positive reduction in dB and attack, hold and release times in seconds.
 
+### Speech that the game makes
+
+`setup.add_speech(.Some(music_group), .Some(ambience_group))` adds one channel for raw speech, such as a made voice. It returns the group of the channel, and `app.set_group_volume` sets its volume. While a line sounds, music goes down to 42% and ambience to 55% of their volume. Both fall within 200 ms and come back within 700 ms, and a silent place in the line does not bring them up.
+
+- `app.speak(samples)` takes the next piece, as mono samples at 48 kHz, and returns how many it took. Up to 4 seconds can wait. Give the rest again in a later frame. Pieces that come in time play as one line, and a piece that comes late leaves a gap.
+- `app.speech_left()` gives the seconds that still wait.
+- `app.cut_speech()` fades the line out within 50 ms and drops the rest of it. What you pass to `app.speak` after that call starts when the fade is over.
+- `app.pause_speech()` fades the line out within 30 ms, and `app.resume_speech()` goes on with the next sample. The channel stays paused after a cut.
+- `app.speech_loudness()` gives the loudness of the line from 0 to 1, for example to move a mouth. The volume of the group does not change it.
+
+Spoken files still play as streams or sounds. Lower other groups under them with `duck_under`.
+
 ### An impulse response for a group
 
 For early reflections or a short recorded room response, call `mixer.ImpulseResponse.new(samples)` with mono samples at 48 kHz. It accepts 1 to 24,000 finite samples in the range −1 to 1. Pass the result to `setup.add_convolution(group, move response, mix)`. A mix of 0 is dry and 1 is fully wet. The same response filters left and right separately. The mixer reserves its buffers at startup. Longer reverberation is still available through the room system.
