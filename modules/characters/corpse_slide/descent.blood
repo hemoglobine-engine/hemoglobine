@@ -4,14 +4,17 @@ namespace corpse_slide
 // Then both heels prop up the entire torso. Try lying diagonally on
 // the treads instead. The first wall always takes priority.
 fn Body.choose_descent<W: interfaces.WorldQueries>(mut body: Body, fall: Fall, config: Config, mut scratch: Scratch, world: W, floor: math.Vec3, half_life: f32, dt: f32) {
-    if body.has_wall || config.brake <= 0.0 || body.wanted_slope.is_some() { return }
-    // Decide once, when less than half a ground span remains to slide.
-    // No source for the first third of the clip: keep the standing
-    // part of a short slide facing the direction it fell in.
-    let left = config.brake * GROUND_SPAN
+    if body.has_wall || config.brake <= 0.0 || body.wanted_slope.is_some() || body.seconds <= half_life { return }
+    if body.speed * body.speed > 2.0 * config.brake * GROUND_SPAN { return }
+    // Decide once when the remaining slide and the footprint of a
+    // supporting sole fit in a ground span. Let the initial tilt develop
+    // for a half-life before turning across the descent.
+    let radius: f32 = 0.0
+    for site in fall.marks { if site.on_sole { radius = std.f32.max(radius, site.radius) } }
+    if radius <= 0.0 || radius >= GROUND_SPAN { return }
+    let left = 2.0 * config.brake * std.f32.max(GROUND_SPAN - radius, 0.0)
     let before = body.speed + config.brake * dt
-    if body.seconds <= fall.seconds / 3.0 || body.speed * body.speed > left { return }
-    if body.previous_seconds > fall.seconds / 3.0 && before * before <= left { return }
+    if body.speed * body.speed > left || (body.previous_seconds > half_life && before * before <= left) { return }
     let slope = scratch.fit_slope(fall)
     if slope.dot(body.direction) >= 0.0 || slope.length() < std.f32.tan(MAX_TILT) - interfaces.TOUCH_TOLERANCE { return }
 
@@ -27,26 +30,51 @@ fn Body.choose_descent<W: interfaces.WorldQueries>(mut body: Body, fall: Fall, c
     // survive. The shown pose still goes through the usual sweeps and springs.
     fall.read_marks(fall.seconds, mut scratch.marks)
     let best = std.f32.INFINITY
-    let count = std.f32.round(0.5 * std.f32.PI / MAX_TURN).to_u64()
+    let lean: f32 = 0.0
+    let increment = 0.5 * MAX_TURN
+    let count = std.f32.round(0.5 * std.f32.PI / increment).to_u64()
     for i in 0..=count {
         for sign in [-1.0f32, 1.0] {
             if i == 0 && sign > 0.0 { continue }
-            let delta = sign * MAX_TURN * i.to_f32()
+            let delta = sign * increment * i.to_f32()
             let yaw = body.turn.at + delta
             let end = origin.add(body.hip_travel(fall, yaw, slope, half_life, dt))
             // Sample the ground normal and the same normal carried along
-            // by the turn. Two intermediate directions allow some roll.
-            for j in 0..=3u64 {
-                if i == 0 && j > 0 { break }
-                let fit = to_2d(math.Quat.from_rotation_y(delta * j.to_f32() / 3.0).mul_vec3(uphill))
+            // by the turn, in quarters. Refine the winning interval below.
+            for share in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                if i == 0 && share > 0.0 { break }
+                let fit = to_2d(math.Quat.from_rotation_y(delta * share).mul_vec3(uphill))
                 let turn = math.Quat.from_rotation_arc(math.Vec3.Y, interfaces.ground_normal(fit)).mul(math.Quat.from_rotation_y(yaw))
                 let cost = scratch.rest_gap(fall, config, world, end, high, foot, turn, body.direction, best)
                 if cost >= best { continue }
                 best = cost
                 if i != 0 {
+                    lean = share
                     body.wanted_turn = yaw
                     body.wanted_slope = .Some(fit)
                 }
+            }
+        }
+    }
+    // Settle until a limb or a sole takes the load. At a quarter turn,
+    // six bisections leave less than half a degree between candidates.
+    if body.wanted_slope.is_some() {
+        let yaw = body.wanted_turn
+        let delta = yaw - body.turn.at
+        let end = origin.add(body.hip_travel(fall, yaw, slope, half_life, dt))
+        let scale: f32 = 0.25
+        for _ in 0..6 {
+            scale *= 0.5
+            let middle = lean
+            for share in [middle - scale, middle + scale] {
+                if share < 0.0 || share > 1.0 { continue }
+                let fit = to_2d(math.Quat.from_rotation_y(delta * share).mul_vec3(uphill))
+                let turn = math.Quat.from_rotation_arc(math.Vec3.Y, interfaces.ground_normal(fit)).mul(math.Quat.from_rotation_y(yaw))
+                let cost = scratch.rest_gap(fall, config, world, end, high, foot, turn, body.direction, best)
+                if cost >= best { continue }
+                best = cost
+                lean = share
+                body.wanted_slope = .Some(fit)
             }
         }
     }
@@ -57,15 +85,18 @@ fn Body.choose_descent<W: interfaces.WorldQueries>(mut body: Body, fall: Fall, c
 // their remaining local travel in eight spans, sampling the yaw spring
 // halfway through each. No source for eight. This only ranks directions.
 priv fn Body.hip_travel(body: Body, fall: Fall, yaw: f32, slope: math.Vec2, half_life: f32, dt: f32) -> math.Vec2 {
-    let tilt = math.Quat.from_rotation_arc(math.Vec3.Y, interfaces.ground_normal(slope))
     let span = std.f32.max(fall.seconds - body.seconds, 0.0) / 8.0
     let start = fall.hips_at(body.seconds)
     let travel = math.Vec2.ZERO
     for i in 1..=8u64 {
         let time = i.to_f32() * span
         let next = fall.hips_at(body.seconds + time)
-        let turn = body.turn
-        turn.follow(yaw, half_life, time - 0.5 * span + 0.5 * dt)
+        let (turn, x, z) = (body.turn, body.slope_x, body.slope_z)
+        let at = time - 0.5 * span + 0.5 * dt
+        turn.follow(yaw, half_life, at)
+        x.follow(slope.x, half_life, at)
+        z.follow(slope.y, half_life, at)
+        let tilt = math.Quat.from_rotation_arc(math.Vec3.Y, interfaces.ground_normal(math.Vec2.new(x.at, z.at)))
         let along = math.Vec3.new(next.x - start.x, 0.0, next.z - start.z)
         travel = travel.add(to_2d(tilt.mul_vec3(math.Quat.from_rotation_y(turn.at).mul_vec3(along))))
         start = next
@@ -75,10 +106,13 @@ priv fn Body.hip_travel(body: Body, fall: Fall, yaw: f32, slope: math.Vec2, half
 
 // Each contact asks for a floor height. With a sole supported, minimize
 // the clearances of the hips, the nearest upper contact and the average
-// upper contact. Walk the intervening treads only for an improvement.
+// upper contact. Prefer a broad base to balancing on one heel. Count
+// only sole points planted in the recording, leaving raised toes out.
+// Walk the intervening treads only for an improvement.
 priv fn Scratch.rest_gap<W: interfaces.WorldQueries>(mut scratch: Scratch, fall: Fall, config: Config, world: W, end: math.Vec2, high: f32, foot: math.Vec3, turn: math.Quat, direction: math.Vec2, best: f32) -> f32 {
     let sole = std.f32.NEG_INFINITY
     let upper = std.f32.NEG_INFINITY
+    let (feet, planted): (f32, f32) = (0.0, 0.0)
     let (hips, sum, n): (f32, f32, f32) = (0.0, 0.0, 0.0)
     for i in 0..fall.marks.len() {
         let site = fall.marks[i]
@@ -88,7 +122,11 @@ priv fn Scratch.rest_gap<W: interfaces.WorldQueries>(mut scratch: Scratch, fall:
         let ground = scratch.ask_ground(world, config, at, high - 0.5 * config.step_height, true)
         if ground.is_none() { return std.f32.INFINITY }
         let height = (ground ?? high) - offset.y
-        if site.on_sole { sole = std.f32.max(sole, height); continue }
+        if site.on_sole {
+            if mark.y <= site.radius { feet += height; planted += 1.0 }
+            sole = std.f32.max(sole, height)
+            continue
+        }
         height += std.f32.clamp(mark.y, 0.0, site.radius)
         if i == 0 { hips = height }
         upper = std.f32.max(upper, height)
@@ -96,11 +134,37 @@ priv fn Scratch.rest_gap<W: interfaces.WorldQueries>(mut scratch: Scratch, fall:
         n += 1.0
     }
     if n == 0.0 || upper > sole + WALL_ROOM { return std.f32.INFINITY }
-    let need = hips + upper + sum / n
+    let need = hips + upper + sum / n + (if planted > 0.0 { feet / planted } else { sole })
     let top = std.f32.max(upper, sole)
-    if 3.0 * top - need >= best { return std.f32.INFINITY }
+    if 4.0 * top - need >= best { return std.f32.INFINITY }
     let floor = math.Vec3.new(end.x, top, end.y)
-    let lift = scratch.support_height(fall, config, world, floor, foot, turn, direction) ?? std.f32.INFINITY
+    // A sole site is on the outside of the foot. Its centre can clear a
+    // lower tread with the heel still cutting into the next riser.
+    for i in 0..fall.marks.len() {
+        let site = fall.marks[i]
+        if !site.on_sole { continue }
+        let point = floor.add(turn.mul_vec3(scratch.marks[i].sub(foot)))
+        let up = to_2d(point).sub(direction.scale(site.radius))
+        if scratch.ask_ground(world, config, up, point.y) is .Some(ground) {
+            if ground > point.y + WALL_ROOM { return std.f32.INFINITY }
+        }
+    }
+    let lift = scratch.support_height(fall, config, world, floor, foot, turn, direction, fall.seconds) ?? std.f32.INFINITY
     if lift > sole + WALL_ROOM { return std.f32.INFINITY }
-    3.0 * std.f32.max(lift, top) - need
+    let height = std.f32.max(lift, top)
+    let cost = 4.0 * height - need
+    if cost >= best { return std.f32.INFINITY }
+    // The contact balls can both clear a step and still leave a riser
+    // between them. Sweep each recorded limb from its higher end.
+    let root = armature.Transform { p: math.Vec3.new(end.x, height, end.y).sub(turn.mul_vec3(foot)), q: turn }
+    for link in fall.limbs {
+        let (a, b) = (root.point(link.a), root.point(link.b))
+        let from = if a.y > b.y { a } else { b }
+        let way = if a.y > b.y { b.sub(a) } else { a.sub(b) }
+        let length = way.length()
+        if length <= interfaces.TOUCH_TOLERANCE { continue }
+        scratch.questions += 1
+        if interfaces.WorldQueries.find_shape_hit(world, .Sphere { radius: link.radius }, from, way.scale(1.0 / length), length, config.mask).is_some() { return std.f32.INFINITY }
+    }
+    cost
 }
