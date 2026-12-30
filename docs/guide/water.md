@@ -66,3 +66,23 @@ lake.draw_pictures(ripples, scene_pass.pass, app.renderer.view, wind, conditions
 `draw_pictures` replaces `lake.draw`. A list with one wave picture works too. Its waves then drift in two layers. The side in pixels must be a power of two. The argument `tile_meters` is the side of the water that one picture covers. The waves have the height of the picture at full wind, and weaker wind lowers them.
 
 `samples/forest` takes `--ripple-picture` for one picture and `--ripple-loop` for the loop. `--waves` has its own waves and comes first.
+
+## Flow maps
+
+A flow map is a picture that says where the water runs. It holds a direction and a speed for each place, as `water.current_picture` makes them. The small waves of a lake then travel in that direction:
+
+```blood
+let flow = water_view.FlowMap.load(app.renderer.gpu, app.shaders, "assets/current.png", corner, meters)?
+lake.current = .Some(flow.current)
+```
+
+`corner` is the place of the first pixel, with the smallest X and Z. One copy of the picture covers `meters.x` by `meters.y`, and more copies join it on all sides. `FlowMap.new` takes the pixels themselves. Keep the map as long as a lake draws with it, and call `flow.free()` after that. `draw`, `draw_pictures` and `draw_waves` all use it. A lake without a map looks as before.
+
+The ripples come in two copies that run half a cycle apart. In a cycle a copy moves with the water, fades in, fades out and starts again when nobody sees it. So the ripples never stretch, however long the game runs. Two settings of `water.WaterLook` belong to all water of a game:
+
+- `flow_cycle_speed` is the number of cycles in a second, from 0 to 4. It starts at 0.35. One cycle carries the ripples by one metre where the speed of the map is 1, so faster cycles make faster water. With 0 the ripples stay in place. The argument `cycle_meters` of the map changes the metre.
+- `flow_two_copies` switches the second copy off. Then the small waves fade out once in each cycle, and the water costs less.
+
+For painted water, put a PNG into the project and name it in `terrain.json` as `flow_map` in `stack`. It covers the terrain once. A painted river adds its own steady current, one metre in each cycle downstream, and its streaks run as before. **Flow cycles** and **Second copy of the ripples** stand below **All water** in **Terrain → Rivers and lakes**. The picture changes at once, and **Save** keeps both in `stack.water_look`.
+
+`samples/forest` takes `--flow-map FILE.png`, `--flow-cycles NUMBER` and `--one-flow-copy`, also with `--waves`. The file covers the lake once.
