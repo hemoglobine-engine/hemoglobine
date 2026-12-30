@@ -586,6 +586,29 @@ areas.draw(scene_pass.pass, app.renderer.view, app.renderer.normal_texture())
 - One frame takes 1024 areas in each blend mode. A larger batch or an invalid area refuses the whole batch. `areas.counts.refused` counts these batches across frames.
 - `samples/tactics/run.sh --telegraphs` shows the five shapes on a board, and `samples/hills/run.sh --areas` shows them on a slope.
 
+### Debris boxes
+
+`effects.Debris` holds chips, splinters and other small boxes that a hit throws. They tumble, bounce and slide on the ground and on fixed scenery, come to rest and fade. They never hit each other, a character or a physical body.
+
+```blood
+let debris = effects.Debris.new()
+let debris_models = effects_view.DebrisModels.new()
+let looks = [effects_view.DebrisLook { model: shapes.box, tint: model_renderer.Tint.from_hex(0xb2604f) }]
+
+debris.throw(effects.DebrisThrow { size: math.Vec3.new(0.1, 0.08, 0.07), position, rotation, velocity, seed: 17 })
+debris.step(world, app.steps.seconds)
+debris_models.update(debris, looks, mut app.renderer.instances, app.steps.fraction)
+```
+
+- Call `step` in each fixed step and `update` in each frame. Pass a `world` that answers `interfaces.WorldQueries` for the ground and fixed scenery only, such as `static_world.StaticWorld`. The last argument of `step` picks the layers that stop a piece. Moving bodies can share those layers, so keep them out of this query.
+- `seed` gives the first spin. The same throws and seeds before the same steps give the same motion in every run.
+- `kind` picks an entry of `looks`: a model with its material, and a tint. The model fills a cube of 1 m around its origin, and `size` stretches it.
+- A piece lives for 6 seconds, or for its `lifetime`. It fades in the last 1.5 seconds and casts no shadow then.
+- One `Debris` holds 128 pieces. When all places are taken, a new piece takes that of the oldest.
+- A piece at rest has `is_resting`. It costs no question to the world and no motion until its end.
+- The world must not lose the floor below a piece at rest: the piece would stay where it is.
+- `samples/crates/run.sh --debris` throws pieces at a wall, at the floor and through a stack of crates.
+
 ### Volumetric fog
 
 [Light → Fog](world.md#set-fog-in-light) stores a complete choice in the level. Rules games use it automatically, including games with `uses_own_light`. A custom frame loop passes `fog: level.light.fog` in `application.Scene` on each draw. This keeps loading, edits and undo on the same path. Omitting the choice leaves the game's volume and mist alone. An explicit choice replaces both, with weather still free to add mist.
@@ -671,6 +694,34 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - `turbulence` is the speed in metres per second of a curl-noise air flow, and `eddy_size` the size of one swirl in metres. `particles.set_wind(wind)` sets the air velocity for the whole pool. A mote follows the air only through its `drag`.
 - A burst with `turbulence` 0 in a pool without wind moves as before.
 - Set `ribbon` on a burst for tapered, glowing strips that follow the velocity. `particles.restart(seed)` clears the pool and restarts its random sequence.
+
+### Light patterns for a character or a place
+
+`effects` has ready patterns of [sprites](#procedural-sprites) for wings, a crown, sparks around a head or a light that runs along a line. A pattern keeps no state. The same seconds, seed and settings give the same sprites on every run.
+
+```blood
+let budget = effects.SpriteBudget { left: 256 }
+let head = skeleton.site_at(visible_pose, crown).p
+let orbit = effects.Orbit { count: 12, radius: 0.3, speed: 1.6, sprite_radius: 0.05, look: effects.AuraLook { shape: .Halo, color: math.Vec3.new(1.0, 2.5, 6.0) } }
+let sprites: Vec<effects.Sprite> = []
+let got = orbit.emit(head, seconds, mut budget, mut sprites)
+let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
+```
+
+| Pattern | What it shows |
+|---|---|
+| `PathPulse` | A light that runs along a list of points, brighter at its head than at its tail |
+| `Orbit` | Sprites on a level circle around a point |
+| `FallingShards` | Shards that break off a point, drift to the side, fall faster and fade out, again and again |
+| `RayFan` | Thin rays from one point between two angles, which beat gently |
+
+- Make one `SpriteBudget` for each frame and give it to all patterns. Each sprite, ring or line costs one. The first caller is served first. `emit` returns how many the pattern got, including zero when the budget is empty.
+- An orbit that gets fewer sprites spreads them over the whole circle, and a fan spreads its rays over the whole angle.
+- For a point on a character, `crown` is `skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
+- Two seeds start at different places of the same movement.
+- Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
+- `effects.ground_ring` and `effects.ground_line` each return an `effects.GroundArea`. Call `area.emit(mut budget, mut areas)` to draw from the same budget, then submit the areas to `effects_view.GroundAreas`. Its own batch limit still applies.
+- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. With `--aura ring,line,orbit --aura-budget 1`, only the ring gets a place. The sample publishes the requested and granted counts for every part as `aura_sprites`. Fixed picture views pull back to show the wing tips and the ground line. Use `--aura-budget 0` for the same framing with no effects.
 
 ### Fire
 
