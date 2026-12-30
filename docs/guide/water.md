@@ -21,7 +21,7 @@ The corner is the minimum X and Z. Both size components must be positive. The fl
 
 In the **Level** panel, search by name, edit the water height, floor or rim, and press Enter or **Set**. These changes support undo, redo and save.
 
-Game code chooses how to render each entry. Iterate over `level.waters`, look up `level.find_basin(water.basin)` and use the returned index in `level.basins`. The rectangle runs from `basin.corner` to `basin.corner.add(basin.size)` at `water.height`. See `Land.from_level` in `samples/flooded_ruin/place.blood`. Run the sample with `--water` to print the loaded values. Terrain painting is independent.
+Game code chooses how to render each entry. For each `entry` in `level.waters`, look up `level.find_basin(entry.basin)` and use the returned index in `level.basins`. The rectangle runs from `basin.corner` to `basin.corner.add(basin.size)` at `entry.height`. See `Land.from_level` in `samples/flooded_ruin/place.blood`. Run the sample with `--water` to print the loaded values. Terrain painting is independent.
 
 ## Shore foam
 
