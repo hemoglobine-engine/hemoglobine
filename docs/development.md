@@ -95,7 +95,7 @@ samples/room/run.sh
 samples/widget_gallery/run.sh
 ```
 
-`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision.
+`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision. `--areas` shows five marked areas on a slope from a fixed camera, with the options `--fill F`, `--heading D` and `--see-through`.
 
 ```zsh
 samples/hills/run.sh
@@ -111,11 +111,11 @@ samples/hills/run.sh
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
-`samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. The active unit and the unit under the pointer have an outline. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it.
+`samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. The active unit and the unit under the pointer have an outline. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it. `--telegraphs` adds marked areas that fill up, and `--help` lists the options for them.
 
 `samples/short_story` is a small yard with a house and a person who lost five lanterns, which give light. It opens with a cutscene, then a quest counts the lanterns, and a talk ends the quest in one of two ways. It has a tracker and a save slot (F5 and F9). It uses `cutscenes`, `quests`, `dialogue_screen` and `application`. The quest is in `quests.json` and the talk is in `talks.json`. `samples/short_story/run.sh` starts it.
 
-`samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all.
+`samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all. `--record FILE` keeps the input of a run, and `--play FILE` plays it again.
 
 `samples/driving` is a small hilly place with a road, a ramp and a van with six loose crates in its open back. You get in with E, drive with W A S D, slide with the handbrake on Space, and jump over the ramp. R makes the road wet and N makes it night. It uses `vehicles`, `rigid_bodies` and `static_world`. `samples/driving/run.sh` starts it. With `--script "key E; wait 2"` it opens no window and prints where the van is and how many crates it still carries.
 
@@ -151,7 +151,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `ai_planning` | A rover chooses a reachable site and plans its route on a tiled mesh. The rovers avoid each other with ORCA and use a behaviour tree to coordinate a survey | `behavior_tree`, `navigation_mesh`, `pathfinding`, `squads`, `utility_ai`, `world_navigation` |
 | `legged_locomotion` | A robot with six legs walks over the moon. Its rig and walk clip are built in code. It prints each footstep with dust or cracks, two portraits before and after a tank is unequipped, and a map of the footprints | `appearance`, `camera`, `effects`, `format`, `geometry`, `interfaces`, `locomotion`, `portrait`, `rand`, `skeleton` |
 | `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `interfaces`, `locomotion`, `skeleton` |
-| `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. With `--sound` it runs in real time, and you hear the tapes, the rain and the keys | `music`, `radio`, `rand` |
+| `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. `--decode IN OUT` turns a sound file into a plain WAV file. `--play IN FOLDER` records how the player plays, seeks and loops a file, without a device, and `samples/tunes/measure_ogg.py` measures both. With `--sound` and `HEMOGLOBINE_HARNESS=window` the command `profile` and the tab Speed of the editor show what the sound takes, and `--short` then plays 44 seconds that start in silence. With `--sound` it runs in real time, and you hear the signals of the cab, the tapes, the rain and the keys, at a loudness from 0 to 1 with `--volume`. `--waves FOLDER` writes one sound of each waveform. `--record` writes the speech channel over music and rain into `samples/tunes/out/speech`, and `python3 samples/tunes/measure.py` measures the files | `music`, `radio`, `rand` |
 
 ## Models and rigs
 
@@ -178,6 +178,8 @@ tools/modules.py
 ```
 
 For a clean engine checkout, `tools/check_offline.py dd4ca6c3 --check-only` also checks the sample and app entry points, shaders, scenes, models and recordings. Omit `--check-only` to link every native program. See the [checkpoint record](engine-checkpoints.md) for Windows links and log locations. Neither form launches games.
+
+`tools/check_clock.sh` visits every state of the rule for holding the game clock and compares each action with `timing.FixedClock` and `timing.Pace`. It ends with 0 when both are proven, 1 when one is broken, 2 when it cannot check and 3 when `--limit STATES` stopped it. Only `apps/check_clock` lists Blood's package `verify`. Keep it out of the packages of the engine and the games, because exported games must not contain it.
 
 An agent that opens a picture must review it before it works on. [`docs/picture_review.md`](picture_review.md) explains this lock.
 
