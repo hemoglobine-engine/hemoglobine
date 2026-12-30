@@ -4,7 +4,7 @@
 // Only the Metal entry reads the ordered color attachment.
 [[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> ui_below;
 
-struct UiFragment { float4 position : SV_Position; float2 uv : TEXCOORD; float2 size : SIZE; float4 color : COLOR; nointerpolation uint kind : KIND; nointerpolation float paper : PAPER; };
+struct UiFragment { float4 position : SV_Position; float2 uv : TEXCOORD; float2 size : SIZE; float4 color : COLOR; nointerpolation uint kind : KIND; nointerpolation float paper : PAPER; nointerpolation float4 frost : FROST; };
 
 [shader("vertex")]
 UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
@@ -18,10 +18,23 @@ UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
     out.color = unpackUnorm4x8ToFloat(corner.color) * placement.tint;
     out.kind = corner.kind;
     out.paper = placement.display.x;
+    // The frost and the opacity of a panel, then the size of one pixel of the target.
+    out.frost = float4(placement.display.yz, 1 / placement.target_size);
     return out;
 }
 
 #include "ui_icons.slang"
+
+// The blurred world under a frosted panel, in sRGB. Bright places are dimmed, so light text stays readable over lamps and flames, and a fixed grain hides that the copy is enlarged.
+// The numbers come from SANG (vendor/ui/linux/shaders.wgsl.inc, `scene_backdrop`).
+[ForceInline] float3 frosted_world(UiFragment in) {
+    float3 light = sample_linear(backdrop, in.position.xy * in.frost.zw).rgb;
+    if (in.paper > 0) light /= in.paper;
+    float luminance = dot(light, float3(0.2126, 0.7152, 0.0722));
+    light = max(lerp(float3(luminance), light, 1.25), 0.0) / (1 + 4 * luminance);
+    float noise = frac(sin(dot(floor(in.position.xy), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+    return to_srgb(max(light + noise * (0.005 + 0.08 * light), 0.0));
+}
 
 [ForceInline] float4 ui_color(UiFragment in, float4 background) {
     // Cached icons, custom art and colours are authored in sRGB. Metal's
@@ -33,7 +46,8 @@ UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
         case UI_GLYPH: coverage = glyph_nearest(glyphs, in.uv); break;
         case UI_TRANSFORMED_GLYPH: coverage = glyph_linear(glyphs, in.uv); break;
         case UI_LINE: coverage = min(saturate(in.size.y + 0.5 - abs(in.size.x)), 2 * in.size.y); break;
-        case UI_RECT: {
+        case UI_RECT:
+        case UI_FROSTED_RECT: {
             float2 edge = saturate(min(in.uv, in.size - in.uv) + 0.5);
             coverage = edge.x * edge.y * min(in.size.x, 1.0) * min(in.size.y, 1.0);
             break;
@@ -56,6 +70,8 @@ UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
         }
         default: if (in.kind >= UI_FIRST_CUSTOM) color = draw_custom_kind(in.kind, color, in.uv, in.size, picture, background); break;
     }
+    // The panel hides the sharp world. Its own colour gives way to the blurred one by the frost, and its opacity still fades all of it.
+    if (in.kind == UI_FROSTED_RECT && in.frost.x > 0) color = float4(lerp(frosted_world(in), color.rgb, saturate(color.a / in.frost.y) * (1 - in.frost.x)), in.frost.y);
     if (in.paper > 0) color.rgb = to_linear(saturate(color.rgb)) * in.paper;
     return float4(color.rgb, color.a * coverage);
 }
