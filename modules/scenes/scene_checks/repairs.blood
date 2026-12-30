@@ -1,0 +1,176 @@
+namespace scene_checks
+
+// Things that push each other come to an end here. A pile that hangs in the air needs a round for each thing in it.
+priv const REPAIR_ROUNDS: u64 = 64
+// Each thing that the common rounds could not mend is tried alone, and each try checks the level again.
+priv const MOST_ALONE: u64 = 16
+// A thing gets one change in each round. First its size, then its place in the plan, and at last its height.
+priv const SIZE_RULES: [str; 2] = ["clip", "scale"]
+priv const PLACE_RULES: [str; 4] = ["field", "overlap", "sink", "float"]
+// With one of these faults a thing is missing in the scene or stands at a wrong place, and others may stand on it.
+priv const BLIND_RULES: [str; 6] = ["file", "kind", "model", "number", "relation", "terrain_file"]
+
+// What a repair would do to one level or has done, and the faults that stay.
+@derive(std.Json) pub struct RepairPlan { pub plan: levels.ChangePlan, pub left: Vec<Finding> = [] }
+
+// The change, or the reason why only a person makes it.
+priv fn Subject.allow(subject: Subject, id: u64, what: str, move change: Option<levels.LevelChange>) -> Repair {
+    let stays = subject.level.hold_words(levels.ItemId { number: id }, what)
+    if stays != "" { return Repair { stays } }
+    if change is .Some(planned) { Repair { changes: [planned.clone()] } } else { Repair {} }
+}
+
+fn Subject.plan_move(subject: Subject, id: u64, offset: math.Vec3) -> Repair { subject.allow(id, "position", subject.level.move_change(levels.ItemId { number: id }, offset)) }
+
+fn Subject.plan_scale(subject: Subject, id: u64) -> Repair { subject.allow(id, "scale", subject.level.scale_change(levels.ItemId { number: id })) }
+
+fn Subject.plan_clip(subject: Subject, id: u64) -> Repair { subject.allow(id, "clip", subject.level.clip_change(levels.ItemId { number: id })) }
+
+fn Subject.plan_way_out(subject: Subject, large: Thing, small: Thing, found: Overlap, ground: f32, skin: f32) -> Repair {
+    // The check runs after each edit, so nobody computes a way for a thing that stays.
+    let stays = subject.level.hold_words(levels.ItemId { number: small.id }, "position")
+    let way: Option<math.Vec3> = if stays == "" { large.way_out(small, found, ground, skin) } else { .None }
+    // A statue that has sunk into its plinth goes up, and the plinth stays below it.
+    if large.rise_from(small, ground, if way is .Some(known) { known.length() } else { std.f32.INFINITY }, skin) is .Some(up) {
+        let words = subject.level.hold_words(levels.ItemId { number: large.id }, "position")
+        return if words == "" { subject.plan_move(large.id, math.Vec3.Y.scale(up)) } else { Repair { stays: "${large.name} has sunk into it, and $words" } }
+    }
+    if stays != "" { return Repair { stays } }
+    if way is .Some(known) { subject.plan_move(small.id, known) } else { Repair { stays: "there is no way out of ${large.name}" } }
+}
+
+// A thing whose support is not in the scene seems to hang in the air. So nothing moves by rules that need the whole scene.
+fn Subject.hold_places(subject: Subject, mut findings: Vec<Finding>) {
+    let is_blind = findings.any({ finding => !finding.passed && BLIND_RULES.any({ rule => rule == finding.rule }) })
+    let is_partial = subject.level.aside.count() > 0
+    if !is_blind && !is_partial { return }
+    for finding in mut findings {
+        if finding.repair.len() == 0 || !(is_blind && PLACE_RULES.any({ rule => rule == finding.rule }) || is_partial && (finding.rule == "float" || finding.rule == "overlap")) { continue }
+        finding.repair = []
+        finding.stays = if is_blind { "another fault hides a part of the level, and this may stand on it. Mend that one first" } else { "a layer is not loaded, and this may stand on something in it" }
+    }
+}
+
+// The way of a thing between these corners back into the field. A path has a fault for each point outside, and one change brings all of them back.
+fn Subject.plan_inside(subject: Subject, id: u64, min: math.Vec3, max: math.Vec3, field: levels.Field) -> Repair {
+    let item = levels.ItemId { number: id }
+    if subject.level.find(item) is .Some(place) && place.section == .Paths { return subject.allow(id, "points", subject.level.path_change(item, field.min, field.max)) }
+    if max.x - min.x > field.max.x - field.min.x + FIELD_TOLERANCE || max.z - min.z > field.max.y - field.min.y + FIELD_TOLERANCE { return Repair { stays: "it is larger than the field" } }
+    subject.plan_move(id, math.Vec3.new(way_inside(min.x, max.x, field.min.x, field.max.x), 0.0, way_inside(min.z, max.z, field.min.y, field.max.y)))
+}
+
+priv fn way_inside(low: f32, high: f32, least: f32, most: f32) -> f32 { if low < least { least - low } else if high > most { most - high } else { 0.0 } }
+
+// A thing of a wrong size stands in others that are at their right places. So nothing moves before the sizes are mended.
+priv fn next_changes(faults: [Finding]) -> Vec<levels.LevelChange> {
+    let sizes = changes_of(faults, SIZE_RULES)
+    if sizes.len() > 0 { sizes } else { changes_of(faults, PLACE_RULES) }
+}
+
+// One change for each thing, in the order of the rules.
+priv fn changes_of(faults: [Finding], rules: [str]) -> Vec<levels.LevelChange> {
+    let changes: Vec<levels.LevelChange> = []
+    let known: Set<u64> = Set.new()
+    for rule in rules { for fault in faults {
+        if fault.rule != rule { continue }
+        for change in fault.repair { if known.insert(change.id ?? 0) { changes.push(change.clone()) } }
+    } }
+    changes
+}
+
+// `held` are the things that a person has locked in a running game.
+priv fn Checker.faults_of(mut checker: Checker, path: str, text: str, held: [u64]) -> Vec<Finding> needs { std.sys.Fs } {
+    let value: Option<std.json.Value> = (try { levels.parse_level(text)? }).ok()
+    let (findings, _) = checker.check_level(path, move value, "the text is no JSON")
+    let faults: Vec<Finding> = []
+    for finding in findings {
+        if finding.passed { continue }
+        let fault = finding.clone()
+        fault.short_file = path_from(checker.folder, fault.file)
+        if fault.repair.any({ change => held.any({ id => change.id == .Some(id) }) }) {
+            fault.repair = []
+            fault.stays = "a person has locked it in the game"
+        }
+        faults.push(move fault)
+    }
+    faults
+}
+
+priv fn has_new(faults: [Finding], first: [Finding]) -> bool { faults.any({ fault => !first.any({ old => old.is_same_fault(fault) }) }) }
+
+// The best text so far, and the faults that it leaves.
+priv struct Mended { text: str, left: Vec<Finding>, problem: str = "" }
+
+// Makes the changes in rounds, for all things or for `only` this one. After each round the whole check runs again, because a thing that was pushed off a table hangs in the air.
+// A round counts when it leaves fewer faults and no fault that the level did not have at the start.
+priv fn Checker.mend(mut checker: Checker, path: str, move start: Mended, first: [Finding], held: [u64], only: Option<u64>) -> Mended needs { std.sys.Fs } {
+    let best = move start
+    let current = best.text.clone()
+    let faults = best.left.clone()
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(current.clone())
+    for _ in 0..REPAIR_ROUNDS {
+        if only is .Some(id) { faults.retain({ fault => fault.repair.any({ change => change.id == .Some(id) }) }) }
+        let changes = levels.without_carried(path, current, next_changes(faults))
+        if changes.len() == 0 { break }
+        let next = match levels.text_with_changes(path, current, changes) {
+            .Ok(changed) => changed.clone()
+            .Err(problem) => {
+                best.problem = without_path(problem, path)
+                break
+            }
+        }
+        // It turns in a circle.
+        if !seen.insert(next.clone()) { break }
+        current = move next
+        faults = checker.faults_of(path, current, held)
+        if faults.len() < best.left.len() && !has_new(faults, first) {
+            best.text = current.clone()
+            best.left = faults.clone()
+        }
+    }
+    best
+}
+
+// Mends what can be mended in this text of a level, and gives the new text. It saves nothing, and it never leaves a fault that was not there before.
+pub fn Checker.plan_repair(mut checker: Checker, file: str, text: str, held: [u64] = []) -> (RepairPlan, str) needs { std.sys.Fs } {
+    let path = checker.path_of(file)
+    let first = checker.faults_of(path, text, held)
+    let best = checker.mend(path, Mended { text: text.clone(), left: first.clone() }, first, held, .None)
+    // One thing without a way out must not keep the others from theirs.
+    let alone: Vec<u64> = []
+    for fault in best.left { for change in fault.repair { if change.id is .Some(id) { if !alone.contains(id) { alone.push(id) } } } }
+    for i in 0..std.num.min(alone.len(), MOST_ALONE) { best = checker.mend(path, move best, first, held, .Some(alone[i])) }
+    // A thing that keeps its fault keeps its place too.
+    let done = levels.text_changes(text, best.text)
+    let useful: Vec<levels.LevelChange> = [change.clone() for change in done if !best.left.any({ fault => fault.id == change.id })]
+    if useful.len() < done.len() { if levels.text_with_changes(path, text, useful) is .Ok(kept) {
+        let faults = checker.faults_of(path, kept, held)
+        if faults.len() <= best.left.len() && !has_new(faults, first) {
+            best.text = kept.clone()
+            best.left = move faults
+        }
+    } }
+    let Mended { text: after, left, problem } = move best
+    // What is left has a repair of its own that did not help, so it is no longer one.
+    for fault in mut left { if fault.repair.len() > 0 {
+        fault.repair = []
+        fault.stays = if problem == "" { "its repair does not leave fewer faults" } else { problem.clone() }
+    } }
+    (RepairPlan { plan: levels.ChangePlan.new(path_from(checker.folder, path), text, after), left: move left }, after)
+}
+
+// A fault whose own repair does not help keeps the reason of the plan, or a list would promise a repair that does nothing.
+pub fn RepairPlan.explain(repair: RepairPlan, mut faults: Vec<Finding>) {
+    for fault in mut faults { for known in repair.left { if !fault.passed && known.is_same_fault(fault) && known.text == fault.text {
+        fault.repair = known.repair.clone()
+        fault.stays = known.stays.clone()
+    } } }
+}
+
+// The changes, and then each fault that is left with the reason why a person must decide.
+pub fn RepairPlan.lines(repair: RepairPlan) -> Vec<str> {
+    let lines = repair.plan.lines()
+    for fault in repair.left { lines.push("left  ${fault.rule}: ${fault.text}${fault.advice()}") }
+    lines
+}

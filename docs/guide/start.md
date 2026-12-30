@@ -10,7 +10,31 @@ tools/editor.sh
 
 `tools/editor.sh --app` makes `out/Hemoglobine Editor.app`, which opens from Finder. The app begins with the start screen: the recent projects, the samples of the engine, "Open…" (⌘O) and "New project" (⌘N). "New project" asks for a name and a location. "Choose…" opens a folder dialog. "Create" makes the game, opens it and starts it. The button with four squares beside the name of the project, or ⇧⌘O, goes back to the start screen.
 
-Only a person makes a game. An agent has no tool for it: it works on the project that the person has open, and `open_folder` of the MCP server follows them there.
+From a terminal one command does the same, with the same steps and the same template:
+
+```zsh
+tools/new_project.sh "My Game"                                        # beside this engine, in the folder my_game
+tools/new_project.sh "My Game" ~/games/my_game                        # in this folder, which must not exist yet
+tools/new_project.sh "My Game" --level ../old_game/level.json         # begins with a copy of this level
+tools/new_project.sh "My Game" --json                                 # the answer as one JSON object
+```
+
+It names each step, and at the end the folder and the commands that build and start the game. `--package` gives the package another name than the one that comes from the title.
+
+`--level` takes the `level.json` or a `*.level.json` of a project. Its kinds, checks, prefabs, models, materials, textures, sounds, ground and timeline come along, and so do the levels behind its doors. Files with a licence or a source, such as `LICENSE.txt` or `SOURCES.md`, come from the folders of these files, and from the folder that a model was imported from. The answer names them, or says that there are none. The rules and the numbers are those of the template. A level with another name than `level.json` keeps it, and `levels.json` makes it the first one.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The project is there |
+| 1 | A step failed |
+| 2 | Wrong use: an unknown option, no name, a name or level that cannot be used, or a folder inside of the engine or of the project around it |
+| 3 | The name belongs to a part of the engine |
+| 4 | The folder is there already. It stays as it is |
+| 129, 130, 143 | The terminal was closed, ctrl-C, SIGTERM |
+
+The game grows in a hidden folder `.work-…` beside its place, and gets its place when it is whole. A run that fails or is stopped takes that folder away. After `kill -9` it stays and can be deleted.
+
+An agent has the tool `new_game` for the same work. It makes a game only when the person wants one. The person opens it in the editor, and `open_folder` of the MCP server follows them there.
 
 The new game has its own Git repository with the engine at its last commit as a submodule in `engine/`, the project template files, a font in `assets/fonts`, a `package.lock` that Blood makes, `.mcp.json` and the skills of the engine. Changes of the engine that are not committed are not in the game, and the editor says so. If the last commit of the engine has no editor and no agent tools yet, no game is made: commit the engine first.
 
@@ -47,7 +71,7 @@ Terrain, Level, Animation, Dialogue and Code use their own histories and limits.
 
 ### New project files
 
-The editor uses [the project template](../../templates/new_game/) to create an empty level with a `PlayerStart` point. You can move and jump immediately. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
+The editor and `tools/new_project.sh` use [the project template](../../templates/new_game/) to create an empty level with a `PlayerStart` point. You can move and jump immediately. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
 
 | Project file | What it holds |
 |---|---|
@@ -119,7 +143,9 @@ Start a rules game with saved terrain. Choose **Terrain → Rivers and lakes**. 
 
 Choose **New lake** and click inside a depression. **Level** sets the surface elevation in world metres. Each click moves one grid interval. **Fine level** moves a tenth of a metre. Lowering the surface to the seed's height empties the lake. Above a saddle the water can spread into a neighbouring valley, all the way to the map edge.
 
-**Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam). **Flow cycles** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps).
+**Foam width** sets the depth at which the pale line along the shore ends, and 0 removes it. Each body has its own width and color. **Foam irregularity** counts for all water. See [Shore foam](water.md#shore-foam). **Flow cycles** and **Second copy of the ripples** count for all water that has a [flow map](water.md#flow-maps). **Wave height** also counts for all water. Above 0 it rolls one [large wave](water.md#large-wave) through it and shows the direction, length, speed, sharpness and fineness of the wave.
+
+**Current**, **Stylized** and **Realistic** below **All water** set the whole look of the water at once. **Mirror**, **View through the water** and **Darkening with depth** can change after that. See [Water styles](water.md#water-styles).
 
 Drag a ring to move a point or lake seed. Escape cancels a drag. Select an existing body in the list to adjust or remove it. **Undo** and **Redo** include the cuts. **Finish water** leaves the draft in Terrain and returns the game to its saved ground. **Save** keeps the [water shapes](world.md#painted-water) for play.
 

@@ -17,13 +17,21 @@ CastV solid_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
     return o;
 }
 
+// Carry the model flags into the material target without disturbing its other bits.
+[ForceInline] SurfaceOutput mark_instance_surface(SurfaceOutput surface, uint flags) {
+    uint extra = (flags & INSTANCE_NO_WATER_MIRROR) != 0 ? SURFACE_NO_WATER_MIRROR : 0u;
+    if ((flags & INSTANCE_WEAR) != 0) extra |= SURFACE_TAKES_WEAR;
+    if (extra != 0) surface.material.a = (uint(round(surface.material.a * 255)) | extra) / 255.0;
+    return surface;
+}
+
 [shader("fragment")]
-SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(rebuilt_tint_at(in.color, in.at, in.flags), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0); }
+SurfaceOutput solid_surface_fs(SolidV in) { return mark_instance_surface(moving_surface_output(normalize(in.n), float4(rebuilt_tint_at(in.color, in.at, in.flags), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags); }
 
 [shader("fragment")]
 SurfaceOutput textured_surface_fs(TexturedVertex in) {
     float4 tint = textured_tint(in.uv, float4(in.color, in.material));
-    return moving_surface_output(normalize(in.normal), float4(rebuilt_tint_at(tint.rgb, in.at, in.flags), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
+    return mark_instance_surface(moving_surface_output(normalize(in.normal), float4(rebuilt_tint_at(tint.rgb, in.at, in.flags), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags);
 }
 
 // For a pass that has only the first two surface targets.
@@ -69,7 +77,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
     color = rebuilt_color_at(color, in.at, in.flags);
     float3 numbers = occlusion_roughness_metal(in.uv);
     // A material with a thickness gets the light through its body in `material_light_fs`, so it writes no light of a thin leaf.
-    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0);
+    return mark_instance_surface(material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv), material_data.thickness_ior.x > 0 ? 0.0 : material_data.thickness_ior.z, (in.flags & INSTANCE_EDGE_BANDS) != 0, (in.flags & INSTANCE_CHARACTER) != 0), in.flags);
 }
 
 [shader("fragment")]
@@ -96,7 +104,7 @@ SurfaceOutput masked_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFa
 SurfaceOutput cut_solid_fs(SolidV in) {
     float share = cutout_share(in.at, in.flags);
     SurfaceOutput out = moving_surface_output(normalize(in.n), float4(cutout_shade(rebuilt_tint_at(in.color, in.at, in.flags), share), in.material), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
-    return cut_surface(out, share);
+    return cut_surface(mark_instance_surface(out, in.flags), share);
 }
 
 [shader("fragment")]
@@ -104,7 +112,7 @@ SurfaceOutput cut_textured_fs(TexturedVertex in) {
     float share = cutout_share(in.at, in.flags);
     float4 tint = textured_tint(in.uv, float4(in.color, in.material));
     SurfaceOutput out = moving_surface_output(normalize(in.normal), float4(cutout_shade(rebuilt_tint_at(tint.rgb, in.at, in.flags), share), tint.a), screen_motion(in.now, in.before), (in.flags & INSTANCE_EDGE_BANDS) != 0);
-    return cut_surface(out, share);
+    return cut_surface(mark_instance_surface(out, in.flags), share);
 }
 
 // Also for a material with a mask, because one without a mask has a limit of 0.

@@ -22,12 +22,16 @@ fn sky() -> skylight.Sky {
 // What the Light panel of the editor says about the level goes before the values of the engine.
 fn render_settings(light: levels.LevelLight) -> flat_renderer.RenderSettings {
     let plain = flat_renderer.RenderSettings {}
-    flat_renderer.RenderSettings {
+    let settings = flat_renderer.RenderSettings {
         exposure: light.exposure ?? plain.exposure, mist_density: light.mist_density ?? plain.mist_density, halo_strength: light.halo_strength ?? plain.halo_strength
-        glow_strength: light.glow_strength ?? plain.glow_strength, fill_light: light.fill_light ?? plain.fill_light
+        glow_strength: light.glow_strength ?? plain.glow_strength, fill_light: light.fill_light ?? plain.fill_light, stored_lamps: light.stored_lamps ?? true
         // Below the trees the mist gets little light. The low number of colours is the look of the place.
         mist_color: .Some(math.Vec3.new(0.20, 0.27, 0.21)), lamp_glow: 0.8, bloom: .Some(flat_renderer.Bloom { strength: 0.14 }), film: flat_renderer.Film { color_levels: 32, ordered_dither: 0.85, saturation: 1.08 }
+        wetness: light.wetness ?? plain.wetness
+        wear_size: light.wear_size ?? plain.wear_size, wear_color: light.wear_color ?? plain.wear_color, wear_roughness: light.wear_roughness ?? plain.wear_roughness, wear_relief: light.wear_relief ?? plain.wear_relief
     }
+    // The glow, the city and the light cards of the level.
+    application.with_surroundings(settings, light)
 }
 
 @derive(Copy) struct Flame { handle: model_renderer.InstanceHandle, position: math.Vec3, diameter: f32, height: f32, seed: u32 }
@@ -37,6 +41,8 @@ fn render_settings(light: levels.LevelLight) -> flat_renderer.RenderSettings {
 
 struct Ruin {
     lake: water_view.Lake
+    // What `set_water_look` goes back to.
+    start_look: water.WaterLook
     waves: water_view.Waves
     instances: model_renderer.InstanceSet
     flames: Vec<Flame> = []
@@ -45,9 +51,14 @@ struct Ruin {
     motes: effects_view.GpuParticles
     wind: math.Vec3
     style: fire_view.FlameStyle
+    // What blocks the light of the stored lamps.
+    walls: Vec<interfaces.TurnedBox> = []
+    // False from each change of the level until its lamps are stored again, which waits for the end of a drag.
+    has_stored_lamps: bool = false
+    is_dragged: bool = false
 }
 
-fn Ruin.new(mut app: application.App, land: Land) -> Ruin needs { platform.Rt } fails { platform.GpuError } {
+fn Ruin.new(mut app: application.App, land: Land, look: water.WaterLook) -> Ruin needs { platform.Rt } fails { platform.GpuError } {
     app.renderer.auto_exposure.is_enabled = false
     // Each pixel here gets light from up to six fires with shadows. So the engine draws half of the width and height, and the antialiasing makes the full picture from several frames. HEMOGLOBINE_QUALITY still changes it.
     if app.renderer.quality() == .Scene {
@@ -55,8 +66,10 @@ fn Ruin.new(mut app: application.App, land: Land) -> Ruin needs { platform.Rt } 
         app.renderer.dynamic_resolution = resolution_scale.DynamicResolution.new(RENDER_SCALE, .None)
     }
     let style = water_view.LakeStyle { shallow_color: math.Vec3.new(0.10, 0.31, 0.25), deep_color: math.Vec3.new(0.17, 0.41, 0.34), clear_depth: 1.0, absorption: math.Vec3.new(1.90, 0.95, 1.20), mirror_distance: 100.0 }
+    let lake = water_view.Lake.new(app.renderer.gpu, app.shaders, land, land.lake_area(), style, look)?
+    if lake.set_look(look) is .Some(reason) { fail platform.GpuError { message: "$reason" } }
     Ruin {
-        lake: water_view.Lake.new(app.renderer.gpu, app.shaders, land, land.lake_area(), style)?
+        lake, start_look: look
         waves: water_view.Waves.new(app.renderer.gpu, app.shaders, water.WaveStyle { tile_meters: 6.0, strength: 1.0, full_wind_speed: FULL_WIND_SPEED })?
         instances: model_renderer.InstanceSet.new()
         fires: fire_view.Fires.new(app.renderer.gpu, app.shaders)?
@@ -66,12 +79,21 @@ fn Ruin.new(mut app: application.App, land: Land) -> Ruin needs { platform.Rt } 
     }
 }
 
+// `--water-style Stylized` and `--water-style Realistic` choose the look of the water. Without it the ruin keeps its own.
+fn look_from_arguments() -> water.WaterLook needs { std.sys.Env } fails { platform.GpuError } {
+    let words = std.os.args()
+    let .Some(at) = words.find_index({ word => word == "--water-style" }) else { return water.WaterLook {} }
+    for (name, style) in water.WATER_STYLES { if at + 1 < words.len() && words[at + 1] == name { return water.WaterLook.of(style) } }
+    fail platform.GpuError { message: "--water-style needs Current, Stylized or Realistic" }
+}
+
 // Shows the pieces as the level has them now.
 fn Ruin.show(mut ruin: Ruin, mut app: application.App, editor: level_editor.Editor<str, std.json.Value>, kinds: Kinds) fails { data_tables.DataError } {
     ruin.instances.clear(mut app.renderer.instances)
     ruin.flames.clear()
     ruin.people.clear()
     app.renderer.characters.clear()
+    ruin.has_stored_lamps = false
     for object in editor.level.objects {
         if editor.is_hidden(object.id) { continue }
         let is_flame = object.kind == FLAME
@@ -85,7 +107,7 @@ fn Ruin.show(mut ruin: Ruin, mut app: application.App, editor: level_editor.Edit
         }
         let .Some(model) = kinds.models[index] else { continue }
         // The model flame gives the size and stays hidden. fire_view draws the fire.
-        let handle = ruin.instances.add(mut app.renderer.instances, model_renderer.ModelInstance { model, position: object.position, rotation: object.orientation(), axis_scale: object.scale, casts_shadow: !is_flame, is_moving: is_flame, is_visible: !is_flame })
+        let handle = ruin.instances.add(mut app.renderer.instances, model_renderer.ModelInstance { model, position: object.position, rotation: object.orientation(), axis_scale: object.scale, casts_shadow: !is_flame, wear: kinds.table.looks[index].wear, is_moving: is_flame, is_visible: !is_flame })
         app.label(handle, "${editor.item_name(object.id)} ${object.id.number}")
         if is_flame {
             let bounds = kinds.bounds[index]
@@ -139,18 +161,31 @@ priv fn light_lamps(level: levels.Level<str, std.json.Value>, ruin: Ruin, mut li
         }
         lights.add_dynamic(lighting.Light {
             position, direction: math.Vec3.Y, range: lamp.reach, cone_angle: 0.0, color: math.Vec3.new(red, green, blue).scale(strength), is_omnidirectional: true, is_fire: !lamp.shadow
+            stored_group: if lamp.kind == "point" && !lamp.flicker && !(lamp.characters_only ?? false) { lamp.stored_group } else { .None }
         })
     }
 }
 
+// The lamps that the level marks. The others stay live.
+priv fn Ruin.store_lamps(mut ruin: Ruin, mut app: application.App) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if ruin.has_stored_lamps || ruin.is_dragged { return }
+    ruin.has_stored_lamps = true
+    let .Some(area) = app.renderer.lights.marked_area() else { return app.renderer.lights.drop_stored() }
+    try {
+        let report = app.renderer.lights.store_lamps(app.renderer.gpu, area, ruin.walls)?
+        app.log.write(.Info, "Stored the light of ${report.lamps} lamps behind ${report.blockers} boxes in ${report.milliseconds} ms")
+    } catch { platform.GpuError { message } => app.log.write(.Error, message) }
+}
+
 // The view must stand before this, and nothing else may be open in the frame.
-fn Ruin.draw(mut ruin: Ruin, mut app: application.App, frame: platform.Frame, level: levels.Level<str, std.json.Value>, dt: f32, curve: Option<flat_renderer.ToneCurve> = .None) -> application.ScenePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
+fn Ruin.draw(mut ruin: Ruin, mut app: application.App, frame: platform.Frame, level: levels.Level<str, std.json.Value>, dt: f32, curve: Option<flat_renderer.ToneCurve> = .None) -> application.ScenePass needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let seconds = app.renderer.view.time
     ruin.fires.begin(ruin.wind, seconds)
     for flame in ruin.flames {
         let _ = ruin.fires.add(fire_view.Flame { base: flame.position, diameter: flame.diameter, height: flame.height, seed: flame.seed }, ruin.style)
     }
     light_lamps(level, ruin, mut app.renderer.lights)
+    ruin.store_lamps(mut app)
     ruin.fires.emit(mut ruin.motes, dt)
     app.renderer.simulate_particles(mut ruin.motes, dt)
     ruin.waves.update(frame, mut app.renderer, WIND)

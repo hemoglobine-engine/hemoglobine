@@ -40,6 +40,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
 ```zsh
 samples/hello/run.sh                                  # shows it
 tools/editor.sh                                       # "New project" starts with an empty level and a movable player
+tools/new_project.sh "My Game"                        # the same from a terminal
 ```
 
 [`docs/new_game.md`](new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
@@ -53,7 +54,7 @@ tools/editor.sh                                       # the editor: a native win
 tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
 ```
 
-The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Project creation, manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Manual placement and approvals stay in the editor. [The harness guide](harness.md) lists the boundaries.
 
 ## Modules
 
@@ -107,7 +108,7 @@ samples/hills/run.sh
 
 `samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the loading screen of `brand`. It uses `brand`, `roads`, `traffic`, `minimap` and `ground_view`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
 
-`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`. `--measure --fire` writes the pictures of one torch that `tools/fire_pictures.py` checks. Its torches burn with `fire_view`.
+`samples/flooded_ruin` is a ruin in a flooded wood, with a canal below vaults, torches and crystals. You walk through it in first person, and F flies along the canal. The whole place is a level of the editor: `level.json`, `kinds.json` and two prefabs. Its pieces come from `ruin_models.py`. `samples/flooded_ruin/run.sh` starts it, and `--measure` writes three pictures and the time of each pass into `out`. `--measure --fire` writes the pictures of one torch that `tools/fire_pictures.py` checks. Its torches burn with `fire_view`. With `--mirror-switch PillarRight` the key M takes that kind out of the water mirror and puts it back.
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
@@ -115,11 +116,11 @@ samples/hills/run.sh
 
 `samples/short_story` is a small yard with a house and a person who lost five lanterns, which give light. It opens with a cutscene, then a quest counts the lanterns, and a talk ends the quest in one of two ways. It has a tracker and a save slot (F5 and F9). It uses `cutscenes`, `quests`, `dialogue_screen` and `application`. The quest is in `quests.json` and the talk is in `talks.json`. `samples/short_story/run.sh` starts it.
 
-`samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all. `--record FILE` keeps the input of a run, and `--play FILE` plays it again.
+`samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all. `--record FILE` keeps the input of a run, and `--play FILE` plays it again. With `--debris` it throws visual pieces at the north wall and the floor, and C throws more at the pointer.
 
 `samples/driving` is a small hilly place with a road, a ramp and a van with six loose crates in its open back. You get in with E, drive with W A S D, slide with the handbrake on Space, and jump over the ramp. R makes the road wet and N makes it night. It uses `vehicles`, `rigid_bodies` and `static_world`. `samples/driving/run.sh` starts it. With `--script "key E; wait 2"` it opens no window and prints where the van is and how many crates it still carries.
 
-`samples/outpost` is a small settlement on a grid. You place houses, workshops and rows of walls. The workers carry the goods and build them. Keys 1 to 4 pick a building, R turns it, a click or a drag places it, and X demolishes the building under the mouse. It uses `jobs`, `grid_placement`, `pathfinding` and `time_of_day.Calendar`. Its rules are in `outpost.blood`. `samples/outpost/run.sh` starts it.
+`samples/outpost` is a small settlement on a grid. You place houses, workshops and rows of walls. The workers carry the goods and build them. Keys 1 to 4 pick a building, R turns it, a click or a drag places it, and X demolishes the building under the mouse. It uses `jobs`, `grid_placement`, `pathfinding` and `time_of_day.Calendar`. Its rules are in `outpost.blood`. `samples/outpost/run.sh` starts it. With `--surfaces batch` it stands in a yard that the program builds from `models.SurfaceBatch` when it starts, and with `--surfaces tiles` the same yard is cut into tiles. `--camera "X Z HEADING PITCH DISTANCE"` looks at another place.
 
 `samples/animation` is one person in a small level with a ramp, steps and crates, in first and third person, with keyboard and mouse or a gamepad. It walks, runs, crouches, jumps, smokes, throws a stone, holds and reloads a rifle and gets up from the ground, in four bodies. `--creature dog --picture FILE` shows a dog. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`.
 
@@ -145,7 +146,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
 | `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool that grows. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
 | `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `data_tables`, `format`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
-| `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `data_tables`, `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
+| `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn. `--map` prints the houses as a block map instead: building fronts, open runs and variants. `--variants NUMBER` and `--seed NUMBER` change the variants | `data_tables`, `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid`, `street_grid` |
 | `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
 | `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
 | `ai_planning` | A rover chooses a reachable site and plans its route on a tiled mesh. The rovers avoid each other with ORCA and use a behaviour tree to coordinate a survey | `behavior_tree`, `navigation_mesh`, `pathfinding`, `squads`, `utility_ai`, `world_navigation` |
@@ -185,7 +186,7 @@ An agent that opens a picture must review it before it works on. [`docs/picture_
 
 ## Use it in a game
 
-"New project" in the editor does all of this for a new game. For a game that exists:
+"New project" in the editor and `tools/new_project.sh` do all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:

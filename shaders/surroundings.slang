@@ -7,6 +7,9 @@
 // What a surface of this roughness mirrors, if it looks straight at it. The rougher it is, the wider it looks around.
 [ForceInline] float3 light_from(float3 direction, float roughness) { return sample_cube_mip(surrounding_light, direction, level_of_roughness(roughness)).rgb; }
 
+// 1 over the height of the ceiling that carries the reflections in an isometric view, or 0 without one.
+[ForceInline] float ceiling_share() { return surrounding_irradiance[0].w; }
+
 // All light that falls on a surface with this normal, as bright as a white surface shows it (Ramamoorthi and Hanrahan, "An Efficient Representation for Irradiance Environment Maps", 2001). The constants of the nine terms are in the rows already.
 [ForceInline] float3 light_onto(float3 n) {
     float3 straight = surrounding_irradiance[0].rgb + surrounding_irradiance[1].rgb * n.y + surrounding_irradiance[2].rgb * n.z + surrounding_irradiance[3].rgb * n.x;

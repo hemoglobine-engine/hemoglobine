@@ -4,6 +4,9 @@
 #include "materials.slang"
 
 // As `CHARACTER_VERTEX`, `CHARACTER_LOWEST` and `CHARACTER_STEPS` in character_renderer.metal.
+// As in character_renderer/shader_data.blood and character_renderer.metal.
+static const uint MATERIAL_PALETTE = 0x80000000u;
+static const uint SKIN_GLOWS = 128;
 static const uint SKIN_POINT_WORDS = 5;
 static const float3 SKIN_LOWEST = float3(-2, -1, -2);
 static const float SKIN_STEPS = 16383.75;
@@ -35,7 +38,7 @@ PictureVertex character_picture_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulka
     MaterialCorner corner = material_corners[i];
     float3 normal = skin_normal(skin_points[first + 2]), tangent = unpack_direction(corner.tangent);
     // The four values of this copy, as `push_material` in modules/rendering/character_renderer/renderer.blood packs them.
-    uint own = row.y + 3 * ((second_word >> 16) & 255);
+    uint own = (row.y & ~MATERIAL_PALETTE) + 3 * ((second_word >> 16) & 255);
     float4 material = unpackUnorm4x8ToFloat(skin_colors[own + 1]);
     PictureVertex out;
     out.at = to_clip(float3(dot(x, rest), dot(y, rest), dot(z, rest)));
@@ -44,7 +47,7 @@ PictureVertex character_picture_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulka
     out.uv = float4(texture_coordinates[i], corner.second_uv);
     out.color = to_linear(unpackUnorm4x8ToFloat(skin_colors[own]).rgb);
     out.roughness_metal = material.gb;
-    out.glow = (uint(round(material.a * 255)) & SURFACE_GLOWS) != 0 ? shared_exponent_light(unpackUnorm4x8ToFloat(skin_colors[own + 2])) : float3(0);
+    out.glow = (uint(round(material.a * 255)) & SKIN_GLOWS) != 0 ? shared_exponent_light(unpackUnorm4x8ToFloat(skin_colors[own + 2])) : float3(0);
     return out;
 }
 
@@ -55,11 +58,10 @@ SurfaceOutput character_picture_fs(PictureVertex in) {
     float3 numbers = occlusion_roughness_metal(in.uv);
     float roughness = steadied_roughness(numbers.y * in.roughness_metal.x, normalize(in.normal));
     float4 glow = shared_exponent(in.glow * emission_of(in.uv)), optics = optics_of(in.uv);
-    uint flags = SURFACE_HAS_MATERIAL | (glow.a > 0 ? SURFACE_GLOWS : 0u);
     SurfaceOutput out;
-    out.normal = float4(bumped_normal(in.normal, in.tangent, in.uv, false), normal_alpha(true));
+    out.normal = float4(bumped_normal(in.normal, in.tangent, in.uv, false), glow.a > 0 ? GLOWING_CHARACTER_ALPHA : normal_alpha(true));
     out.tint = float4(to_srgb(color.rgb), (1 - saturate(roughness)) * 127 / 255);
-    out.material = float4(numbers.x, roughness, numbers.z * in.roughness_metal.y, flags / 255.0);
+    out.material = float4(numbers.x, roughness, numbers.z * in.roughness_metal.y, SURFACE_HAS_MATERIAL / 255.0);
     out.motion = float2(0);
     out.optics = glow.a > 0 ? glow : float4(sqrt(saturate(optics.rgb)), optics.a);
     // A cut out part. The cutoff is 0 for every other material. The point goes last, so that its neighbours still know how fast the maps change.

@@ -2,6 +2,7 @@
 #include "cube_map.slang"
 #include "flat_renderer_ambient.slang"
 #include "flat_renderer_sky.slang"
+#include "flat_renderer_surrounding_lights.slang"
 #include "fullscreen.slang"
 
 // `drawn_face` holds the number of the face and the count of texels along it.

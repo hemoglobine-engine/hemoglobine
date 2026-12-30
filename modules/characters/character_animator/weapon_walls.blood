@@ -239,10 +239,11 @@ priv fn CharacterAnimator.weapon_stick(body: CharacterAnimator, root: armature.T
 priv fn CharacterAnimator.other_grip(body: CharacterAnimator, hold: WeaponHold) -> armature.Transform {
     let (main, other) = (body.clip_pose.global[hold.main], body.clip_pose.global[hold.other])
     let hand = body.local_pose.global[hold.main]
-    // The clip can already reach the end of the arm. Keep its actual
-    // grip as the guard lets go, with no final switch of targets.
-    let seated = hold.place_in_hand.mul(body.hold.other_hand_in_prop)
-    let grip_at = main.inverse().mul(other).lerp(seated, body.weapon.blend)
+    // The arm solver may already have adjusted the support grip
+    // for reach. Carry that exact contact with the trigger hand.
+    // Reseating it on the authored mark here would slide it twice,
+    // once on entry and again on the way back to the clip.
+    let grip_at = main.inverse().mul(other)
     other.lerp(hand.mul(grip_at), hold.other_share)
 }
 
@@ -253,11 +254,12 @@ priv fn CharacterAnimator.place_weapon(mut body: CharacterAnimator, skeleton: ar
 
 // A small change of grip must not choose a different elbow plane. Start the
 // swivel search from the last arm, returning to the clip as the guard fades.
-priv fn CharacterAnimator.seed_arm(mut body: CharacterAnimator, skeleton: armature.Skeleton, arm: u64) {
-    if body.is_first_step || body.weapon.blend <= 0.0 { return }
+priv fn CharacterAnimator.seed_arm(mut body: CharacterAnimator, skeleton: armature.Skeleton, arm: u64, weight: f32) {
+    if body.is_first_step || body.weapon.blend <= 0.0 || weight <= 0.0 { return }
+    if body.weapon.shown.turn == 0.0 && body.weapon.shown.push == math.Vec3.ZERO { return }
     let index = skeleton.limbs[arm].root
     let i = index.to_u64()
-    let seed = body.local_pose.local[i].slerp(body.output.pose.local[i], body.weapon.blend)
+    let seed = body.local_pose.local[i].slerp(body.output.pose.local[i], body.weapon.blend * weight)
     skeleton.bones[i].angles(seed, mut body.joint_angles)
     skeleton.clamp_bone(mut body.joint_angles, i)
     skeleton.apply_bone(body.joint_angles, mut body.local_pose, index)
@@ -269,12 +271,12 @@ priv fn CharacterAnimator.move_weapon(mut body: CharacterAnimator, skeleton: arm
     let hand = body.local_pose.global[hold.main]
     let turn = math.Quat.from_axis_angle(back.mul_vec3(hold.axis), way.turn)
     let to = armature.Transform { p: hand.p.add(back.mul_vec3(way.push)), q: turn.mul(hand.q).normalize_or_identity() }
-    body.seed_arm(skeleton, hold.main_arm)
+    body.seed_arm(skeleton, hold.main_arm, hold.share)
     body.limbs.reach(skeleton, hold.main_arm, mut body.joint_angles, mut body.local_pose, to, 1.0)
     skeleton.globals_under(mut body.local_pose, top_of_arm(skeleton, hold.main_arm))
     if hold.other_share <= 0.0 { return }
     let other = body.other_grip(hold)
-    body.seed_arm(skeleton, hold.other_arm)
+    body.seed_arm(skeleton, hold.other_arm, std.f32.min(hold.share, hold.other_share))
     // HAND-8. Solve for the palm contact even when wrist rotation hits its stop.
     body.limbs.reach(skeleton, hold.other_arm, mut body.joint_angles, mut body.local_pose, other, 1.0, hold.palm)
     if turn_between(body.local_pose.global[hold.other].q, other.q) > MOST_TWIST {
@@ -356,17 +358,22 @@ priv fn CharacterAnimator.weapon_jolt(body: CharacterAnimator, skeleton: armatur
 // wrist independently can break a grip when one wrist reaches its limit.
 // Translate the raised or retracted weapon and solve the second wrist from
 // the first one again. Keep the largest translation the arms can follow.
-fn CharacterAnimator.push_weapon_hands(mut body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, push: math.Vec3, jolt: f32, dt: f32) -> Option<math.Vec3> {
+fn CharacterAnimator.push_weapon_hands<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, ground: G, root: armature.Transform, push: math.Vec3, jolt: f32, dt: f32) -> Option<math.Vec3> {
     let .Some(hold) = body.weapon_hold(skeleton) else { return .None }
     if hold.other_share <= 0.0 { return .None }
     if push == math.Vec3.ZERO { return .Some(push) }
+    // The palm and the barrel can touch different faces in a corner.
+    // Do not give back the clearance just won by the first pass.
+    let initial = body.weapon_stick(root, hold)
+    let allowed = std.f32.max(interfaces.TOUCH_TOLERANCE, body.weapon.deepest(ground, initial))
     let low: f32 = 0.0
     let high: f32 = 1.0
     for i in 0..=HOLD_ROUNDS {
         let share = if i == 0 { 1.0f32 } else { 0.5 * (low + high) }
         body.guards.base.give_back(mut body.joint_angles, mut body.local_pose)
         body.move_weapon(skeleton, root, hold, WeaponMove { push: push.scale(share) })
-        if body.holds_weapon(skeleton, hold) && (body.is_first_step || body.weapon_jolt(skeleton, root, hold, dt) <= jolt) {
+        let placed = body.weapon_stick(root, hold)
+        if body.holds_weapon(skeleton, hold) && (body.is_first_step || body.weapon_jolt(skeleton, root, hold, dt) <= jolt) && body.weapon.deepest(ground, placed) <= allowed {
             if i == 0 { return .Some(push) }
             low = share
         } else { high = share }
@@ -419,9 +426,11 @@ priv fn CharacterAnimator.fit_weapon<G: Ground>(mut body: CharacterAnimator, ske
         let high = i.to_f32() / HOLD_ROUNDS.to_f32()
         let back = last.lerp(tangent, high)
         let .Some(trial) = body.try_weapon(skeleton, ground, root, hold, shaped, wanted, back) else { low = high; continue }
-        if best.is_none() { best = .Some(trial); kept = back }
         let (slip, twist) = body.grip_error(hold)
-        if slip > 0.5 * MOST_SLIP || twist > 0.5 * MOST_TWIST { low = high; continue }
+        let margin = slip <= 0.5 * MOST_SLIP && twist <= 0.5 * MOST_TWIST
+        // Never trade a seated grip for a distant one just to gain
+        // extra margin. Refine even if only the full tolerance fits.
+        if first.is_some() && !margin { break }
         best = .Some(trial)
         kept = back
         for _ in 0..HOLD_ROUNDS {
@@ -429,7 +438,7 @@ priv fn CharacterAnimator.fit_weapon<G: Ground>(mut body: CharacterAnimator, ske
             let offset = last.lerp(tangent, middle)
             if body.try_weapon(skeleton, ground, root, hold, shaped, wanted, offset) is .Some(next) {
                 let (distance, angle) = body.grip_error(hold)
-                if distance <= 0.5 * MOST_SLIP && angle <= 0.5 * MOST_TWIST {
+                if !margin || distance <= 0.5 * MOST_SLIP && angle <= 0.5 * MOST_TWIST {
                     best = .Some(next)
                     kept = offset
                     high = middle
@@ -454,19 +463,42 @@ priv fn CharacterAnimator.show_weapon_move<G: Ground>(mut body: CharacterAnimato
     back.y = 0.0
     let face = if body.weapon.entry(ground, own) is .Some(hit) { hit.normal } else { math.Vec3.ZERO }
     let tangent = back.sub(face.scale(back.dot(face)))
-    // Only give up pitch if the whole grasp is impossible. The search
-    // starts at the requested angle each frame, never at a failed pose.
-    for i in 0..=SEARCH_STEPS {
-        let turn = wanted.turn * (1.0 - i.to_f32() / SEARCH_STEPS.to_f32())
-        let shaped = own.turned(pivot, hold.axis, turn)
-        if body.fit_weapon(skeleton, ground, root, hold, shaped, WeaponMove { turn, push: wanted.push }, tangent, dt) is .Some(next) {
-            if i > 0 || body.weapon.retreat.length() > MOST_SLIP { body.weapon.choice = .PulledBack }
+    // At an existing contact the eased angle can require a pull
+    // through the shoulder. Try the actual clearing pitch before giving
+    // up height. Otherwise the next frame eases from a failed pose again.
+    let goal = WeaponMove {}.lerp(body.weapon.goal, hold.share)
+    for move_to in [wanted, goal] {
+        let shaped = own.turned(pivot, hold.axis, move_to.turn)
+        if body.fit_weapon(skeleton, ground, root, hold, shaped, move_to, tangent, dt) is .Some(next) {
+            // Sliding the grips along the face does not withdraw
+            // the weapon from it. Keep the choice of the wall solve.
+            // The report also gives the actual displacement this step.
             return next
         }
-        if turn <= 0.0 { break }
+        if body.weapon.depth <= 0.0 { break }
+        // The old elbow plane could not reach this grip. Start the
+        // second attempt from the clip, even for an unchanged goal.
+        body.weapon.shown = WeaponMove {}
+        body.weapon.retreat = math.Vec3.ZERO
+    }
+    // The full grasp was unreachable. Keep the last wrist adjustment
+    // along the wall while looking for a lower reachable angle. Do not
+    // solve a new lateral search for every angle of an impossible grasp.
+    let last = body.weapon.retreat.scale(1.0 - step_share(false, dt))
+    let turn = wanted.turn
+    while turn > 0.0 {
+        turn = std.f32.max(0.0, turn - MOST_RAISE / SEARCH_STEPS.to_f32())
+        let shaped = own.turned(pivot, hold.axis, turn)
+        if body.try_weapon(skeleton, ground, root, hold, shaped, WeaponMove { turn }, last) is .Some(next) {
+            body.weapon.retreat = last
+            body.weapon.choice = .PulledBack
+            return next
+        }
     }
     // No room for a full withdrawal. Retain the largest movement that
     // the hands can follow and report the remaining penetration.
+    body.weapon.choice = .PulledBack
+    body.weapon.retreat = math.Vec3.ZERO
     let offset = body.weapon.way_back(ground, own)
     for i in 1..SEARCH_STEPS {
         let push = offset.scale(1.0 - i.to_f32() / SEARCH_STEPS.to_f32())
@@ -510,7 +542,8 @@ fn CharacterAnimator.clear_weapon<G: Ground>(mut body: CharacterAnimator, skelet
     } else {
         body.weapon.blend *= 1.0 - step_share(false, dt)
         let left = body.weapon.way.turn * own.length() + body.weapon.way.push.length()
-        if left * body.weapon.blend < interfaces.TOUCH_TOLERANCE {
+        let shown = body.weapon.shown.turn * own.length() + body.weapon.shown.push.length()
+        if std.f32.max(left * body.weapon.blend, shown) < interfaces.TOUCH_TOLERANCE {
             body.weapon.release()
             return
         }
@@ -532,7 +565,7 @@ fn CharacterAnimator.report_weapon<G: Ground>(mut body: CharacterAnimator, skele
     if body.ragdoll.is_active() { return }
     let .Some(hold) = body.weapon_hold(skeleton) else { return }
     let depth = body.weapon.depth
-    if !body.clip_pose.is_kept || body.weapon.choice == .Free {
+    if !body.clip_pose.is_kept {
         body.output.weapon_wall = .Some(WeaponWall { depth, overlap: depth })
         return
     }

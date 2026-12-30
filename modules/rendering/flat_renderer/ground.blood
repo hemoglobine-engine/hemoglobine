@@ -1,0 +1,91 @@
+namespace flat_renderer
+
+const GROUND_MAP_SLOT: u64 = 66
+// `volumetric_fog` takes this number in its compute passes alone.
+const GROUND_SLOT: u64 = 27
+pub const MAX_DRY_ZONES: u64 = 32
+// Metres above the ground, up to which the map counts: 96Ems/SANG at 5d13ed9b, sang/gpu_wgsl_env.blood, `surface_apply`.
+priv const GROUND_REACH: f32 = 0.3
+
+// Flat ground from above. A cell has four bytes: the level that water reaches, the wear by those who walk there, how strong the slabs show, and nothing. The rows go from `min` along z.
+pub struct GroundMap {
+    pub min: math.Vec2
+    pub size: math.Vec2
+    // Where the ground lies. What stands more than 0.3 m above it takes nothing from the map.
+    pub height: f32 = 0.0
+    // The side of a slab in metres.
+    pub slab: f32
+    pub columns: u64
+    pub rows: u64
+    pub cells: Vec<u8>
+}
+
+// A round place without water. With an inner radius it is a ring, and water stays in its middle.
+@derive(Copy) pub struct DryZone { pub center: math.Vec2, pub radius: f32, pub inner_radius: f32 = 0.0 }
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct GroundData {
+    // The corner with the lowest x and z, and one divided by the size.
+    area: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    // The height up to which the map counts, the side of a slab, the count of the dry zones, and 1 with a map.
+    numbers: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    zones: [simd<f32, 4>; 32] = [std.simd.f32x4.splat(0.0); 32]
+}
+
+// `reach` is the height up to which the map counts.
+struct Ground {
+    priv cells: platform.Texture
+    priv has_map: bool = false
+    priv min: math.Vec2 = math.Vec2.ZERO
+    priv size: math.Vec2 = math.Vec2.ONE
+    priv reach: f32 = 0.0
+    priv slab: f32 = 0.0
+    priv dry_count: u64 = 0
+    priv dry_zones: [simd<f32, 4>; 32] = [std.simd.f32x4.splat(0.0); 32]
+}
+
+// A shader needs a valid binding also without a map.
+fn Ground.new(gpu: platform.Gpu) -> Ground needs { platform.Rt } { Ground { cells: gpu.create_texture(.Rgba8, 1, 1, false, false) } }
+
+priv fn ground_inputs() -> str { "${platform.shader_struct<GroundData>()}\n${platform.slang_constants("GroundData", "ground_data", GROUND_SLOT)}\n${platform.slang_texture("Texture2D<float4>", "ground_map", GROUND_MAP_SLOT)}" }
+
+fn Ground.bind(ground: Ground, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_value(GROUND_SLOT, GroundData {
+        area: platform.float4(ground.min.x, ground.min.y, 1.0 / ground.size.x, 1.0 / ground.size.y)
+        numbers: platform.float4(ground.reach, ground.slab, ground.dry_count.to_f32(), if ground.has_map { 1.0 } else { 0.0 })
+        zones: ground.dry_zones
+    })
+    pass.set_fragment_texture(GROUND_MAP_SLOT, ground.cells)
+}
+
+// Lays a map over the flat ground until the next call. Only an instance with `wear` shows it.
+pub fn Renderer.set_ground_map(mut renderer: Renderer, map: Option<GroundMap>) needs { platform.Rt } {
+    renderer.ground.has_map = map.is_some()
+    let .Some(shown) = map else { return }
+    assert shown.cells.len() == shown.columns * shown.rows * 4 && shown.cells.len() > 0 && shown.size.x > 0.0 && shown.size.y > 0.0
+    let cells = renderer.gpu.create_texture(.Rgba8, shown.columns, shown.rows, false, false)
+    cells.write_region(0, 0, shown.columns, shown.rows, shown.cells, shown.columns * 4)
+    std.mem.replace(mut renderer.ground.cells, move cells).free()
+    renderer.ground.min = shown.min
+    renderer.ground.size = shown.size
+    renderer.ground.reach = shown.height + GROUND_REACH
+    renderer.ground.slab = shown.slab
+}
+
+// The places of the ground map without water, for example around a fire. They stay until the next call, and a game can move them in every frame. Only the first 32 count.
+pub fn Renderer.set_dry_zones(mut renderer: Renderer, zones: [DryZone]) {
+    renderer.ground.dry_count = 0
+    for zone in zones {
+        if renderer.ground.dry_count == MAX_DRY_ZONES { break }
+        if !zone.center.x.is_finite() || !zone.center.y.is_finite() || !zone.radius.is_finite() || !zone.inner_radius.is_finite() || zone.radius <= 0.0 { continue }
+        // An inner radius below 0 is that of a disc in the shader.
+        renderer.ground.dry_zones[renderer.ground.dry_count] = platform.float4(zone.center.x, zone.center.y, zone.radius, if zone.inner_radius > 0.0 { zone.inner_radius } else { -1.0 })
+        renderer.ground.dry_count += 1
+    }
+}
+
+// Puddles take the reflections of the landscape, unless the game has settings of its own.
+fn Ground.wetted(ground: Ground, settings: RenderSettings) -> RenderSettings {
+    if !ground.has_map || settings.wetness <= 0.0 || settings.reflections.is_some() { return settings }
+    RenderSettings { reflections: .Some(Reflections { puddles_only: true }), ..settings }
+}

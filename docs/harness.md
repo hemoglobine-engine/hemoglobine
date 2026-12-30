@@ -21,14 +21,59 @@ The skills in `.claude/skills` say how to work with it: `hemoglobine`, `hemoglob
 What stands in a file needs no running game and no picture. `check_levels` reads the levels of the project and computes what is wrong, in the process of the MCP server:
 
 ```
-FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json)
+FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json) [can be repaired]
 ```
 
 It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. A placed model with a scale below 0.1 or above 10 in its width, height or depth is a fault too, also inside of a prefab, where its final scale in the level counts. Plain shapes can have any scale. Each lamp needs a placed model within 2 m, counted from the lamp to the nearest side of the box around the model. Plain shapes do not count, and the sun needs none. A character that names a clip that its file does not have is a fault too, and the fault lists the clips that exist. With a `terrain.json` beside the level, float and sink count from the sculpted height under the object. `kinds.json` beside the level says how large each kind is and what it looks like. `rules_game` reads the same file through `levels.KindTable`. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, `count`, and `budget` for the most triangles and lamps of a level. Without a `budget` a level can have 1,048,576 triangles in its placed models and 1,024 lamps, and each report shows both counts. A walker goes over flat ground only.
 
 An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. Nobody can mark a fault as accepted. It counts until it is mended.
 
-`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
+Each fault says if the engine can repair it or if a person must decide, and why. The tool `repair_levels`, the button **Repair all** on the page Problems and `tools/check_scenes.sh --repair` make the same repair:
+
+| Fault | Repair |
+|---|---|
+| `float`, `sink` | the thing goes straight down or up until it stands |
+| `overlap` | the thing at fault moves sideways by the shortest way, plus 1 cm. One that has sunk into what is below it goes up. When a large thing stands on a smaller one, the large one goes up |
+| `field` | the thing moves back inside of the field |
+| `scale` | the scale becomes 1 |
+| `clip` | the name of the missing clip goes |
+| missing models and kinds, twins, the rules of `rules.json`, budgets, lamps without a fixture | none. A person must decide |
+
+What belongs to a prefab or stands by a relation is not moved, and the answer names it. A repair plans all changes together, saves once and checks again, and it leaves no fault that was not there before. A thing whose own repair does not help keeps its place, and the others are mended. While a fault hides a part of the level, such as a missing model or a prefab that nobody can read, or while a layer is not loaded, no thing is dropped or pushed, because it may stand on what is missing. With `dry_run`, or `--dry-run`, it lists each change with its old and its new value and saves nothing. A running game that edits the level makes the changes itself, so nothing that it has not saved is lost, and one undo takes the whole repair back. It does not save the repair while it holds other changes.
+
+The page Problems shows the change below each fault with a button **Repair**, and **Show changes** lists what **Repair all** would do to a level. Without a running game **Undo** and **Take back** in Problems restore the file as long as nobody else has changed it.
+
+`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one, and 2 when it cannot check. With `--repair` it counts what is left after the repair, and 2 also means that a level could not be repaired. `--repair --dry-run` ends with the code of the real repair. `--json` gives the changes and what is left as data.
+
+`tools/edit_scenes.sh LEVEL.json [--dry-run] [--json] OPERATION [-- OPERATION]...` changes a level from the command line, without the editor and without a running game:
+
+```
+tools/edit_scenes.sh samples/flooded_ruin/level.json --dry-run move 49 0 0 2 -- turn 49 90
+```
+
+| Operation | What it does |
+|---|---|
+| `add ITEM X Y Z [NAME=VALUE]...` | adds a kind of `kinds.json`, a point, an area, a path, a lamp or another fixture at a place, and sets its properties |
+| `remove ID` | takes a thing out of the level, with all that hangs on it, such as the parts of a prefab |
+| `duplicate ID [DX DY DZ]` | makes a copy this far away, or in the east beside the thing |
+| `rename ID NAME` | gives another name. The relations that name a point or an area follow |
+| `move ID DX DY DZ`, `move-to ID X Y Z` | moves by a distance, or to a place |
+| `turn ID DEGREES` | turns around the vertical axis |
+| `resize ID SIZE`, `resize ID X Y Z` | sets the scale. An area has `Width`, `Depth` and `Radius` for `set` |
+| `set ID NAME VALUE`, `clear ID NAME` | gives one property a value, or takes it out of the file again |
+
+ID is a number, a name such as `"Crate 12"`, or `new` for what the last `add` or `duplicate` has made. The operations run in their order, and when one fails the file stays as it was. All rows of other things keep their bytes. The answer lists the operations, each change with its old and its new value, whether the file changed, and the faults that the edit has brought. They do not refuse it. `--json` gives the same as data, also the reason of a refusal, and `--dry-run` lists it and saves nothing. A running game that holds the level makes the change itself, as `repair_levels` does.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done, also for a dry run and for an edit without effect |
+| 1 | it could not save, or a running game does not answer or is older than the command |
+| 2 | wrong use |
+| 3 | there is no such file |
+| 4 | the level is broken |
+| 5 | the edit is refused |
+
+If a running game stops answering after an edit was sent, the JSON refusal reports `changes_file` as `null`. Inspect the file and the game before retrying. A game can use `level_commands.run_validating` to check the proposed level in both modes before a batch edit is saved. Flooded Ruin uses this to keep its required starting point.
 
 `tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
 
@@ -67,6 +112,8 @@ The Light panel reads `lamp` on each lamp group in the `level` reply. It carries
 The editor sends `level_lamp` with a group `id` and one edit. For dimensions and the temporary mix, use `reach` (positive metres), `radius` (finite, nonnegative metres), `cone` (full spot angle strictly between 0 and 180 degrees), `solo` or `mute` (booleans). Send absolute dimensions with `is_preview` true while dragging, then the final dimension without it. Cancel with just `id` and `is_cancelled` true. A drag holds that lamp and dimension until completion. The reply reports `ids` and `undo_steps`. Mix changes share level history and stay out of saved data.
 
 For the light channel, send `level_lamp` with `{"id":3,"characters_only":true}` to light just characters. Replace `3` with the lamp group ID and use `false` to light everything again. Change this field alone on an unlocked lamp outside a drag. A change takes one undo step. Saving keeps the restriction in `lamp.characters_only`. Missing means false.
+
+To store the light of a point lamp when the level loads, send `{"id":3,"stored_group":0}` with a group from 0 to 3. `{"id":3,"is_live":true}` takes it out of its group. Both are one undo step. The lamp row returns `stored_group`, and `set_rendering` with `{"stored_lamps":false}` shows the marked lamps live.
 
 Send `level_lamp` with `{"id":3,"shape":{"kind":"Rectangle","width":1.28,"height":0.44}}` or `{"id":4,"shape":{"kind":"Disc","diameter":0.9}}` (example sizes in local metres, no source). Use `"Point"` or `"Spot"` with no face dimensions to switch back. The reply to `level` gives the active dimensions in `lamp.shape`. Omitted sizes keep their previous values or the [defaults](guide/world.md#edit-lamps-in-light). A shape edit is a separate undo step on an unlocked lamp, outside a drag. Sizes must be positive, finite and appropriate for the kind. A face determines its own shadow softness. Convert lumens to axial candela by dividing by π for either face.
 
@@ -111,7 +158,7 @@ tools/editor.sh --glb-picture /path/to/Pilot.glb --clip SignalLeft --clip-time 0
 
 `--picture-size 1280x720`, `--picture-heading 30` in degrees and `--picture-tint red` are optional. The output is one line of JSON with the clips, the size of the model and what the picture shows. The exit code is 0 with a picture, 1 when the file cannot be read or written, with the reason on the error output, and 2 for a wrong call.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. `repair` presses Repair all for the level that `name` gives, or Repair for the object in `name`, and refuses while a change from outside waits for a person. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
 While a character is chosen in Assets, `state` holds `character`: the clips with their length and `steps`, the time, and `pose`, the place and the turn of every joint in the last picture. `steps` names each bone that switches without a blend, `position` or `rotation`, and the times of its keys. `materials` lists the names of the materials with the number of parts and the four values of the file. `ready` says that the picture and the pose belong to `seconds`. The action `character` takes `open`, `clip`, `play`, `pause`, `time`, `front` or `side` in `name`. With `material` in `name` and the name of a material in `text` a second copy of the character appears beside the first and wears an override. `base`, `glow`, `metal` and `roughness` change its four values, `override` in the state gives them back with the number of changed `parts`, and `material` without a text takes it off. An unknown name changes 0 parts.
 
@@ -200,9 +247,11 @@ Omit `fog` to inherit the game's choice and preserve any legacy `mist_density`. 
 
 The optional fog fields `wisps` and `pooling` range from 0 to 1 and default to zero. `wisp_size` ranges from 0.1 to 120 m and defaults to 6 m. `pool_level` ranges from −120 to 120 m in world Y and defaults to 1 m. For the editor action `light`, use `fog_wisps`, `fog_wisp_size`, `fog_pooling` and `fog_pool_level`. In `describe`, `rendering.fog_travel` gives the prepared horizontal [X, Z] wind displacement in metres before any local gust. It reads zero with an inactive grid.
 
-Use `set_quality` to replace the running game's graphics profile. For example, send `{"preset":"Medium","textures":"High","fog":"Extreme"}`. Fields are `preset`, `lighting`, `textures`, `depth`, `fog`, `clouds` and `effects`. Each accepts `Scene`, `Low`, `Medium`, `High`, `Highest` or `Extreme` in that order. Send an empty object to restore Scene. Omitted overrides inherit the preset. Invalid names or values reject the entire update. These settings do not edit the level. The editor action `light` accepts a single name such as `quality_fog` with numeric text from 0 to 5 in the same order.
+An isometric view measures the same fog along the ground. It reads `density`, `height`, `color` and the optional fields `start` (0 m or more, default 10), `end` (at least 1 m after `start` and at most 1200 m, default 60) and `base_height` (−120 to 120 m in world Y, default 0). The perspective view ignores these three. For the editor action `light`, use `fog_start`, `fog_end` and `fog_base_height`.
 
-Use `set_debug_view` with `{"view":"Roughness"}` to show one ingredient of the picture in place of the finished one, and `{"view":"Finished"}` to bring that back. `look` takes the same names as `debug_view` for its own picture alone, so the game and its player go on with what they show. The names are `Finished`, `SurfaceDirection`, `BaseColor`, `Depth`, `IsometricDepth`, `Glow`, `Metal`, `Roughness`, `ShadowMap` and `SunShadow`. `rendering.debug_view` gives the choice of the session. No level keeps it. The editor action `light` takes the name `debug_view` with one of these names as text. See [Debug views](guide/picture.md#debug-views) for what the colours mean.
+Use `set_quality` to replace the running game's graphics profile. For example, send `{"preset":"Medium","textures":"High","fog":"Extreme"}`. Fields are `preset`, `lighting`, `textures`, `depth`, `fog`, `clouds` and `effects`. Each accepts `Scene`, `Low`, `Medium`, `High`, `Highest` or `Extreme` in that order. `path` is `Full` or `Simple`, see [the simple path](guide/picture.md#the-simple-path). Send an empty object to restore Scene and the full renderer. Omitted overrides inherit the preset. Invalid names or values reject the entire update. These settings do not edit the level. The editor action `light` accepts a single name such as `quality_fog` with numeric text from 0 to 5 in the same order. Use `quality_path` with 0 for Full or 1 for Simple.
+
+Use `set_debug_view` with `{"view":"Roughness"}` to show one ingredient of the picture in place of the finished one, and `{"view":"Finished"}` to bring that back. `look` takes the same names as `debug_view` for its own picture alone, so the game and its player go on with what they show. The names are `Finished`, `SurfaceDirection`, `BaseColor`, `Depth`, `IsometricDepth`, `Glow`, `Metal`, `Roughness`, `ShadowMap`, `SunShadow` and `StoredLight`. `rendering.debug_view` gives the choice of the session. No level keeps it. The editor action `light` takes the name `debug_view` with one of these names as text. See [Debug views](guide/picture.md#debug-views) for what the colours mean.
 
 Read the requested profile in `rendering.quality` and the current depth target dimensions, sun map side and view mip bias in `depth_size`, `shadow_pixels` and `texture_bias` after a frame.
 
@@ -213,6 +262,8 @@ The `rendering` reply includes the game's request in `game`, preview in `changed
 Use editor action `show` with name `weather`. Action `weather` with name `storm`, `clear`, `gust` or `reset` uses the same controls as the panel. These actions only preview. In rules games a person can drag **Transition time**, choose **Keep in level**, then save. **Remove level weather** clears the starting choice. Each edit takes one step in level history and leaves Light intact.
 
 The person-only `level_weather` command accepts `{"preset":"storm","seconds":6}` or `{}` to remove the pair. A full `level` reply includes `weather`. The preset is `clear` or `storm`. Seconds must be finite and in [0, 60]. Only games offering the command can keep weather.
+
+The person-only `level_ground` command accepts `{"ground":{...}}` with the entry of [the level file](guide/picture.md#puddles-lanes-and-slabs-on-a-flat-floor), or `{}` to remove it. With `"is_preview":true` the game shows it and the level stays as it is. A full `level` reply includes `ground`.
 
 Send `preview_weather` to the game with `{"target":"storm"}` to start a transition. Target `clear` changes back gradually. Target `reset` immediately hands the picture back to the game. Use `weather` to read the last rendered scene. When `active` is false the game is drawing its own scene without a weather reading. For active weather, `towards_storm` identifies the target, `seconds` gives the whole duration, `progress` the completed fraction and `preview` the override status. An optional `seconds` on `preview_weather` adjusts the pace at the current fraction. Zero finishes immediately. Omit the time on reset.
 
@@ -227,6 +278,10 @@ Read `rain_view`, `drops`, `sheets` and `splashes` in `weather`. The counts cove
 Use `send_gust` with `{}` to move a local gust through the view. To aim at world coordinates, supply both `x` and `z` in metres. The gust travels along the prevailing wind, reaches the chosen point after two simulation seconds and ends after four. The game refuses an incomplete point or a second gust while the first is active. Starting a gust forks the game weather if needed, starting from Clear when there is no reading. Use `preview_weather` with target `reset` to leave the preview.
 
 The `weather` reply includes `gust_active` throughout the crossing and `gust_m_s` for the local contribution in m/s. The signed `wind_x` and `wind_z` include that contribution. The rain velocity describes a reference streak at the same reading position. Each visible drop samples its own world position. No level edit is sent.
+
+### Look of the water
+
+Send `water_look` to a game with water to read the style and every value that all its water shares. Send `set_water_look` with `{"style":"Realistic"}` to choose a whole set, and with single values such as `{"darkening":2}` to change the present one. Both in one call start from the style. The reply is the whole new look. A value outside of its range, an unknown field or an unknown style refuses the command, and the water stays as it is. An empty object returns to the saved look. The change is for the picture only: a person keeps a look in **Terrain → Rivers and lakes**. See [Water styles](guide/water.md#water-styles) for the values.
 
 ## Claude Code or Codex in Terminal
 
@@ -254,7 +309,10 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 | Work | The agent says | The engine |
 |---|---|---|
-| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person put it there |
+| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person, `edit_level` or a repair put it there |
+| Level, `place` with `dry_run` | the same | does all of this and saves nothing. The answer lists each change with its old and its new value, says if the file would change, and gives the same list as JSON. The real call makes exactly these changes, and a call that it would refuse is refused with the same words |
+| Level, `repair_levels` | the level, when the project has several | plans the repair of all simple faults, saves once and checks again. The answer lists each change, also as JSON, and names each fault that is left with the reason. `dry_run` gives the same list and saves nothing |
+| Level, `edit_level` | operations in numbers, such as a move by meters or a turn by degrees, for what no relation says | runs them in their order, all or none, and saves once. The answer lists each operation and each change, also as JSON, and names the new faults. `dry_run` gives the same list and saves nothing. A thing that it moves or turns keeps no relation |
 | Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy without the tests of the person, then runs those tests and checks the level. It replaces the files only when all of it passed, and starts no game |
 | Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict. It tries values from 0.02 to 200, and saves none when a file of the game changed meanwhile |
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
@@ -262,7 +320,7 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 ### Review a terminal agent’s changes
 
-Open **Problems** to see outside changes in one list. **New project** starts a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
+Open **Problems** to see outside changes in one list. **New project**, `tools/new_project.sh` and the tool `new_game` start a record automatically. For an existing game, choose **Watch them from now on** before the agent starts. The engine workspace is exempt. The record covers files the engine has saved and watches project `.blood`, `.json` and `.prefab` files. It skips hidden folders, build output, dependencies and unrecorded assets, and filters Git-ignored additions. Edits from other programs appear alongside the agent’s edits. The record cannot tell who wrote them.
 
 Choose **Diff** beside a file. Red lines with a minus sign show the recorded text. Green lines with a plus sign show the text on disk. The blue header gives the old and new line ranges. A tab appears as an arrow and a carriage return as ␍. Use the arrows to move between changes and **Source** to open the current location in the code panel. A removed file has no current source.
 
@@ -280,11 +338,11 @@ What an agent cannot do, whichever program it runs in:
 
 | It cannot | Because |
 |---|---|
-| make a game | only New project in the window of the editor does it |
+| make a game in a folder that is there, or inside of the engine or of the open project | `new_game` refuses it. It takes a level only from the open project, and it refuses while a change from outside waits for the person |
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_weather`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| use the commands that move an object by hand | `level_weather`, `level_ground`, `level_light`, `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste`, `level_lamp` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent. `edit_level` does the same work in numbers, and `repair_levels` moves a thing to mend a fault that the checks have measured. Both list each change |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents
@@ -349,6 +407,7 @@ The reply also holds `sound`, which counts from the start of the sound and not f
 - `view_parts` identifies the thread, view, cull and sort times in nanoseconds. The CPU sums can overlap. Compare `Views elapsed` for wall time. The merge is included in elapsed time. Instance updates include the first row copies. `slot` and `since_frame` identify the last contents of that ring slot. Only `since_frame == 0` indicates fresh storage. Slot zero recurs normally. `row_copies` counts actual copies, including corrections after bone placement.
 - Queue wait and pass readback, drawable acquisition, frame submit and worker recording have separate rows. GPU timings come from completed frames. Check the matching `window.cpu_serial` and `window.gpu_serial`, the valid and pending flags and `skipped_drawables`. A `had_look` interval includes a separate inspection camera. Repeat the route without inspection requests for clean timing.
 - `submit` holds clock values of one window submission in nanoseconds. `recording_end_ns` is the latest end of a recording job. `submit_start_ns` and `submit_end_ns` bracket the commit on the frame thread. `next_start_ns` is taken when the next frame begins. `gpu_busy_at_next_start` says that the GPU had not completed this submission at that moment. A frame without a window submission has no `submit`. `python3 -I tools/profile_crossing.py report FOLDER` evaluates these fields.
+- `camera_draw_steps` in `describe.visibility` counts the draw steps of the camera list of the models: one for each material of each visible model and level of detail, however many copies it has. `camera_triangles` counts the triangles of the same draws, with each copy. Both belong to `submitted_serial` and count what the list asks for, before the depth pyramid rejects hidden rows.
 - In history, `render.visibility_serial` identifies the scene submission. The renderer fills `render.camera`, `render.terrain` and `render.canopy` independently when their results arrive. Use only a result with `valid` set and a matching `serial`. A valid zero is measured or direct. A missing result can still be pending when the capture ends. An invalid result carries a `reason` such as a busy readback slot or unavailable Metal counters. `skipped` is cumulative in the order results arrive. A late result for an older frame can carry a higher count, so do not subtract adjacent frame values. Look and probe submissions can create gaps in this sequence. Window serials and history row numbers have separate sequences.
-- `render.direct_views` records the CPU model lists for that same `visibility_serial`. Each `index` identifies a list in this submission, with zero reserved for the camera. Match it to `view_parts[].view` where available. Each list gives the `direct` row count and a `reason`, including shadow passes, transparent ordering and inspection probe selection. The reason `occluders` names the rows that the surface pass draws before the pyramid. The history keeps up to 192 lists independently of worker timings. A positive `direct_views_omitted` means the list is incomplete. Room reports its separate reflection submissions in `reflection_profile.faces` through the `values` command. [Match visibility and timing within each face](guide/picture.md#reflections).
-- In `describe.visibility`, the CPU lists follow `submitted_serial`. Each of `camera`, `terrain` and `canopy` carries its own most recently completed serial. Compare only valid results. Direct and eligible rows partition the submitted set. Indirect and rejected rows partition the eligible set. A row can feed several material draws. `HEMOGLOBINE_GPU_OCCLUSION=0` selects direct drawing for a matched comparison.
+- `render.direct_views` records the CPU model lists for that same `visibility_serial`. Each `index` identifies a list in this submission, with zero reserved for the camera. Match it to `view_parts[].view` where available. Each list gives the `direct` row count and a `reason`, including shadow passes, transparent ordering and inspection probe selection. The reason `occluders` names the rows that the surface pass draws before the pyramid, and `water mirror` those of the water mirror. `render.mirror_models` gives the same count by itself, 0 without a mirror. The history keeps up to 192 lists independently of worker timings. A positive `direct_views_omitted` means the list is incomplete. Room reports its separate reflection submissions in `reflection_profile.faces` through the `values` command. [Match visibility and timing within each face](guide/picture.md#reflections).
+- In `describe.visibility`, the CPU lists and `mirror_models` follow `submitted_serial`. Each of `camera`, `terrain` and `canopy` carries its own most recently completed serial. Compare only valid results. Direct and eligible rows partition the submitted set. Indirect and rejected rows partition the eligible set. A row can feed several material draws. `HEMOGLOBINE_GPU_OCCLUSION=0` selects direct drawing for a matched comparison.

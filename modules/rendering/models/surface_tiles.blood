@@ -1,0 +1,132 @@
+namespace models
+
+// One square of a batch as a model of its own. The view check of the renderer skips it when it is outside of the picture.
+pub struct SurfaceTile { pub column: u64, pub row: u64, pub triangle_count: u64, pub model: Model }
+
+// A sparse cut can have more squares than fit in one number. Only the occupied squares need a key.
+@derive(Copy, Eq, Hash) priv struct TilePlace { column: u64, row: u64 }
+@derive(Copy) priv struct TileTriangle { place: TilePlace, triangle: u64 }
+priv struct TileParts { place: TilePlace, parts: Vec<SurfacePart> = [] }
+
+priv fn TilePlace.order(place: TilePlace, other: TilePlace) -> std.Ordering {
+    if place.row != other.row { return std.Ord.cmp(place.row, other.row) }
+    std.Ord.cmp(place.column, other.column)
+}
+
+priv const NOT_COPIED: u32 = 0xffffffff
+
+// Cuts the batch into squares of `tile_size` metres that begin at `corner`, with `tiles_per_side` of them along x and along z. The middle of a triangle chooses its tile, and a triangle outside of the area goes to the nearest one.
+// Each triangle is in exactly one tile, and a tile without triangles is left out. All tiles draw the materials in the order of `to_model`, so together they show the same picture as that model.
+// `load_models` takes the models of the tiles as one group. The tiles come row by row. A nonfinite corner or size, a nonpositive size or a count of 0 gives none.
+pub fn SurfaceBatch.to_tiles(batch: SurfaceBatch, name: str, corner: math.Vec2, tile_size: f32, tiles_per_side: u64) -> Vec<SurfaceTile> {
+    if tiles_per_side == 0 || !tile_size.is_finite() || tile_size <= 0.0 || !corner.x.is_finite() || !corner.y.is_finite() { return [] }
+    let cut: Vec<TileParts> = []
+    let places: Map<TilePlace, u64> = Map.new()
+    for number in batch.parts_by_height() {
+        let part: view SurfacePart = batch.parts[number]
+        let triangle_count = part.indices.len() / 3
+        // Keep the original order of the triangles within each square.
+        let keys: Vec<TileTriangle> = Vec.with_capacity(triangle_count)
+        for triangle in 0..triangle_count { keys.push(TileTriangle { place: part.tile_of(triangle, corner, tile_size, tiles_per_side), triangle }) }
+        keys.sort_by({ a, b => if a.place == b.place { std.Ord.cmp(a.triangle, b.triangle) } else { a.place.order(b.place) } })
+        let copies: Vec<u32> = Vec.filled(part.positions.len(), NOT_COPIED)
+        let first: u64 = 0
+        while first < keys.len() {
+            let tile = keys[first].place
+            let end = first
+            while end < keys.len() && keys[end].place == tile { end += 1 }
+            let piece = SurfacePart { material: part.material.clone() }
+            for i in first..end {
+                let at = keys[i].triangle * 3
+                for corner_index in at..at + 3 {
+                    let old = part.indices[corner_index].to_u64()
+                    if copies[old] == NOT_COPIED {
+                        copies[old] = piece.positions.len().to_u32()
+                        piece.positions.push(part.positions[old])
+                        piece.normals.push(part.normals[old])
+                    }
+                    piece.indices.push(copies[old])
+                }
+            }
+            // The next tile gets a copy of its own of a corner that both use.
+            for i in first..end {
+                let at = keys[i].triangle * 3
+                for corner_index in at..at + 3 { copies[part.indices[corner_index].to_u64()] = NOT_COPIED }
+            }
+            if places.lookup(tile) is .Some(place) { cut[place].parts.push(move piece) } else {
+                places.insert(tile, cut.len())
+                cut.push(TileParts { place: tile, parts: [move piece] })
+            }
+            first = end
+        }
+    }
+    cut.sort_by({ a, b => a.place.order(b.place) })
+    let tiles: Vec<SurfaceTile> = []
+    for tile in cut {
+        let (column, row) = (tile.place.column, tile.place.row)
+        let order: Vec<u64> = [i for i in 0..tile.parts.len()]
+        let triangle_count: u64 = 0
+        for part in tile.parts { triangle_count += part.indices.len() / 3 }
+        if build_surface_model("$name $column $row", tile.parts, order) is .Some(model) { tiles.push(SurfaceTile { column, row, triangle_count, model: move model }) }
+    }
+    tiles
+}
+
+// The numbers of the materials that have a surface. The one whose corners are highest on average comes first: seen from above, it hides what lies below, and the renderer shades that only once. Equal heights keep the order of the materials.
+fn SurfaceBatch.parts_by_height(batch: SurfaceBatch) -> Vec<u64> {
+    let heights: Vec<f64> = [mean_height(part.positions) for part in batch.parts]
+    let order: Vec<u64> = []
+    for number in 0..batch.parts.len() { if !batch.parts[number].indices.is_empty() { order.push(number) } }
+    order.sort_by({ a, b => if heights[a] > heights[b] { .Less } else if heights[a] < heights[b] { .Greater } else { std.Ord.cmp(a, b) } })
+    order
+}
+
+priv fn mean_height(positions: [math.Vec3]) -> f64 {
+    let sum: f64 = 0.0
+    for position in positions { sum += position.y.to_f64() }
+    sum / std.num.max(positions.len(), 1).to_f64()
+}
+
+priv fn SurfacePart.tile_of(part: SurfacePart, triangle: u64, corner: math.Vec2, tile_size: f32, tiles_per_side: u64) -> TilePlace {
+    let a = part.positions[part.indices[triangle * 3].to_u64()]
+    let b = part.positions[part.indices[triangle * 3 + 1].to_u64()]
+    let c = part.positions[part.indices[triangle * 3 + 2].to_u64()]
+    TilePlace {
+        column: nearest_tile(a.x, b.x, c.x, corner.x, tile_size, tiles_per_side)
+        row: nearest_tile(a.z, b.z, c.z, corner.y, tile_size, tiles_per_side)
+    }
+}
+
+// Compare the sum to three times the distance of each tile edge. That keeps
+// a centroid on the edge in the tile that starts there, even at a third of a metre.
+priv fn nearest_tile(a: f32, b: f32, c: f32, start: f32, tile_size: f32, tiles_per_side: u64) -> u64 {
+    let sum = a.to_f64() + b.to_f64() + c.to_f64()
+    let origin = 3.0 * start.to_f64()
+    let span = 3.0 * tile_size.to_f64()
+    let distance = sum - origin
+    if distance <= 0.0 { return 0 }
+    // Keep the low part of the difference when the corner is far from the vertices.
+    let tail = if sum.abs() >= origin.abs() { (sum - distance) - origin } else { (-origin - distance) + sum }
+    let place = std.f64.floor(distance / span)
+    if place < 16777216.0 {
+        // A 24-bit index times the 26-bit span is exact in f64.
+        let edge = place * span
+        let index = if edge > distance || edge == distance && tail < 0.0 { place.to_u64() - 1 } else { place.to_u64() }
+        return std.num.min(index, tiles_per_side - 1)
+    }
+    // Large sparse cuts can have more columns than a floating point index
+    // can distinguish. Subtract whole powers of two and keep the index in u64.
+    if distance > std.u64.MAX.to_f64() * span { return tiles_per_side - 1 }
+    let index: u64 = 0
+    for i in 0..64 {
+        let bit = 1u64 << (63 - i)
+        let width = bit.to_f64() * span
+        if distance < width || distance == width && tail < 0.0 { continue }
+        index |= bit
+        if index >= tiles_per_side - 1 { return tiles_per_side - 1 }
+        let rest = distance - width
+        distance = rest + tail
+        tail -= distance - rest
+    }
+    index
+}

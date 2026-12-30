@@ -1,3 +1,8 @@
+// The palette header in character_renderer/shader_data.blood.
+constant uint MATERIAL_PALETTE = 0x80000000u;
+constant uint SKIN_GLOWS = 128;
+// Outside the leaf transmission range, see flat_renderer_surface.slang.
+constant float GLOWING_CHARACTER_ALPHA = -3;
 constant uint CHARACTER_VERTEX = 5;
 constant float3 CHARACTER_LOWEST = float3(-2, -1, -2);
 constant float CHARACTER_STEPS = 16383.75;
@@ -31,17 +36,27 @@ static inline CharacterPoint character_point(const device uint* d, uint first, c
     return o;
 }
 
-struct CharacterV { float4 at [[position]]; float3 n; float3 tint; float gloss [[flat]]; };
+struct CharacterV { float4 at [[position]]; float3 n; float3 tint; float gloss [[flat]]; float3 emission [[flat]]; };
 
 vertex CharacterV character_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], CHARACTER_ARGS, CHARACTER_COLOR_ARGS) {
     uint2 row = rows[shown[k]];
     CharacterPoint c = character_point(verts + i * CHARACTER_VERTEX, row.x, bones);
-    float4 color = unpack_unorm4x8_to_float(colors[row.y + c.material]);
+    bool material = (row.y & MATERIAL_PALETTE) != 0;
+    uint start = (row.y & ~MATERIAL_PALETTE) + (material ? 3 : 1) * c.material;
+    float4 color = unpack_unorm4x8_to_float(colors[start]);
     CharacterV o;
     o.at = to_clip(v, c.p);
     o.n = c.n;
     o.tint = saturate(color.rgb * (c.tone > 1 ? 1 - (c.tone - 1) * float3(0.08, 0.85, 0.75) : pow(float3(max(c.tone, 0.02)), float3(0.75, 1.1, 1.15))));
     o.gloss = color.a;
+    o.emission = 0;
+    if (material) {
+        o.tint = color.rgb;
+        if (((colors[start + 1] >> 24) & SKIN_GLOWS) != 0) {
+            float4 light = unpack_unorm4x8_to_float(colors[start + 2]);
+            o.emission = light.rgb * exp2(round(light.a * 255) - 128);
+        }
+    }
     return o;
 }
 
@@ -51,7 +66,7 @@ struct CharacterMaterialV { float4 at [[position]]; float3 n; float4 tint [[flat
 vertex CharacterMaterialV character_material_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], CHARACTER_ARGS, CHARACTER_COLOR_ARGS) {
     uint2 row = rows[shown[k]];
     CharacterPoint c = character_point(verts + i * CHARACTER_VERTEX, row.x, bones);
-    const device uint* own = colors + row.y + 3 * c.material;
+    const device uint* own = colors + (row.y & ~MATERIAL_PALETTE) + 3 * c.material;
     CharacterMaterialV o;
     o.at = to_clip(v, c.p);
     o.n = c.n;
@@ -65,9 +80,10 @@ vertex CharacterMaterialV character_material_vs(uint i [[vertex_id]], uint k [[i
 struct CharacterMaterialSurface { float4 normal [[color(0)]]; float4 tint [[color(1)]]; float4 material [[color(2)]]; float2 motion [[color(3)]]; float4 optics [[color(4)]]; };
 fragment CharacterMaterialSurface character_material_fs(CharacterMaterialV in [[stage_in]]) {
     CharacterMaterialSurface o;
-    o.normal = float4(normalize(in.n), -1);
+    uint flags = uint(round(in.material.a * 255));
+    o.normal = float4(normalize(in.n), (flags & SKIN_GLOWS) != 0 ? GLOWING_CHARACTER_ALPHA : -1.0f);
     o.tint = in.tint;
-    o.material = in.material;
+    o.material = float4(in.material.rgb, float(flags & ~SKIN_GLOWS) / 255.0f);
     o.motion = 0;
     o.optics = in.optics;
     return o;
@@ -87,6 +103,14 @@ fragment CharacterSurface character_fs(CharacterV in [[stage_in]]) {
     o.normal = float4(normalize(in.n), -1);
     o.tint = float4(in.tint, in.gloss);
     return o;
+}
+
+// The finished colour in one step, without the light pass. simple_path.slang holds the same light for the models: change both.
+fragment float4 character_lit_fs(CharacterV in [[stage_in]], constant View& v [[buffer(0)]], CHARACTER_LIGHT_ARGS) {
+    float glow = max(round(in.gloss * 255) - 128, 0.0) / 127;
+    float3 color = to_linear(in.tint);
+    color = saturate(color * (light.x + (1 - light.x) * saturate(dot(normalize(in.n), v.sun.xyz)) + glow) + in.emission);
+    return float4(light.y > 0 ? color * light.y : to_srgb(color), 1);
 }
 
 struct CharacterScanV { float4 at [[position]]; float distance; float3 p; float3 n; uint scan [[flat]]; };
