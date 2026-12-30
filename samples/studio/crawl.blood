@@ -10,7 +10,19 @@ priv fn crawl_speed(assets: str, name: str) -> f64 needs { std.sys.Fs } fails { 
     fail data_tables.make_error("$name: no moving crawl state")
 }
 
-@derive(std.Json) priv struct CrawlTiming { period: f64, overlap: f64 }
+@derive(std.Json) priv struct CrawlTiming { period: f64, overlap: f64, draw: f64, brace: f64, knee: f32, clearance: f64 }
+
+priv fn CrawlTiming.draw_weight(timing: CrawlTiming, p: f64) -> f32 {
+    let time = ((p - 0.5) * timing.period).to_f32()
+    let peak = timing.draw.to_f32()
+    let stop = (timing.period * 0.5).to_f32()
+    std.f32.smoothstep(0.0, peak, time) * (1.0 - std.f32.smoothstep(peak, stop, time))
+}
+
+priv fn CrawlTiming.elbow(timing: CrawlTiming, phase: f64, i: u64, up: f32) -> f32 {
+    let time = (std.f64.rem_euclid(phase + i.to_f64() * 0.5, 1.0) - 0.5) * timing.period
+    up * (1.0 - std.f32.smoothstep(timing.draw.to_f32(), timing.brace.to_f32(), time.to_f32()))
+}
 
 fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let body = compendium_run.Body.of(rig)?
@@ -23,7 +35,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, nam
     let widths = [base.global[body.sides[0].hand.to_u64()].p.x, base.global[body.sides[1].hand.to_u64()].p.x]
     gait.set_speed(crawl_speed(assets, name)?)?
     let timing: CrawlTiming = data_tables.load(path)?
-    if timing.period <= 0.0 || timing.overlap < 0.0 || timing.overlap >= timing.period * 0.5 { fail data_tables.make_error("$name: invalid hand transfer") }
+    if timing.period <= 0.0 || timing.overlap < 0.0 || timing.overlap >= timing.draw || timing.draw >= timing.brace || timing.brace >= timing.period * 0.5 || timing.knee <= 0.0 || timing.clearance <= 0.0 { fail data_tables.make_error("$name: invalid hand transfer") }
     let (first, push) = compendium_run.crawl_range(legs)?
     gait.period = timing.period
     gait.stride = gait.speed * timing.period
@@ -38,7 +50,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, nam
     body.crawl_palms(mut base, stroke)?
     let hands = skin.palms(body)
     let palms = [0.0f32, 0.0f32]
-    for i in 0..2 { palms[i] = skin.crawl_palm(body, gait, mut base, i, spans, stroke, hands[i]) }
+    for i in 0..2 { palms[i] = skin.crawl_palm(body, gait, timing, mut base, i, spans, stroke, hands[i]) }
     let clip = animation.Clip {
         name: name.clone(), skeleton: rig.name.clone(), loops: true
         step: (gait.period / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
@@ -67,7 +79,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, nam
         }
         let phase = frame.to_f64() / spans.to_f64()
         clip.roots.push(animation.Root { z: -(phase * gait.stride).to_f32() })
-        let prints = [gait.crawl_print(phase, 0, duty), gait.crawl_print(phase, 1, duty)]
+        let prints = [gait.crawl_print(phase, 0, duty, timing.clearance), gait.crawl_print(phase, 1, duty, timing.clearance)]
         // FEET-2. Solve the planted and travelling feet first.
         let miss = 0.0f32
         for pass in 0..16 {
@@ -78,12 +90,9 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, nam
                 let leg = body.crawl_leg(mut pose, i, .None, .Some(legs[i].pitch))
                 leg.at_width(widths[i])
                 let p = std.f64.rem_euclid(phase + i.to_f64() * 0.5, 1.0)
-                let swing = std.f64.clamp((p - gait.duty) / (1.0 - gait.duty), 0.0, 1.0)
                 let print = first + z
                 miss = std.f32.max(miss, body.crawl_foot(mut pose, i, leg, print, up))
-                let other = std.f64.rem_euclid(p + 0.5, 1.0)
-                let opposite = std.f64.clamp((other - gait.duty) / (1.0 - gait.duty), 0.0, 1.0)
-                body.fold_crawl_leg(mut pose, i, push, swing.to_f32(), 1.0, opposite.to_f32())
+                body.draw_crawl_knee(mut pose, i, timing.knee, timing.draw_weight(p))
             }
             let height = skin.lowest(rig, pose, skin.seat).y
             if height.abs() < 0.00001 || pass == 15 { break }
@@ -98,7 +107,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, nam
             let elbow = hand.lower_arm.to_u64()
             let adjust = base.global[elbow].p.y - pose.global[elbow].p.y
             let target = math.Vec3.new(shoulder.x, palms[1 - i] + up, wrist.z + z - stroke)
-            max_hand = std.f32.max(max_hand, body.crawl_arm(mut pose, 1 - i, target, up + adjust))
+            max_hand = std.f32.max(max_hand, body.crawl_arm(mut pose, 1 - i, target, timing.elbow(phase, i, up) + adjust))
         }
         let angles = rig.angles_of(pose)
         rig.clamp(mut angles)
@@ -119,7 +128,7 @@ fn compile_crawl(assets: str, rig: armature.Skeleton, path: str, table: str, nam
 // UPPER-1, RIG-5. A planted hand has just one frame. Project
 // that frame through every reachable wrist cone, then refit its
 // lowest skinned surface to the supporting plane.
-priv fn FloorSkin.crawl_palm(skin: FloorSkin, body: compendium_run.Body, gait: compendium_run.WalkGait, mut base: armature.Pose, i: u64, spans: u64, stroke: f32, palm: [u64]) -> f32 needs { std.sys.Stdio } {
+priv fn FloorSkin.crawl_palm(skin: FloorSkin, body: compendium_run.Body, gait: compendium_run.WalkGait, timing: CrawlTiming, mut base: armature.Pose, i: u64, spans: u64, stroke: f32, palm: [u64]) -> f32 needs { std.sys.Stdio } {
     let rig: view armature.Skeleton = body.rig
     let side: view compendium_run.Side = body.sides[i]
     let hand = side.hand.to_u64()
@@ -134,7 +143,7 @@ priv fn FloorSkin.crawl_palm(skin: FloorSkin, body: compendium_run.Body, gait: c
             let pose = base.clone()
             let (z, up) = gait.hand_print(j.to_f64() / spans.to_f64(), 1 - i)
             let target = math.Vec3.new(x, y + up, wrist.z + z - stroke)
-            let _ = body.crawl_arm(mut pose, i, target, up)
+            let _ = body.crawl_arm(mut pose, i, target, timing.elbow(j.to_f64() / spans.to_f64(), 1 - i, up))
             let lower = pose.global[side.lower_arm.to_u64()].q
             miss = std.f32.max(miss, range.excess(lower, q))
             q = range.limited(lower, q)
