@@ -1,0 +1,170 @@
+namespace game_editor
+
+// One picture of the open file, with everything that the worker needs for it. The place and the camera are in metres of the stage.
+struct ViewerPicture {
+    number: u64
+    clip: Option<u64>
+    seconds: f32
+    unit: f32
+    position: math.Vec3
+    rotation: math.Quat
+    tint: model_renderer.Tint
+    cam: camera.Camera
+    focus: math.Vec3
+    width: u64
+    height: u64
+    scale: f32
+}
+
+struct ViewerDrawn { number: u64, surface: u32 = 0, problem: str = "" }
+
+priv const VIEWER_SURFACES: u64 = 3
+// The floor, its lines and the sun are those of the body in Animation, see body_picture.blood.
+priv const VIEWER_FLOOR: f32 = 80.0
+priv const VIEWER_FLOOR_COLOR: u32 = 0x6f7276
+priv const VIEWER_LINE_COLOR: u32 = 0x9ea2a8
+priv const VIEWER_LINES: i64 = 12
+priv const VIEWER_LINE_WIDTH: f32 = 0.012
+priv const VIEWER_LINE_HEIGHT: f32 = 0.002
+priv const VIEWER_SUN: math.Vec3 = math.Vec3 { x: 0.75, y: 1.15, z: -0.8 }
+
+// `character` is the place of the skin in the renderer.
+priv struct StageModel { number: u64, group: str, parts: Vec<model_renderer.InstanceHandle> = [], skin: Option<character_mesh.Imported> = .None, clips: Vec<skeleton.Clip> = [], character: Option<u64> = .None }
+
+// One renderer for the tab. It starts with the first file and holds one model at a time, so `models` has one or none.
+struct ViewerStudio { engine: str, priv draws: Vec<flat_renderer.Renderer> = [], priv models: Vec<StageModel> = [], priv surfaces: Vec<platform.SharedTexture> = [], priv next: u64 = 0 }
+
+priv fn ViewerStudio.prepare(mut studio: ViewerStudio) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    if !studio.draws.is_empty() { return }
+    let gpu = platform.Gpu.open()?
+    let shaders = flat_renderer.load_shaders(["${studio.engine}/shaders"], [])?
+    shaders.precompile(gpu, flat_renderer.SHADER_FILES)?
+    let renderer = flat_renderer.Renderer.new(move gpu, shaders)?
+    let box = renderer.shapes.box
+    let _ = renderer.instances.add(model_renderer.ModelInstance { model: box, position: math.Vec3.new(0.0, -0.05, 0.0), axis_scale: math.Vec3.new(VIEWER_FLOOR, 0.1, VIEWER_FLOOR), tint: model_renderer.Tint.from_hex(VIEWER_FLOOR_COLOR), casts_shadow: false })
+    let length = VIEWER_LINES.to_f32() * 2.0
+    for i in -VIEWER_LINES..=VIEWER_LINES { for is_across in [false, true] {
+        let (position, axis_scale) = if is_across { (math.Vec3.new(0.0, 0.0, i.to_f32()), math.Vec3.new(length, VIEWER_LINE_HEIGHT, VIEWER_LINE_WIDTH)) } else { (math.Vec3.new(i.to_f32(), 0.0, 0.0), math.Vec3.new(VIEWER_LINE_WIDTH, VIEWER_LINE_HEIGHT, length)) }
+        let _ = renderer.instances.add(model_renderer.ModelInstance { model: box, position, axis_scale, tint: model_renderer.Tint.from_hex(VIEWER_LINE_COLOR), casts_shadow: false })
+    } }
+    studio.draws.push(move renderer)
+}
+
+// The new model is on the graphics card before the old one goes, so a damaged file takes nothing from the stage.
+priv fn ViewerStudio.load(mut studio: ViewerStudio, number: u64, path: str) -> ViewerFile needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let file = GlbFile.open(path)?
+    let report = file.report(number, path)
+    if report.triangles == 0 || file.bounds().is_empty() { fail data_tables.make_error("$path has nothing to draw.") }
+    if report.stand.longest() <= 0.0 || !report.stand.foot.scale(report.stand.unit).is_finite() { fail data_tables.make_error("$path has no measurable size on the stage.") }
+    studio.prepare()?
+    let model = StageModel { number, group: "viewer $number" }
+    if file.skin is .Some(skin) {
+        if !studio.draws[0].character_draws.available() { fail data_tables.make_error("$path has a skeleton, and this graphics card draws no characters.") }
+        for take in report.takes { if skin.rig.find_clip(take.name) is .Some(clip) { model.clips.push(clip) } }
+        model.character = .Some(add_skin(mut studio.draws[0], file, skin)?)
+    }
+    let GlbFile { parts, pictures, skin, .. } = move file
+    model.skin = move skin
+    if !parts.is_empty() {
+        // `is_moving` keeps the shadow of the model out of the maps that hold what stands still.
+        for handle in studio.draws[0].load_models(model.group, move parts, pictures)? { model.parts.push(studio.draws[0].instances.add(model_renderer.ModelInstance { model: handle, position: math.Vec3.ZERO, is_moving: true })) }
+    }
+    for old in studio.models {
+        if !old.parts.is_empty() { studio.draws[0].unload_models(old.group) }
+        if old.character is .Some(slot) { studio.draws[0].character_draws.release(slot) }
+    }
+    studio.models.clear()
+    studio.models.push(move model)
+    report
+}
+
+priv fn add_skin(mut renderer: flat_renderer.Renderer, file: GlbFile, skin: character_mesh.Imported) -> u64 needs { platform.Rt } fails { platform.GpuError } {
+    renderer.character_draws.import_pictured_skin(renderer.gpu, skin, file.pictures)?
+}
+
+fn ViewerStudio.open(mut studio: ViewerStudio, number: u64, path: str) -> ViewerFile needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    studio.load(number, path) catch {
+        std.sys.IoError { kind, .. } => ViewerFile { number, path: "$path", problem: "Cannot read $path: ${kind.message()}" }
+        platform.GpuError { message } | data_tables.DataError { message } => ViewerFile { number, path: "$path", problem: message.clone() }
+    }
+}
+
+// The tint of a character multiplies the colours of its materials.
+priv fn wear_tint(mut character: character_renderer.CharacterInstance, skin: character_mesh.Imported, tint: model_renderer.Tint) {
+    if tint == model_renderer.Tint.WHITE { return }
+    let (red, green, blue) = tint.channels()
+    let light = math.Vec3.new(light_of(red), light_of(green), light_of(blue))
+    for values in skin.dress().values() { character.materials.push(character_mesh.MaterialValues { base_color: values.base_color.mul(light), ..values }) }
+}
+
+// The colour of a screen as linear light (sRGB, IEC 61966-2-1).
+priv fn light_of(share: f32) -> f32 { if share <= 0.04045 { share / 12.92 } else { std.f32.pow((share + 0.055) / 1.055, 2.4) } }
+
+priv fn ViewerStudio.set(mut studio: ViewerStudio, picture: ViewerPicture) {
+    let model: view StageModel = studio.models[0]
+    for part in model.parts {
+        studio.draws[0].instances.update(part) { mut instance =>
+            instance.position = picture.position
+            instance.rotation = picture.rotation
+            instance.scale = picture.unit
+            instance.tint = picture.tint
+        }
+    }
+    studio.draws[0].characters.clear()
+    let .Some(slot) = model.character else { return }
+    let .Some(skin) = model.skin else { return }
+    let clip: Option<skeleton.Clip> = if picture.clip is .Some(i) { model.clips.get_cloned(i) } else { .None }
+    let character = character_renderer.CharacterInstance { model: slot, matrices: [], size: picture.unit }
+    // Playback wraps the clock in ViewerPanel. Scrubbing to the last key must
+    // sample it exactly, including a STEP change at the end of the clip.
+    let scale = math.Vec3.splat(picture.unit)
+    if clip is .Some(known) {
+        let pose = skin.rig.model_pose(known, picture.seconds)
+        skin.place_pose(pose, picture.position, picture.rotation, scale, mut character.matrices)
+    } else {
+        skin.place_pose(skin.rig.model_rest_pose, picture.position, picture.rotation, scale, mut character.matrices)
+    }
+    wear_tint(mut character, skin, picture.tint)
+    studio.draws[0].characters.push(move character)
+}
+
+// Draws one frame and waits for it. The light is that of the body in Animation.
+priv fn ViewerStudio.draw(mut studio: ViewerStudio, picture: ViewerPicture, to: platform.TextureRef) needs { platform.Rt } {
+    studio.set(picture)
+    let sky = skylight.Sky { sun_direction: VIEWER_SUN.normalize_or_zero(), ..skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 15.0, latitude: 47.0 }) }
+    let frame = studio.draws[0].gpu.begin_frame()
+    studio.draws[0].set_view(picture.cam, picture.width, picture.height, picture.scale, 0.0)
+    studio.draws[0].draw(frame, sky, flat_renderer.RenderSettings { exposure: 0.85, fill_light: 0.08, mist_density: 0.0 }, picture.focus, to)
+    let _ = frame.commit_async().wait()
+}
+
+// The window reads one texture while the next one is drawn.
+priv fn ViewerStudio.fit(mut studio: ViewerStudio, width: u64, height: u64) needs { platform.Rt } fails { platform.GpuError } {
+    if studio.surfaces.len() > 0 && studio.surfaces[0].texture.w == width && studio.surfaces[0].texture.h == height { return }
+    for shared in std.mem.take(mut studio.surfaces) { shared.free() }
+    for _ in 0..VIEWER_SURFACES { studio.surfaces.push(studio.draws[0].gpu.create_shared_texture(width, height) ?? fail platform.GpuError { message: "Cannot create a picture of $width by $height pixels" }) }
+}
+
+fn ViewerStudio.show(mut studio: ViewerStudio, picture: ViewerPicture) -> ViewerDrawn needs { platform.Rt } {
+    // A newer file has taken the place of the one in the order.
+    if studio.models.is_empty() || studio.models[0].number != picture.number { return ViewerDrawn { number: picture.number } }
+    try { studio.fit(picture.width, picture.height)? } catch { platform.GpuError { message } => return ViewerDrawn { number: picture.number, problem: message.clone() } }
+    studio.next = (studio.next + 1) % VIEWER_SURFACES
+    let to = studio.surfaces[studio.next].texture.as_ref()
+    studio.draw(picture, to)
+    ViewerDrawn { number: picture.number, surface: studio.surfaces[studio.next].surface_id }
+}
+
+// The same picture as four bytes for each pixel, for an agent.
+fn ViewerStudio.pixels(mut studio: ViewerStudio, picture: ViewerPicture) -> Vec<u8> needs { platform.Rt } {
+    let target = studio.draws[0].gpu.create_texture(.Bgra8, picture.width, picture.height, true, false)
+    studio.draw(picture, target.as_ref())
+    let bytes = target.read_rgba()
+    target.free()
+    bytes
+}
+
+fn ViewerStudio.free(move studio: ViewerStudio) needs { platform.Rt } {
+    let ViewerStudio { surfaces, .. } = move studio
+    for shared in move surfaces { shared.free() }
+}

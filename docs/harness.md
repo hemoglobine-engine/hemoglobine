@@ -96,8 +96,8 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 
 | Place | What it holds |
 |---|---|
-| Left | Above, the scene: the objects of the game, its level if it has one, the animations, and the tab Dialogue with the talks and asides of a dialogue file. Below, the files of the project. Text files open in the centre. Media files open in their usual application |
-| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game |
+| Left | Above, the scene: the objects of the game, its level if it has one, the animations, the tab Viewer for a GLB file from any folder, and the tab Dialogue with the talks and asides of a dialogue file. Below, the files of the project. Text files open in the centre. Media files open in their usual application |
+| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back. While the tab Animation is open, the body of the clip stands here instead of the game, and while the tab Viewer is open, its GLB file |
 | Right | Agents chat and game activity, object values, light and weather, command forms and the editing panels for materials, terrain and particles. Pose, with the values of a keyframe, belongs to the tab Animation. Preview, which plays a talk, belongs to the tab Dialogue |
 | Below | The timeline of the clip while the tab Animation is open. The lines of the chosen talk and the problems of its file while the tab Dialogue is open. Build profiles and logs, problems, published values, Goals and Requests, the Speed frame history with the recorded percentiles, and the Memory history of streamed bytes |
 
@@ -134,6 +134,29 @@ The button with the falling person and the key M take a clip to its last pose an
 A clip that plays with a second person shows both bodies while the tab Animation is open. `assets/animation_pairs.json` names the two clips of each pair and the place of the second body in the frame of the first: `x` and `z` in metres and `yaw` in degrees. Forward is negative Z, and the left of the body is negative X. `distance` reads one number from another data file and moves the body by `x` and `z` times that number, so the number is typed in one file only. Both clips read the time of the timeline, which is as long as the chosen clip. A loop repeats at its own length, and a clip that plays once holds its last frame. The button Partner on the stage and the key P hide and show the second body, and an agent does the same with the action `animation_partner`.
 
 The button with the dashed circle and the key W show what the walls of a level push: the ball around each hand, as `grip.hand_ball` measures it from the skeleton, and the rounded stick around a held prop, as `Prop.stick` finds it from the shapes of the prop. An agent does the same with the action `animation_wall_shapes`, and `wall_shapes` in the answer of `state` gives each shape as two ends and a radius in metres. `samples/animation` publishes `hand_walls` with the overlap of each hand, `weapon_wall` with the choice (`Free`, `Raised` or `PulledBack`) and the overlap of the rifle, and with `--track` the joints of each step as `track`. `--through-walls` leaves the hands and the rifle where the clips put them and only measures, so one build shows the same way before and after.
+
+The tab Viewer looks at a GLB file from any folder. It imports nothing and changes no file. Write the path and press Enter, or press Choose. The model stands on the stage in its own materials, and the camera shows all of it at any size. A model shorter than half a metre or longer than five metres is drawn at a power of ten of its size, so a line of the floor then stands for that power of ten in metres. If the file cannot be read, the tab says why and keeps the model before it.
+
+| Key | What it does |
+|---|---|
+| Space | Plays or stops the clip |
+| P, N | The clip before and the next one, each from its beginning |
+| Arrows | Move the model on the ground, as the picture shows it |
+| Q, E | Turn the model by 15 degrees |
+| R | Puts the model back into the middle and shows all of it |
+| F | The camera follows the model or stays |
+| T | The next tint: none, red, green, blue |
+| I | Shows the time of the clip and the frame rate |
+
+Each key has a button in the tab. A drag on the stage turns the camera, a drag with Shift or the middle button moves the picture, and the wheel goes nearer and farther. An agent does the same with the action `viewer`: `name` is `open` with a path as `text`, `clip` with a name, `next`, `previous`, `play`, `pause`, `time` with seconds, `move` with `left`, `right`, `away` or `near`, `turn` with `left` or `right`, `reset`, `follow`, `tint` with a colour, or `numbers`. `state` then has `viewer` with the clips, the clip, its time, the size in metres and the reason when a file cannot be read.
+
+Without a window, the editor writes a picture of a chosen clip and moment and ends:
+
+```
+tools/editor.sh --glb-picture /path/to/Pilot.glb --clip SignalLeft --clip-time 0.5 --picture-out /tmp/pilot.png
+```
+
+`--picture-size 1280x720`, `--picture-heading 30` in degrees and `--picture-tint red` are optional. The output is one line of JSON with the clips, the size of the model and what the picture shows. The exit code is 0 with a picture, 1 when the file cannot be read or written, with the reason on the error output, and 2 for a wrong call.
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. `repair` presses Repair all for the level that `name` gives, or Repair for the object in `name`, and refuses while a change from outside waits for a person. None of them drags or clicks at a place. One action carries text into a file: `dialogue` presses a button of the tab Dialogue, and its `text` is what a person types there. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 

@@ -11,9 +11,11 @@ priv const ENGINE_FILE: str = "engine_folder"
 // An agent server that starts an editor without a window gives its process as `HEMOGLOBINE_STARTER`, and the editor ends with it, however that one ended.
 // `--order` sends orders from the page Agents, one after the other, to a `--model`. An editor without a window writes what the agent says and ends after the last one.
 // `--asset-picture FILE.body --picture-out FILE.png [--picture-quality NAME]` writes the Assets thumbnail of one model as PNG, opens no window and ends.
+// `--glb-picture` does the same for a clip of a GLB file at a moment, see panels/viewer/viewer_shot.blood.
 priv struct Start {
     root: Option<str> = .None, project: str = "", is_headless: bool = false, makes_app: bool = false, orders: Vec<str> = [], model: str = "", starter: u64 = 0
     asset_picture: str = "", picture_out: str = "", picture_quality: str = ""
+    shot: ViewerShot = ViewerShot {}
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
@@ -29,7 +31,16 @@ priv fn read_start() -> Start needs { std.sys.Env } {
             "--root" => { start.root = .Some(next) }, "--open" => { start.project = next }, "--headless" => { start.is_headless = true }, "--make-app" => { start.makes_app = true }
             "--order" => start.orders.push(next), "--model" => { start.model = next }
             "--asset-picture" => { start.asset_picture = next }
-            "--picture-out" => { start.picture_out = next }
+            "--picture-out" => {
+                start.picture_out = next.clone()
+                start.shot.out = next
+            }
+            "--glb-picture" => { start.shot.file = next }
+            "--clip" => { start.shot.clip = next }
+            "--clip-time" => { start.shot.time = next }
+            "--picture-size" => { start.shot.size = next }
+            "--picture-heading" => { start.shot.heading = next }
+            "--picture-tint" => { start.shot.tint = next }
             "--picture-quality" => { start.picture_quality = next }
             _ => ()
         }
@@ -154,6 +165,11 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
     }
     if start.makes_app { return make_app(move bench) }
     if start.asset_picture != "" { return write_asset_picture(move bench, start) }
+    if start.shot.file != "" {
+        let code = start.shot.run(bench.workspace.engine)
+        bench.close()
+        return code
+    }
     std.sys.Process.ignore_sigpipe()
     let editor = Editor.new(bench.workspace)
     editor.is_headless = start.is_headless
@@ -179,6 +195,7 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
     let engine = std.sys.Env.var("HEMOGLOBINE_EDITOR_ENGINE") ?? (try { std.sys.Fs.read_text(ENGINE_FILE)? }).ok() ?? platform.working_folder()
     let preview_engine = if (try { std.sys.Fs.exists("${engine.trim()}/shaders/flat_renderer.slang")? }).ok() ?? false { engine.trim() } else { bench.workspace.engine.clone() }
     let shader_folder = "$preview_engine/shaders"
+    let viewer = ViewerWorker.new(preview_engine)
     let animation = AnimationWorker.new(move preview_engine)
     scope {
         let shell_task = fork { terminal.run() }
@@ -189,6 +206,7 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
         let gait_task = fork { animation.run_gaits() }
         let folder_task = fork { animation.run_folders() }
         let picture_task = fork { animation.run_pictures() }
+        let viewer_task = fork { viewer.run() }
         let draft_task = fork { animation.run_newest(animation.drafts) }
         let solve_task = fork { animation.run_newest(animation.solves) }
         let check_task = fork { animation.run_background() }
@@ -206,6 +224,7 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
             editor.update_ground(mut runner)
             editor.update_files(files, mut runner)
             editor.update_animation(bench, animation, mut runner)
+            editor.update_viewer(viewer, mut runner)
             if editor.wanted_folder.is_some() {
                 editor.ask_for_folder(mut bench)
                 runner.invalidate(.Main)
@@ -226,7 +245,9 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
             }
         }
         editor.close_animation()
+        editor.close_viewer()
         animation.stop()
+        viewer.stop()
         previews.stop()
         terrain.stop()
         files.stop()
@@ -238,6 +259,7 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
         let _ = std.tasks.Task.join(move check_task)
         let _ = std.tasks.Task.join(move solve_task)
         let _ = std.tasks.Task.join(move draft_task)
+        let _ = std.tasks.Task.join(move viewer_task)
         let _ = std.tasks.Task.join(move picture_task)
         let _ = std.tasks.Task.join(move folder_task)
         let _ = std.tasks.Task.join(move gait_task)
@@ -251,6 +273,7 @@ priv fn run() -> u8 needs { BundleEnv, platform.Rt, pty.PtySys, std.os.Libc, std
     ShellWorker.release(move terminal)
     ShellWorker.release(move interactive)
     AnimationWorker.release(move animation)
+    ViewerWorker.release(move viewer)
     for session in move sessions { session.close() }
     editor.free_pictures()
     // The agent ends its own games when it has the time for it.
@@ -304,6 +327,7 @@ priv fn Editor.declare(editor: Editor, mut shell: ui.app.Shell<Pane, Msg>) {
     if editor.is_open(ASSETS) && editor.panels.assets.player.playing { shell.every("character", std.time.millis(BODY_FRAME), .Assets(.Clip(.Frame))) }
     if editor.is_open(MATERIAL) && editor.panels.material.glows() { shell.every("glow", std.time.millis(BODY_FRAME), .Material(.Frame)) }
     if editor.moves_body() { shell.every("body", std.time.millis(BODY_FRAME), .Animation(.Frame)) }
+    if editor.moves_viewer() { shell.every("viewer", std.time.millis(BODY_FRAME), .Viewer(.Frame)) }
 }
 
 // Puts the newest picture of the game into the window. The game and the window share its memory.

@@ -3,6 +3,7 @@
 # WORKSPACE is the folder with workspace.blood, and the current folder without it. --open starts with that game.
 # --headless draws into memory, for agents. --build only builds the program.
 # --order starts an agent with this order, as the page Agents does, and each further --order follows its answer. --model names its model.
+# --glb-picture FILE.glb --picture-out FILE.png writes a picture of a GLB file and ends. --clip, --clip-time, --picture-size, --picture-heading and --picture-tint choose what it shows.
 # --app bundles the workspace and compilers in "out/Hemoglobine Editor.app".
 # It needs Blood 0.0.26 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
@@ -19,6 +20,7 @@ while [ $# -gt 0 ]; do
 	--headless) options+=(--headless) ;;
 	--order) options+=(--order "${2:?--order needs the words for the agent}"); shift ;;
 	--model) options+=(--model "${2:?--model needs a name}"); shift ;;
+	--glb-picture | --picture-out | --clip | --clip-time | --picture-size | --picture-heading | --picture-tint) options+=("$1" "${2:?$1 needs a value}"); shift ;;
 	-*) echo "editor.sh: error: there is no option $1" >&2; exit 1 ;;
 	*) root=$(cd "$1" && pwd) ;;
 	esac

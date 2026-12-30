@@ -1,0 +1,287 @@
+namespace game_editor
+
+const VIEWER: str = "viewer"
+
+// SANG, viewer/main.blood: MOVE_STEP is 0.35 m for a person of 1.8 m, and YAW_STEP is 0.26 rad.
+priv const MOVE_SHARE: f32 = 0.35 / 1.8
+priv const TURN_STEP: f32 = 15.0
+// The picture needs some frames without a change until its edges are smooth, as for the body in Animation.
+priv const VIEWER_SETTLING: u64 = 16
+// The time over which the frames are counted, in seconds. No source.
+priv const RATE_SECONDS: f64 = 0.5
+
+@derive(Copy, Eq) enum ViewerTint { None, Red, Green, Blue }
+
+// SANG, viewer/main.blood, `TINTS`.
+const VIEWER_TINTS: [(ViewerTint, str, str, u32); 4] = [(.None, "none", "None", 0xffffff), (.Red, "red", "Red", 0xff7373), (.Green, "green", "Green", 0x73ff73), (.Blue, "blue", "Blue", 0x73a6ff)]
+
+fn ViewerTint.name(tint: ViewerTint) -> str {
+    for (own, name, _, _) in VIEWER_TINTS { if own == tint { return name.clone() } }
+    "none"
+}
+
+fn ViewerTint.to_tint(tint: ViewerTint) -> model_renderer.Tint {
+    for (own, _, _, hex) in VIEWER_TINTS { if own == tint { return model_renderer.Tint.from_hex(hex) } }
+    model_renderer.Tint.WHITE
+}
+
+// As the picture shows it.
+@derive(Copy, Eq) enum ViewerWay { Left, Right, Away, Near }
+
+enum ViewerMsg {
+    Path(str), Open, Choose, File(str)
+    Clip(u64), Next(bool), Play(bool), Time(f32)
+    Move(ViewerWay), Turn(bool), Reset, Follow, Tint(ViewerTint), NextTint, Numbers
+    Frame, Pointer(ui.InputEvent)
+}
+
+// What the worker has read. `number` says which order it answers.
+struct ViewerFile { number: u64, path: str, takes: Vec<Take> = [], stand: ViewerStand = ViewerStand {}, bones: u64 = 0, materials: u64 = 0, triangles: u64 = 0, front: f32 = 0.0, problem: str = "" }
+
+@derive(Copy) struct ViewerPointer { x: f32 = 0.0, y: f32 = 0.0, is_down: bool = false, pans: bool = false }
+
+// A GLB file from any folder, how it stands and moves, and the camera before it. Nothing of it goes into a file.
+struct ViewerPanel {
+    path: str = ""
+    // The file that the worker still has to read, and the number of the newest one.
+    wanted: str = ""
+    number: u64 = 0
+    is_reading: bool = false
+    file: Option<ViewerFile> = .None
+    problem: str = ""
+    clip: u64 = 0
+    seconds: f32 = 0.0
+    is_playing: bool = true
+    last: f64 = 0.0
+    // On the floor of the stage, in metres and degrees.
+    place: math.Vec3 = math.Vec3.ZERO
+    turn: f32 = 0.0
+    tint: ViewerTint = .None
+    follows: bool = false
+    // The place that the camera looks at.
+    anchor: math.Vec3 = math.Vec3.ZERO
+    shows_numbers: bool = false
+    view: ViewerCamera = ViewerCamera {}
+    pointer: ViewerPointer = ViewerPointer {}
+    // The size of the stage in points when the last picture was ordered.
+    width: f32 = 1.0
+    height: f32 = 1.0
+    surface: Vec<platform.SharedSurface> = []
+    displayed: u64 = 0
+    is_drawing: bool = false
+    // A look needs the surface used by the frame that the window just drew.
+    holds_picture_for_look: bool = false
+    still_frames: u64 = 0
+    // The pictures since `rate_start`, and how many came in a second before that.
+    rate: f32 = 0.0
+    rate_count: u64 = 0
+    rate_start: f64 = 0.0
+}
+
+// An agent reads it in `state` while the tab is open.
+@derive(std.Json) struct ViewerState {
+    path: str, ready: bool, problem: str, clips: Vec<Take>, clip: str, seconds: f32, playing: bool, bones: u64, materials: u64, size: Vec<f32>
+    place: Vec<f32>, turn: f32, tint: str, follows: bool, shows_numbers: bool, frames_per_second: f32
+}
+
+fn ViewerPanel.state(panel: ViewerPanel) -> ViewerState {
+    let state = ViewerState {
+        path: panel.path.clone(), ready: false, problem: panel.problem.clone(), clips: [], clip: "", seconds: panel.seconds, playing: panel.is_playing && panel.duration() > 0.0
+        bones: 0, materials: 0, size: [], place: [panel.place.x, panel.place.z], turn: panel.turn, tint: panel.tint.name(), follows: panel.follows, shows_numbers: panel.shows_numbers, frames_per_second: panel.rate
+    }
+    if panel.file is .Some(file) {
+        state.ready = panel.displayed == file.number && !panel.surface.is_empty() && !panel.is_reading && panel.wanted == ""
+        state.clips = file.takes.clone()
+        if panel.clip < file.takes.len() { state.clip = file.takes[panel.clip].name.clone() }
+        state.bones = file.bones
+        state.materials = file.materials
+        state.size = [file.stand.size.x, file.stand.size.y, file.stand.size.z]
+        // The stage counts in its own metres when the model is far too small or too large for it.
+        state.place = [panel.place.x / file.stand.unit, panel.place.z / file.stand.unit]
+    }
+    state
+}
+
+fn ViewerPanel.stand(panel: ViewerPanel) -> ViewerStand { if panel.file is .Some(file) { file.stand } else { ViewerStand {} } }
+
+fn ViewerPanel.shows(panel: ViewerPanel, drawn: ViewerDrawn) -> bool { if panel.file is .Some(file) { file.number == drawn.number } else { false } }
+
+fn ViewerPanel.duration(panel: ViewerPanel) -> f32 {
+    let .Some(file) = panel.file else { return 0.0 }
+    if panel.clip < file.takes.len() { file.takes[panel.clip].duration } else { 0.0 }
+}
+
+fn ViewerPanel.find_clip(panel: ViewerPanel, name: str) -> Result<u64, str> {
+    let .Some(file) = panel.file else { return .Err("Open a GLB file first.") }
+    let names = [take.name.clone() for take in file.takes]
+    if character_mesh.find_clip_name(names, name) is .Some(i) { return .Ok(i) }
+    .Err(if names.is_empty() { "${file.path} has no clips." } else { "No clip is called $name. The clips are ${std.text.join(names, ", ")}." })
+}
+
+// True while the picture changes, so the window needs frames of its own. The frame rate is only true while pictures come.
+fn ViewerPanel.moves(panel: ViewerPanel) -> bool {
+    panel.is_reading || panel.wanted != "" || panel.file.is_some() && (panel.is_playing && panel.duration() > 0.0 || panel.shows_numbers || panel.is_drawing || panel.still_frames < VIEWER_SETTLING)
+}
+
+priv fn seconds_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() * 1.0e-9 }
+
+fn ViewerPanel.open(mut panel: ViewerPanel, path: str) {
+    let wanted = "${path.trim()}"
+    if wanted == "" {
+        panel.problem = "Write the path of a GLB file, or choose one."
+        return
+    }
+    panel.path = wanted.clone()
+    panel.wanted = move wanted
+    panel.problem = ""
+}
+
+fn ViewerPanel.choose_clip(mut panel: ViewerPanel, clip: u64) {
+    let .Some(file) = panel.file else { return }
+    if clip >= file.takes.len() { return }
+    panel.clip = clip
+    panel.seconds = 0.0
+}
+
+// `Choose` opens the dialog of the window, so the editor takes it before this.
+fn ViewerPanel.receive(mut panel: ViewerPanel, move msg: ViewerMsg) needs { std.sys.Clock } {
+    let now = seconds_now()
+    // Mouse and camera events between frames must not swallow playback time.
+    let duration = panel.duration()
+    if panel.is_playing && duration > 0.0 {
+        panel.seconds = std.f32.rem_euclid(panel.seconds + (now - panel.last).to_f32(), duration)
+    }
+    // Neither changes what the picture shows by itself.
+    let is_quiet = match msg { .Frame => true, .Pointer(event) => event.kind is .Move && !panel.pointer.is_down, _ => false }
+    match move msg {
+        .Path(text) => { panel.path = move text }
+        .Open => {
+            let path = panel.path.clone()
+            panel.open(path)
+        }
+        .Choose => ()
+        .File(path) => panel.open(path)
+        .Clip(clip) => panel.choose_clip(clip)
+        .Next(forward) => if panel.file is .Some(file) {
+            let count = file.takes.len()
+            if count > 0 { panel.choose_clip((panel.clip + (if forward { 1 } else { count - 1 })) % count) }
+        }
+        .Play(on) => { panel.is_playing = on }
+        .Time(seconds) => if std.f32.is_finite(seconds) {
+            panel.seconds = std.f32.clamp(seconds, 0.0, panel.duration())
+            panel.is_playing = false
+        }
+        .Move(way) => {
+            let step = panel.stand().longest() * MOVE_SHARE
+            let (right, away): (f32, f32) = match way { .Left => (-step, 0.0), .Right => (step, 0.0), .Away => (0.0, step), .Near => (0.0, -step) }
+            panel.place = panel.place.add(panel.view.ground_way(right, away))
+            if panel.follows { panel.anchor = panel.place }
+        }
+        // To the left of who looks from above, against the clock.
+        .Turn(left) => { panel.turn = std.f32.rem_euclid(panel.turn + (if left { TURN_STEP } else { -TURN_STEP }), 360.0) }
+        .Reset => panel.stand_again()
+        .Follow => {
+            panel.follows = !panel.follows
+            if panel.follows { panel.anchor = panel.place }
+        }
+        .Tint(tint) => { panel.tint = tint }
+        .NextTint => { panel.tint = match panel.tint { .None => .Red, .Red => .Green, .Green => .Blue, .Blue => .None } }
+        .Numbers => {
+            panel.shows_numbers = !panel.shows_numbers
+            panel.start_rate(now)
+        }
+        .Frame => ()
+        .Pointer(event) => panel.point(event)
+    }
+    panel.last = now
+    if !is_quiet { panel.still_frames = 0 }
+}
+
+// The model goes back to the middle, and the camera shows all of it from the front.
+priv fn ViewerPanel.stand_again(mut panel: ViewerPanel) {
+    panel.place = math.Vec3.ZERO
+    panel.anchor = math.Vec3.ZERO
+    panel.turn = 0.0
+    let front: f32 = if panel.file is .Some(file) { file.front } else { 0.0 }
+    panel.view = ViewerCamera { heading: VIEWER_HEADING + front }
+}
+
+// The renderer gave no picture. The clip waits until the person does something else.
+fn ViewerPanel.stop(mut panel: ViewerPanel, problem: str) {
+    panel.problem = "$problem"
+    panel.is_playing = false
+    panel.shows_numbers = false
+    panel.still_frames = VIEWER_SETTLING
+}
+
+priv fn ViewerPanel.start_rate(mut panel: ViewerPanel, now: f64) {
+    panel.rate = 0.0
+    panel.rate_count = 0
+    panel.rate_start = now
+}
+
+// A drag turns the camera, and with Shift or the middle button it moves the picture. The wheel goes nearer and farther.
+priv fn ViewerPanel.point(mut panel: ViewerPanel, event: ui.InputEvent) {
+    match event.kind {
+        .Down { button, .. } => { panel.pointer = ViewerPointer { x: event.x, y: event.y, is_down: true, pans: button == .Middle || event.mods.shift } }
+        .Move => if panel.pointer.is_down {
+            let (dx, dy) = (event.x - panel.pointer.x, event.y - panel.pointer.y)
+            panel.pointer.x = event.x
+            panel.pointer.y = event.y
+            if panel.pointer.pans { panel.view.slide(panel.stand(), dx, dy, panel.width, panel.height) } else { panel.view.orbit(dx, dy) }
+        }
+        .Up { .. } | .Cancel => { panel.pointer.is_down = false }
+        .Wheel { dy, precise, .. } => panel.view.wheel(dy, precise)
+        _ => ()
+    }
+}
+
+// The order to read the file that somebody has chosen, once.
+fn ViewerPanel.take_order(mut panel: ViewerPanel) -> Option<ViewerJob> {
+    if panel.wanted == "" { return .None }
+    panel.number += 1
+    panel.is_reading = true
+    .Some(.Open { number: panel.number, path: std.mem.take(mut panel.wanted) })
+}
+
+// A file that cannot be read leaves the one before on the stage and says the reason. The worker shows each file that it can read, so this follows it even when a newer order waits.
+fn ViewerPanel.take_file(mut panel: ViewerPanel, move file: ViewerFile) needs { std.sys.Clock } {
+    if file.number == panel.number {
+        panel.is_reading = false
+        panel.problem = file.problem.clone()
+    }
+    if file.problem != "" { return }
+    panel.file = .Some(move file)
+    panel.clip = 0
+    panel.seconds = 0.0
+    panel.is_playing = true
+    panel.stand_again()
+    panel.last = seconds_now()
+    panel.still_frames = 0
+}
+
+// The next picture for the worker. `width` and `height` are the stage in points.
+fn ViewerPanel.order_picture(mut panel: ViewerPanel, width: f32, height: f32, scale: f32) -> Option<ViewerPicture> {
+    let .Some(file) = panel.file else { return .None }
+    panel.width = width
+    panel.height = height
+    let rotation = math.Quat.from_rotation_y(panel.turn / DEGREES)
+    .Some(ViewerPicture {
+        number: file.number, clip: if panel.clip < file.takes.len() { .Some(panel.clip) } else { .None }, seconds: panel.seconds, unit: file.stand.unit
+        position: file.stand.position(panel.place, rotation), rotation, tint: panel.tint.to_tint(), cam: panel.view.camera(file.stand, panel.anchor, width, height), focus: panel.place
+        width: std.num.max((width * scale).to_u64(), 1), height: std.num.max((height * scale).to_u64(), 1), scale
+    })
+}
+
+// Counts the pictures that reach the window.
+fn ViewerPanel.count_picture(mut panel: ViewerPanel) needs { std.sys.Clock } {
+    let now = seconds_now()
+    panel.rate_count += 1
+    if now - panel.rate_start < RATE_SECONDS { return }
+    panel.rate = (panel.rate_count.to_f64() / (now - panel.rate_start)).to_f32()
+    panel.rate_count = 0
+    panel.rate_start = now
+}
+
+// The messages of the tab go through here.
+fn viewer_message(move msg: ViewerMsg) -> Msg { .Viewer(move msg) }
