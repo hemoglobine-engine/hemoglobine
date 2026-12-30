@@ -200,7 +200,15 @@ A camera key has an eye, an aim, a field of view and a path. **Curved** glides t
 
 **Shake strength** moves the eye by up to that many meters along each axis and the aim by 35 percent of the same movement. **Shake speed** gives the swings per second. Both ease to the next key inside a shot. The shake depends only on the keys and the time, so each playback shows the same camera. The player option **Camera shake** scales it.
 
+A **Character** key moves an imported character of the level: its place on the ground, turn, size, clip, start time in the clip and crossfade. Place, turn and size glide to the next key. An empty clip goes on with the one before, and during a crossfade the old clip keeps moving until it is gone. **Stride length** is the way that one loop of the clip covers. With it the steps follow the distance, and a foot on the ground stays where it is. Zero plays the clip in real time.
+
+**Look at selection** makes the character follow a level item with its gaze, also while the item moves. **Look in a direction** takes a yaw that counts like **Turn**, so the same number looks straight ahead, and a pitch above the horizon. The eyes take a small turn alone, then the head, the chest, and last the hips and feet. Hips and feet turn only while the character stands. A rig without eye bones looks with the head. Planted feet and the gaze need a body with two legs and known bone names. The log names what a body cannot do. If a character or a clip is missing, **Play** and **Save** name the key, the clip and the clips that the file has.
+
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
+
+A **Music** track gives the timeline one song from the sound files of the project. **Repeat** starts it again at its end. Volume keys go from 0 to 1, and the volume changes evenly between them. Before the first key its volume holds already. The song is equally loud wherever the camera stands. It rests while the game is paused, goes on from the same place, and stops with the timeline. After a loaded save it continues at the time of the round. A second song is refused, and a missing file is named before **Play** and **Save**.
+
+A **Subtitle** key has a text and a duration, and its bar in the lane is as long as the line stays. The game draws the line low in the picture and above the sound captions, with the text size and the subtitle background that the player chose. A line without a text or a duration, a line that ends after the timeline and two lines that overlap are refused, and the message quotes them.
 
 Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
 
