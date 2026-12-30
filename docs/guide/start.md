@@ -165,6 +165,8 @@ renderer.characters.push(character_renderer.CharacterInstance { model, matrices,
 
 `set_material` sets all four values of every part whose material has exactly this name, and gives back the number of these parts. An unknown name gives 0 and changes nothing. Keep one `Dress` for each copy that looks different. A copy without `materials` looks as the file says.
 
+To place the character in a level, select its `.character` file, choose **Level kind…** and give the kind a name. Drag the file onto the scene, select the new object and write the name of a clip into **Clip** in the Object panel. An empty field gives the rest pose. If the file has no such clip, **Problems** names the object and lists the clips. The list is right again as soon as the file has the clip.
+
 The character pass requires Metal. It draws the base colour, glow, metal and roughness of each material and the strongest four weights per vertex. The import leaves textures, subdivision and distance detail to the static model. A character that a game opens straight from a GLB shows its textures, see [a GLB in a running game](picture.md#a-glb-in-a-running-game). The character keeps named position shapes for future use. Shape animation, constraints, animated scale and separate rigid accessories are outside the skeletal preview. Bake constraints to bones before export. See [the runtime format and calls](../model_format.md#imported-characters). A finished game can also open a GLB that a player adds, see [a GLB in a running game](picture.md#a-glb-in-a-running-game).
 
 ### Keep a model linked to Blender
@@ -193,6 +195,10 @@ During an editing session, switching assets, kinds or projects keeps unfinished 
 When the live rules game refuses an edit, the previous scene remains active. It watches the latest attempted files as well as the active dependencies, including preset terrain map pairs. Repairing a newly referenced file can trigger another reload. The watcher polls twice per second and checks modification time, metadata change time, file identity and size. An edit that preserves all four can go unnoticed.
 
 Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved active level with prefabs expanded, or the first level if no game is connected. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
+
+A camera key has an eye, an aim, a field of view and a path. **Curved** glides through the key and **Cut** jumps to it. **Aim at selection** keeps the camera on a level item, also while a movement track moves it, and three offsets shift the aim in meters.
+
+**Shake strength** moves the eye by up to that many meters along each axis and the aim by 35 percent of the same movement. **Shake speed** gives the swings per second. Both ease to the next key inside a shot. The shake depends only on the keys and the time, so each playback shows the same camera. The player option **Camera shake** scales it.
 
 Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
 
@@ -437,6 +443,36 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - A script opens no audio, and `update_saves` waits for the disk.
 - A script has its own folder for saves, so it does not touch the saves of the player.
 
+### Compare the states of two runs
+
+Add `--state FILE` to a scripted run of Room or Crates. The run then writes its last state to that file. The command prints `equal` or `different`:
+
+```bash
+tools/compare_states.py first.state second.state
+```
+
+Two states are equal only if every number has the same bits. There is no tolerance, and zero differs from negative zero. The command stops at the first number that differs. It exits with 0 for equal, 1 for different and 2 for a file that is not a complete state. Writing and comparing change neither state.
+
+These values belong to the state:
+
+| Part | Room | Crates |
+|---|---|---|
+| Clock | Step count and pause sign | Step count and pause sign |
+| Rules | Door, door swing, lamp, apples, rest, stride, heading, the object under the pointer, the open screen, hours to sleep, date and hour | Thrown balls and their count, health and stage of the wall |
+| Character | Place, speed, facing, ground, slide, jump timers and path | The same |
+| Bodies | None. The door and the furniture are fixed solids | Every body, joint, contact and sensor visit, the pieces and bonds of the wall, and the nodes of the net. With `--course` also the bodies of the course |
+| Random numbers | The room, the conversations, the water fight and the shuffled songs | None |
+| Player's things | Camera, inventory, notes, map, stats, conversations, music, radio and the water fight | None |
+
+These values stay out:
+
+- The debug displays: the frame counter, the profiler, `--develop`, and the switches for physics traces and solver timings.
+- Picture settings: resolution, quality, accessibility options and the size of the window.
+- Values that serve only the picture: the previous poses between two steps, sparks, camera smoothing, notices and open sounds.
+- Values that each step computes again before it reads them, such as the bounds and pairs of the bodies.
+
+A game of your own calls `app.write_state(config, { mut file => game.visit_state(mut file) })?` after `app.stop`. `visit_state` hands each number to an `interfaces.StateSink`. `CharacterBody`, `RigidBodies`, `Fracture` and `Sheet` have this function already. When you add a value that a later step reads, add it there too.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
@@ -444,6 +480,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
 - End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
 - `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- Choose **Speed → Measure**, then drag over the graph. **Lost game time** gives the selected frame’s discarded game time in nanoseconds. In a harness `profile` with `history`, read `frames[].game_time`. For each frame, `carried_ns + elapsed_ns = steps × step_ns + kept_ns + dropped_ns`. Elapsed game time includes clock scaling and excludes pauses, loading and suspended intervals. When more whole steps are due than the frame limit, the clock discards the entire excess, including the fractional step.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 

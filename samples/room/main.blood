@@ -29,8 +29,11 @@ room                    a room and its yard, in a window
                         Slang compiles in the background when more than one worker is available
   --behind              the window stays behind the others
   --seconds N           ends after N seconds
+  --script TEXT         plays the keys of TEXT without a window
+    --state FILE        with --script: writes the last state for tools/compare_states.py
   --shot FILE           writes one picture as PNG and opens no window
     --sprites           show camera, directional and ground sprites. --sprite-seed N, --cover
+    --trails            show a blade sweep, an electric arc and a trail through the floor. --cover
     --card NAME         with --shot: one model of assets/models alone, as the editor thumbnail shows it
     --at X,Z --yaw D --pitch D --third --open --dark --w W --h H
     --screen NAME       opens pack, notes, map, values, talk, tapes, radio, turns, rest or menu
@@ -154,7 +157,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     if picture_path is .Some(path) {
         let target = app.renderer.gpu.create_texture(.Bgra8, number_option("--w", 1600.0).to_u64(), number_option("--h", 1000.0).to_u64(), true, false)
         scope {
-            let save_task = fork { save_worker.run(save_files) }
+            let save_task = fork { save_worker.run(save_files, .Some(check_save)) }
             draw_picture(mut app, mut session, target, save_worker, mut captures)
             save_worker.stop()
             let _ = std.tasks.Task.join(move save_task)
@@ -164,7 +167,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
     } else {
         let run = app.start(config)
         scope {
-            let save_task = fork { save_worker.run(save_files) }
+            let save_task = fork { save_worker.run(save_files, .Some(check_save)) }
             // Leave the frame thread and the save receiver their own carriers.
             if app.shaders.is_watching() && config.script.is_none() && std.tasks.Tasks.width() > 2 {
                 let worker = app.shaders.reload_worker()
@@ -187,6 +190,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
         }
         save.Worker.release(move save_worker)
         app.stop(move run)?
+        app.write_state(config, { mut file => session.visit_state(mut file) })?
     }
 }
 
@@ -266,8 +270,8 @@ fn draw_picture(mut app: application.App, mut session: Session, target: platform
     for frame_index in 0..std.num.max(number_option("--frames", min_frames), 1.0).to_u64() {
         let frame = app.renderer.gpu.begin_frame()
         app.begin_frame(w, h, scale, session.game.current.seconds)
-        app.update_saves(save_worker)
-        app.finish_saves(save_worker)
+        app.update_saves(save_worker, .Some(check_save))
+        app.finish_saves(save_worker, .Some(check_save))
         let scene = update_scene(mut app, mut session, (w.to_f32(), h.to_f32()), 1.0, 0.0)
         if option_value("--screen").is_some() {
             let now = 1.0 + frame_index.to_f64() / 60.0
@@ -284,10 +288,15 @@ fn draw_picture(mut app: application.App, mut session: Session, target: platform
             session.game.sleep(session.screens.hours_passed)
         }
         let sprites = has_flag("--sprites")
-        if sprites { app.renderer.request_soft_depth() }
+        let trails = has_flag("--trails")
+        if sprites || trails { app.renderer.request_soft_depth() }
         let scene_pass = app.begin_scene_pass(frame, scene)
         if sprites {
             session.game.sparks.show_sprites(scene_pass.pass, app.renderer.view, app.renderer.soft_depth(), number_option("--sprite-seed", 1.0).to_u32(), if has_flag("--cover") { .Cover } else { .Add })
+        } else if trails {
+            session.game.sparks.show_trails(scene_pass.pass, app.renderer.view, app.renderer.soft_depth(), if has_flag("--cover") { .Cover } else { .Add })
+            let (added, covered, refused) = session.game.sparks.trail_counts()
+            std.sys.Stdio.eprintln("Room trails: add $added points, cover $covered points, refused $refused")
         } else { session.game.sparks.draw(scene_pass.pass, app.renderer.view, 0.0) }
         app.finish_scene(frame, target.as_ref(), move scene_pass)
         frame_times.push(frame.commit_and_measure())
@@ -308,8 +317,8 @@ fn draw_screens(mut app: application.App, mut session: Session, frame: platform.
 
 fn play(mut app: application.App, mut run: application.Runner, mut session: Session, save_worker: save.Worker<save.EncodedState>, mut captures: RoomCaptures, poll_reloads: |mut application.App|)
         needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
-    app.update_saves(save_worker)
-    app.finish_saves(save_worker)
+    app.update_saves(save_worker, .Some(check_save))
+    app.finish_saves(save_worker, .Some(check_save))
     app.show_profiler(mut run, has_flag("--develop"))
     let seconds = number_option("--seconds", 0.0)
     let spread = spreads_reflections()
@@ -331,12 +340,13 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         let at = view_point(app, session.game)
         let _ = session.viewed.open(mut app, OpenQuery { path }, at)
     }
+    let shows_trails = has_flag("--trails")
     while !app.input.quit_requested {
         poll_reloads(mut app)
         app.defer_looks(captures.busy())
         let .Some(turn) = app.next_frame(mut run) else { continue }
         let game_start = std.perf.now_ns()
-        app.update_saves(save_worker)
+        app.update_saves(save_worker, .Some(check_save))
         for event in app.take_save_events() { session.handle_save_event(mut app, event, turn.total_time) }
         for path in std.mem.take(mut app.changed_files) { session.reload_story(mut app, path, turn.total_time) }
         let is_walking = session.screens.current() == .Walk
@@ -373,8 +383,13 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         app.profiler.end()
         session.play_sounds(mut app)
         session.game.sleep(session.screens.hours_passed)
+        if shows_trails { app.renderer.request_soft_depth() }
         let scene_pass = app.begin_scene_pass(turn.frame, scene)
-        session.game.sparks.draw(scene_pass.pass, app.renderer.view, (1.0 - step_fraction) * app.steps.seconds)
+        if shows_trails {
+            session.game.sparks.show_trails(scene_pass.pass, app.renderer.view, app.renderer.soft_depth(), if has_flag("--cover") { .Cover } else { .Add })
+        } else { session.game.sparks.draw(scene_pass.pass, app.renderer.view, (1.0 - step_fraction) * app.steps.seconds) }
+        let (_, _, trails_refused) = session.game.sparks.trail_counts()
+        app.publish("ribbon_trails_refused", trails_refused)
         if app.has_harness() { app.publish("player_contacts", session.game.body.contacts.report()) }
         if app.has_harness() {
             let at = session.game.body.position
@@ -421,7 +436,7 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         }
     }
     captures.drop_run()
-    app.finish_saves(save_worker)
+    app.finish_saves(save_worker, .Some(check_save))
 }
 
 // A few passing clouds leave the low morning sun in the east window. No source for the cover.
