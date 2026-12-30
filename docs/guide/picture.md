@@ -220,6 +220,49 @@ let settings = flat_renderer.RenderSettings { scan: .Some(flat_renderer.ScanFill
 - An object thinner than about three pixels of the scene hides nothing for the scan.
 - Try `samples/room` with `--scan`, and `samples/animation` with `--scan` for `character_renderer`.
 
+### A building that appears from the ground up
+
+`ModelInstance.rebuild` cuts one instance at a height in the world. Below the cut the model looks finished. On the cut lies a glowing band, and above the band the model is a dark body with a glowing grid. Nothing becomes transparent.
+
+```blood
+let share = build_seconds / BUILD_TIME
+app.renderer.instances.set_rebuild(house, .Some(model_renderer.Rebuild { height: ground + (house_height + 0.1) * share }))
+```
+
+- `height` is the only number that a game must give. Move it from the foot of the model to a little above its top. Above the top the effect ends, and the picture is the same as without it.
+- `band_width` and `band_color` are for the band, which is brightest at the cut. `grid_spacing` and `grid_color` are for the lines. The light of the grid swings between 50 and 100 percent.
+- `darkness` from 0 to 1 says how dark the surface above the cut is, also under the band, so the band keeps its colour. It also dims what the instance and its materials give off there.
+- `strength` is the light of the band and the grid, on the scale of `emissive_strength`.
+- The effect works for each model of `model_renderer`, with textures, materials, masks and glass. Glass above the cut stays glass and gets the grid. Other instances of the same model stay as they are.
+- `Instances.set_rebuild` is for a cut that moves in each frame. `Instances.update` works too, but it counts as a change of the still world, which makes diffuse probes start again.
+- The shadow is that of the whole model.
+- In the editor, choose an object and drag **Cut height** in the Object tab. An agent gives `set_object` a `rebuild_height`.
+- `samples/outpost/run.sh --rebuild` builds its houses in this way.
+
+### A material that glows by itself
+
+One material of a model can breathe, flow or flicker without further calls, for example a rune, a screen or a power core.
+
+```blood
+let refused = app.renderer.set_material_glow(gate, "rune", models.MaterialGlow { color: math.Vec3.new(0.1, 0.6, 1.0), mode: .Breathe, phase: 1.5 })
+```
+
+| Mode | Brightness of the set colour |
+|---|---|
+| `Steady` | Always 100 percent |
+| `Breathe` | Between 40 and 100 percent, once in 2.6 seconds |
+| `Flow` | A bright band moves through the model, between 18 and 100 percent |
+| `Overdrive` | A quick flicker between 68 and 132 percent |
+
+- The material is named as in the source file of the model. All instances of the model show the glow, and the other materials stay as they are.
+- `color` is linear and takes the place of the emission in the file. `RenderSettings.glow_strength` multiplies it, and an emission texture still does too.
+- `phase` shifts the rhythm by an angle in radians, so two materials with one mode need not move together. The clock is that of the view.
+- The answer is `.None`, or the reason of a refusal. An unknown material, a negative colour and a number that is not finite are refused and change nothing. `models.GlowMode.from_name` gives `.None` for an unknown name.
+- Call it when the glow changes, not in each frame.
+- A [shared material](#from-gltf-to-a-packaged-material) has the same mode and phase as `glow_mode` and `glow_phase`. The Material panel sets both beside the emission, and its sphere shows the movement. To preview a saved material through the editor session, use `do` with action `show`, name `material` and the project-relative path in `text`. Opening the preview preserves unsaved edits and never writes the file.
+- Diffuse probes take the full colour without the movement when they are built.
+- `samples/flooded_ruin/run.sh --measure --glow` shows each mode on its flame model.
+
 ## Lamps
 
 ```blood
@@ -629,6 +672,34 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - A burst with `turbulence` 0 in a pool without wind moves as before.
 - Set `ribbon` on a burst for tapered, glowing strips that follow the velocity. `particles.restart(seed)` clears the pool and restarts its random sequence.
 
+### Light patterns for a character or a place
+
+`effects` has ready patterns of [sprites](#procedural-sprites) for wings, a crown, sparks around a head or a light that runs along a line. A pattern keeps no state. The same seconds, seed and settings give the same sprites on every run.
+
+```blood
+let budget = effects.SpriteBudget { left: 256 }
+let head = skeleton.site_at(visible_pose, crown).p
+let orbit = effects.Orbit { count: 12, radius: 0.3, speed: 1.6, sprite_radius: 0.05, look: effects.AuraLook { shape: .Halo, color: math.Vec3.new(1.0, 2.5, 6.0) } }
+let sprites: Vec<effects.Sprite> = []
+let got = orbit.emit(head, seconds, mut budget, mut sprites)
+let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
+```
+
+| Pattern | What it shows |
+|---|---|
+| `PathPulse` | A light that runs along a list of points, brighter at its head than at its tail |
+| `Orbit` | Sprites on a level circle around a point |
+| `FallingShards` | Shards that break off a point, drift to the side, fall faster and fade out, again and again |
+| `RayFan` | Thin rays from one point between two angles, which beat gently |
+
+- Make one `SpriteBudget` for each frame and give it to all patterns. Each sprite, ring or line costs one. The first caller is served first. `emit` returns how many the pattern got, including zero when the budget is empty.
+- An orbit that gets fewer sprites spreads them over the whole circle, and a fan spreads its rays over the whole angle.
+- For a point on a character, `crown` is `skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
+- Two seeds start at different places of the same movement.
+- Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
+- `effects.ground_ring` and `effects.ground_line` each return an `effects.GroundArea`. Call `area.emit(mut budget, mut areas)` to draw from the same budget, then submit the areas to `effects_view.GroundAreas`. Its own batch limit still applies.
+- `samples/animation` shows all of them on the person with `--aura orbit,fan,pulse,shards,ring,line`. With `--aura ring,line,orbit --aura-budget 1`, only the ring gets a place. The sample publishes the requested and granted counts for every part as `aura_sprites`. Fixed picture views pull back to show the wing tips and the ground line. Use `--aura-budget 0` for the same framing with no effects.
+
 ### Fire
 
 `fire_view` draws a flame from its diameter and height in metres. `samples/flooded_ruin` uses it for its torches.
@@ -726,6 +797,7 @@ The imported model stores its own surfaces in [BOD3](../model_format.md#material
 | Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
 | Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
 | Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |
+| None | `glow_mode`, `glow_phase` | [How the emission moves](#a-material-that-glows-by-itself): `steady`, `breathe`, `flow` or `overdrive`, and a shift in radians |
 | Alpha and face visibility | `alpha_mode`, `alpha_cutoff`, `double_sided` | Opaque, mask or blend. A positive transmission switches to the glass pass |
 | Transmission | `transmission`, `transmission_map` | Factor times linear BC4 red. Default zero |
 | Index of refraction and specular factors | `ior`, `specular`, `specular_color` | Defaults 1.5, 1 and white. Shared colours use sRGB hex |
