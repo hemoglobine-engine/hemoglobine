@@ -12,7 +12,7 @@ static const float STORED_SHINE_ROUGHNESS = 0.34;
     return groups.x * lamps.group_colors[0].rgb + groups.y * lamps.group_colors[1].rgb + groups.z * lamps.group_colors[2].rgb + groups.w * lamps.group_colors[3].rgb;
 }
 
-[ForceInline] void add_stored_light(inout ReflectedLight sum, SurfacePoint surface, float3 to_eye) {
+[ForceInline] void add_stored_light(inout ReflectedLight sum, SurfacePoint surface, float3 to_eye, bool diffuse_only = false) {
     [branch] if (lamps.box_low.w <= 0) return;
     // Half a cell off the surface, no neighbour of the place lies deeper than half a cell in the wall, where its share is next to nothing. Farther off a lamp near the wall would stand at too flat an angle.
     float3 normal = surface.normal, place = (surface.position - lamps.box_low.xyz) * lamps.box_scale.xyz + 0.5 * normal / STORED_CELLS;
@@ -32,6 +32,7 @@ static const float STORED_SHINE_ROUGHNESS = 0.34;
     float3 one_sided = (share.x * x + share.y * y + share.z * z) * (brightness * directed * above);
     float3 around = (share.x * share.x * x + share.y * share.y * y + share.z * share.z * z) * (brightness * (1 - directed));
     sum.diffuse += one_sided + around;
+    if (diffuse_only) return;
     if (surface.has_material) sum.shine += around * mirrored_share(surface, to_eye);
     // The highlight fades in over the first 6 degrees above the horizon, because the main direction can also lie behind a wall that other lamps light. No source for the number.
     light.color = one_sided * saturate(facing * 10);

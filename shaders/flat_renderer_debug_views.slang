@@ -61,7 +61,7 @@ static const float GLOW_SHARE_SHOWN = 0.25;
     if (kind == DEBUG_VIEW_STORED_LIGHT) {
         // SANG's volume view (sang/gpu_wgsl_lighting.blood, view 10) shows only the stored diffuse light on this surface.
         ReflectedLight stored = { float3(0), float3(0) };
-        add_stored_light(stored, surface, direction_to_eye(surface.position));
+        add_stored_light(stored, surface, direction_to_eye(surface.position), true);
         return to_srgb(stored.diffuse * surface.color);
     }
     return float3(sun_share(surface));
