@@ -826,7 +826,7 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 
 ```blood
 let budget = effects.SpriteBudget { left: 256 }
-let head = skeleton.site_at(visible_pose, crown).p
+let head = character_skeleton.site_at(visible_pose, crown).p
 let orbit = effects.Orbit { count: 12, radius: 0.3, speed: 1.6, sprite_radius: 0.05, look: effects.AuraLook { shape: .Halo, color: math.Vec3.new(1.0, 2.5, 6.0) } }
 let sprites: Vec<effects.Sprite> = []
 let got = orbit.emit(head, seconds, mut budget, mut sprites)
@@ -842,7 +842,7 @@ let accepted = particles.sprites.add(app.renderer.view, sprites, .Add)
 
 - Make one `SpriteBudget` for each frame and give it to all patterns. Each sprite, ring or line costs one. The first caller is served first. `emit` returns how many the pattern got, including zero when the budget is empty.
 - An orbit that gets fewer sprites spreads them over the whole circle, and a fan spreads its rays over the whole angle.
-- For a point on a character, `crown` is `skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
+- For a point on a character, `character_skeleton` is the character’s `armature.Skeleton` and `crown` is `character_skeleton.site("crown")?`. Take the point from the pose that this frame draws, and the pattern follows the character.
 - Two seeds start at different places of the same movement.
 - Upload and draw as for sprites, with `app.renderer.soft_depth()`. The renderer refuses the whole batch if one sprite is invalid, for example one with a radius of 0.
 - `effects.ground_ring` and `effects.ground_line` each return an `effects.GroundArea`. Call `area.emit(mut budget, mut areas)` to draw from the same budget, then submit the areas to `effects_view.GroundAreas`. Its own batch limit still applies.
