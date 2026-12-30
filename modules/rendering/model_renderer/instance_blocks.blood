@@ -51,7 +51,7 @@ struct InstanceBlock {
     lod_keys: [u32; 64] = [0; 64]
     // The number of the frame that changed the row last, 0 for a row without an instance. A buffer that an older frame wrote needs the row again.
     changed_at: [u64; 64] = [0; 64]
-    // Changes to camera detail affect instance data alone. Each slot in the
+    // Changes to camera detail or water mirrors affect instance data alone. Each slot in the
     // upload ring needs these rows once, independently of the pose buffer.
     priv pending_details: [u64; 3] = [0; 3]
     first_bones: [u32; 64] = [0; 64]
@@ -66,10 +66,10 @@ struct InstanceBlock {
 @derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, lit: u64 = 0, rebuilding: u64 = 0, outlined: u64 = 0, opens: u64 = 0, scanned: u64 = 0 }
 
 // `seen_change` is the last change that the renderer has read before. With `measures_all` also the blocks that nobody has changed measure their distances.
-@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, parallel: bool, measures_all: bool }
+@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, parallel: bool, measures_all: bool, mirror_changed: bool }
 
 // Must match `Stand` in shaders/models.slang. The transform of the last frame is for the caller.
-fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32) {
+fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32, in_mirror: bool) {
     write_transform(mut row, matrix, center)
     row[DETAIL_FLOAT] = detail
     row[SIZE_FLOAT] = size
@@ -81,8 +81,27 @@ fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, inst
     if instance.wear && !instance.is_moving && !instance.is_character && instance.pose.is_empty() { own_light = own_light | WEAR_BIT }
     if instance.is_character { own_light = own_light | CHARACTER_BIT }
     if instance.may_open() { own_light = own_light | (if instance.opens == .Prop { OPENS_BIT | PROP_BIT } else { OPENS_BIT }) }
-    row[18] = std.f32.from_bits(own_light)
+    if !in_mirror { own_light |= NO_WATER_MIRROR_BIT }
+    row[OWN_LIGHT_FLOAT] = std.f32.from_bits(own_light)
     row[19] = std.f32.from_bits(instance.flash_color.pack())
+}
+
+// All switches made since the last frame share one scan of the existing rows.
+// Upload only changed copies to each ring slot. Their transforms and poses stay put.
+priv fn InstanceBlock.refresh_mirror(mut block: InstanceBlock, entries: [ModelEntry]) {
+    let rest = block.bits.used
+    let changed: u64 = 0
+    while rest != 0 {
+        let row = rest.trailing_zeros()
+        rest &= rest - 1
+        let on = entries[block.models[row].to_u64()].is_in_mirror
+        let at = row * models.INSTANCE_STRIDE + OWN_LIGHT_FLOAT
+        let flags = block.rows[at].to_bits()
+        if (flags & NO_WATER_MIRROR_BIT == 0) == on { continue }
+        block.rows[at] = std.f32.from_bits(flags ^ NO_WATER_MIRROR_BIT)
+        changed |= 1u64 << row
+    }
+    if changed != 0 { for pending in mut block.pending_details { pending |= changed } }
 }
 
 priv fn write_transform(mut row: [f32], turn: math.Mat3, at: math.Vec3) {
@@ -120,6 +139,7 @@ fn InstanceBlock.update(mut block: InstanceBlock, number: u64, instances: Instan
     block.switch_change = NO_CHANGE
     let has_changes = number < instances.changes.of_blocks.len() && instances.changes.of_blocks[number] > frame.seen_change
     if has_changes { block.read_changes(number * ROWS_PER_BLOCK, instances, entries, frame) }
+    if frame.mirror_changed { block.refresh_mirror(entries) }
     if has_changes || frame.measures_all { block.measure_distances(entries, frame) }
 }
 
@@ -164,7 +184,7 @@ priv fn InstanceBlock.read_changes(mut block: InstanceBlock, first_slot: u64, in
         let is_new = !was_used || appears || block.generations[row] != slot.generation || block.models[row].to_u64() != slot.instance.model.index
         if is_new { new_rows |= 1u64 << row }
         block.generations[row] = slot.generation
-        block.read_instance(row, first_slot + row, slot.instance, entry.model, entry.draw_extent, frame.number, is_new)
+        block.read_instance(row, first_slot + row, slot.instance, entry.model, entry.draw_extent, frame.number, is_new, entry.is_in_mirror)
         let now = block.still_caster(row)
         block.still_change.add_difference(last, now)
         block.switch_change.add_switch(last, block.moving_caster(row))
@@ -226,7 +246,7 @@ priv fn posed_reach(matrix: math.Mat3, center: math.Vec3, half: math.Vec3, pose:
     reach
 }
 
-priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, slot: u64, instance: ModelInstance, model: models.Model, draw_extent: math.Vec3, frame_number: u64, is_new: bool) {
+priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, slot: u64, instance: ModelInstance, model: models.Model, draw_extent: math.Vec3, frame_number: u64, is_new: bool, in_mirror: bool) {
     let axis_scale = instance.axis_scale.scale(instance.scale)
     let size = std.f32.max(axis_scale.x, std.f32.max(axis_scale.y, axis_scale.z))
     let turn = instance.rotation.to_mat3()
@@ -256,7 +276,7 @@ priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, slot: u6
     let first = row * models.INSTANCE_STRIDE
     let bone_reference: u32 = if is_posed { block.bone_reference(row) } else { 0 }
     let values: [f32; 32] = [0.0; 32]
-    write_instance_row(mut values, matrix, center, instance, block.rows[first + DETAIL_FLOAT], size, bone_reference)
+    write_instance_row(mut values, matrix, center, instance, block.rows[first + DETAIL_FLOAT], size, bone_reference, in_mirror)
     let is_rebuilding = instance.is_rebuilding(center.y + detail_reach.y)
     if is_rebuilding { mark_rebuilding(mut values, slot) }
     if is_new { copy_transform(mut values, 0, LAST_TRANSFORM_FLOAT) } else {
@@ -394,7 +414,7 @@ fn InstanceBlock.cull(block: InstanceBlock, view: CullView) -> u64 {
 
 priv fn RowBits.select(bits: RowBits, draw_filter: DrawFilter) -> u64 {
     match draw_filter {
-        .Visible | .Whole | .Opening => bits.opaque
+        .Visible | .Mirror | .Whole | .Opening => bits.opaque
         .Emissive => bits.opaque & bits.emissive
         .Outlined => bits.outlined
         .Scanned => bits.scanned
@@ -427,7 +447,7 @@ priv fn InstanceBlock.takes(block: InstanceBlock, row: u64, view: CullView) -> b
         .StaticCaster => !is_sharp
         .DynamicCaster => is_sharp
         .StaticCasterNear(at, reach, holder) | .DynamicCasterNear(at, reach, holder) => (block.owner_ids[row] == 0 || block.owner_ids[row] != holder) && at.sub(at.max(block.low(row)).min(block.high(row))).length_sq() <= reach * reach
-        .Visible | .Whole | .Opening | .Emissive | .Outlined | .Scanned | .Transparent(_) | .AnyCaster => true
+        .Visible | .Mirror | .Whole | .Opening | .Emissive | .Outlined | .Scanned | .Transparent(_) | .AnyCaster => true
     }
 }
 

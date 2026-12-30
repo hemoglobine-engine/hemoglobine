@@ -22,7 +22,7 @@ Use the scope of verification requested for this project. The offline path is do
 | Are the levels right? | `check_levels`, first after each change of a level, its kinds or its models. It needs no game and takes milliseconds |
 | How do I mend the faults of a level? | `repair_levels` for those marked with `can be repaired`, first with `dry_run` to see each change. It names what is left, and there a person decides |
 | Does my change work? | `check_levels`, then `start_game` and `check` for what the files cannot know, and `look` only for a question of looks. See the skill `hemoglobine-verify` |
-| How do I change a level? | `place`, with what a thing stands on, against, beside or between. No tool takes a place in meters |
+| How do I change a level? | `place`, with what a thing stands on, against, beside or between. `edit_level` takes meters and degrees, for what no relation says and for numbers that the person gives |
 | How do I change what happens in a game? | `read_rules`, then `write_rules`. A number is a name in `numbers.json`, and `solve_number` finds it for a goal of the person |
 | What does the person want? | `goals`. `propose_goal` offers one, and only the person accepts it |
 | The engine lacks a system | `request_system`. The person decides |
@@ -34,7 +34,7 @@ If the server is not there, `tools/agent_server.sh` starts it, and `tools/refere
 
 ## The editor
 
-The `editor` tool can show the running game and open supported panels. Leave the person’s selection alone unless a view is needed. Use `own` for an editor session without a window. Ask the game for its state directly. Project creation, manual level changes, asset approvals and other actions listed in `docs/harness.md` require a person in the editor.
+The `editor` tool can show the running game and open supported panels. Leave the person’s selection alone unless a view is needed. Use `own` for an editor session without a window. Ask the game for its state directly. Manual level changes, asset approvals and other actions listed in `docs/harness.md` require a person in the editor.
 
 ## Rules
 
