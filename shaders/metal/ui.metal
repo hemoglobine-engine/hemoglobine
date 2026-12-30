@@ -23,7 +23,8 @@ fragment float4 ui_fs(UiFragment in [[stage_in]], UI_TEXTURE_ARGS, float4 backgr
         case UI_GLYPH: coverage = glyphs.sample(nearest_sampler, in.uv).r; break;
         case UI_TRANSFORMED_GLYPH: coverage = glyphs.sample(linear_sampler, in.uv).r; break;
         case UI_LINE: coverage = min(saturate(in.size.y + 0.5 - abs(in.size.x)), 2 * in.size.y); break;
-        case UI_RECT: {
+        case UI_RECT:
+        case UI_FROSTED_RECT: {
             float2 edge = saturate(min(in.uv, in.size - in.uv) + 0.5);
             coverage = edge.x * edge.y * min(in.size.x, 1.0) * min(in.size.y, 1.0);
             break;
