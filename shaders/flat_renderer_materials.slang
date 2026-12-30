@@ -5,9 +5,10 @@
 #include "flat_renderer_outlines.slang"
 #include "instance_effects.slang"
 #include "materials.slang"
+#include "model_rebuild.slang"
 #include "samplers.slang"
 
-struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint character : CHARACTER; nointerpolation float scale : SCALE; };
+struct MaterialLightVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint flags : FLAGS; nointerpolation float scale : SCALE; };
 
 [shader("vertex")]
 MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -25,11 +26,17 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     out.scale = (length(float3(instance.x.x, instance.y.x, instance.z.x)) + length(float3(instance.x.y, instance.y.y, instance.z.y)) + length(float3(instance.x.z, instance.y.z, instance.z.z))) / 3;
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
-    out.character = character_instance(instance);
+    out.flags = instance_flags(instance);
     return out;
 }
 
-[ForceInline] float3 material_light(float4 uv) { return emission_of(uv) * settings.glow_strength; }
+// For a surface that is lit where it is drawn. The surface pass does the same for the others.
+[ForceInline] SurfacePoint rebuilt_point(SurfacePoint surface, uint flags) {
+    surface.color = rebuilt_color(surface.color, surface.position, flags);
+    return surface;
+}
+
+[ForceInline] float3 material_light(float4 uv, float3 position) { return moving_emission(uv, position) * settings.glow_strength; }
 
 // KHR_materials_diffuse_transmission with KHR_materials_volume: the light of the sun and the lamps that comes through a body with a thickness. The thickness is the path where no shadow map gives one.
 // It takes the metal of the material without its map and the normal of the surface without its map, because this draw binds neither.
@@ -39,14 +46,14 @@ MaterialLightVertex material_light_vs(uint i : SV_VulkanVertexID, uint k : SV_Vu
     float4 volume = material_data.attenuation_distance;
     // The same lower bound as for the tube of a lamp in lighting.slang.
     float3 extinction = volume.w > 0 ? -log(max(saturate(volume.rgb), 1e-6)) / volume.w : float3(0);
-    return color * (1 - material_data.metallic) * share * scattered_light(in.position, normal, extinction, thickness, in.character != 0);
+    return color * (1 - material_data.metallic) * share * scattered_light(in.position, normal, extinction, thickness, is_character(in.flags));
 }
 
 [shader("fragment")]
 float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
     float4 color = base_color(in.uv, in.tint);
     float3 normal = normalize(in.normal);
-    float4 light = fogged(instance_light(in.position, in.emissive + material_light(in.uv) + volume_light(in, color.rgb, is_behind ? -normal : normal), in.flash), in.position);
+    float4 light = fogged(instance_light(in.position, rebuilt_light(in.emissive + material_light(in.uv, in.position), in.position, in.flags) + volume_light(in, rebuilt_color(color.rgb, in.position, in.flags), is_behind ? -normal : normal), in.flash), in.position);
     if (is_cut_out(color.a)) discard;
     return light;
 }
@@ -55,12 +62,12 @@ float4 material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace
 [shader("fragment")]
 float4 material_glow_alone_fs(MaterialLightVertex in) : SV_Target {
     float4 color = base_color(in.uv, in.tint);
-    float3 light = in.emissive + material_light(in.uv);
+    float3 light = rebuilt_light(in.emissive + material_light(in.uv, in.position), in.position, in.flags);
     if (is_cut_out(color.a)) discard;
     return float4(light, 0);
 }
 
-struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint character : CHARACTER; nointerpolation float3 scale : SCALE; };
+struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 own_color : COLOR; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation uint flags : FLAGS; nointerpolation float3 scale : SCALE; };
 
 [shader("vertex")]
 BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -78,7 +85,7 @@ BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
     out.scale = float3(length(float3(instance.x.x, instance.y.x, instance.z.x)), length(float3(instance.x.y, instance.y.y, instance.z.y)), length(float3(instance.x.z, instance.y.z, instance.z.z)));
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
-    out.character = character_instance(instance);
+    out.flags = instance_flags(instance);
     return out;
 }
 
@@ -89,15 +96,18 @@ struct BlendedPoint { SurfacePoint surface; float opacity, roughness; bool is_cu
     float4 color = base_color(in.uv, painted(in.tint, in.own_color));
     float3 numbers = occlusion_roughness_metal(in.uv);
     BlendedPoint point;
-    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true, in.character != 0 };
+    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), rebuilt_color(color.rgb, in.position, in.flags), numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true, is_character(in.flags) };
     point.opacity = in.opacity * ((material_data.flags & MATERIAL_IS_BLENDED) != 0 ? color.a : 1);
     point.roughness = numbers.y;
     point.is_cut = is_cut_out(color.a);
     return point;
 }
 
-// The light and the flash of the instance, together with the light of the material.
-[ForceInline] float4 own_light(BlendedVertex in) { return instance_light(in.position, in.emissive + material_light(in.uv), in.flash); }
+// The light of the instance and of the material.
+[ForceInline] float3 given_light(BlendedVertex in) { return rebuilt_light(in.emissive + material_light(in.uv, in.position), in.position, in.flags); }
+
+// The same with the flash.
+[ForceInline] float4 own_light(BlendedVertex in) { return instance_light(in.position, given_light(in), in.flash); }
 
 [shader("fragment")]
 float4 blended_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
