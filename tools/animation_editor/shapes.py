@@ -16,11 +16,11 @@ REST_TOUCH = 1e-5  # metres, armature/measure.blood
 
 
 class Capsule:
-    __slots__ = ("bone", "layer", "a", "b", "ra", "rb", "number", "family", "cut")
+    __slots__ = ("bone", "layer", "a", "b", "ra", "rb", "number", "family", "cut", "box")
 
     def __init__(self, bone, layer, a=(0, 0, 0), b=(0, 0, 0), ra=0.0, rb=0.0, number=0):
         self.bone, self.layer, self.a, self.b, self.ra, self.rb, self.number = bone, layer, tuple(a), tuple(b), ra, rb, number
-        self.family, self.cut = None, None
+        self.family, self.cut, self.box = None, None, None
 
     def row(self):
         return [self.bone, self.layer, *self.a, *self.b, self.ra, self.rb]
@@ -125,7 +125,31 @@ def load(rig, table):
     return rig.capsules
 
 
+WORLD = ""  # the bone of a shape that stands in the world, whatever the body does
+
+
+def box(bone, layer, middle, half):
+    """A box of the scene, whose sides lie along the axes of its bone or of the world. The engine keeps it as a box and does not fill it with sticks."""
+    out = Capsule(bone, layer, middle, middle, length(half), length(half))  # the ball around it, for the quick answers
+    out.box = tuple(half)
+    return out
+
+
+def _to_box(ends, ra, rb, middle, half):
+    """How deep a capsule lies in a box. The distance to a box is convex along the axis of the capsule, also inside of the box, so thirds find the lowest place."""
+    def gap(x):
+        way = [abs(p - q) - h for p, q, h in zip(lerp(*ends, x), middle, half)]
+        return length([max(own, 0.0) for own in way]) + min(max(way), 0.0) - ra - (rb - ra) * x
+    low, high = 0.0, 1.0
+    for _ in range(40):
+        one, two = low + (high - low) / 3, high - (high - low) / 3
+        low, high = (low, two) if gap(one) < gap(two) else (one, high)
+    return -min(gap(0.0), gap(1.0), gap((low + high) / 2))
+
+
 def ends(rig, capsule, pose):
+    if capsule.bone == WORLD:
+        return capsule.a, capsule.b
     i = rig.index[capsule.bone]
     place, turn = pose[0][i], pose[1][i]
     return add(place, turned(turn, capsule.a)), add(place, turned(turn, capsule.b))
@@ -134,6 +158,8 @@ def ends(rig, capsule, pose):
 def axis_depth(a, a_ends, b, b_ends):
     """How deep two capsules lie in each other at the nearest points of their axes. A capsule that is thicker at one end can lie deeper at another
     place, so this is never more than `depth`. The search for a crossing takes it, because it is quick."""
+    if a.box or b.box:
+        return _to_box(a_ends, a.ra, a.rb, b_ends[0], b.box) if b.box else _to_box(b_ends, b.ra, b.rb, a_ends[0], a.box)
     parts = counted(a, a_ends, b, b_ends)
     if parts is None:
         return -math.inf
@@ -162,6 +188,8 @@ def depth(a, a_ends, b, b_ends, far=-0.03, rounds=24):
 
     A capsule is a row of balls. The gap from a ball of `a` to the whole of `b` has one lowest place along `a`, because both are convex, and thirds find
     it. Two shapes that are farther apart than `far` anyway give a gap that is at most too small, so no touch is missed."""
+    if a.box or b.box:
+        return _to_box(a_ends, a.ra, a.rb, b_ends[0], b.box) if b.box else _to_box(b_ends, b.ra, b.rb, a_ends[0], a.box)
     parts = counted(a, a_ends, b, b_ends)
     if parts is None:
         return -math.inf

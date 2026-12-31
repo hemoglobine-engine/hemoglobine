@@ -12,8 +12,8 @@ import time
 
 from . import plant, shapes
 from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
-from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
-from .rig import Clip, Skeleton, add, back, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
+from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay
+from .rig import Clip, Skeleton, add, back, cross, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
 from .session import ROOT, Broken, Refused
 
 THROUGH = 0.10  # metres, plan 28 row C2
@@ -118,7 +118,7 @@ def coordinates(rig, pair):
 
 def pair_depth(rig, frame, pair, measure=shapes.depth):
     sides = [[c for c in rig.capsules if c.layer == layer] for layer in pair]
-    pose = rig.part_pose(frame, rig.above({c.bone for side in sides for c in side}))
+    pose = rig.part_pose(frame, rig.above({c.bone for side in sides for c in side if c.bone != shapes.WORLD}))
     own = [[(c, shapes.ends(rig, c, pose)) for c in side] for side in sides]
     return max(measure(p, pe, q, qe) for p, pe in own[0] for q, qe in own[1])
 
@@ -704,6 +704,20 @@ def fixed(rig, layer, a, b, radius):
     return shapes.Capsule(rig.bones[0].name, layer, sub(a, rest), sub(b, rest), radius, radius)
 
 
+def scene_shapes(rig, thing, shape, at, hangs=True):
+    """The shape of a thing of a scene. It hangs with the hanging body, and beside a standing one it stands in the world."""
+    a, b = add(at, tuple(shape["from"])), add(at, tuple(shape["to"]))
+    if not hangs:
+        moved, bone = (lambda p: p), shapes.WORLD
+    else:
+        moved, bone = (lambda p: sub(p, rig.bones[0].rest)), rig.bones[0].name
+    if not shape.get("flat"):
+        return shapes.Capsule(bone, thing, moved(a), moved(b), shape["radius"], shape["radius"])
+    along, flat = sub(b, a), tuple(shape["flat"])
+    across = scale(unit(cross(flat, along)), shape["radius"])
+    return shapes.box(bone, thing, moved(lerp(a, b, 0.5)), [abs(x) / 2 + abs(y) + abs(z) for x, y, z in zip(along, flat, across)])
+
+
 def ground(rig):
     """The flat ground as a ball of a kilometre, which is 0.5 mm lower a metre away from the body. It lies `HANGS` under the soles."""
     level = -HANGS
@@ -829,8 +843,7 @@ def things_of_the_scene(bench):
     shape = {"box": {"from": [0.0, 0.0, 0.1], "to": [0.0, 0.0, -0.1], "radius": 0.15, "flat": [0.0, 0.1, 0.0]}, "bar": {"from": [-0.3, 0.0, 0.0], "to": [0.3, 0.0, 0.0], "radius": 0.02}}[thing]
     at = (0.0, 1.3, -0.35)  # in front of the chest, where a bent trunk and both hands come. No source
     body = bench.rig()
-    sticks = box_sticks(shape) if shape.get("flat") else [(tuple(shape["from"]), tuple(shape["to"]), shape["radius"])]
-    capsules = [fixed(body, thing, add(at, a), add(at, b), r) for a, b, r in sticks]
+    capsules = [scene_shapes(body, thing, shape, at)]
     frame, bad, told = open_pose(body), [], []
     name = bench.add(f"c6{thing}")
 
@@ -878,8 +891,7 @@ def hand_on_a_thing(bench):
             state = bench.settle()
             bad.append(f"{thing}: the clip is open: {'; '.join((state['issues'] or [f['text'] for f in state['faults']] or [state['error'] or 'without a word'])[:3])}")
             continue
-        sticks = box_sticks(shape) if shape.get("flat") else [(tuple(shape["from"]), tuple(shape["to"]), shape["radius"])]
-        rig = with_shapes(body, [fixed(body, thing, add(at, a), add(at, b), r) for a, b, r in sticks], [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
+        rig = with_shapes(body, [scene_shapes(body, thing, shape, at, hangs=False)], [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
         found = Replay(rig, clip).crossings(rig.collide, SOLVED)
         own_hand = {"hand_r", "fingers_r", "thumb_r"}
         touch = [own for own in found if thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]
