@@ -256,7 +256,7 @@ def locked(state):
     return f"All other tools are locked until this picture has a verdict: {first['picture']}\n" + (first["problem"] or f"Show the questions and what is left to do: {command()} status")
 
 
-def add(state, path):
+def add(state, path, session=None):
     key = digest(path)
     state["waiting"] = [w for w in state["waiting"] if not w["problem"]]
     if key in state["reviewed"] or any(w["key"] == key for w in state["waiting"]):
@@ -266,7 +266,7 @@ def add(state, path):
         parts, problem = cut(path, key, notes)
     except Exception as error:
         parts, problem = [], f"This picture could not be cut into parts: {type(error).__name__}: {error}. Look at the `.json` beside it, then open the picture again."
-    state["waiting"].append({"key": key, "picture": path, "parts": parts, "read": [], "problem": problem, "faults": notes.get("faults", []), "since": time.strftime("%H:%M")})
+    state["waiting"].append({"key": key, "picture": path, "parts": parts, "read": [], "problem": problem, "faults": notes.get("faults", []), "since": time.strftime("%H:%M"), "session": session})
 
 
 def pictures_of(event):
@@ -296,7 +296,7 @@ def seen(event):
                     holder["read"].append(path)
                 changed = True
             elif state_folder not in Path(path).parents:
-                add(state, path)
+                add(state, path, event.get("session_id"))
                 changed = True
         if not changed:
             return
@@ -332,13 +332,16 @@ def gate(event):
                 return deny(f"The caption must name the known flaws of {path}: {', '.join(silent)}.")
     # A report through this tool ends the run, and the stop hook gets no text to look at.
     if tool == "SubagentHandback":
-        silent = silent_flaws(state, given.get("message") or "")
+        silent = silent_flaws(state, given.get("message") or "", event.get("session_id"))
         if silent:
             return deny(silent)
 
 
-def silent_flaws(state, report):
-    silent = [f"{f['name']} ({f['subject']})" for f in state["flaws"] if f["name"].lower() not in report.lower()]
+def silent_flaws(state, report, session=None):
+    # All sessions of a project share this state. A session answers only for the flaws that it found,
+    # and for those that carry no session. `status` still shows every open flaw.
+    own = [f for f in state["flaws"] if not session or f.get("session") in (None, session)]
+    silent = [f"{f['name']} ({f['subject']})" for f in own if f["name"].lower() not in report.lower()]
     return "Open flaws from the picture reviews. Mend them now, or name each one in the report with these words: " + "; ".join(silent) if silent else ""
 
 
@@ -347,7 +350,7 @@ def stop(event):
     if state["waiting"]:
         return print(json.dumps({"decision": "block", "reason": locked(state)}))
     report = event.get("last_assistant_message") or ""
-    silent = silent_flaws(state, report)
+    silent = silent_flaws(state, report, event.get("session_id"))
     if report and silent and not event.get("stop_hook_active"):
         print(json.dumps({"decision": "block", "reason": silent}))
 
@@ -393,7 +396,7 @@ def verdict():
         if not all(flaw.get(k, "").strip() for k in ("name", "where", "next")) or not 2 <= len(flaw["name"].split()) <= 6:
             refuse("each flaw needs `name` (two to six words), `where` and `next`")
     subject = Path(first["picture"]).stem
-    state["flaws"] = [f for f in state["flaws"] if f["subject"] != subject] + [{"subject": subject, **f} for f in flaws]
+    state["flaws"] = [f for f in state["flaws"] if f["subject"] != subject] + [{"subject": subject, "session": first.get("session"), **f} for f in flaws]
     state["reviewed"][first["key"]] = {"picture": first["picture"], "work": state["work"], "flaws": flaws, "at": time.strftime("%Y-%m-%d %H:%M")}
     state["said"] = (state["said"] + [t for _, t in texts])[-600:]
     state["waiting"].pop(0)
