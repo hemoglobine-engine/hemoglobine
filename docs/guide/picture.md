@@ -1307,7 +1307,7 @@ for definition in graphics.definitions(settings.Graphics { full_screen: true }) 
 let player = settings.Settings.new(move own)
 ```
 
-Call `app.apply_graphics(mut runner, player.graphics(graphics), runner.display(width, height))` in each frame before the view is set. It changes only what has changed: the mode and the size of the window, the frame rate limit, the render scale and `GraphicsQuality`. It replaces a profile from `HEMOGLOBINE_QUALITY` or `HEMOGLOBINE_GRAPHICS_QUALITY`.
+Call `app.apply_graphics(mut runner, player.graphics(graphics), runner.display(width, height))` in each frame before the view is set. It changes only what has changed: the mode and the size of the window, the frame rate limit, the render scale and `GraphicsQuality`. Pass `changes_window: false` to leave the window alone, or call `app.keep_window` once when a launch option sets its size. It replaces a profile from `HEMOGLOBINE_QUALITY` or `HEMOGLOBINE_GRAPHICS_QUALITY`.
 
 | Option | Key | Effect |
 |---|---|---|
@@ -1322,7 +1322,7 @@ Call `app.apply_graphics(mut runner, player.graphics(graphics), runner.display(w
 | `Shadows` | `shadow_quality` | The side of the sun shadow maps. Automatic follows `Lighting` |
 | `Antialiasing` | `antialiasing` | Off, smooth edges (`fxaa`) or temporal |
 
-The render scale is the smaller one of the player's scale and the scale in the budget of `SceneDetail`. On the simple path only the window, the frame rate and `Textures` have an effect. The rates and the 3 frames have no source.
+The render scale is the smaller one of the player's scale and the scale in the budget of `SceneDetail`. `application.largest_render_scale` gives it for the options page. On the simple path only the window, the frame rate and `Textures` have an effect. The rates and the 3 frames have no source.
 
 `menus.graphics_rows` makes the rows for an `OptionsMenu`. The game draws them and names them. Give a `.Stepped` event to `menus.step_graphics`, and show `menus.graphics_words` in a stepper.
 
