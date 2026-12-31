@@ -717,10 +717,12 @@ def prop_on_hand(bench, prop, frame):
         data["held"] = [{"prop": prop, "hand": "r", "grip": grip}]
     bench.rewrite(name, change)
     clip = bench.solved(name)
-    held = clip.head["held"][0]
-    turn = tuple(held["turn"]) if len(held["turn"]) == 4 else (0.0, 0.0, 0.0, 1.0)
-    parts = Prop(bench.assets / "props" / f"{prop}.json").parts
-    return name, clip, [shapes.Capsule("hand_r", prop, add(tuple(held["at"]), turned(turn, a)), add(tuple(held["at"]), turned(turn, b)), r, r) for a, b, r in parts]
+    # A rifle brings its magazine along as a prop of its own.
+    out = []
+    for held in clip.head["held"]:
+        turn, at = tuple(held["turn"]) if len(held["turn"]) == 4 else (0.0, 0.0, 0.0, 1.0), tuple(held["at"])
+        out += [shapes.Capsule("hand_r", held["prop"], add(at, turned(turn, a)), add(at, turned(turn, b)), r, r) for a, b, r in Prop(bench.assets / "props" / f"{held['prop']}.json").parts]
+    return name, clip, out
 
 
 def clear_hold(rig, frame):
@@ -778,7 +780,8 @@ def held_things(bench):
     name, clip, capsules = prop_on_hand(bench, prop, frame)
     # Only the hand that holds it is left out.
     layers = [layer for layer in body.layers if layer not in ("hand_r", "fingers_r", "thumb_r")] + ["floor"]
-    rig = with_shapes(body, [*capsules, ground(body)], [*body.collide, *((prop, layer) for layer in layers)], [prop, "floor"])
+    parts = list(dict.fromkeys(own.layer for own in capsules))
+    rig = with_shapes(body, [*capsules, ground(body)], [*body.collide, *((part, layer) for part in parts for layer in layers)], [*parts, "floor"])
     frame = clear_hold(rig, frame)
     near = [(round(deep * 1000, 1), pair) for deep, pair in nearest_pairs(rig, frame) if deep > -SOLVER_MARGIN]
     if near:
@@ -829,7 +832,7 @@ def things_of_the_scene(bench):
         frame[body.dof[text]] = math.radians(degrees)
     held, clip, prop = prop_on_hand(bench, "shovel", frame)
     bench.rewrite(held, scene)
-    rig = with_shapes(body, [*prop, *capsules], [*body.collide, ("shovel", thing)], ["shovel", thing])
+    rig = with_shapes(body, [*prop, *capsules], [*body.collide, *((thing, layer) for layer in body.layers), ("shovel", thing)], ["shovel", thing])
     if max(deep for deep, _ in nearest_pairs(rig, frame)) > 0:
         raise Broken(f"the shovel touches the {thing} where the pull starts")
     wrong, right = pull_things(bench, held, rig, [("shovel", thing)], frame, "r")
