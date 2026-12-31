@@ -96,7 +96,8 @@ struct SamplesAround { LightSamples shared; float3 color; float4 soft_color; flo
         soft_weights += soft_weight;
         if (!has_effects) continue;
         float4 below = light_below[inside];
-        float cover = saturate((lit.a - below.a) / max(1 - below.a, 1e-3));
+        // Without motion, whatever is drawn over the light may move.
+        float cover = history.knows_motion > 0 ? saturate((lit.a - below.a) / max(1 - below.a, 1e-3)) : any(lit.rgb != below.rgb) ? 1 : 0;
         if (is_middle) covered = cover;
         soft_covered += cover * soft_weight;
         float3 change = abs(bounded(light) - bounded(clamp(below.rgb, 0.0, FARTHEST)));
@@ -119,7 +120,7 @@ struct SamplesAround { LightSamples shared; float3 color; float4 soft_color; flo
     bool is_sky = nearest_depth <= 0;
     float distance = distance_of(nearest_depth);
     float3 before = place_in_last_view(at, distance, is_sky, history.eye_change.xyz);
-    uint flags = uint(round(surface_material[nearest].a * 255));
+    uint flags = history.knows_motion > 0 ? uint(round(surface_material[nearest].a * 255)) : SURFACE_STANDS_STILL;
     bool is_person = !is_sky && (flags & (SURFACE_HAS_MOTION | SURFACE_STANDS_STILL)) == 0;
     float2 moved = (flags & SURFACE_HAS_MOTION) != 0 ? surface_motion[nearest] : screen_motion(float3(at, 1), before);
     // A thing that moves with the camera keeps its distance, and one that stands still has that of `before`.

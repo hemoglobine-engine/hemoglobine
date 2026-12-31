@@ -1,27 +1,55 @@
 namespace flat_renderer
 
-// Smooths the edges of one finished picture. shaders/flat_renderer_fxaa.slang says how.
+// Smooths the edges of one finished picture. shaders/flat_renderer_fxaa.slang and shaders/flat_renderer_smaa.slang say how.
 // The film draws its colours into `colors`. Its grain and its noise come after the edges, so nothing blurs them.
 struct FxaaPass {
     priv pipeline: platform.Pipeline
+    priv edge_pipeline: platform.Pipeline
+    priv weight_pipeline: platform.Pipeline
+    priv blend_pipeline: platform.Pipeline
+    priv format: platform.PixelFormat
     priv colors: Option<platform.Texture> = .None
     priv smooth: Option<platform.Texture> = .None
+    // The edges and the weights of the smoothing by shape.
+    priv shapes: Option<(platform.Texture, platform.Texture)> = .None
 }
 
-fn FxaaPass.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> FxaaPass needs { platform.Rt } fails { platform.GpuError } { FxaaPass { pipeline: fullscreen_pipeline(gpu, library, "fxaa_fs", [.Rgba16F])? } }
+// The colours need more than 8 bits while noise against the steps of 8 bits comes later.
+fn FxaaPass.new(gpu: platform.Gpu, library: platform.ShaderLibrary, format: platform.PixelFormat = .Rgba16F) -> FxaaPass needs { platform.Rt } fails { platform.GpuError } {
+    FxaaPass {
+        pipeline: fullscreen_pipeline(gpu, library, "fxaa_fs", [format])?, edge_pipeline: fullscreen_pipeline(gpu, library, "smaa_edges_fs", [.Rg8])?
+        weight_pipeline: fullscreen_pipeline(gpu, library, "smaa_weights_fs", [.Rgba8])?, blend_pipeline: fullscreen_pipeline(gpu, library, "smaa_blend_fs", [format])?, format
+    }
+}
 
-// `width` and `height` are the size of the picture on the screen. The colours need more than 8 bits, because the noise against the steps of 8 bits comes later.
-fn FxaaPass.resize(mut fxaa: FxaaPass, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
-    if fxaa.colors is .Some(colors) && colors.w == width && colors.h == height { return }
-    fxaa.free_textures()
-    fxaa.colors = .Some(gpu.create_texture(.Rgba16F, width, height, true, false, .Private))
-    fxaa.smooth = .Some(gpu.create_texture(.Rgba16F, width, height, true, false, .Private))
+// `width` and `height` are the size of the picture on the screen.
+fn FxaaPass.resize(mut fxaa: FxaaPass, gpu: platform.Gpu, width: u64, height: u64, by_shape: bool, has_smooth: bool = true) needs { platform.Rt } {
+    let fits = if fxaa.colors is .Some(colors) { colors.w == width && colors.h == height } else { false }
+    if !fits {
+        fxaa.free_textures()
+        fxaa.colors = .Some(gpu.create_texture(fxaa.format, width, height, true, false, .Private))
+        if has_smooth { fxaa.smooth = .Some(gpu.create_texture(fxaa.format, width, height, true, false, .Private)) }
+    }
+    if !by_shape { fxaa.free_shapes() } else if fxaa.shapes.is_none() {
+        fxaa.shapes = .Some((gpu.create_texture(.Rg8, width, height, true, false, .Private), gpu.create_texture(.Rgba8, width, height, true, false, .Private)))
+    }
+}
+
+priv fn FxaaPass.free_shapes(mut fxaa: FxaaPass) needs { platform.Rt } {
+    if fxaa.shapes.take() is .Some(taken) {
+        let (edges, weights) = move taken
+        edges.free()
+        weights.free()
+    }
 }
 
 fn FxaaPass.free_textures(mut fxaa: FxaaPass) needs { platform.Rt } {
     if fxaa.colors.take() is .Some(texture) { texture.free() }
     if fxaa.smooth.take() is .Some(texture) { texture.free() }
+    fxaa.free_shapes()
 }
+
+fn FxaaPass.colors(fxaa: FxaaPass) -> Option<platform.TextureRef> { if fxaa.colors is .Some(colors) { .Some(colors.as_ref()) } else { .None } }
 
 // The colours of the film, and the same picture with smooth edges. There are none while the smoothing is off.
 fn FxaaPass.pictures(fxaa: FxaaPass) -> Option<(platform.TextureRef, platform.TextureRef)> {
@@ -29,9 +57,26 @@ fn FxaaPass.pictures(fxaa: FxaaPass) -> Option<(platform.TextureRef, platform.Te
 }
 
 fn FxaaPass.draw(fxaa: FxaaPass, frame: platform.Frame, settings: Fxaa) needs { platform.Rt } {
-    let .Some((colors, smooth)) = fxaa.pictures() else { return }
-    let pass = shader_library.begin_fullscreen_pass(frame, fxaa.pipeline, smooth, [colors], "fxaa")
-    set_output_size(pass, smooth)
+    if fxaa.pictures() is .Some((_, smooth)) { fxaa.draw_to(frame, settings, smooth) }
+}
+
+fn FxaaPass.draw_to(fxaa: FxaaPass, frame: platform.Frame, settings: Fxaa, to: platform.TextureRef) needs { platform.Rt } {
+    let .Some(colors) = fxaa.colors() else { return }
+    if fxaa.shapes is .Some(shapes) { return fxaa.draw_shapes(frame, colors, shapes.0.as_ref(), shapes.1.as_ref(), to) }
+    let pass = shader_library.begin_fullscreen_pass(frame, fxaa.pipeline, to, [colors], "fxaa")
+    set_output_size(pass, to)
     pass.set_fragment_data(FXAA_SLOT, [settings.edge_threshold(), settings.softening(), 0.0, 0.0])
     shader_library.draw_fullscreen(move pass)
+}
+
+priv fn FxaaPass.draw_shapes(fxaa: FxaaPass, frame: platform.Frame, colors: platform.TextureRef, edges: platform.TextureRef, weights: platform.TextureRef, to: platform.TextureRef) needs { platform.Rt } {
+    let find = shader_library.begin_fullscreen_pass(frame, fxaa.edge_pipeline, edges, [colors], "smaa edges")
+    set_output_size(find, to)
+    shader_library.draw_fullscreen(move find)
+    let weigh = shader_library.begin_fullscreen_pass(frame, fxaa.weight_pipeline, weights, [colors, edges], "smaa weights")
+    set_output_size(weigh, to)
+    shader_library.draw_fullscreen(move weigh)
+    let blend = shader_library.begin_fullscreen_pass(frame, fxaa.blend_pipeline, to, [colors, edges, weights], "smaa")
+    set_output_size(blend, to)
+    shader_library.draw_fullscreen(move blend)
 }

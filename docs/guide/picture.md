@@ -1269,7 +1269,7 @@ In the editor, open **Perspective** above a running game and pick the preset in 
 
 For a game, call `app.renderer.set_graphics_quality(flat_renderer.GraphicsQuality { preset: .High, fog: .Extreme, depth: .Highest })` before setting the view. Read it with `graphics_quality()`. The existing `set_quality` API resets overrides and `quality()` reports Extreme as Highest to older menus. A game that reapplies its menu at startup may replace the launch profile.
 
-Set `HEMOGLOBINE_GRAPHICS_QUALITY` to a JSON object such as `{"preset":"High","fog":"Extreme","depth":"Highest"}` to supply the entire profile after the startup preset. Omitted fields take `Scene`. `shadows` sets the side of the sun shadow maps alone and follows `lighting` while it is `Scene`. `antialiasing` is `Scene`, `Off`, `Edges` or `Temporal`. `Scene` keeps `app.renderer.antialiasing.is_enabled` and `render_settings.fxaa` of the game. On an individual setting that means follow the preset. On the preset it means use the game defaults.
+Set `HEMOGLOBINE_GRAPHICS_QUALITY` to a JSON object such as `{"preset":"High","fog":"Extreme","depth":"Highest"}` to supply the entire profile after the startup preset. Omitted fields take `Scene`. `shadows` sets the side of the sun shadow maps alone and follows `lighting` while it is `Scene`. `antialiasing` is `Scene`, `Off`, `Edges` (FXAA), `Shapes` (SMAA) or `Temporal`. `Scene` keeps `app.renderer.antialiasing.is_enabled` and `render_settings.fxaa` of the game. On an individual setting that means follow the preset. On the preset it means use the game defaults.
 
 - **Lighting** controls sun maps, shadow filtering, sky updates and diffuse probes. **Clouds** controls the sky volume independently.
 - **Scene** sizes the material and depth buffers together so their pixels line up. Extreme adds up to 1.25× per axis below 3840 × 2160. The full-display lock keeps native size. Dynamic resolution can still lower the scale.
@@ -1320,13 +1320,22 @@ Call `app.apply_graphics(mut runner, player.graphics(graphics), runner.display(w
 | `Quality` | `graphics_quality` | The preset. The options below follow it while they are automatic |
 | `Textures`, `Lighting`, `SceneDetail`, `Fog`, `Clouds`, `Effects` | `texture_quality`, `lighting_quality`, `scene_detail`, `fog_quality`, `cloud_quality`, `effect_quality` | The channels `textures`, `lighting`, `depth`, `fog`, `clouds` and `effects` |
 | `Shadows` | `shadow_quality` | The side of the sun shadow maps. Automatic follows `Lighting` |
-| `Antialiasing` | `antialiasing` | Off, smooth edges (`fxaa`) or temporal |
+| `Antialiasing` | `antialiasing` | Off, FXAA (`fxaa`), SMAA (`fxaa.by_shape`) or temporal |
 
 The render scale is the smaller one of the player's scale and the scale in the budget of `SceneDetail`. `application.largest_render_scale` gives it for the options page. On the simple path only the window, the frame rate and `Textures` have an effect. The rates and the 3 frames have no source.
 
 `menus.graphics_rows` makes the rows for an `OptionsMenu`. The game draws them and names them. Give a `.Stepped` event to `menus.step_graphics`, and show `menus.graphics_words` in a stepper.
 
 A game with a renderer of its own calls `app.apply_graphics` too, and reads the values: `app.render_scale()` for its view, and from `let quality = app.renderer.graphics_quality()` the step of a channel with `quality.resolve(quality.fog)` and `quality.shadow_step()`, its numbers with `.budget()`, and `quality.texture_bias()`. `FocusedSun.resize` and `LampAtlas.resize` take the new side of the shadow maps.
+
+Its picture gets every kind of antialiasing from `flat_renderer.PictureSmoothing`. Make it with `PictureSmoothing.new(gpu, app.shaders.library("flat_renderer"), .Bgra8)`, call `begin_frame` with `quality.antialiasing` before the view goes into a pass, and `end_frame` after the last pass.
+
+- FXAA and SMAA: draw the finished colours into `colors()` and call `smooth(frame, to)`. Draw rain and the interface after it, so they stay as they are.
+- Temporal: call `keep_light` before the things that may move, and `join` after them. Take `joined_light()` for the last steps of the picture. Without motion vectors, everything before `keep_light` counts as still, and everything after it takes nine tenths of the new frame, so it leaves no trail and gets no smoothing.
+
+Multisampling is not among them. The light, the materials and the outlines of this renderer come from one surface per pixel, which a full-screen pass reads.
+
+Set `has_standard: false` in `GraphicsOptions` when the picture of the game is one of the steps, and name that step in the defaults. Then **Standard** is no choice.
 
 ### Stored lamp light
 
