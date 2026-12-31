@@ -8,16 +8,18 @@ import sys
 import time
 
 from . import regression
-from .bench import EDITOR, INDEPENDENT, Wrong, row
-from .session import ROOT, Broken, remove_tree
+from .bench import EDITOR, INDEPENDENT, Wrong, brief, row
+from .replay import Replay
+from .session import ROOT, SHARED_MOTION, Broken, copy, remove_tree
 
 BLOOD = os.environ.get("BLOOD", str(Path.home() / ".blood/bin/blood"))
 COMPILE_SECONDS = 1500  # no source, a full check on a busy Mac
 # What plan 28 changes on purpose in the answers of the old actions. Such a difference is printed and is no fault.
+# What the plan changes in the answers to the old actions, each with the row or the decision that asks for it.
 MEANT = (
-    ("views", "new views (contract, `animation_view`)"), ("values", "sliders with the ranges of the rig (row L1)"), ("shows_controls", "handles on every body (row A12)"),
-    ("Only the human body has handles", "handles on every body (row A12)"), ("Expected -", "sliders with the ranges of the rig (row L1)"), ("The available views are", "new views (contract)"),
-    ("These overlays need the human pose editor", "overlays on every body (row A12)"), ("Choose a joint-key clip first", "`animation_joint` on a human (contract)"),
+    ("views", "new views, rows A9 and A10 and the contract of `animation_view`"), ("values", "sliders with the ranges of the rig, row L1"), ("shows_controls", "handles on every body, row A12"),
+    ("Only the human body has handles", "handles on every body, row A12"), ("Expected -", "sliders with the ranges of the rig, row L1"), ("The available views are", "new views, rows A9 and A10"),
+    ("does not go to the game:", "a clip with a fault stays out of the game, row L8 and Design 2"), ("These overlays need the human pose editor", "overlays on every body, row A12"), ("Choose a joint-key clip first", "`animation_joint` on a human, contract"),
 )
 
 
@@ -40,16 +42,32 @@ def replayed(bench, scripts):
         after = regression.record(bench.editor, bench.assets, script)
         (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
         count += len(before)
+        # A clip that a gate refuses stays unpublished in the states that follow, and nothing else of them changes by it.
+        solved_now = set()
+        held_back = next((i + 1 for i, row_ in enumerate(after) if "does not go to the game:" in row_.get("refusal", "")), len(after) + 1)
         for line in regression.difference(before, after):
+            step = int(line.split()[1])
             reason = next((why for sign, why in MEANT if f"state {sign} " in line or sign in line and "refusal" in line), "")
+            if not reason and step >= held_back and any(f"state {key} " in line for key in ("can_publish", "waits_for_game", "can_show_game")):
+                reason = "follows from the refused publish, row L8"
+            old, new = before[step - 1], after[step - 1]
+            verdicts = [own.get("status") or own.get("state", {}).get("status") for own in (old, new)]
+            if not reason and verdicts == ["Not solved", "Solved"] and old.get("sources") == new.get("sources") and any(word in line for word in ("status", "issues", "can_publish", "waits_for_game", "faults")):
+                # Only with the same source, and only from open to solved. The clip itself is measured below.
+                reason, solved_now = "the solver holds now what it lost before, row C3", solved_now | {step}
             if reason:
-                bench.note(f"meant, {reason}: {line}"[:300])
+                bench.note(f"meant, {reason}: {script} {line}"[:300])
             else:
                 bad.append(f"{script} {line}")
-        # The next script has a library without the clips of this one.
+        if solved_now:
+            bad += still_open(bench, name, after[max(solved_now) - 1], script)
+        # The next script has a library without the clips of this one, and with the tables as they came.
         for path in list(bench.assets.glob("animation/*/*")) + list(bench.assets.glob("animation/*/*/*")) + list(bench.assets.glob("clip_corrections/*")):
             if path.is_file() and path.name.split(".")[0] in bench.names:
                 path.unlink()
+                own = path.relative_to(bench.assets)
+                if str(own).removeprefix("animation/") in SHARED_MOTION:
+                    copy(bench.stage.engine / own, path)
         bench.editor.quit()
         bench.editor.start()
     if bad:
@@ -57,9 +75,51 @@ def replayed(bench, scripts):
     return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {len(bench.notes)} meant differences", "equal"
 
 
+def still_open(bench, name, step, script):
+    """A clip that the old solver left open and the new one calls solved must be clean by the replay of the driver, or the new word is worth nothing."""
+    text = next(text for file, text in step["sources"].items() if file.endswith(f"{name}.json"))
+    before = bench.editor.animation()["undo_steps"]
+    bench.do("animation", name)
+    if bench.path(name).read_text() != text:
+        bench.path(name).write_text(text)
+        bench.editor.wait(lambda s: s["undo_steps"] != before, "reading of the source of that step", 20.0)
+    try:
+        replay = Replay(bench.rig(), bench.solved(name))
+    except Broken as problem:
+        return [f"{script}: the clip that is solved now cannot be measured: {problem}"]
+    found = replay.crossings(bench.rig().collide) + replay.limits()
+    bench.note(f"{script}: the clip that the old solver left open has {len(found)} faults at {len(replay.times)} poses")
+    return [f"{script}: called solved, and {brief(found)}"] if found else []
+
+
 @row("A11", "camera", INDEPENDENT, parts=4)
 def pulls_without_a_grip(bench):
-    return replayed(bench, bench.mine(regression.DRAGS))
+    """The row asks for the bytes of the source and for nothing else. What the solver says about the clip is told, and row R5 judges the states."""
+    bad, count, same = [], 0, 0
+    for script in bench.mine(regression.DRAGS):
+        before, name = baseline(bench, script), f"plan28_{script}"
+        bench.names.append(name)
+        after = regression.record(bench.editor, bench.assets, script)
+        (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
+        for number, (old, new) in enumerate(zip(before, after), 1):
+            count += 1
+            if old["sources"] == new["sources"]:
+                same += 1
+            else:
+                bad.append(f"{script} {number} {json.loads(old['text'])['moves'][0]}: {pull_difference(old, new, name)}")
+            if old["status"] != new["status"] or old["issues"] != new["issues"]:
+                bench.note(f"{script} {number}: {old['status']} with {len(old['issues'])} issues, now {new['status']} with {len(new['issues'])}")
+    if bad:
+        raise Wrong(f"{same} of {count} pulls give the old bytes. " + " | ".join(bad))
+    return f"{count} pulls give the bytes of the baseline", "the source bytes of 80438a32"
+
+
+def pull_difference(old, new, name):
+    """The numbers of the pulled key that differ, the largest difference of an angle first."""
+    keys = [json.loads(next(text for file, text in own["sources"].items() if file.endswith(f"{name}.json")))["keys"][1] for own in (old, new)]
+    a, b = ({**{key: value for key, value in (own.get("body") or {}).items()}, **{f"{hand['hand']} {angle['dof']}": angle["degrees"] for hand in own.get("hands", []) for angle in hand.get("angles", [])}} for own in keys)
+    other = sorted(((abs((a.get(key) or 0) - (b.get(key) or 0)), f"{key} {a.get(key)} is {b.get(key)}") for key in {**a, **b} if a.get(key) != b.get(key)), reverse=True)
+    return ", ".join(text for _, text in other[:3]) or "only the text differs"
 
 
 @row("R5", "old", INDEPENDENT, parts=4)
@@ -166,21 +226,43 @@ def the_packed_app(bench):
     return f"{len(lines)} rows pass on {app}", "A1, A6, L3 and four pairs of C2 pass"
 
 
-@row("R9", "clock", EDITOR)
+KEYS = (2, 8, 20)
+# One free pull and one into its end for every kind of handle: the hand and the leg into the body, the hips and the spine to where they stop.
+CLOCKED = {"hand": ("hand_l", "move", "animation_move", "z=-0.03", "x=0.4"), "foot": ("foot_l", "move", "animation_move", "y=0.03", "x=0.4"),
+           "hips": ("pelvis", "move", "animation_move", "y=-0.03", "y=-0.8"), "spine": ("spine", "turn", "animation_turn", "flex=5", "flex=90")}
+
+
+@row("R9", "clock", EDITOR, parts=3)
 def time_of_a_step(bench):
-    name = bench.add("r9")
-    bench.do("animation_joint", name, "lowerarm_l.flex=70")
-    bench.settle()
-    free, blocked = [], []
-    for text, seen in (("z=-0.02", free), ("x=0.4", blocked)):
-        for _ in range(20):
-            bench.key(name, 2)
-            bench.select(name, "hand_l", "move", "world")
-            steps = bench.editor.animation()["undo_steps"]
-            begin = time.perf_counter()
-            bench.do("animation_move", name, text)
-            seen.append((time.perf_counter() - begin) * 1000)
-            now = bench.settle()["undo_steps"]
-            if now > steps:
-                bench.undo(name, now - steps)
-    return f"measured under load {os.getloadavg()[0]:.0f}: a free step {statistics.median(free):.0f} ms (most {max(free):.0f}), a step into a contact {statistics.median(blocked):.0f} ms (most {max(blocked):.0f}), each with the state in the reply", "decides nothing"
+    """The time of one pull at the last key of a clip with 2, 8 and 20 keys, half a second apart. The clock says what a person waits on this Mac now, and the
+    seconds of work say what the editor costs, whatever else runs."""
+    told = []
+    for count in bench.mine(KEYS):
+        name = bench.add(f"r9k{count}")
+        # The weight is on the right foot, so that the left one can be lifted.
+        bench.rewrite(name, lambda data: data.update(keys=[{"time": k * 0.5, "body": {"weight": 1}} for k in range(count)]))
+        bench.settle()
+        for kind, (joint, handle, action, free, far) in CLOCKED.items():
+            for label, text in (("free", free), ("blocked", far)):
+                wall, work, ends = [], [], set()
+                for _ in range(3):
+                    bench.key(name, count)
+                    bench.select(name, joint, handle, "world" if handle == "move" else "local")
+                    steps, used, begin = bench.settle()["undo_steps"], bench.editor.cpu_seconds(), time.perf_counter()
+                    reply = bench.do(action, name, text)
+                    wall.append((time.perf_counter() - begin) * 1000)
+                    work.append((bench.editor.cpu_seconds() - used) * 1000)
+                    ends.add(reply["blocked_by"] or "free")
+                    # Undone at once: what the solver makes of a body at the end of its range is no part of the pull, and it can take long.
+                    while bench.editor.animation()["undo_steps"] > steps:
+                        bench.do("animation_undo", name)
+                bench.note(f"{count} keys, {kind} {text}: {statistics.median(wall):.0f} ms on the clock (most {max(wall):.0f}), {statistics.median(work):.0f} ms of work, {'/'.join(sorted(ends))}")
+                told.append((label, statistics.median(wall), statistics.median(work), f"{kind} at {count} keys"))
+    parts = []
+    for label in ("free", "blocked"):
+        own = [row for row in told if row[0] == label]
+        slow = max(own, key=lambda row: row[2])
+        parts.append(f"{label}: work {statistics.median(row[2] for row in own):.0f} ms in the middle, at most {slow[2]:.0f} ({slow[3]}), clock at most {max(row[1] for row in own):.0f} ms")
+    return f"measured under load {os.getloadavg()[0]:.0f}, {'; '.join(parts)}", "decides nothing"
+
+

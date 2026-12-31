@@ -26,6 +26,9 @@ class Capsule:
         return [self.bone, self.layer, *self.a, *self.b, self.ra, self.rb]
 
 
+GONE = "wholly behind its joint"
+
+
 def mark_joint(rig, capsule):
     """Where the axis of a capsule goes through the plane that stands square to its bone in its joint, as a share of its length, and which end lies behind
     it. Two bones that hang on the same bone, such as the thighs, turn about joints close to each other. What sits behind these joints is one body: it
@@ -34,7 +37,12 @@ def mark_joint(rig, capsule):
     # The way to the end of the bone: `aim` is an axis of turning, and that of a right bone points the other way.
     at_a, at_b = dot(capsule.a, bone.end), dot(capsule.b, bone.end)
     capsule.family = bone.parent
-    capsule.cut = None if min(at_a, at_b) >= 0.0 or max(at_a, at_b) <= 0.0 else (at_a / (at_a - at_b), at_a < 0.0)
+    if min(at_a, at_b) >= 0.0:
+        capsule.cut = None
+    elif max(at_a, at_b) <= 0.0:
+        capsule.cut = GONE
+    else:
+        capsule.cut = (at_a / (at_a - at_b), at_a < 0.0)
 
 
 def _beyond(capsule, ends):
@@ -48,9 +56,11 @@ def _beyond(capsule, ends):
 
 
 def counted(a, a_ends, b, b_ends):
-    """The parts of two capsules that can touch each other."""
+    """The parts of two capsules that can touch each other, or None when one of them has none, as `ik` counts them (969fe564)."""
     if a.family is None or a.family != b.family or a.bone == b.bone:
         return a, a_ends, b, b_ends
+    if GONE in (a.cut, b.cut):
+        return None
     return (*_beyond(a, a_ends), *_beyond(b, b_ends))
 
 
@@ -124,7 +134,10 @@ def ends(rig, capsule, pose):
 def axis_depth(a, a_ends, b, b_ends):
     """How deep two capsules lie in each other at the nearest points of their axes. A capsule that is thicker at one end can lie deeper at another
     place, so this is never more than `depth`. The search for a crossing takes it, because it is quick."""
-    a, a_ends, b, b_ends = counted(a, a_ends, b, b_ends)
+    parts = counted(a, a_ends, b, b_ends)
+    if parts is None:
+        return -math.inf
+    a, a_ends, b, b_ends = parts
     s, t = closest(*a_ends, *b_ends)
     return a.ra + (a.rb - a.ra) * s + b.ra + (b.rb - b.ra) * t - length(sub(lerp(*a_ends, s), lerp(*b_ends, t)))
 
@@ -149,7 +162,10 @@ def depth(a, a_ends, b, b_ends, far=-0.03, rounds=24):
 
     A capsule is a row of balls. The gap from a ball of `a` to the whole of `b` has one lowest place along `a`, because both are convex, and thirds find
     it. Two shapes that are farther apart than `far` anyway give a gap that is at most too small, so no touch is missed."""
-    a, a_ends, b, b_ends = counted(a, a_ends, b, b_ends)
+    parts = counted(a, a_ends, b, b_ends)
+    if parts is None:
+        return -math.inf
+    a, a_ends, b, b_ends = parts
     s, t = closest(*a_ends, *b_ends)
     most = max(a.ra, a.rb) + max(b.ra, b.rb) - length(sub(lerp(*a_ends, s), lerp(*b_ends, t)))
     if most < far:

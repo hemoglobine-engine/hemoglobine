@@ -149,6 +149,19 @@ def drags(editor, assets, name, controls, told=lambda row: None):
     return rows
 
 
+def farthest(a, b):
+    """The largest difference of two numbers at the same place, and infinity when anything else differs."""
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return abs(a - b)
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        return max((farthest(x, y) for x, y in zip(a, b)), default=0.0)
+    return 0.0 if a == b else float("inf")
+
+
+# Places of a solved body in metres. The solver holds a place to 0.5 mm (ik.SOLVED), so two solvers may differ by that much and no more.
+SOLVED_PLACES = {"fall_marks": 0.0005}
+
+
 def difference(before, after):
     """What a later editor answers to the same steps with another state, refusal or byte. New fields of the state do not count."""
     found = []
@@ -158,7 +171,7 @@ def difference(before, after):
             if old.get(key) != new.get(key):
                 found.append(f"{step}: {key} was {old.get(key)!r}, is {new.get(key)!r}")
         for key, value in old.get("state", {}).items():
-            if new["state"].get(key) != value:
+            if new["state"].get(key) != value and farthest(value, new["state"].get(key)) > SOLVED_PLACES.get(key, 0.0):
                 found.append(f"{step}: state {key} was {value!r}, is {new['state'].get(key)!r}")
         for file, text in old.get("sources", {}).items():
             if new["sources"].get(file) != text:

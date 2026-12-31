@@ -11,13 +11,12 @@ import subprocess
 import time
 
 from . import plant, shapes
-from .bench import EDITOR, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
-from .replay import SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
+from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
+from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
 from .rig import Clip, Skeleton, add, back, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
 from .session import ROOT, Broken, Refused
 
 THROUGH = 0.10  # metres, plan 28 row C2
-BOOK_BODY = 0.01  # of the height, GATE-14: what the book accepts between body parts of a clip that no solver made
 PROP_GROUND = 0.005  # metres, animation_check/motion.blood prop_ground
 # animation_check/fault_words.blood WORDS: what the editor calls a layer in a sentence for a person.
 WORDS = {"torso": "trunk", "neck": "neck", "head": "head", "upperarm": "upper arm", "lowerarm": "forearm", "hand": "hand", "fingers": "fingers", "thumb": "thumb", "thigh": "thigh", "calf": "shin", "foot": "foot", "floor": "ground"}
@@ -30,7 +29,9 @@ def kind_of(layer):
 def names_layer(text, layer):
     """Whether a sentence names a layer, with its side. `left` alone is not enough: "The left hand touches the right thigh" does not name the right hand."""
     side = {"_l": "left ", "_r": "right "}.get(layer[-2:], "")
-    return re.search(rf"\b{side}{WORDS.get(kind_of(layer), layer)}\b", text.lower()) is not None
+    # A layer that only one skeleton has, such as `pack`, keeps its name and loses its underscores, as `part_words` says it.
+    word = WORDS.get(kind_of(layer)) or kind_of(layer).replace("_", " ")
+    return re.search(rf"\b{side}{word}\b", text.lower()) is not None
 
 
 def is_crossing_of(fault, pair):
@@ -215,10 +216,11 @@ def starts_before(rig, pair, cache=None, frame=None):
         if out["target"]:
             break
     if out["target"]:
-        for touching in light_touches(rig, pair, first, apart, groups, 1):
-            out["way"] = way_in(rig, pair, touching, apart)
-            if out["way"]:
-                break
+        for seed in (1, 2, 3):  # other random poses when the first ones give no way
+            for touching in light_touches(rig, pair, first, apart, groups, seed):
+                out["way"] = way_in(rig, pair, touching, apart)
+                if out["way"]:
+                    return keep_starts(file, out) if file else out
     return keep_starts(file, out) if file else out
 
 
@@ -350,8 +352,8 @@ def show_start(bench, name, rig, frame, handle, mode, seconds=60.0):
         shown = {own["axis"]: own["value"] for own in (state.get("joint") or {}).get("axes", [])}
         if state["error"]:
             return f"the start has an error: {state['error']}"
-        # Every bone of a chain is written to 0.1 degrees.
-        if shown and all(abs(shown.get(axis, 1e9) - value) < 0.6 for axis, value in wanted.items()):
+        # Every bone is written to 0.1 degrees, and the solver shares the turn of a chain a little differently, see `start_miss`.
+        if shown and all(abs(shown.get(axis, 1e9) - value) < (1.5 if len(rig.handle_bones(handle)) > 1 else 0.6) for axis, value in wanted.items()):
             return ""
         if time.monotonic() > end:
             return f"the stage does not show the start: {handle} is {shown} and not { {axis: round(value, 1) for axis, value in wanted.items()} }"
@@ -392,22 +394,30 @@ def pose_clip(bench, name):
         return None
 
 
+def value_of_key(state, name):
+    return next((own["value"] for own in state["values"] if own["key"] == name), None)
+
+
 def standing_pull(bench, pair):
     """The same pair once on a body that stands, where the solver also moves the hips to keep the balance. What has to hold there is the clip: no
     shapes in each other at any moment. Another contact may well come first, so the name of the pair is only told."""
     rig, tag = bench.rig(), f"plan28_{bench.group}_{bench.part[0]}_c2stands"
     if tag not in bench.names:
-        name = bench.add("c2stands", extend=1)
-        for key in (2, 3):
-            bench.key(name, key)
-            for text in ("crouch=0.45", "bend=40"):
-                bench.do("animation_value", name, text)
-                bench.settle()
-            for text in ("upperarm_l.flex=60", "upperarm_r.flex=60", "upperarm_l.side=20", "upperarm_r.side=20"):
-                bench.do("animation_joint", name, text)
-                bench.settle()
+        # All at once: step by step the hands would hang in the thighs of the bent legs for a while, and the solver works long on that.
+        arm = {"upperarm.flex": 60, "upperarm.side": 20, "upperarm.twist": 0, "lowerarm.flex": 20, "clavicle.flex": 0, "clavicle.side": 0, "hand.flex": 0, "hand.side": 0, "hand.twist": 0}
+        key = {"body": {"crouch": 0.45, "bend": 40}, "hands": [{"hand": side, "angles": [{"dof": dof, "degrees": value} for dof, value in arm.items()]} for side in "lr"]}
+        bench.rewrite(bench.add("c2stands", extend=1), lambda data: [own.update(json.loads(json.dumps(key))) for own in data["keys"][1:]])
     name = tag
     bench.do("animation", name)
+    # The weight goes over the other foot first, as a person does it. Without that a lifted foot throws the body over, and the solver looks in vain for a
+    # pose for ten seconds of work and more.
+    foot = next(layer for layer in pair if kind_of(layer) == "foot")
+    weight = 1.0 if foot.endswith("_l") else -1.0
+    if value_of_key(bench.settle(), "weight") != weight:
+        for key in (2, 3):
+            bench.key(name, key)
+            bench.do("animation_value", name, f"weight={weight:g}")
+            bench.settle()
     state = bench.key(name, 3)
     clip = pose_clip(bench, name)
     if not clip:
@@ -424,8 +434,18 @@ def standing_pull(bench, pair):
         reply = bench.do("animation_move", name, "xyz=" + ",".join(f"{x:.4f}" for x in offset))
     except Refused as problem:
         return "", f"{control}: {problem}"
+    try:
+        state = bench.settle()
+    except Broken as problem:
+        # The pull is answered, and the solver still looks for a pose of the whole body. The editor starts again, or every pair after this one would wait.
+        while bench.editor.animation()["undo_steps"] > base:
+            bench.do("animation_undo", name)
+        bench.editor.wait(lambda s: not s["unsaved"], "writing of the undone clip", 60.0)
+        bench.editor.quit()
+        bench.editor.start()
+        bench.editor.open_animation(HUMAN)
+        return "", f"{control} {length(reply['applied']) * 100:.0f} of {length(offset) * 100:.0f} cm, {reply['blocked_by'] or 'free'} {reply['blocked_reason']}. NO SOLVED CLIP: {problem}"
     after = pose_clip(bench, name)
-    state = bench.settle()
     said = f"{control} {length(reply['applied']) * 100:.0f} of {length(offset) * 100:.0f} cm, {reply['blocked_by'] or 'free'} {reply['blocked_reason']}"
     wrong = ""
     if after:
@@ -476,8 +496,12 @@ def every_pair(bench):
                 near, true = both_depths(rig, clip, pair)
                 how += f". The pair is {near:.2f} mm deep by ik.touch and {true:.2f} mm truly"
                 deep = Replay(rig, clip).crossings(rig.collide, SOLVED)
+                at_key = max(shapes.depth(a, shapes.ends(rig, a, last), b, shapes.ends(rig, b, last)) for last in [rig.pose(*clip.at(clip.duration))] for a in rig.capsules if a.layer == pair[0] for b in rig.capsules if b.layer == pair[1])
                 if deep:
                     problem = f"the clip crosses: {'; '.join(told_depths(rig, clip, deep)[:3])}"
+                elif at_key > SOLVED:
+                    # Only a pair of one hand gets here. Between the keys it has the limit of the book, but the pull itself stops at 0.5 mm.
+                    problem = f"the pull went {at_key * 1000:.2f} mm deep at its key"
             else:
                 # The pull stopped and named the pair, but nobody has measured how deep the shapes lie, so the row does not hold yet.
                 problem = f"depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}"

@@ -2,6 +2,7 @@
 import contextlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,8 @@ from .rig import Clip, Skeleton
 from .session import ROOT, Broken, FIXTURE, Refused, Stage, is_drawn
 
 HUMAN = "humanoid"
+SLOW = 30.0  # seconds on the clock from which a wait is told, as the coordinator asked
+CHANGES = ("add", "joint", "value", "targets", "move", "turn", "undo", "redo", "key")
 INDEPENDENT, GATE, MIXED, EDITOR = "independent", "engine gate", "independent and engine gate", "state and files"
 ROWS = {}
 
@@ -39,7 +42,7 @@ class Bench:
         self.stage = None if self.is_dwar else Stage(self.root, options.host)
         self.cache = ROOT / "out/plan-28/cache"
         self.names, self.made = [], []
-        self.notes = []
+        self.notes, self.last_change = [], ""
         self._rigs = {}
 
     # Files
@@ -94,9 +97,12 @@ class Bench:
 
     # Clips
 
-    def settle(self, seconds=300.0, stands=2):
-        """The state when nothing works on the clip, nothing waits to be written, and two reads agree."""
-        end, before, same = time.monotonic() + seconds, None, 0
+    def settle(self, work=60.0, stands=2):
+        """The state when nothing works on the clip, nothing waits to be written, and two reads agree.
+
+        On a busy Mac the editor gets a tenth of a core, so the clock says little. It fails after `work` seconds of its own work."""
+        used, before, same, looked = self.editor.cpu_seconds(), None, 0, time.monotonic()
+        begin = looked
         while True:
             state = self.editor.animation()
             gait = state.get("gait") or {}
@@ -105,11 +111,21 @@ class Bench:
             now = json.dumps([state.get(key) for key in keys])
             same = same + 1 if not busy and now == before else 0
             if same >= stands - 1 and not busy:
+                if time.monotonic() - begin > SLOW:
+                    self.note(self.slow_solve(state, time.monotonic() - begin, used))
                 return state
-            if time.monotonic() > end:
-                raise Broken(f"the editor did not settle in {seconds:.0f} s: status {state.get('status')}, unsaved {state.get('unsaved')}, error {state.get('error')}")
+            if time.monotonic() > looked + 2.0:
+                looked = time.monotonic()
+                if self.editor.cpu_seconds() - used > work:
+                    self.note(self.slow_solve(state, time.monotonic() - begin, used))
+                    raise Broken(f"the editor did not settle in {work:.0f} s of work: status {state.get('status')}, unsaved {state.get('unsaved')}, error {state.get('error')}")
             before = now
             time.sleep(0.06)
+
+    def slow_solve(self, state, seconds, used):
+        """What a long wait was for. Seconds of work far below those of the clock say that the Mac was busy, and near them that the solver was slow."""
+        pulled = f", {state['selected']} went {[round(x, 3) for x in state['applied']]}, blocked by '{state['blocked_by']}'" if state.get("applied") else ""
+        return f"SLOW: {state.get('clip')} with {state.get('keyframes')} keys, {state.get('duration')} s, needed {seconds:.0f} s on the clock and {self.editor.cpu_seconds() - used:.1f} s of work under load {os.getloadavg()[0]:.0f}, now {state.get('status')}. Last change: {self.last_change or 'the file'}{pulled}"
 
     def add(self, tag, key=2, body=HUMAN, extend=0):
         name = f"{FIXTURE}{self.group}_{self.part[0]}_{tag}"
@@ -141,13 +157,18 @@ class Bench:
         self.settle()
         before = self.editor.animation()["undo_steps"]
         data = json.loads(self.path(name).read_text())
+        old = json.dumps(data)
         change(data)
+        if json.dumps(data) == old:
+            return  # an action before has changed nothing, and the editor makes no step of a file with the same source
         part = self.path(name).with_suffix(".part")
         part.write_text(json.dumps(data) + "\n")
         part.replace(self.path(name))
         self.editor.wait(lambda s: s["undo_steps"] > before, f"reading of {name}.json after another program changed it", 20.0)
 
     def do(self, action, name="", text=""):
+        if action.removeprefix("animation_") in CHANGES:
+            self.last_change = f"{action} {text}".strip()
         return self.editor.do(action, name, text)
 
     def select(self, name, joint, handle="", space=""):
@@ -252,7 +273,8 @@ def python(command, folder, log, seconds=60.0):
 
 
 def near(a, b, slack):
-    return abs(a - b) <= slack
+    # The state holds numbers of 32 bits: 27.9 comes as 27.8999996, and that lies 0.1 from 28 as the row allows.
+    return abs(a - b) <= slack + 1e-4
 
 
 def degrees_between(a, b):
