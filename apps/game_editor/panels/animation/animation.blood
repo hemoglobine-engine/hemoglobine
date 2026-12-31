@@ -10,7 +10,7 @@ priv const SETTLING_FRAMES: u64 = 16
 const BODY_FRAME: i64 = 16
 
 // What the mouse holds on the body. `from` is the place where it took hold.
-@derive(Copy) struct BodyDrag { x: f32 = 0.0, y: f32 = 0.0, is_down: bool = false, pans: bool = false, control: Option<clip_editor.BodyControl> = .None, from: math.Vec3 = math.Vec3.ZERO, start_x: f32 = 0.0, start_y: f32 = 0.0, starts_clip: bool = false, holds_dot: bool = false }
+@derive(Copy) struct BodyDrag { x: f32 = 0.0, y: f32 = 0.0, is_down: bool = false, pans: bool = false, control: Option<clip_editor.BodyControl> = .None, from: math.Vec3 = math.Vec3.ZERO, start_x: f32 = 0.0, start_y: f32 = 0.0, starts_clip: bool = false, holds_dot: bool = false, button: ui.Button = .Left }
 
 // The clips of the project or of the engine, the clip that the person works on, and how the body looks on the stage.
 struct AnimationPanel {
@@ -64,6 +64,8 @@ struct AnimationPanel {
     // The number that the person types into the drag.
     typed: str = ""
     slider: Option<SliderDrag> = .None
+    // What came while the last answer of a pull was still away.
+    later: Vec<AnimationMsg> = []
     // The mouse, a typed number or a slider has gone on, and the body has not followed yet.
     is_pulled: bool = false
     sheet: SheetWork = SheetWork {}
@@ -114,12 +116,53 @@ fn Editor.moves_body(editor: Editor) -> bool {
     editor.panels.animation.clips[0].is_playing || editor.panels.animation.is_drawing || editor.panels.animation.still_frames < SETTLING_FRAMES || editor.panels.animation.clips[0].drag.has_moved
 }
 
+// These change only what the picture and the lists show.
+priv fn AnimationMsg.only_shows(msg: AnimationMsg) -> bool {
+    msg is .Frame | .Search(_) | .View(_) | .LookFrom(_) | .Clothes | .Controls | .Partner | .WallShapes | .BodyShapes | .FallMarks | .NameClip | .NewClipName(_) | .Channel(_)
+}
+
+// Whether the drag that somebody holds goes on with this message.
+priv fn AnimationMsg.goes_on(msg: AnimationMsg, panel: AnimationPanel) -> bool {
+    match msg {
+        .Pointer(_) => true
+        .PickAxis(_) | .Escape => panel.slider.is_none()
+        .SlideJoint { axis, .. } => if panel.slider is .Some(held) { held.axis == axis } else { false }
+        .Lanes(event) => event.kind != .Start
+        _ => msg.only_shows()
+    }
+}
+
+// The window never makes the tries of a pull itself. A change that comes before the last answer waits for it, and so does all that follows.
+priv fn AnimationPanel.must_wait(panel: AnimationPanel, msg: AnimationMsg) -> bool {
+    if !panel.is_pull_ending() || msg.only_shows() { return false }
+    // The mouse can look around until it takes something.
+    if msg is .Pointer(event) { return !(event.kind is .Wheel { .. } | .Leave) && (!panel.later.is_empty() || event.kind is .Down { .. }) }
+    true
+}
+
+priv fn Editor.go_on_after_pull(mut editor: Editor) needs { std.sys.Fs } {
+    if editor.panels.animation.later.is_empty() || !editor.panels.animation.clips.is_empty() && editor.panels.animation.clips[0].is_pull_ending() { return }
+    for msg in move std.mem.take(mut editor.panels.animation.later) { editor.receive_animation(move msg) }
+}
+
+// The project or the window goes, so nothing can wait any longer.
+fn Editor.finish_pulls(mut editor: Editor) needs { std.sys.Fs } {
+    while !editor.panels.animation.later.is_empty() {
+        if !editor.panels.animation.clips.is_empty() { editor.panels.animation.clips[0].close_drag() }
+        editor.go_on_after_pull()
+    }
+}
+
 fn Editor.receive_animation(mut editor: Editor, move msg: AnimationMsg) needs { std.sys.Fs } {
     let is_frame = msg is .Frame
-    // Any other change comes after the whole change of the slider.
-    if editor.panels.animation.slider.is_some() && !(msg is .Frame | .SlideJoint { .. } | .Pointer(_)) {
+    // Any other change comes after the whole drag, also when only a key or a slider holds it.
+    if !msg.goes_on(editor.panels.animation) {
         editor.panels.animation.follow_pull()
         editor.panels.animation.leave_drag()
+    }
+    if editor.panels.animation.must_wait(msg) {
+        editor.panels.animation.later.push(move msg)
+        return
     }
     let was_filtered = editor.panels.animation.search != ""
     match move msg {
@@ -146,7 +189,11 @@ fn Editor.receive_animation(mut editor: Editor, move msg: AnimationMsg) needs { 
             }
         }
         .Body(name) => {
-            if name != editor.panels.animation.body && editor.panels.animation.bodies.contains(name) { editor.panels.animation.pending = move name }
+            if name == editor.panels.animation.body || !editor.panels.animation.bodies.contains(name) { return }
+            // The other body comes when all edits of this one are in their files, so it would wait for ever for a file that refuses them.
+            let problem = editor.panels.animation.leave_problem()
+            if problem != "" { return editor.refuse(problem) }
+            editor.panels.animation.pending = move name
         }
         .Axis(i) => { editor.panels.animation.axis = i }
         .FallMarks => editor.panels.animation.toggle_fall_marks()
@@ -439,6 +486,13 @@ priv fn Editor.open_clips(mut editor: Editor, mut bench: workbench.Workbench, wo
     let _ = worker.folders.send(ClipFolder { assets: move assets, body: move body, batch: editor.panels.animation.batch })
 }
 
+// Why the edits of this body cannot go into their files now, or nothing.
+fn AnimationPanel.leave_problem(mut panel: AnimationPanel) -> str needs { std.sys.Fs } {
+    if panel.flush_clips() { return "" }
+    if panel.save_problem() != "" { return panel.save_problem() }
+    if !panel.gait.is_empty() && panel.gait[0].message != "" { panel.gait[0].message.clone() } else { panel.desk.message.clone() }
+}
+
 // Nothing that a person has changed may stay behind.
 fn AnimationPanel.flush_clips(mut panel: AnimationPanel) -> bool needs { std.sys.Fs } {
     panel.follow_pull()
@@ -478,7 +532,9 @@ fn AnimationPanel.close_clips(mut panel: AnimationPanel) -> bool needs { std.sys
     panel.held = .None
     panel.typed = ""
     panel.slider = .None
-    panel.sheet.orders.clear()
+    // The worker has not seen these orders, so it never answers them.
+    if !panel.sheet.orders.is_empty() { panel.sheet = SheetWork { file: panel.sheet.file.clone(), state: "failed", problem: "The clips were closed before the sheet was drawn. Ask for it again." } }
+    panel.later.clear()
     panel.body_distance = BODY_DISTANCE
     panel.pointer = BodyDrag {}
     panel.drawn = .None
@@ -570,6 +626,7 @@ fn Editor.update_animation(mut editor: Editor, mut bench: workbench.Workbench, w
         editor.panels.animation.clips[0].receive(move result)
         has_news = true
     }
+    editor.go_on_after_pull()
     let now = std.sys.Clock.now().to_f64() * 1.0e-9
     editor.panels.animation.now = now
     let playing = editor.panels.animation.clips[0].is_playing
