@@ -84,14 +84,6 @@ def run_group(options, rows):
     out.mkdir(parents=True, exist_ok=True)
     editor = Editor(options.editor, options.root, out, engine=options.shaders, project="" if options.project == "dwar" else options.host, name=f"editor-{group}-{part[0]}")
     bench, results = Bench(editor, options, group, part), []
-    if options.first_pairs and group == "drags":
-        rig = bench.rig
-        def few(body="humanoid"):
-            own = rig(body)
-            own.collide = own.collide[:options.first_pairs]
-            return own
-        bench.rig = few
-
     def told(result):
         results.append(result)
         (out / f"result-{group}-{part[0]}.json").write_text(json.dumps(results, indent=1))

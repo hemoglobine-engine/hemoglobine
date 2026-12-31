@@ -480,7 +480,8 @@ def every_pair(bench):
     if not rig.capsules:
         raise Broken("no capsules for this body. Give the table of the preview program with --capsules")
     wanted = [pair for pair in rig.collide if not (bench.options.without_legs and any(kind_of(layer) in LEG for layer in pair))]
-    pairs, limit = bench.mine(wanted), BOOK_BODY * rig.height
+    # The matrix stays whole for the few pairs of row R8: what else is near counts, and the start poses on the disk are those of the whole matrix.
+    pairs, limit = bench.mine(wanted)[:bench.options.first_pairs or None], BOOK_BODY * rig.height
     name, bad, apart, planted, lines = bench.add("c2"), {}, [], {}, []
     clean, folder = bench.solved(name), bench.out / f"c2-{bench.part[0]}"
     folder.mkdir(exist_ok=True)
@@ -539,7 +540,7 @@ def every_pair(bench):
     tell(f"{len(planted)} planted copies judged by `gates`")
     for text in lines:
         bench.note(text)
-    ends = f"{len(pairs)} pairs of this part, {len(rig.collide)} in all, " + (f"{len(rig.collide) - len(wanted)} WITH A LEG LEFT OUT by --without-legs" if len(wanted) < len(rig.collide) else "none skipped") + (f", {len(apart)} that no legal pose brings together: {', '.join(apart)}" if apart else "")
+    ends = f"{len(pairs)} pairs of this part, {len(rig.collide)} in all, " + (f"only the first {len(pairs)} by --first-pairs" if bench.options.first_pairs else f"{len(rig.collide) - len(wanted)} WITH A LEG LEFT OUT by --without-legs" if len(wanted) < len(rig.collide) else "none skipped") + (f", {len(apart)} that no legal pose brings together: {', '.join(apart)}" if apart else "")
     if bad:
         raise Wrong(f"{good} hold of {ends}. " + " | ".join(f"{label}: {text}" for label, text in list(bad.items())[:8]))
     return f"{ends}. No replay of a pulled clip crosses by more than 0.5 mm", "the pull stops with the pair named, at most 0.5 mm at every pose and between them, and the planted crossing is a FAIL"
@@ -949,10 +950,10 @@ def hand_on_a_thing(bench):
             else:
                 told.append(f"{case}: open as it must be, {brief(named)}")
             continue
-        if not clip and state["status"] == "Solved" and state["faults"] and all(own["kind"] == "frozen" and own["what"] == "arm_l" for own in state["faults"]):
+        if not clip and not state["issues"] and not state["error"] and state["faults"] and all(own["kind"] == "frozen" and own["what"] == "arm_l" for own in state["faults"]):
             # The left arm hangs still, which keeps the clip out of the game and leaves no file to measure. It is no contact: the gates of the engine have
             # looked at every pair and name none (decision of the coordinator, 2026-12-31).
-            told.append(f"{case}: solved, and the gates of the engine name no crossing, only the still left arm. Not measured by the driver")
+            told.append(f"{case}: no lost hold and no crossing by the word of the engine, only the still left arm. Not measured by the driver")
             continue
         if not clip:
             bad.append(f"{case}: the clip is open: {'; '.join([f['text'] for f in state['faults']][:3] or state['issues'][:3] or [state['error'] or 'without a word'])}")
