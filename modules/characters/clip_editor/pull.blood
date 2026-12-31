@@ -4,27 +4,16 @@ namespace clip_editor
 @derive(Copy) enum Pull { Move { control: BodyControl, offset: math.Vec3, follows: bool }, Turn { handle: u64, axis: TurnAxis, degrees: f32 } }
 
 // The keys hold metres with three digits and most degrees with one (`listed` and `rounded` in `authoring/edit.blood`).
-priv const PLACE_STEP: f32 = 0.001
-priv const TURN_STEP: f32 = 0.1
+const PLACE_STEP: f32 = 0.001
+const TURN_STEP: f32 = 0.1
 // Two ways whose directions differ by less than the last digits of their numbers. No source.
-priv const SAME_WAY: f32 = 0.999_999
-// A hand or a foot nearer to its goal than this has reached it: `REACH_REST` in `authoring/keys.blood`.
-priv const REACHED: f32 = 0.004
-// Bends the knees a little to learn how far the hips go down for it, in metres. No source: every value gives the same share.
-priv const HIPS_PROBE: f32 = 0.05
-// The solver keeps this distance between two shapes: `margin` of `ik.Problem`.
-priv const SOLVER_MARGIN: f32 = 0.004
+const SAME_WAY: f32 = 0.999_999
 
-// A pull that something stopped, and the clip that it left. From there the same pull goes no farther: another solve of the arm could else find a way for one more millimetre each time.
-struct StoppedPull { source: authoring.ClipSource, key: u64, pull: Pull, result: HandleResult }
+fn Pull.length(pull: Pull) -> f32 { match pull { .Move { offset, .. } => offset.length() / PLACE_STEP, .Turn { degrees, .. } => std.f32.abs(degrees) / TURN_STEP } }
 
-// One try: the clip with a part of the pull, and what is wrong with the pose of its key.
-priv struct Trial { source: authoring.ClipSource, angles: Vec<f32>, touch: Option<animation_check.PoseTouch>, falls_short: bool, problem: str = "" }
-
-priv fn Trial.is_blocked(trial: Trial) -> bool { trial.touch.is_some() || trial.falls_short || trial.problem != "" }
 
 // Whether this pull goes the same way as an older one.
-priv fn Pull.goes_on(pull: Pull, old: Pull) -> bool {
+fn Pull.goes_on(pull: Pull, old: Pull) -> bool {
     match (pull, old) {
         (.Move { control, offset, follows }, .Move { control: before, offset: way, follows: followed }) => control == before && follows == followed && offset.normalize_or_zero().dot(way.normalize_or_zero()) > SAME_WAY
         (.Turn { handle, axis, degrees }, .Turn { handle: before, axis: around, degrees: by }) => handle == before && axis == around && degrees * by > 0.0
@@ -32,376 +21,102 @@ priv fn Pull.goes_on(pull: Pull, old: Pull) -> bool {
     }
 }
 
-priv fn Pull.steps(pull: Pull) -> u64 {
-    let steps = match pull { .Move { offset, .. } => offset.length() / PLACE_STEP, .Turn { degrees, .. } => std.f32.abs(degrees) / TURN_STEP }
-    std.f32.ceil(steps).to_u64()
+fn Pull.is_same(pull: Pull, other: Pull) -> bool {
+    match (pull, other) {
+        (.Move { control, offset, follows }, .Move { control: own, offset: way, follows: followed }) => control == own && follows == followed && offset.x == way.x && offset.y == way.y && offset.z == way.z
+        (.Turn { handle, axis, degrees }, .Turn { handle: own, axis: around, degrees: by }) => handle == own && axis == around && degrees == by
+        _ => false
+    }
 }
 
 // A joint that stands at its end already can still get another last digit. That is no change.
-priv fn Pull.is_nothing(pull: Pull, applied: math.Vec3) -> bool { match pull { .Move { follows, .. } => follows && applied.length() < PLACE_STEP, .Turn { .. } => applied.length() < TURN_STEP } }
+fn Pull.is_nothing(pull: Pull, applied: math.Vec3) -> bool { match pull { .Move { follows, .. } => follows && applied.length() < PLACE_STEP, .Turn { .. } => applied.length() < TURN_STEP } }
+
+// A pull that something stopped, and the clip that it left. From there the same pull goes no farther: another solve of the arm could else find a way for one more millimetre each time.
+struct StoppedPull { source: authoring.ClipSource, key: u64, pull: Pull, result: HandleResult }
+
+// What a pull has come to. Without a source the clip is as it was before the drag.
+struct PullAnswer { pull: Pull, result: HandleResult, source: Option<authoring.ClipSource> = .None }
 
 // Every pull starts again from the clip at the beginning of the drag, so it makes no difference how the mouse came here.
+// While the mouse drags, another thread makes the tries, and the last pose that was allowed stays on the stage. An action gets its answer at once.
 fn ClipEditor.pull(mut editor: ClipEditor, pull: Pull) {
-    try {
-        if !editor.drag.has_moved {
-            editor.find_or_insert_dragged_key()?
-            editor.measure_start(pull)?
-            editor.drag.has_moved = true
-        }
-        let steps = pull.steps()
-        if steps == 0 {
-            editor.selection.last = HandleResult {}
-            editor.show_dragged(.None)
-            return
-        }
-        if editor.stopped is .Some(stopped) { if stopped.key == editor.drag.key && same_source(editor.drag.undo_source, stopped.source) && pull.goes_on(stopped.pull) {
-            editor.selection.last = HandleResult { applied: math.Vec3.ZERO, ..stopped.result.clone() }
-            editor.show_dragged(.None)
-            return
-        } }
-        let blocked: Option<Trial> = .None
-        let best: Option<Trial> = .None
-        let full = editor.try_pull(pull, 1.0, true)?
-        if full.is_blocked() {
-            blocked = .Some(move full)
-            for is_whole in [false, true] {
-                best = .None
-                let (low, high) = (0u64, steps)
-                while high - low > 1 {
-                    let middle = (low + high) / 2
-                    let trial = editor.try_pull(pull, middle.to_f32() / steps.to_f32(), is_whole)?
-                    if trial.is_blocked() {
-                        high = middle
-                        blocked = .Some(move trial)
-                    } else {
-                        low = middle
-                        best = .Some(move trial)
-                    }
-                }
-                if low == 0 || is_whole { break }
-                // The search goes without the keys after this one. Few clips have a key that depends on a later one, and then it goes again with all of them.
-                let whole = editor.try_pull(pull, low.to_f32() / steps.to_f32(), true)?
-                if whole.is_blocked() { continue }
-                best = .Some(move whole)
-                break
-            }
-        } else { best = .Some(move full) }
-        let result = editor.result_of(pull, best, blocked)?
-        let source: Option<authoring.ClipSource> = .None
-        if result.blocked != .None && pull.is_nothing(result.applied) { result.applied = math.Vec3.ZERO } else if best is .Some(trial) { if !same_source(editor.drag.start_source, trial.source) { source = .Some(trial.source.clone()) } }
-        if result.blocked != .None { if source is .Some(left) { editor.drag.stopped = .Some(StoppedPull { source: left.clone(), key: editor.drag.key, pull, result: result.clone() }) } } else { editor.drag.stopped = .None }
-        editor.selection.last = move result
-        editor.show_dragged(source)
-    } catch { data_tables.DataError { message } => {
-        editor.message = message.clone()
-        editor.selection.last = HandleResult { reason: message.clone() }
-        editor.end_drag()
-    } }
-}
-
-// The key of the drag, solved as it was before the pull. The pose on the stage comes from the solver of the whole clip and can differ a little.
-priv fn ClipEditor.measure_start(mut editor: ClipEditor, pull: Pull) fails { data_tables.DataError } {
-    let (.Some(source), .Some(shown)) = (editor.drag.start_source.clone(), editor.drag.start_pose.clone()) else { fail data_tables.make_error("This clip has no pose yet") }
-    let rig: view armature.Skeleton = editor.kit.rig
-    let known = editor.known_plan()
-    let plan = if known is .Some(own) { own } else { authoring.Plan.new(editor.kit, source)? }
-    let keyed = plan.keys[editor.drag.key].angles.clone()
-    let start = rig.angles_of(shown)
-    // A clip that walks in a loop stands somewhere else on the stage.
-    start[0] = keyed[0]
-    start[2] = keyed[2]
-    if pull is .Turn { .. } {
-        // A turn goes on from the numbers of the key. Only an arm without any has just its place on the stage.
-        let from = keyed.clone()
-        for hand in 0..rig.hands.len() { if !source.poses_hand(editor.kit, editor.drag.key, hand) { copy_arm(rig, hand, start, mut from) } }
-        start = move from
-        editor.drag.start_pose = .Some(posed(rig, start))
+    if !editor.drag.has_moved {
+        editor.find_or_insert_dragged_key() catch { data_tables.DataError { message } => return editor.refuse_pull(message) }
+        editor.drag.has_moved = true
     }
-    let (solids, things) = source.solids(source.keys[editor.drag.key].time)
-    let around = animation_check.Around { solids: move solids, things: move things, props: held_props(plan, editor.kit) }
-    let stop = ContactStop.new(rig, around, source.keys[editor.drag.key].time, start)
-    stop.allow(rig, keyed)
-    let pulled = editor.pulled_bone(pull)
-    for hand in 0..rig.hands.len() {
-        let first = limb_start(rig, rig.hands[hand].bone)
-        if !source.poses_hand(editor.kit, editor.drag.key, hand) && !rig.under(pulled, first) { stop.leave_out(rig, first) }
+    let is_stopped = if editor.stopped is .Some(stopped) { stopped.key == editor.drag.key && same_source(editor.drag.undo_source, stopped.source) && pull.goes_on(stopped.pull) } else { false }
+    if pull.length() == 0.0 || is_stopped {
+        editor.drag.goal = .None
+        let result = if is_stopped && pull.length() > 0.0 { if editor.stopped is .Some(stopped) { HandleResult { applied: math.Vec3.ZERO, ..stopped.result.clone() } } else { HandleResult {} } } else { HandleResult {} }
+        return editor.take_answer(PullAnswer { pull, result })
     }
-    for foot in rig.feet {
-        stop.place_leg(rig, limb_start(rig, foot.bone))
-        if !rig.under(pulled, limb_start(rig, foot.bone)) { stop.stand_on(rig, foot) }
-    }
-    editor.drag.stop = .Some(move stop)
-    editor.drag.start_plan = .Some(move plan)
+    editor.drag.goal = .Some(pull)
+    if !editor.drag.by_mouse { editor.answer_now() } else if editor.drag.asked.is_none() { editor.ask(pull) }
 }
 
-// An arm whose key gives a hold or the joints.
-priv fn authoring.ClipSource.poses_hand(source: authoring.ClipSource, kit: authoring.Kit, key: u64, hand: u64) -> bool { if source.hand_at(key, kit.hand_side(hand)) is .Some(goal) { !goal.lets_go } else { false } }
-
-priv fn copy_arm(rig: armature.Skeleton, hand: u64, from: [f32], mut to: Vec<f32>) {
-    let first = limb_start(rig, rig.hands[hand].bone)
-    for d in 0..to.len() { if rig.under(rig.dofs[d].bone, first) { to[d] = from[d] } }
+priv fn ClipEditor.refuse_pull(mut editor: ClipEditor, why: str) {
+    editor.message = why.clone()
+    editor.selection.last = HandleResult { reason: why.clone() }
+    editor.drag.goal = .None
+    editor.finish_drag()
 }
 
-// The first bone of a limb: the last one on the way to the hips that has a twin on the other side.
-fn limb_start(rig: armature.Skeleton, end: u32) -> u32 {
-    let bone = end
-    loop {
-        let parent = rig.bones[bone.to_u64()].parent
-        if parent == armature.NONE || rig.bones[parent.to_u64()].mirror == parent { return bone }
-        bone = parent
-    }
+// The desk of this drag, with what its tries have found already.
+priv fn ClipEditor.take_desk(mut editor: ClipEditor) -> Option<PullDesk> {
+    let own = std.mem.take(mut editor.drag.desk)
+    if own.is_some() { return own }
+    let (.Some(source), .Some(pose)) = (editor.drag.start_source.clone(), editor.drag.start_pose.clone()) else { return .None }
+    .Some(PullDesk { kit: editor.kit.clone(), joints: editor.joints.clone(), key: editor.drag.key, start_source: move source, start_pose: move pose, shown_plan: editor.drag.shown_plan.clone(), start_plan: editor.known_plan() })
 }
 
-// The pose of the key of a source. The keys of an arm hold its joints, so a pull on it needs no solver. For the rest it is the solve that the clip gets too.
-priv fn ClipEditor.pose_of_key(editor: ClipEditor, source: authoring.ClipSource, start_plan: authoring.Plan, pull: Pull, is_whole: bool) -> (Vec<f32>, Option<authoring.Plan>) fails { data_tables.DataError } {
-    let rig: view armature.Skeleton = editor.kit.rig
-    let k = editor.drag.key
-    let pulled = editor.pulled_bone(pull)
-    for hand in 0..rig.hands.len() {
-        if !rig.under(pulled, limb_start(rig, rig.hands[hand].bone)) { continue }
-        let side = editor.kit.hand_side(hand)
-        let .Some(goal) = source.hand_at(k, side) else { break }
-        if goal.angles.is_empty() { break }
-        let angles = start_plan.keys[k].angles.clone()
-        for own in goal.angles {
-            let dot = own.dof.find(".") catch { std.NotFound { .. } => continue }
-            angles[rig.dof("${own.dof[0..dot]}_$side${own.dof[dot..own.dof.len()]}")?.to_u64()] = own.degrees * std.f32.PI / 180.0
-        }
-        for own in source.keys[k].joints { angles[rig.dof(own.dof)?.to_u64()] = own.degrees * std.f32.PI / 180.0 }
-        rig.clamp(mut angles)
-        return (move angles, .None)
-    }
-    let shown = source.clone()
-    if !is_whole && !source.keys.any({ key => key.airborne }) {
-        shown.keys.truncate(k + 1)
-        shown.loops = false
-    }
-    let plan = authoring.Plan.new(editor.kit, shown)?
-    (plan.keys[k].angles.clone(), .Some(plan))
+// The last place of a drag that is over.
+fn ClipEditor.answer_last(mut editor: ClipEditor) {
+    editor.drag.asked = .None
+    editor.answer_now()
+    editor.finish_drag()
 }
 
-// `is_whole` solves all keys of the clip and not only those up to the pulled one.
-priv fn ClipEditor.try_pull(editor: ClipEditor, pull: Pull, share: f32, is_whole: bool) -> Trial fails { data_tables.DataError } {
-    let (.Some(source), .Some(pose)) = (editor.drag.start_source.clone(), editor.drag.start_pose.clone()) else { fail data_tables.make_error("This clip has no pose yet") }
-    let .Some(start_plan) = editor.drag.start_plan else { fail data_tables.make_error("This clip has no pose yet") }
-    let k = editor.drag.key
-    match pull {
-        .Move { control, offset, .. } => editor.move_control(mut source, k, pose, control, if share == 1.0 { offset } else { offset.scale(share) })?
-        .Turn { handle, axis, degrees } => {
-            let wish = wish_turn(editor.kit.rig, editor.joints[handle], pose, axis, degrees, share)
-            source.turn_joint(editor.kit, start_plan, k, editor.joints[handle], pose, wish.turn)?
-        }
-    }
-    // A hand too far from the place that it names has no pose, so the pull ends before that.
-    let (angles, plan) = editor.pose_of_key(source, start_plan, pull, is_whole) catch { data_tables.DataError { message } => return Trial { source: move source, angles: start_plan.keys[k].angles.clone(), touch: .None, falls_short: false, problem: message.clone() } }
-    let touch = if editor.drag.stop is .Some(stop) { stop.blocker(editor.kit.rig, angles) } else { Option<animation_check.PoseTouch>.None }
-    let falls_short = false
-    if pull is .Move { control, offset, follows } { if follows && touch.is_none() {
-        if plan is .Some(own) { if editor.drag.start_source is .Some(before) {
-            let most = std.f32.max(editor.gap(before, start_plan, control)?, REACHED)
-            falls_short = editor.gap(source, own, control)? > most
-        } }
-        // The solver turns a free arm around what is in its way. An arrow stops there and does not lead the hand somewhere else.
-        if control is .Hand(hand) && editor.is_free_arm(source, hand) { falls_short = offset.scale(share).distance(editor.moved_arm(control, hand, angles)) > ik.SOLVED }
-    } }
-    Trial { source: move source, angles: move angles, touch: move touch, falls_short }
+// Makes the tries here.
+priv fn ClipEditor.answer_now(mut editor: ClipEditor) {
+    let .Some(goal) = editor.drag.goal else { return }
+    let .Some(desk) = editor.take_desk() else { return editor.refuse_pull("This clip has no pose yet") }
+    let answer = desk.answer(goal) catch { data_tables.DataError { message } => return editor.refuse_pull(message) }
+    editor.drag.desk = .Some(move desk)
+    editor.drag.goal = .None
+    editor.take_answer(answer)
 }
 
-// How far a foot or a hand with a place in the world or on the body stays away from it in the pose of its key.
-priv fn ClipEditor.gap(editor: ClipEditor, source: authoring.ClipSource, plan: authoring.Plan, control: BodyControl) -> f32 fails { data_tables.DataError } {
-    let kit: view authoring.Kit = editor.kit
-    let k = editor.drag.key
-    let pose = posed(kit.rig, plan.keys[k].angles)
-    match control {
-        .Foot(foot) => {
-            let goal = source.foot_at(kit, k, kit.foot_side(foot))?
-            let turn = std.f32.PI / 180.0
-            let place = authoring.FootPose { x: goal.at[0], z: goal.at[1], yaw: goal.yaw * turn, pitch: goal.pitch * turn, lift: goal.lift, toe: goal.toe * turn, roll: goal.roll * turn }
-            if goal.free { 0.0 } else { authoring.sole(kit.rig, foot, place).foot.p.distance(pose.global[kit.rig.feet[foot].bone.to_u64()].p) }
-        }
-        .Hand(hand) => {
-            let .Some(goal) = source.hand_at(k, kit.hand_side(hand)) else { return 0.0 }
-            if !goal.angles.is_empty() || goal.pose != "" || goal.lets_go { return 0.0 }
-            let target = plan.target(kit, hand, goal, source.keys[k].time)?
-            target.to.at(pose).p.distance(target.from.at(pose).p)
-        }
-        .Elbow(_) | .Hips | .Look => 0.0
-    }
+// Gives the tries to the owner's threads, as a draft of this clip. One at a time: the newest place of the mouse waits in `goal`.
+priv fn ClipEditor.ask(mut editor: ClipEditor, pull: Pull) {
+    let .Some(desk) = editor.take_desk() else { return editor.refuse_pull("This clip has no pose yet") }
+    editor.drag.asked = .Some(editor.push_pull(pull, desk))
 }
 
-priv fn control_place(rig: armature.Skeleton, pose: armature.Pose, control: BodyControl) -> math.Vec3 {
-    for (own, place) in body_control_positions(rig, pose) { if own == control { return place } }
-    math.Vec3.ZERO
-}
-
-priv fn ClipEditor.result_of(editor: ClipEditor, pull: Pull, best: Option<Trial>, blocked: Option<Trial>) -> HandleResult fails { data_tables.DataError } {
-    let result = HandleResult {}
-    if best is .Some(trial) { result.applied = match pull {
-        .Move { control, offset, .. } => editor.moved(control, offset, trial)?
-        .Turn { handle, .. } => editor.turned(handle, trial)
-    } }
-    let moved_bone = editor.pulled_bone(pull)
-    if blocked is .Some(trial) { if trial.problem != "" {
-        result.blocked = .Limit
-        result.reason = trial.problem.clone()
-        return result
-    } }
-    if blocked is .Some(trial) { if trial.touch is .Some(touch) {
-        result.blocked = .Contact
-        result.reason = if editor.drag.stop is .Some(stop) { stop.text(editor.kit.rig, touch, moved_bone) } else { "" }
-        result.touch = .Some(touch.clone())
-        return result
-    } }
-    match pull {
-        .Turn { handle, axis, degrees } => {
-            let .Some(pose) = editor.drag.start_pose else { return result }
-            let wish = wish_turn(editor.kit.rig, editor.joints[handle], pose, axis, degrees, 1.0)
-            result.blocked = wish.blocked
-            result.reason = wish.reason.clone()
-        }
-        .Move { control, offset, .. } => {
-            let last = if blocked.is_some() { blocked } else { best }
-            if last is .Some(trial) { editor.explain_short_move(mut result, control, offset, trial, moved_bone) }
-        }
-    }
-    result
-}
-
-// The way that the goal of the key went for a foot, a hold and the look, and that of the body for the rest.
-priv fn ClipEditor.moved(editor: ClipEditor, control: BodyControl, offset: math.Vec3, trial: Trial) -> math.Vec3 fails { data_tables.DataError } {
-    let kit: view authoring.Kit = editor.kit
-    let k = editor.drag.key
-    let .Some(before) = editor.drag.start_source else { return math.Vec3.ZERO }
-    let .Some(shown) = editor.drag.start_pose else { return math.Vec3.ZERO }
-    let .Some(start_plan) = editor.drag.start_plan else { return math.Vec3.ZERO }
-    match control {
-        .Foot(foot) => {
-            let a = before.foot_at(kit, k, kit.foot_side(foot))?
-            let b = trial.source.foot_at(kit, k, kit.foot_side(foot))?
-            math.Vec3.new(b.at[0] - a.at[0], b.lift - a.lift, b.at[1] - a.at[1])
-        }
-        .Hand(hand) | .Elbow(hand) => {
-            if trial.source.hand_at(k, kit.hand_side(hand)) is .Some(goal) { if goal.angles.is_empty() && control == BodyControl.Hand(hand) {
-                let a = armature.vec3((before.hand_at(k, kit.hand_side(hand)) ?? goal.clone()).at, math.Vec3.ZERO)
-                let base = authoring.HandKey { hand: goal.hand.clone(), point: goal.point.clone(), to: goal.to.clone() }
-                return start_plan.target(kit, hand, base, before.keys[k].time)?.to.at(shown).turn(armature.vec3(goal.at, math.Vec3.ZERO).sub(a))
-            } }
-            editor.moved_arm(control, hand, trial.angles)
-        }
-        .Hips => {
-            // The knees bend by a share of the way of the legs, and the weight goes along the line between the feet.
-            let (a, b) = (before.body_at(k), trial.source.body_at(k))
-            let probe = before.clone()
-            let down = if a.crouch < 0.5 { HIPS_PROBE } else { -HIPS_PROBE }
-            probe.move_hips(kit, k, shown, math.Vec3.new(0.0, -down, 0.0))?
-            let bent = probe.body_at(k).crouch - a.crouch
-            let (left, right) = (before.foot_at(kit, k, kit.foot_side(0))?, before.foot_at(kit, k, kit.foot_side(1))?)
-            let line = math.Vec3.new(right.at[0] - left.at[0], 0.0, right.at[1] - left.at[1])
-            line.scale((b.weight - a.weight) * 0.5).add(math.Vec3.new(0.0, if bent == 0.0 { 0.0 } else { -(b.crouch - a.crouch) * down / bent }, 0.0))
-        }
-        .Look => {
-            let eye = kit.rig.site_at(shown, kit.rig.eye).p
-            let (a, b) = (before.look_at(k), trial.source.look_at(k))
-            if a.to != "world" || a.at.len() != 3 || b.at.len() != 3 { return offset }
-            look_place(b, eye).sub(look_place(a, eye))
-        }
-    }
-}
-
-// The key gives this arm its joints and no place.
-priv fn ClipEditor.is_free_arm(editor: ClipEditor, source: authoring.ClipSource, hand: u64) -> bool { if source.hand_at(editor.drag.key, editor.kit.hand_side(hand)) is .Some(goal) { !goal.angles.is_empty() } else { false } }
-
-// The way of a hand or an elbow with the arm of the key on the body of the stage, from which the pull began.
-priv fn ClipEditor.moved_arm(editor: ClipEditor, control: BodyControl, hand: u64, keyed: [f32]) -> math.Vec3 {
-    let rig: view armature.Skeleton = editor.kit.rig
-    let .Some(shown) = editor.drag.start_pose else { return math.Vec3.ZERO }
-    let angles = rig.angles_of(shown)
-    copy_arm(rig, hand, keyed, mut angles)
-    control_place(rig, posed(rig, angles), control).sub(control_place(rig, shown, control))
-}
-
-// The look target stands far away. Its handle is on the way there.
-priv fn look_place(look: authoring.LookKey, eye: math.Vec3) -> math.Vec3 { armature.vec3(look.at, math.Vec3.ZERO).sub(eye).normalize_or_zero().scale(LOOK_CONTROL_DISTANCE) }
-
-priv fn ClipEditor.turned(editor: ClipEditor, handle: u64, trial: Trial) -> math.Vec3 {
-    let .Some(pose) = editor.drag.start_pose else { return math.Vec3.ZERO }
-    turned_by(editor.kit.rig, editor.joints[handle], editor.kit.rig.angles_of(pose), trial.angles)
-}
-
-// How far a joint turns from one pose to another one, in degrees of flex, side and twist.
-pub fn turned_by(rig: armature.Skeleton, handle: armature.JointHandle, from: [f32], to: [f32]) -> math.Vec3 {
-    let by = [(handle.value(rig, to, axis) - handle.value(rig, from, axis)) * 180.0 / std.f32.PI for axis in [armature.Axis.Flex, .Side, .Twist]]
-    math.Vec3.new(by[0], by[1], by[2])
-}
-
-priv fn ClipEditor.pulled_bone(editor: ClipEditor, pull: Pull) -> u32 {
-    let rig: view armature.Skeleton = editor.kit.rig
-    match pull {
-        .Turn { handle, .. } => editor.joints[handle].bones[0]
-        .Move { control, .. } => match control {
-            .Hand(hand) | .Elbow(hand) => limb_start(rig, rig.hands[hand].bone)
-            .Foot(foot) => limb_start(rig, rig.feet[foot].bone)
-            .Hips | .Look => 0
-        }
-    }
-}
-
-// The solver moves an arm around what is in its way, so a hand can stay behind the mouse without any crossing. The reason is then the shape that it lies against, or the joint that is at its end.
-priv fn ClipEditor.explain_short_move(editor: ClipEditor, mut result: HandleResult, control: BodyControl, offset: math.Vec3, trial: Trial, moved_bone: u32) {
-    let rig: view armature.Skeleton = editor.kit.rig
-    let missing = offset.sub(result.applied)
-    if !trial.falls_short && missing.length() <= REACHED { return }
-    if control == BodyControl.Look {
-        if result.applied.length() < PLACE_STEP {
-            result.blocked = .Axis
-            result.reason = "The look target only goes around the eyes"
-        }
+// The answer to the last question. Another place of the mouse can wait already, and then this pose is one on the way there.
+fn ClipEditor.receive_pull(mut editor: ClipEditor, move result: JobResult) {
+    let JobResult { revision, answer, desk, plan, clip, error, .. } = move result
+    if editor.drag.asked != .Some(revision) { return }
+    editor.drag.asked = .None
+    editor.drag.desk = move desk
+    let .Some(goal) = editor.drag.goal else {
+        if editor.drag.is_ending { editor.finish_drag() }
         return
     }
-    if control == BodyControl.Hips {
-        let body = trial.source.body_at(editor.drag.key)
-        let at_end = std.f32.abs(missing.y) > REACHED && (body.crouch <= 0.0 || body.crouch >= 1.0) || std.f32.hypot(missing.x, missing.z) > REACHED && std.f32.abs(body.weight) >= 1.0
-        result.blocked = if at_end { .Limit } else { .Axis }
-        result.reason = if at_end { "The hips cannot go farther" } else { "The hips go up, down and from one foot to the other" }
-        return
-    }
-    if editor.drag.stop is .Some(stop) { for touch in animation_check.pose_touches(rig, posed(rig, trial.angles), stop.around, stop.time, -SOLVER_MARGIN) {
-        let is_first = stop.moves(rig, touch.what, moved_bone)
-        if !is_first && !stop.moves(rig, touch.with, moved_bone) { continue }
-        // The shape stands on the side to which the limb does not come.
-        if missing.dot(if is_first { touch.normal } else { touch.normal.neg() }) >= 0.0 { continue }
-        result.blocked = .Contact
-        result.reason = stop.text(rig, touch, moved_bone)
-        result.touch = .Some(touch.clone())
-        return
-    } }
-    let end = match control { .Hand(hand) | .Elbow(hand) => rig.hands[hand].bone, .Foot(foot) => rig.feet[foot].bone, .Hips | .Look => 0 }
-    // The elbow and the knee say most about an arm or a leg that is too short.
-    let order: Vec<u32> = [limb.joint for limb in rig.limbs if limb.end == end]
-    for bone in rig.chain(limb_start(rig, end), end) { order.push(bone) }
-    for bone in order { if limit_reached(rig, trial.angles, bone) is .Some(degrees) {
-        result.blocked = .Limit
-        result.reason = limit_text(rig.bones[bone.to_u64()].name, degrees)
-        return
-    } }
-    if trial.falls_short {
-        result.blocked = .Limit
-        result.reason = "${capital(control.label(editor.kit))} cannot go farther"
-    }
+    let .Some(found) = answer else { return editor.refuse_pull(error) }
+    let is_last = goal.is_same(found.pull)
+    if is_last { editor.drag.goal = .None }
+    editor.show_answer(found, plan, clip, is_last)
+    if !is_last { editor.ask(goal) } else if editor.drag.is_ending { editor.finish_drag() }
 }
 
-// A joint at one of its ends, in degrees.
-priv fn limit_reached(rig: armature.Skeleton, angles: [f32], bone: u32) -> Option<f32> {
-    let near = TURN_STEP * std.f32.PI / 180.0
-    let found: Option<f32> = .None
-    for dof in rig.bones[bone.to_u64()].dofs { if dof != armature.NONE {
-        let (x, limit) = (angles[dof.to_u64()], rig.dofs[dof.to_u64()])
-        if limit.hi > limit.lo && (x <= limit.lo + near || x >= limit.hi - near) { found = .Some((if x <= limit.lo + near { limit.lo } else { limit.hi }) * 180.0 / std.f32.PI) }
-    } }
-    let own: view armature.Bone = rig.bones[bone.to_u64()]
-    if found.is_some() || own.dofs[0] == armature.NONE || own.dofs[1] == armature.NONE { return found }
-    // Bent about two axes, a joint reaches the edge of its cone before the end of either.
-    let (flex, side) = (angles[own.dofs[0].to_u64()], angles[own.dofs[1].to_u64()])
-    let swing = std.f32.hypot(flex, side)
-    if swing > 0.0 && (1.0 - rig.swing_share(angles, own)) * swing <= near { .Some(swing * 180.0 / std.f32.PI) } else { .None }
+fn ClipEditor.take_answer(mut editor: ClipEditor, answer: PullAnswer) {
+    editor.note_answer(answer)
+    editor.show_dragged(answer.source)
+}
+
+fn ClipEditor.note_answer(mut editor: ClipEditor, answer: PullAnswer) {
+    editor.drag.stopped = .None
+    if answer.result.blocked != .None { if answer.source is .Some(left) { editor.drag.stopped = .Some(StoppedPull { source: left.clone(), key: editor.drag.key, pull: answer.pull, result: answer.result.clone() }) } }
+    editor.selection.last = answer.result.clone()
 }

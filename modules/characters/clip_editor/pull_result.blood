@@ -1,0 +1,187 @@
+namespace clip_editor
+
+priv fn control_place(rig: armature.Skeleton, pose: armature.Pose, control: BodyControl) -> math.Vec3 {
+    for (own, place) in body_control_positions(rig, pose) { if own == control { return place } }
+    math.Vec3.ZERO
+}
+
+fn PullDesk.result_of(desk: PullDesk, pull: Pull, best: Option<Trial>, blocked: Option<Trial>) -> HandleResult fails { data_tables.DataError } {
+    let result = HandleResult {}
+    if best is .Some(trial) { result.applied = match pull {
+        .Move { control, offset, .. } => desk.moved(control, offset, trial)?
+        .Turn { handle, .. } => desk.turned(handle, trial)
+    } }
+    let moved_bone = desk.pulled_bone(pull)
+    if blocked is .Some(trial) { if trial.problem != "" {
+        result.blocked = .Limit
+        result.reason = trial.problem.clone()
+        return result
+    } }
+    if blocked is .Some(trial) { if trial.touch is .Some(touch) {
+        result.blocked = .Contact
+        result.reason = if desk.stop is .Some(stop) { stop.text(touch, moved_bone) } else { "" }
+        result.touch = .Some(touch.clone())
+        return result
+    } }
+    match pull {
+        .Turn { handle, axis, degrees } => {
+            let wish = wish_turn(desk.kit.rig, desk.joints[handle], desk.start_pose, axis, degrees)
+            result.blocked = wish.blocked
+            result.reason = wish.reason.clone()
+        }
+        .Move { control, offset, .. } => {
+            let last = if blocked.is_some() { blocked } else { best }
+            if last is .Some(trial) { desk.explain_short_move(mut result, control, offset, trial, moved_bone)? }
+        }
+    }
+    result
+}
+
+// The way that the goal of the key went for a foot, a hold and the look, and that of the body for the rest.
+fn PullDesk.moved(desk: PullDesk, control: BodyControl, offset: math.Vec3, trial: Trial) -> math.Vec3 fails { data_tables.DataError } {
+    let kit: view authoring.Kit = desk.kit
+    let k = desk.key
+    let before: view authoring.ClipSource = desk.start_source
+    let shown: view armature.Pose = desk.start_pose
+    let .Some(start_plan) = desk.start_plan else { return math.Vec3.ZERO }
+    match control {
+        .Foot(foot) => {
+            let a = before.foot_at(kit, k, kit.foot_side(foot))?
+            let b = trial.source.foot_at(kit, k, kit.foot_side(foot))?
+            math.Vec3.new(b.at[0] - a.at[0], b.lift - a.lift, b.at[1] - a.at[1])
+        }
+        .Hand(hand) | .Elbow(hand) => {
+            if trial.source.hand_at(k, kit.hand_side(hand)) is .Some(goal) { if goal.angles.is_empty() && control == BodyControl.Hand(hand) {
+                let a = armature.vec3((before.hand_at(k, kit.hand_side(hand)) ?? goal.clone()).at, math.Vec3.ZERO)
+                let base = authoring.HandKey { hand: goal.hand.clone(), point: goal.point.clone(), to: goal.to.clone() }
+                return start_plan.target(kit, hand, base, before.keys[k].time)?.to.at(shown).turn(armature.vec3(goal.at, math.Vec3.ZERO).sub(a))
+            } }
+            desk.moved_arm(control, hand, trial.angles)
+        }
+        .Hips => desk.moved_hips(trial.source)?
+        .Look => {
+            let eye = kit.rig.site_at(shown, kit.rig.eye).p
+            let (a, b) = (before.look_at(k), trial.source.look_at(k))
+            if a.to != "world" || a.at.len() != 3 || b.at.len() != 3 { return offset }
+            look_place(b, eye).sub(look_place(a, eye))
+        }
+    }
+}
+
+// Where the three numbers of the hips lead them from the beginning of the drag: the knees up and down, the weight from foot to foot, and `forward` square to that.
+fn PullDesk.moved_hips(desk: PullDesk, source: authoring.ClipSource) -> math.Vec3 fails { data_tables.DataError } {
+    let kit: view authoring.Kit = desk.kit
+    let k = desk.key
+    let before: view authoring.ClipSource = desk.start_source
+    let (a, b) = (before.body_at(k), source.body_at(k))
+    let ways = before.hip_ways(kit, k)?
+    // The knees bend by a share of the way of the legs.
+    let down = if a.crouch < 0.5 { HIPS_PROBE } else { -HIPS_PROBE }
+    let crouch: f32 = 0.0
+    for _ in 0..4u64 {
+        let probe = desk.start_source.clone()
+        probe.move_hips(kit, k, kit.rig.rest_pose(), math.Vec3.new(0.0, -down, 0.0))?
+        crouch = probe.body_at(k).crouch
+        if crouch > 0.0 && crouch < 1.0 { break }
+        down *= 0.5
+    }
+    let bent = crouch - a.crouch
+    ways.weight.scale(b.weight - a.weight).add(ways.forward.scale(b.forward - a.forward)).add(math.Vec3.new(0.0, if bent == 0.0 { 0.0 } else { -(b.crouch - a.crouch) * down / bent }, 0.0))
+}
+
+// The key gives this arm its joints and no place.
+fn PullDesk.is_free_arm(desk: PullDesk, source: authoring.ClipSource, hand: u64) -> bool { if source.hand_at(desk.key, desk.kit.hand_side(hand)) is .Some(goal) { !goal.angles.is_empty() } else { false } }
+
+// The way of a hand or an elbow with the arm of the key on the body of the stage, from which the pull began.
+fn PullDesk.moved_arm(desk: PullDesk, control: BodyControl, hand: u64, keyed: [f32]) -> math.Vec3 {
+    let rig: view armature.Skeleton = desk.kit.rig
+    let shown: view armature.Pose = desk.start_pose
+    let angles = rig.angles_of(shown)
+    copy_arm(rig, hand, keyed, mut angles)
+    control_place(rig, posed(rig, angles), control).sub(control_place(rig, shown, control))
+}
+
+// The look target stands far away. Its handle is on the way there.
+priv fn look_place(look: authoring.LookKey, eye: math.Vec3) -> math.Vec3 { armature.vec3(look.at, math.Vec3.ZERO).sub(eye).normalize_or_zero().scale(LOOK_CONTROL_DISTANCE) }
+
+fn PullDesk.turned(desk: PullDesk, handle: u64, trial: Trial) -> math.Vec3 { turned_by(desk.kit.rig, desk.joints[handle], desk.kit.rig.angles_of(desk.start_pose), trial.angles) }
+
+// How far a joint turns from one pose to another one, in degrees of flex, side and twist.
+pub fn turned_by(rig: armature.Skeleton, handle: armature.JointHandle, from: [f32], to: [f32]) -> math.Vec3 {
+    let by = [(handle.value(rig, to, axis) - handle.value(rig, from, axis)) * 180.0 / std.f32.PI for axis in [armature.Axis.Flex, .Side, .Twist]]
+    math.Vec3.new(by[0], by[1], by[2])
+}
+
+fn PullDesk.pulled_bone(desk: PullDesk, pull: Pull) -> u32 {
+    let rig: view armature.Skeleton = desk.kit.rig
+    match pull {
+        .Turn { handle, .. } => desk.joints[handle].bones[0]
+        .Move { control, .. } => match control {
+            .Hand(hand) | .Elbow(hand) => limb_start(rig, rig.hands[hand].bone)
+            .Foot(foot) => limb_start(rig, rig.feet[foot].bone)
+            .Hips | .Look => 0
+        }
+    }
+}
+
+// The solver moves an arm around what is in its way, so a hand can stay behind the mouse without any crossing. The reason is then the shape that it lies against, or the joint that is at its end.
+fn PullDesk.explain_short_move(desk: PullDesk, mut result: HandleResult, control: BodyControl, offset: math.Vec3, trial: Trial, moved_bone: u32) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = desk.kit.rig
+    let missing = offset.sub(result.applied)
+    if !trial.falls_short() && missing.length() <= REACHED { return }
+    if control == BodyControl.Look {
+        if result.applied.length() < PLACE_STEP {
+            result.blocked = .Axis
+            result.reason = "The look target only goes around the eyes"
+        }
+        return
+    }
+    if control == BodyControl.Hips {
+        let body = trial.source.body_at(desk.key)
+        let ways = desk.start_source.hip_ways(desk.kit, desk.key)?
+        let flat = math.Vec3.new(missing.x, 0.0, missing.z)
+        let is_sideways = ways.weight == math.Vec3.ZERO && flat.sub(ways.forward.scale(flat.dot(ways.forward))).length() > REACHED
+        result.blocked = .Limit
+        result.reason = if trial.are_ankles_short { "The ankles let the hips go no farther" } else if std.f32.abs(missing.y) > REACHED && (body.crouch <= 0.0 || body.crouch >= 1.0) { if missing.y < 0.0 { "The hips cannot go lower" } else { "The hips cannot go higher" } } else if is_sideways { "The weight rests on one place, so the hips do not go to the side" } else { "The hips are at the end of the balance on the feet" }
+        return
+    }
+    if desk.stop is .Some(stop) { for touch in animation_check.pose_touches(stop.rig, posed(rig, trial.angles), stop.around, stop.time, -SOLVER_MARGIN) {
+        let is_first = stop.moves(touch.what, moved_bone)
+        if !is_first && !stop.moves(touch.with, moved_bone) { continue }
+        // The shape stands on the side to which the limb does not come.
+        if missing.dot(if is_first { touch.normal } else { touch.normal.neg() }) >= 0.0 { continue }
+        result.blocked = .Contact
+        result.reason = stop.text(touch, moved_bone)
+        result.touch = .Some(touch.clone())
+        return
+    } }
+    let end = match control { .Hand(hand) | .Elbow(hand) => rig.hands[hand].bone, .Foot(foot) => rig.feet[foot].bone, .Hips | .Look => 0 }
+    // The elbow and the knee say most about an arm or a leg that is too short.
+    let order: Vec<u32> = [limb.joint for limb in rig.limbs if limb.end == end]
+    for bone in rig.chain(limb_start(rig, end), end) { order.push(bone) }
+    for bone in order { if limit_reached(rig, trial.angles, bone) is .Some(degrees) {
+        result.blocked = .Limit
+        result.reason = limit_text(rig.bones[bone.to_u64()].name, degrees)
+        return
+    } }
+    if trial.falls_short() {
+        result.blocked = .Limit
+        result.reason = "${capital(control.label(desk.kit))} cannot go farther"
+    }
+}
+
+// A joint at one of its ends, in degrees.
+priv fn limit_reached(rig: armature.Skeleton, angles: [f32], bone: u32) -> Option<f32> {
+    let near = TURN_STEP * std.f32.PI / 180.0
+    let found: Option<f32> = .None
+    for dof in rig.bones[bone.to_u64()].dofs { if dof != armature.NONE {
+        let (x, limit) = (angles[dof.to_u64()], rig.dofs[dof.to_u64()])
+        if limit.hi > limit.lo && (x <= limit.lo + near || x >= limit.hi - near) { found = .Some((if x <= limit.lo + near { limit.lo } else { limit.hi }) * 180.0 / std.f32.PI) }
+    } }
+    let own: view armature.Bone = rig.bones[bone.to_u64()]
+    if found.is_some() || own.dofs[0] == armature.NONE || own.dofs[1] == armature.NONE { return found }
+    // Bent about two axes, a joint reaches the edge of its cone before the end of either.
+    let (flex, side) = (angles[own.dofs[0].to_u64()], angles[own.dofs[1].to_u64()])
+    let swing = std.f32.hypot(flex, side)
+    if swing > 0.0 && (1.0 - rig.swing_share(angles, own)) * swing <= near { .Some(swing * 180.0 / std.f32.PI) } else { .None }
+}

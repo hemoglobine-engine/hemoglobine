@@ -1,0 +1,324 @@
+namespace clip_editor
+
+// What the tries of a pull need, apart from the window, so that any thread can make them.
+struct PullDesk {
+    kit: authoring.Kit
+    joints: Vec<armature.JointHandle>
+    key: u64
+    // The clip and the body at the beginning of the drag, with the key that the drag changes.
+    start_source: authoring.ClipSource
+    start_pose: armature.Pose
+    // The plan of the clip that stood on the stage, from which a hold reads its place, and that of `start_source`. The first try makes a missing one.
+    shown_plan: Option<authoring.Plan> = .None
+    start_plan: Option<authoring.Plan> = .None
+    stop: Option<ContactStop> = .None
+    // The lines along which the arrows go: those of the world and those of the bone.
+    axes: Vec<math.Vec3> = []
+    known: Vec<KnownTrial> = []
+    stops: Vec<KnownStop> = []
+}
+
+// One try: the clip with a part of the pull, and what is wrong with the pose of its key.
+struct Trial { source: authoring.ClipSource, angles: Vec<f32>, touch: Option<animation_check.PoseTouch>, miss: f32 = 0.0, are_ankles_short: bool = false, problem: str = "" }
+
+// `miss` is how far the hand or the foot stays behind the pull, in metres, beyond what counts as reached.
+fn Trial.falls_short(trial: Trial) -> bool { trial.miss > 0.0 }
+fn Trial.is_blocked(trial: Trial) -> bool { trial.touch.is_some() || trial.falls_short() || trial.problem != "" }
+
+// A drag asks for the same places again and again: past a stop only the newest one is new. The answers hang on nothing but the clip at its beginning.
+struct KnownTrial { pull: Pull, trial: Trial }
+// The last clear step of a direction, and what stands behind it.
+struct StopFound { step: u64, best: Option<Trial>, blocked: Trial }
+struct KnownStop { pull: Pull, end: u64, found: StopFound }
+const MAX_KNOWN: u64 = 200
+
+// The directions of the stops, in parts of a unit way. Pulls along one line then share their steps, whatever the last digits of the mouse are. No source: over a metre it is a tenth of a millimetre.
+const WAY_PARTS: f32 = 10_000.0
+
+// The same pull as far as so many steps of the last digit that a key holds.
+fn Pull.at_step(pull: Pull, step: u64) -> Pull {
+    match pull {
+        .Move { control, offset, follows } => {
+            let way = offset.normalize_or_zero().scale(WAY_PARTS)
+            .Move { control, offset: math.Vec3.new(std.f32.round(way.x), std.f32.round(way.y), std.f32.round(way.z)).scale(step.to_f32() * PLACE_STEP / WAY_PARTS), follows }
+        }
+        .Turn { handle, axis, degrees } => .Turn { handle, axis, degrees: step.to_f32() * TURN_STEP * (if degrees < 0.0 { -1.0 } else { 1.0 }) }
+    }
+}
+
+// A hand or a foot nearer to its goal than this has reached it: `REACH_REST` in `authoring/keys.blood`.
+const REACHED: f32 = 0.004
+// The last digits of the three numbers of the hips together: half of 0.01 of the weight on feet that stand up to half a metre apart, and half a millimetre of the others.
+const HIPS_DIGITS: f32 = 0.0025
+// Bends the knees to learn how far the hips go down for it, in metres. No source: every value gives the same share, and a long way hides the last digit of the key.
+const HIPS_PROBE: f32 = 0.4
+// The solver keeps this distance between two shapes: `margin` of `ik.Problem`.
+const SOLVER_MARGIN: f32 = 0.004
+
+fn PullDesk.answer(mut desk: PullDesk, pull: Pull) -> PullAnswer fails { data_tables.DataError } {
+    if desk.stop.is_none() { desk.measure_start(pull)? }
+    let (best, blocked) = desk.farthest(pull)?
+    let result = desk.result_of(pull, best, blocked)?
+    let answer = PullAnswer { pull, result: HandleResult {} }
+    if result.blocked != .None && pull.is_nothing(result.applied) { result.applied = math.Vec3.ZERO } else if best is .Some(trial) { if !same_source(.Some(desk.start_source.clone()), trial.source) { answer.source = .Some(trial.source.clone()) } }
+    answer.result = move result
+    answer
+}
+
+// The last place of a pull where nothing is in the way, and the first one after it where something is.
+fn PullDesk.farthest(mut desk: PullDesk, pull: Pull) -> (Option<Trial>, Option<Trial>) fails { data_tables.DataError } {
+    let whole = std.f32.floor(pull.length()).to_u64()
+    // The next power of two. Halving from there goes through the same places for each longer pull too, so a pull that goes on past a stop finds them tried already.
+    let end: u64 = 1
+    while end <= whole { end *= 2 }
+    // An arrow or a ring keeps its direction, and so its stop. A pull across a plane has another direction each time, and most of them meet nothing.
+    if desk.keeps_direction(pull) {
+        let found = desk.search_stop(pull, end)?
+        if found.step < whole { return (move found.best, .Some(move found.blocked)) }
+    }
+    let full = desk.tried(pull)?
+    if !full.is_blocked() { return (.Some(move full), .None) }
+    // Farther out something can be clear again, as when a hand comes out on the other side of the body. Then the half before it counts.
+    for reach in [end, end / 2] {
+        let found = desk.search_stop(pull, reach)?
+        if found.step <= whole && found.step < reach { return (move found.best, .Some(move found.blocked)) }
+    }
+    let own = desk.close_in(pull, 0, whole + 1, full)?
+    (move own.best, .Some(move own.blocked))
+}
+
+fn PullDesk.keeps_direction(desk: PullDesk, pull: Pull) -> bool {
+    let .Move { offset, .. } = pull else { return true }
+    let way = offset.normalize_or_zero()
+    desk.axes.any({ axis => std.f32.abs(axis.dot(way)) > SAME_WAY })
+}
+
+// Begins where the shapes at the beginning of the drag say that the stop is, and looks a little farther. If the stop is not there, it comes back from `end`.
+fn PullDesk.search_stop(mut desk: PullDesk, pull: Pull, end: u64) -> StopFound fails { data_tables.DataError } {
+    let line = pull.at_step(1)
+    for own in desk.stops { if own.end == end && own.pull.is_same(line) { return own.found.clone() } }
+    let clear: u64 = 0
+    let found: Option<StopFound> = .None
+    if desk.foresee(pull, end) is .Some(guess) { for ahead in [0u64, 1, 5] {
+        if guess + ahead >= end { break }
+        let trial = desk.tried(pull.at_step(guess + ahead))?
+        if !trial.is_blocked() { clear = guess + ahead } else {
+            if clear > 0 { found = .Some(desk.close_in(pull, clear, guess + ahead, trial)?) }
+            break
+        }
+    } }
+    if found.is_none() {
+        let last = desk.tried(pull.at_step(end))?
+        found = .Some(if last.is_blocked() { desk.close_in(pull, 0, end, last, clear)? } else { StopFound { step: end, best: .Some(last.clone()), blocked: move last } })
+    }
+    let .Some(stop) = found else { fail data_tables.make_error("This pull has no end") }
+    desk.stops.push(KnownStop { pull: line, end, found: stop.clone() })
+    stop
+}
+
+// Halves the way between a clear place and a blocked one down to the last digit that a key holds. Up to `sure` nothing is in the way.
+fn PullDesk.close_in(mut desk: PullDesk, pull: Pull, from: u64, to: u64, blocked: Trial, sure: u64 = 0) -> StopFound fails { data_tables.DataError } {
+    let (low, high, wall) = (from, to, blocked.clone())
+    while high - low > 1 {
+        let step = (low + high) / 2
+        if step <= sure {
+            low = step
+            continue
+        }
+        let trial = desk.tried(pull.at_step(step))?
+        if trial.is_blocked() {
+            high = step
+            wall = move trial
+        } else { low = step }
+    }
+    StopFound { step: low, best: if low > 0 { .Some(desk.tried(pull.at_step(low))?) } else { .None }, blocked: move wall }
+}
+
+// The step at which a pull stops, if the rest of the body stays where it is: a hand or a foot goes straight on until it touches or its limb is
+// straight, and an arm turns until something touches. It costs no solve.
+fn PullDesk.foresee(desk: PullDesk, pull: Pull, end: u64) -> Option<u64> {
+    let rig: view armature.Skeleton = desk.kit.rig
+    let .Some(stop) = desk.stop else { return .None }
+    let start = posed(rig, stop.start)
+    let before = stop.near_shapes(start, ik.SOLVED)
+    let step: u64 = 0
+    let stride = LOOK_AHEAD
+    while step + stride <= end {
+        let pose = desk.pose_ahead(pull.at_step(step + stride), start) ?? return .None
+        if !stop.meets(pose.0, ik.SOLVED, before) && !pose.1 { step += stride } else if stride == 1 { return .Some(std.num.max(step, 1)) } else { stride /= 2 }
+    }
+    .None
+}
+
+// Strides of the look ahead: 8 mm or 0.8 degrees, less than the breadth of what a hand or a foot can hit. No source.
+priv const LOOK_AHEAD: u64 = 8
+
+// The body with only the pulled part moved, and whether its limb is too short for that. `.None` when the pull moves the body as a whole.
+fn PullDesk.pose_ahead(desk: PullDesk, pull: Pull, start: armature.Pose) -> Option<(armature.Pose, bool)> {
+    let rig: view armature.Skeleton = desk.kit.rig
+    match pull {
+        .Turn { handle, axis, degrees } => {
+            let own: view armature.JointHandle = desk.joints[handle]
+            let turn = wish_turn(rig, own, start, axis, degrees)
+            if turn.blocked != .None || !rig.hands.any({ hand => rig.under(own.bones[0], limb_start(rig, hand.bone)) }) { return .None }
+            let angles = rig.angles_of(start)
+            let radians = std.f32.PI / 180.0
+            own.turn_split(rig, mut angles, armature.JointSplit { flex: turn.turn.flex * radians, side: turn.turn.side * radians, twist: turn.turn.twist * radians })
+            .Some((posed(rig, angles), false))
+        }
+        .Move { control, offset, .. } => {
+            let end = match control { .Hand(hand) => rig.hands[hand].bone, .Foot(foot) => rig.feet[foot].bone, .Elbow(_) | .Hips | .Look => return .None }
+            let .Some(i) = rig.limbs.find_index({ limb => limb.end == end }) else { return .None }
+            let (root, joint, tip) = (start.global[rig.limbs[i].root.to_u64()].p, start.global[rig.limbs[i].joint.to_u64()].p, start.global[end.to_u64()].p)
+            let pose = start.clone()
+            for bone in 0..pose.global.len() { if rig.under(bone.to_u32(), end) { pose.global[bone].p = pose.global[bone].p.add(offset) } }
+            .Some((move pose, tip.add(offset).distance(root) > root.distance(joint) + joint.distance(tip)))
+        }
+    }
+}
+
+fn PullDesk.tried(mut desk: PullDesk, pull: Pull) -> Trial fails { data_tables.DataError } {
+    for own in desk.known { if own.pull.is_same(pull) { return own.trial.clone() } }
+    let trial = desk.try_pull(pull)?
+    if desk.known.len() >= MAX_KNOWN {
+        desk.known.clear()
+        desk.stops.clear()
+    }
+    desk.known.push(KnownTrial { pull, trial: trial.clone() })
+    trial
+}
+
+// The key of the drag, solved as it was before the pull. The pose on the stage comes from the solver of the whole clip and can differ a little.
+fn PullDesk.measure_start(mut desk: PullDesk, pull: Pull) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = desk.kit.rig
+    let (source, shown) = (desk.start_source.clone(), desk.start_pose.clone())
+    let plan = if desk.start_plan.clone() is .Some(own) { own } else { authoring.Plan.new(desk.kit, source)? }
+    let keyed = plan.keys[desk.key].angles.clone()
+    let start = rig.angles_of(shown)
+    // A clip that walks in a loop stands somewhere else on the stage.
+    start[0] = keyed[0]
+    start[2] = keyed[2]
+    if pull is .Turn { .. } {
+        // A turn goes on from the numbers of the key. Only an arm without any has just its place on the stage.
+        let from = keyed.clone()
+        for hand in 0..rig.hands.len() { if !source.poses_hand(desk.kit, desk.key, hand) { copy_arm(rig, hand, start, mut from) } }
+        start = move from
+        desk.start_pose = posed(rig, start)
+    }
+    let (solids, things) = source.solids(source.keys[desk.key].time)
+    let around = animation_check.Around { solids: move solids, things: move things, props: held_props(plan, desk.kit), meetings: plan.hands_meet(desk.kit) }
+    let stop = ContactStop.new(rig, around, source.keys[desk.key].time, start)
+    stop.allow(keyed)
+    let pulled = desk.pulled_bone(pull)
+    for hand in 0..rig.hands.len() {
+        let first = limb_start(rig, rig.hands[hand].bone)
+        if !source.poses_hand(desk.kit, desk.key, hand) && !rig.under(pulled, first) { stop.leave_out(first) }
+    }
+    for foot in rig.feet {
+        stop.place_leg(limb_start(rig, foot.bone))
+        if !rig.under(pulled, limb_start(rig, foot.bone)) { stop.stand_on(foot) }
+    }
+    for hand in rig.hands { if rig.under(pulled, limb_start(rig, hand.bone)) { stop.keep_limb(limb_start(rig, hand.bone)) } }
+    desk.stop = .Some(move stop)
+    desk.start_plan = .Some(move plan)
+    desk.axes = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    if pull is .Move { control, .. } {
+        let turn = desk.start_pose.global[control_bone(desk.kit.rig, control).to_u64()].q
+        for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { desk.axes.push(turn.mul_vec3(axis)) }
+    }
+}
+
+// An arm whose key gives a hold or the joints.
+priv fn authoring.ClipSource.poses_hand(source: authoring.ClipSource, kit: authoring.Kit, key: u64, hand: u64) -> bool { if source.hand_at(key, kit.hand_side(hand)) is .Some(goal) { !goal.lets_go } else { false } }
+
+priv fn copy_arm(rig: armature.Skeleton, hand: u64, from: [f32], mut to: Vec<f32>) {
+    let first = limb_start(rig, rig.hands[hand].bone)
+    for d in 0..to.len() { if rig.under(rig.dofs[d].bone, first) { to[d] = from[d] } }
+}
+
+// The first bone of a limb: the last one on the way to the hips that has a twin on the other side.
+fn limb_start(rig: armature.Skeleton, end: u32) -> u32 {
+    let bone = end
+    loop {
+        let parent = rig.bones[bone.to_u64()].parent
+        if parent == armature.NONE || rig.bones[parent.to_u64()].mirror == parent { return bone }
+        bone = parent
+    }
+}
+
+// The pose of the key of a source. The keys of an arm hold its joints, so a pull on it needs no solver. For the rest it is the solve that the clip gets too.
+fn PullDesk.pose_of_key(desk: PullDesk, source: authoring.ClipSource, start_plan: authoring.Plan, pull: Pull) -> (Vec<f32>, Option<authoring.Plan>) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = desk.kit.rig
+    let k = desk.key
+    let pulled = desk.pulled_bone(pull)
+    for hand in 0..rig.hands.len() {
+        if !rig.under(pulled, limb_start(rig, rig.hands[hand].bone)) { continue }
+        let side = desk.kit.hand_side(hand)
+        let .Some(goal) = source.hand_at(k, side) else { break }
+        if goal.angles.is_empty() { break }
+        let angles = start_plan.keys[k].angles.clone()
+        for own in goal.angles {
+            let dot = own.dof.find(".") catch { std.NotFound { .. } => continue }
+            angles[rig.dof("${own.dof[0..dot]}_$side${own.dof[dot..own.dof.len()]}")?.to_u64()] = own.degrees * std.f32.PI / 180.0
+        }
+        for own in source.keys[k].joints { angles[rig.dof(own.dof)?.to_u64()] = own.degrees * std.f32.PI / 180.0 }
+        rig.clamp(mut angles)
+        return (move angles, .None)
+    }
+    let plan = start_plan.solved_again(desk.kit, source, k)?
+    (plan.keys[k].angles.clone(), .Some(plan))
+}
+
+fn PullDesk.try_pull(desk: PullDesk, pull: Pull) -> Trial fails { data_tables.DataError } {
+    let source = desk.start_source.clone()
+    let pose: view armature.Pose = desk.start_pose
+    let .Some(start_plan) = desk.start_plan else { fail data_tables.make_error("This clip has no pose yet") }
+    let k = desk.key
+    match pull {
+        .Move { control, offset, .. } => move_control(desk.kit, desk.shown_plan ?? start_plan, mut source, k, pose, control, offset)?
+        .Turn { handle, axis, degrees } => {
+            let wish = wish_turn(desk.kit.rig, desk.joints[handle], pose, axis, degrees)
+            source.turn_joint(desk.kit, start_plan, k, desk.joints[handle], pose, wish.turn)?
+        }
+    }
+    if pull is .Move { control: .Hips, offset, follows: true } {
+        // The balance ends one of the numbers before the others. The pull stops there, so that the hips never leave its line. Nobody has to solve that.
+        let rest = offset.distance(desk.moved_hips(source)?) - HIPS_DIGITS
+        if rest > 0.0 { return Trial { source: move source, angles: start_plan.keys[k].angles.clone(), touch: .None, miss: rest } }
+    }
+    // A hand too far from the place that it names has no pose, so the pull ends before that.
+    let (angles, plan) = desk.pose_of_key(source, start_plan, pull) catch { data_tables.DataError { message } => return Trial { source: move source, angles: start_plan.keys[k].angles.clone(), touch: .None, problem: message.clone() } }
+    let touch = if desk.stop is .Some(stop) { stop.blocker(angles) } else { Option<animation_check.PoseTouch>.None }
+    let miss: f32 = 0.0
+    if pull is .Move { control, offset, follows } { if follows && touch.is_none() {
+        if plan is .Some(own) { miss = desk.gap(source, own, control)? - std.f32.max(desk.gap(desk.start_source, start_plan, control)?, REACHED) }
+        // The solver turns a free arm around what is in its way. An arrow stops there and does not lead the hand somewhere else.
+        if control is .Hand(hand) && desk.is_free_arm(source, hand) { miss = offset.distance(desk.moved_arm(control, hand, angles)) - ik.SOLVED }
+    } }
+    let are_ankles_short = miss > 0.0 && pull is .Move { control: .Hips, .. }
+    Trial { source: move source, angles: move angles, touch: move touch, miss, are_ankles_short }
+}
+
+// How far a foot or a hand with a place in the world or on the body stays away from it in the pose of its key, or the hips from where `forward` leads them.
+fn PullDesk.gap(desk: PullDesk, source: authoring.ClipSource, plan: authoring.Plan, control: BodyControl) -> f32 fails { data_tables.DataError } {
+    let kit: view authoring.Kit = desk.kit
+    let k = desk.key
+    if control == BodyControl.Hips { return plan.keys[k].led_short }
+    let pose = posed(kit.rig, plan.keys[k].angles)
+    match control {
+        .Foot(foot) => {
+            let goal = source.foot_at(kit, k, kit.foot_side(foot))?
+            let turn = std.f32.PI / 180.0
+            let place = authoring.FootPose { x: goal.at[0], z: goal.at[1], yaw: goal.yaw * turn, pitch: goal.pitch * turn, lift: goal.lift, toe: goal.toe * turn, roll: goal.roll * turn }
+            if goal.free { 0.0 } else { authoring.sole(kit.rig, foot, place).foot.p.distance(pose.global[kit.rig.feet[foot].bone.to_u64()].p) }
+        }
+        .Hand(hand) => {
+            let .Some(goal) = source.hand_at(k, kit.hand_side(hand)) else { return 0.0 }
+            if !goal.angles.is_empty() || goal.pose != "" || goal.lets_go { return 0.0 }
+            let target = plan.target(kit, hand, goal, source.keys[k].time)?
+            target.to.at(pose).p.distance(target.from.at(pose).p)
+        }
+        .Elbow(_) | .Hips | .Look => 0.0
+    }
+}
+
