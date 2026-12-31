@@ -1,0 +1,98 @@
+namespace world_builder
+
+// Solids go this deep into the ground, so that none hangs over a hollow.
+priv const FOOT_DEPTH: f32 = 0.5
+
+// What the camera turns away from: something at least this wide and high.
+priv const CAMERA_WIDTH: f32 = 0.5
+priv const CAMERA_HEIGHT: f32 = 0.7
+
+// What an object stops, and nothing for one that is open. With `hides_view` a person cannot see over it.
+pub fn Object.solid(object: Object, hides_view: bool = false) -> Option<collision.Collider> {
+    let at = geometry.xz(object.position)
+    let foot = object.position.y - FOOT_DEPTH
+    let height = object.height + FOOT_DEPTH
+    let (solid, narrowest) = match object.footprint {
+        .Free => return .None
+        .Circle(radius) => (collision.Collider.cylinder(at, radius, foot, height), radius * 2.0)
+        .Box(long, wide) => (collision.Collider.box(at, object.angle, long * 2.0, wide * 2.0, foot, height), std.f32.min(long, wide) * 2.0)
+        .Polygon(p) => {
+            let (long, wide) = (p[0].distance(p[1]), p[1].distance(p[2]))
+            let center = p[0].add(p[1]).add(p[2]).add(p[3]).scale(0.25)
+            (collision.Collider.box(center, std.f32.atan2(p[1].y - p[0].y, p[1].x - p[0].x), long, wide, foot - FOOT_DEPTH, height + FOOT_DEPTH), std.f32.min(long, wide))
+        }
+    }
+    solid.occludes_view = hides_view
+    solid.blocks_camera = (hides_view || narrowest >= CAMERA_WIDTH && object.height >= CAMERA_HEIGHT) && !object.walkable
+    solid.is_steppable = object.walkable
+    solid.cover_height = object.cover
+    .Some(solid)
+}
+
+// What one bay of a section stops. Neighbours of one fence are joined. The bays of a fence with several of them stand in pairs, and one that breaks takes the other along.
+pub struct BaySolid { pub solid: collision.Collider, pub section: u64, pub bay: u64 }
+
+pub fn bay_solids(sections: [BreakableSection]) -> Vec<BaySolid> {
+    let out: Vec<BaySolid> = []
+    let run: u64 = 0
+    for k in 0..sections.len() {
+        let section = sections[k]
+        let follows = k > 0 && sections[k - 1].object == section.object
+        let goes_on = k + 1 < sections.len() && sections[k + 1].object == section.object
+        if !follows { run = 0 }
+        for bay in 0..section.bay_count {
+            let a = section.start.lerp(section.end, bay.to_f32() / section.bay_count.to_f32())
+            let b = section.start.lerp(section.end, (bay + 1).to_f32() / section.bay_count.to_f32())
+            let d = b.sub(a)
+            let solid = collision.Collider.box(
+                geometry.xz(a.add(b).scale(0.5)), std.f32.atan2(d.z, d.x), geometry.xz(d).length(), section.thickness, std.f32.min(a.y, b.y) - FOOT_DEPTH, FOOT_DEPTH + section.height + (a.y - b.y).abs() * 0.5
+            )
+            let has_next = bay + 1 < section.bay_count || goes_on
+            solid.see_through = section.see_through
+            solid.joint_flags = (if bay > 0 || follows { 1u8 } else { 0 }) | (if has_next { 2u8 } else { 0 })
+            if section.bay_count > 1 { solid.joint_flags = solid.joint_flags | (if run % 2 == 1 { collision.PAIRED_PREVIOUS } else if has_next { collision.PAIRED_NEXT } else { 0 }) }
+            run += 1
+            out.push(BaySolid { solid, section: k, bay })
+        }
+    }
+    out
+}
+
+// A way up that a person climbs. `style` is the number of its kind, 0 for the ladder of a deck, and `direction` goes from the foot to the top.
+pub struct ClimbLine { pub id: str, pub style: u64, pub foot: math.Vec3, pub top: math.Vec3, pub direction: math.Vec2, pub to_deck: bool = false }
+
+// A platform on which a person stands, with a rail around it that leaves its ladders open.
+@derive(std.Json) pub struct DeckStyle {
+    pub ladder_node: str = "Ladder"
+    pub top_node: str = "Top"
+    pub rail_height: f32 = 1.0
+    pub rail_half_thickness: f32 = 0.05
+    // Half of the gap in the rail at a ladder.
+    pub ladder_gap: f32 = 0.5
+}
+
+pub struct TowerDeck { pub id: str, pub corners: Vec<math.Vec2>, pub center: math.Vec2, pub floor: f32, pub platform: collision.Collider, pub rails: Vec<collision.Collider> }
+
+// `ladders` have the foot and the top of each one.
+fn Builder.add_deck<G: interfaces.Terrain>(mut builder: Builder, id: str, style: DeckStyle, frame: Frame, foot: f32, height: f32, ladders: [(math.Vec2, math.Vec2)], ground: G) {
+    let corners = frame.corners.clone()
+    let floor = foot + height
+    let (from, to) = (corners[0].add(corners[3]).scale(0.5), corners[1].add(corners[2]).scale(0.5))
+    let along = to.sub(from)
+    let platform = collision.Collider.box(from.add(to).scale(0.5), geometry.angle_from_direction(along), along.length(), corners[1].distance(corners[2]), foot - FOOT_DEPTH, floor - foot + FOOT_DEPTH)
+    let rails: Vec<collision.Collider> = []
+    for (a, b) in ladders {
+        for i in 0..4 {
+            let (c, d) = (corners[i], corners[(i + 1) % 4])
+            let .Some((_, at)) = polygons.segment_crossing(a, b, c, d) else {
+                rails.push(collision.Collider.wall(c, d, style.rail_half_thickness, floor, style.rail_height))
+                continue
+            }
+            let gap = style.ladder_gap / std.f32.max(c.distance(d), 0.01)
+            if at > gap { rails.push(collision.Collider.wall(c, c.lerp(d, at - gap), style.rail_half_thickness, floor, style.rail_height)) }
+            if at < 1.0 - gap { rails.push(collision.Collider.wall(c.lerp(d, at + gap), d, style.rail_half_thickness, floor, style.rail_height)) }
+            builder.climbs.push(ClimbLine { id: id.clone(), style: 0, foot: on_ground(ground, a), top: at_height(c.lerp(d, at), floor), direction: b.sub(a).normalize_or_zero(), to_deck: true })
+        }
+    }
+    builder.decks.push(TowerDeck { id: id.clone(), corners, center: frame.center, floor, platform, rails })
+}

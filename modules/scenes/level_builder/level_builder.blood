@@ -1,0 +1,108 @@
+namespace level_builder
+
+// A turn from the number of a thing among those of its rule, in radians.
+@derive(Copy, std.Json) pub struct NumberTurn { pub middle: f32, pub spread: f32 }
+
+// Which items stand in the world as things. The first rule that fits an item takes it.
+@derive(std.Json) pub struct ThingRule {
+    // Every kind of item when this is empty.
+    pub kind: str = ""
+    // The items that this layer or object carries, or all of them when this is empty.
+    pub owner: str = ""
+    // What the object is called. When this is empty it is called as its thing.
+    pub object_kind: str = ""
+    // The number under this key of the data is the place of the thing in `things`. An empty name places nothing.
+    pub key: str = ""
+    pub things: Vec<str> = []
+    pub keeps_turn: bool = true
+    pub turn_by_number: Option<NumberTurn> = .None
+}
+
+// A model on the ground at each marker of an item that one of its rows names, such as a blanket where a guard sleeps. Two rows with one marker have one model.
+@derive(std.Json) pub struct SpotRule {
+    pub kind: str
+    pub rows: str
+    pub spot: str
+    // Only rows whose number under this key is `value`.
+    pub key: str = ""
+    pub value: i64 = 0
+    pub marker: str = "marker"
+    pub model: str
+}
+
+@derive(std.Json) pub struct PlacingStyle { pub things: Vec<ThingRule> = [], pub spots: Vec<SpotRule> = [], pub train: str = "train", pub power_line: str = "power_line" }
+
+// An item that stands as a thing. `rule` is the place of its rule, and `number` counts the items that the rule has taken, also those that it did not place.
+pub struct PlacedItem { pub item: u64, pub rule: u64, pub number: u64, pub thing: str, pub placed: world_builder.PlacedThing }
+
+pub struct PlacedItems { pub things: Vec<PlacedItem> = [], pub spot_counts: Map<str, u64> }
+
+priv fn ThingRule.fits(rule: ThingRule, item: levels.Item) -> bool { (rule.kind == "" || rule.kind == item.kind) && (rule.owner == "" || rule.owner == item.owner) }
+
+priv fn ThingRule.thing_of(rule: ThingRule, kinds: world_builder.ThingKinds, item: levels.Item) -> str fails { data_tables.DataError } {
+    if rule.key == "" { return kinds.name_of(item)? }
+    let number = item.integer(rule.key, 0)?
+    if number < 0 || number >= rule.things.len().to_i64() { "" } else { rule.things[number.to_u64()].clone() }
+}
+
+priv fn ThingRule.angle_of(rule: ThingRule, item: levels.Item, number: u64) -> f32 {
+    if rule.turn_by_number is .Some(turn) { return world_builder.turn_by_number(number, turn.middle, turn.spread) }
+    if rule.keeps_turn { -item.turn * std.f32.PI / 180.0 } else { 0.0 }
+}
+
+priv fn SpotRule.lay<G: interfaces.Terrain>(rule: SpotRule, mut builder: world_builder.Builder, items: [levels.Item], item: levels.Item, angle_step: f64, ground: G) -> u64 fails { data_tables.DataError } {
+    let laid: Vec<str> = []
+    let count: u64 = 0
+    for row in item.rows(rule.rows)? {
+        let spot = row.text(rule.spot)?
+        if rule.key != "" && row.integer(rule.key, 0)? != rule.value || laid.contains(spot) { continue }
+        laid.push(spot.clone())
+        for place in items {
+            if place.name != spot || place.owner != item.path() || place.kind != rule.marker { continue }
+            let _ = builder.lay_model(rule.model, ground, place.place(), place.angle(angle_step))
+            count += 1
+        }
+    }
+    count
+}
+
+// Puts all items of a level on its ground, in their order: the structures first, then trains, power lines, the works of `earthworks`, the things and what lies at markers. The table has the styles for all of them, and `structures` is the folder of their scenes. `add_own` adds what only the game can make, such as a generated model, right behind the thing.
+pub fn place_items<G: interfaces.Terrain>(
+    mut builder: world_builder.Builder, table: levels.KindTable, kinds: world_builder.ThingKinds, structures: str, items: [levels.Item], move creek_shores: Vec<Vec<math.Vec2>>, ground: G
+    add_own: (mut world_builder.Builder, levels.Item, PlacedItem) -> ()
+) -> PlacedItems needs { std.sys.Fs } fails { std.sys.IoError, scene_files.ParseError, data_tables.DataError } {
+    let style = table.style<PlacingStyle>("placing")?
+    let structure_kinds = world_builder.StructureKinds.load(table, structures)?
+    let train = table.style<world_builder.TrainStyle>("train")?
+    let power_line = table.style<world_builder.PowerLineStyle>("power_line")?
+    let works = earthworks.Works.new(table.style<earthworks.Styles>("earthworks")?, items, move creek_shores)?
+    let out = PlacedItems { spot_counts: Map.new() }
+    let taken: Vec<u64> = Vec.filled(style.things.len(), 0)
+    builder.add_structures(structure_kinds, items, ground)?
+    for i in 0..items.len() {
+        let item: view levels.Item = items[i]
+        if item.kind == style.train { builder.add_train_item(train, kinds, items, item, ground)? }
+        if item.kind == style.power_line { builder.add_power_line_item(power_line, item, ground)? }
+        let _ = works.add_item(mut builder, items, item, ground)?
+        if style.things.find_index({ rule => rule.fits(item) }) is .Some(k) {
+            let rule: view ThingRule = style.things[k]
+            let thing = rule.thing_of(kinds, item)?
+            let number = taken[k]
+            taken[k] += 1
+            if thing != "" {
+                let place = world_builder.ThingPlace {
+                    id: item.name.clone(), kind: if rule.object_kind == "" { thing.clone() } else { rule.object_kind.clone() }, thing: thing.clone(), position: item.place(), angle: rule.angle_of(item, number), size: item.size, lift: item.position.y
+                }
+                let one = PlacedItem { item: i, rule: k, number, thing, placed: builder.place_thing(kinds, place, ground)? }
+                add_own(mut builder, item, one)
+                out.things.push(move one)
+            }
+        }
+        for rule in style.spots {
+            if rule.kind != item.kind { continue }
+            let count = rule.lay(mut builder, items, item, structure_kinds.style.angle_step, ground)?
+            out.spot_counts.insert(rule.model.clone(), (out.spot_counts.lookup_str(rule.model) ?? 0) + count)
+        }
+    }
+    out
+}
