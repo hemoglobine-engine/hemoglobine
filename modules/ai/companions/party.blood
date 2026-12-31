@@ -12,6 +12,10 @@ pub struct Companion {
     pub moving: bool = false
     pub pace: Pace = Pace {}
     pub follower: TrailFollower = TrailFollower {}
+    // The game moves this companion itself for now, for example in a climb, a jump, a slide, a vehicle or a rest. `update` leaves the companion alone and keeps the place in the file.
+    pub is_controlled: bool = false
+    // The companion stands in front of this point of the trail, which `add_move` has made. The game plays the climb or the jump and then calls `finish_move`.
+    pub waiting_move: Option<u64> = .None
     priv path: pathfinding.Path = pathfinding.Path {}
 }
 
@@ -21,6 +25,8 @@ pub struct Party {
     pub list: Vec<Companion> = []
     pub trail: pathfinding.WalkedTrail<bool> = pathfinding.WalkedTrail {}
     pub teleport_distance: f32 = 5.0
+    // The leader climbs, jumps or rides. The trail does not grow, until the game calls `add_move` or lets the leader walk again.
+    pub leader_is_controlled: bool = false
     priv formation: Formation<u64> = Formation {}
     priv leader_position: Option<math.Vec2> = .None
 }
@@ -59,6 +65,19 @@ pub fn Party.give_order(mut party: Party, who: u64, order: Order) {
     party.list[n].follower.is_moving = false
 }
 
+// The leader has made a move of this length that the companions cannot walk, for example over a wall. They stop in front of it and wait for the game. A point of the trail holds true for such a move.
+pub fn Party.add_move(mut party: Party, to: math.Vec2, length: f32) { if party.trail.head > 0 { party.trail.add(to, length, true) } }
+
+// The companion has come to the other end of the move and goes on from there.
+pub fn Party.finish_move(mut party: Party, who: u64, at: math.Vec2) {
+    let .Some(n) = party.index_of(who) else { return }
+    party.list[n].position = at
+    party.list[n].is_controlled = false
+    party.list[n].waiting_move = .None
+    party.list[n].path.clear()
+    if party.list[n].follower.next_point(party.trail).is_some() { party.list[n].follower.advance(party.trail) }
+}
+
 pub fn Party.judge_action(mut party: Party, deed: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(by) = party.approval.change_for(deed) else { return out }
@@ -73,19 +92,24 @@ pub fn Party.judge_action(mut party: Party, deed: str) -> Vec<u64> {
 pub fn Party.update<G: interfaces.Navigator>(mut party: Party, mut guide: G, at: math.Vec2, look: math.Vec2, runs: bool, dt: f32) {
     if party.leader_position is .Some(was) { if at.distance(was) > party.teleport_distance { party.teleport_to_leader(at, look) } }
     party.leader_position = .Some(at)
-    party.trail.extend_to(at, false)
+    if !party.leader_is_controlled || party.trail.head == 0 { party.trail.extend_to(at, false) }
     let line = std.mem.replace(mut party.formation, Formation {})
     line.sort_by_distance(1.0) { n => if party.list[n].order == .Hold { 1.0e6 } else { party.list[n].follower.distance_behind(party.trail, party.list[n].position.distance(at)) } }
     party.formation = move line
     let file = FollowQueue.new(party.trail.last().distance + party.trail.last().position.distance(at))
     for i in 0..party.formation.order.len() {
         let n = party.formation.order[i]
+        if party.list[n].order == .Follow { file.take_place() }
+        if party.list[n].is_controlled {
+            if party.list[n].order == .Follow { file.pass(party.list[n].follower) }
+            continue
+        }
         party.list[n].previous_position = party.list[n].position
         party.list[n].moving = false
+        party.list[n].waiting_move = .None
         if party.list[n].order == .Follow {
-            file.slot += 1.0
             party.follow_leader(mut guide, n, file, at, runs, dt)
-            if party.list[n].follower.footprint.is_some() { file.ahead_distance = party.list[n].follower.distance }
+            file.pass(party.list[n].follower)
         }
         if !party.list[n].moving { party.list[n].pace.slow_down(dt) }
     }
@@ -95,7 +119,7 @@ priv fn Party.teleport_to_leader(mut party: Party, at: math.Vec2, look: math.Vec
     party.trail.clear()
     for n in 0..party.list.len() {
         party.list[n].follower.reset()
-        if party.list[n].order == .Hold { continue }
+        if party.list[n].order == .Hold || party.list[n].is_controlled { continue }
         party.list[n].position = position_behind(at, look, n)
         party.list[n].path.clear()
     }
@@ -107,8 +131,10 @@ priv fn Party.follow_leader<G: interfaces.Navigator>(mut party: Party, mut guide
     let off = at.distance(him)
     if party.list[n].follower.is_stale(party.trail) { party.list[n].follower.reset() }
     if party.list[n].follower.footprint.is_none() {
-        let found = party.list[n].follower.find_point(party.config, party.trail, at, goal, DefaultTrailRules {})
-        let .Some(spot) = found else {
+        let place = party.list[n].follower
+        let has_joined = place.find_and_join(mut party.list[n].path, party.trail, party.config, at, goal, DefaultTrailRules {})
+        party.list[n].follower = place
+        if !has_joined {
             let late = off - party.config.spacing * follow_queue.slot
             if late < party.config.start_distance { return }
             let to = party.trail.at(find_target_point(party.trail, goal, 0, { over => over })).position
@@ -116,22 +142,19 @@ priv fn Party.follow_leader<G: interfaces.Navigator>(mut party: Party, mut guide
             if guide.next_step(party.list[n].id, at, to) is .MoveTo(next) { party.list[n].move_to(next, late, dt) }
             return
         }
-        party.list[n].follower.join(spot)
-        party.list[n].path.clear()
     }
     let place = party.list[n].follower
-    let late = place.update_lag(party.trail, party.list[n].path.remaining_length(at), goal)
-    let goes = place.start_moving(late, party.config.start_distance)
-    if goes { let _ = place.extend_path(mut party.list[n].path, party.trail, party.config, at, goal, { _ => false }) }
+    let step = place.follow(mut party.list[n].path, party.trail, party.config, at, goal, party.config.start_distance, DefaultTrailRules {}, false, dt, { is_move => is_move })
     party.list[n].follower = place
-    if !goes { return }
-    if !party.list[n].path.is_active() {
+    if step.state == .Near { return }
+    if step.state == .AtEnd {
         party.list[n].follower.is_moving = false
+        if place.next_point(party.trail) is .Some(next) { if next.step && goal >= next.distance && place.footprint is .Some(on) { party.list[n].waiting_move = .Some(on + 1) } }
         return
     }
-    party.list[n].pace.update(late, off > party.config.catch_up, runs, true, true, dt)
+    party.list[n].pace.update(step.late, off > party.config.catch_up, runs, true, true, dt)
     let next = party.list[n].path.next_point()
-    party.list[n].move_to(next, late, dt)
+    party.list[n].move_to(next, step.late, dt)
     if party.list[n].position == next { party.list[n].path.next_index += 1 }
 }
 
