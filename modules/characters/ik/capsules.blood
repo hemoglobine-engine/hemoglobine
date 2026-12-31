@@ -3,12 +3,31 @@ namespace ik
 @derive(Copy) pub struct Touch { pub depth: f32, pub normal: math.Vec3, pub at_a: math.Vec3, pub at_b: math.Vec3 }
 
 pub fn touch(a: armature.Capsule, b: armature.Capsule, pose: armature.Pose) -> Touch {
-    let ta = pose.global[a.bone.to_u64()]
-    let tb = pose.global[b.bone.to_u64()]
-    let a0 = ta.point(a.a)
-    let a1 = ta.point(a.b)
-    let b0 = tb.point(b.a)
-    let b1 = tb.point(b.b)
+    let (ta, tb) = (pose.global[a.bone.to_u64()], pose.global[b.bone.to_u64()])
+    touch_between(a, ta.point(a.a), ta.point(a.b), b, tb.point(b.a), tb.point(b.b))
+}
+
+// A capsule in the world: its two ends, and the ball around it.
+@derive(Copy) struct Placed { a: math.Vec3, b: math.Vec3, middle: math.Vec3, reach: f32 }
+
+const NOWHERE: Placed = Placed { a: math.Vec3.ZERO, b: math.Vec3.ZERO, middle: math.Vec3.ZERO, reach: 0.0 }
+// More than the rounding of a place within 500 m of the origin.
+priv const ROUNDING: f32 = 1.0e-4
+
+fn Placed.of(own: armature.Capsule, pose: armature.Pose) -> Placed {
+    let bone = pose.global[own.bone.to_u64()]
+    let (a, b) = (bone.point(own.a), bone.point(own.b))
+    Placed { a, b, middle: a.lerp(b, 0.5), reach: a.distance(b) * 0.5 + std.f32.max(own.ra, own.rb) + ROUNDING }
+}
+
+// Two balls that lie farther apart than `margin`. The capsules in them then do too.
+@inline fn Placed.is_clear_of(own: Placed, other: Placed, margin: f32) -> bool {
+    let near = own.reach + other.reach + margin
+    own.middle.distance_sq(other.middle) > near * near
+}
+
+// `touch` of two capsules whose ends in the world are known.
+fn touch_between(a: armature.Capsule, a0: math.Vec3, a1: math.Vec3, b: armature.Capsule, b0: math.Vec3, b1: math.Vec3) -> Touch {
     let (s, t) = body_measure.closest_shares(a0, a1, b0, b1)
     let pa = a0.lerp(a1, s)
     let pb = b0.lerp(b1, t)
@@ -18,37 +37,90 @@ pub fn touch(a: armature.Capsule, b: armature.Capsule, pose: armature.Pose) -> T
     Touch { depth: std.f32.lerp(a.ra, a.rb, s) + std.f32.lerp(b.ra, b.rb, t) - long, normal, at_a: pa, at_b: pb }
 }
 
-// Where a stick that is thicker at one end comes nearest to a point: the share of the way from `a` to `b`.
-priv fn nearest_share(p: math.Vec3, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32) -> f32 {
+// An axis with a radius that grows along it. `lean` is how far the nearest ball lies toward the thick end, for each metre beside the axis.
+@derive(Copy) priv struct Cone { from: math.Vec3, along: math.Vec3, long: f32, lean: f32 }
+
+priv const THIN: f32 = 1.0e-6
+// A ball that lies in the ball of the other end gives the whole shape to the thick end.
+priv const STEEP: f32 = 1.0e6
+
+priv fn Cone.of(a: math.Vec3, b: math.Vec3, ra: f32, rb: f32) -> Cone {
     let line = b.sub(a)
     let long = line.length()
-    if long <= std.f32.max(std.f32.abs(rb - ra), 1.0e-6) { return if rb > ra { 1.0 } else { 0.0 } }
-    let along = p.sub(a).dot(line) / long
-    let aside = p.sub(a).sub(line.scale(along / long)).length()
+    if long <= THIN { return Cone { from: a, along: math.Vec3.ZERO, long: THIN, lean: 0.0 } }
     let slope = (rb - ra) / long
-    std.f32.clamp((along + slope * aside / std.f32.sqrt(1.0 - slope * slope)) / long, 0.0, 1.0)
+    Cone { from: a, along: line.scale(1.0 / long), long, lean: if std.f32.abs(slope) < 1.0 { slope / std.f32.sqrt(1.0 - slope * slope) } else { STEEP * std.f32.signum(slope) } }
+}
+
+// The share of the way along the axis where the shape comes nearest to a point.
+@inline priv fn Cone.share(cone: Cone, p: math.Vec3) -> f32 {
+    let off = p.sub(cone.from)
+    let along = off.dot(cone.along)
+    std.f32.clamp((along + cone.lean * off.sub(cone.along.scale(along)).length()) / cone.long, 0.0, 1.0)
+}
+
+// How near the depth comes to its peak, in metres.
+priv const PEAK: f32 = 1.0e-6
+priv const PEAK_LOOKS: u64 = 48
+
+// Where a depth along an axis is the greatest. It has one peak, so its slope falls from the first end to the second one. The rule of the false place finds the zero of the slope,
+// and the slope times the rest of the way bounds what is still missing.
+fn peak_of(first: f32, slope: f32 -> f32) -> f32 {
+    let at = slope(first)
+    if at == 0.0 { return first }
+    let (low, high) = if at > 0.0 { (first, 1.0f32) } else { (0.0f32, first) }
+    let end = slope(if at > 0.0 { 1.0 } else { 0.0 })
+    if at > 0.0 && end >= 0.0 { return 1.0 }
+    if at < 0.0 && end <= 0.0 { return 0.0 }
+    let (up, down) = if at > 0.0 { (at, end) } else { (end, at) }
+    let share = first
+    let before: f32 = 0.0
+    for look in 0..PEAK_LOOKS {
+        // Beside an edge the slope is almost a step. Every third look halves the way, so that the search ends there too.
+        share = low + (high - low) * if look % 3 == 2 { 0.5 } else { up / (up - down) }
+        let now = slope(share)
+        if std.f32.abs(now) * (high - low) < PEAK { return share }
+        if now > 0.0 {
+            low = share
+            up = now
+            if before > 0.0 { down *= 0.5 }
+        } else {
+            high = share
+            down = now
+            if before < 0.0 { up *= 0.5 }
+        }
+        before = now
+    }
+    share
 }
 
 // `touch` takes the nearest points of the two axes, so it misses a touch at the thick ends of two shapes that come nearer at their thin ends.
 // This one gives the true depth, and the true distance below zero. The solver takes it for `Problem.true_shapes`.
 pub fn true_touch(a: armature.Capsule, b: armature.Capsule, pose: armature.Pose) -> Touch {
     let (ta, tb) = (pose.global[a.bone.to_u64()], pose.global[b.bone.to_u64()])
-    let (a0, a1, b0, b1) = (ta.point(a.a), ta.point(a.b), tb.point(b.a), tb.point(b.b))
+    true_touch_between(a, ta.point(a.a), ta.point(a.b), b, tb.point(b.a), tb.point(b.b), -std.f32.INFINITY)
+}
+
+// A touch that cannot be deeper than `least` comes back as `touch` gives it, without the search.
+fn true_touch_between(a: armature.Capsule, a0: math.Vec3, a1: math.Vec3, b: armature.Capsule, b0: math.Vec3, b1: math.Vec3, least: f32) -> Touch {
+    let near = touch_between(a, a0, a1, b, b0, b1)
+    if a.ra == a.rb && b.ra == b.rb || std.f32.max(a.ra, a.rb) + std.f32.max(b.ra, b.rb) - near.at_a.distance(near.at_b) <= least { return near }
     let way = a1.sub(a0)
-    let (low, high) = (0.0f32, 1.0f32)
-    for _ in 0..HALVINGS {
-        let share = (low + high) * 0.5
+    let wider = a.rb - a.ra
+    let cone = Cone.of(b0, b1, b.ra, b.rb)
+    let long_sq = std.f32.max(way.length_sq(), 1.0e-12)
+    let s = peak_of(std.f32.clamp(near.at_a.sub(a0).dot(way) / long_sq, 0.0, 1.0)) { share =>
         let p = a0.lerp(a1, share)
-        let off = p.sub(b0.lerp(b1, nearest_share(p, b0, b1, b.ra, b.rb)))
-        if (a.rb - a.ra) * off.length() > off.dot(way) { low = share } else { high = share }
+        let off = p.sub(b0.lerp(b1, cone.share(p)))
+        let long = off.length()
+        if long > THIN { wider - off.dot(way) / long } else { 0.0 }
     }
-    let s = (low + high) * 0.5
     let at_a = a0.lerp(a1, s)
-    let t = nearest_share(at_a, b0, b1, b.ra, b.rb)
+    let t = cone.share(at_a)
     let at_b = b0.lerp(b1, t)
     let off = at_a.sub(at_b)
     let long = off.length()
-    let normal = if long > 1.0e-6 { off.scale(1.0 / long) } else { b1.sub(b0).cross(way).try_normalize() ?? math.Vec3.Y }
+    let normal = if long > THIN { off.scale(1.0 / long) } else { b1.sub(b0).cross(way).try_normalize() ?? math.Vec3.Y }
     Touch { depth: std.f32.lerp(a.ra, a.rb, s) + std.f32.lerp(b.ra, b.rb, t) - long, normal, at_a, at_b }
 }
 
