@@ -73,7 +73,8 @@ def pair_matrix(bench):
     return f"{len(lines)} pairs of {len(rig.layers)} layers: {sum(' collide ' in l for l in lines)} collide, {sum(' adjacent ' in l for l in lines)} adjacent, {sum('overlaps' in l for l in lines)} overlap at rest. Shapes moved by {miss * 1000:.3f} mm", "one state for every pair, left and right mirror, old shapes equal"
 
 
-ARM, LEG = ("upperarm", "lowerarm", "hand", "fingers", "thumb"), ("thigh", "calf", "foot")
+# `shoulder` and `upper_thigh` are layers of clothes that John of DWAR wears on these limbs.
+ARM, LEG = ("shoulder", "upperarm", "lowerarm", "hand", "fingers", "thumb"), ("upper_thigh", "thigh", "calf", "foot")
 SOLVER_MARGIN = 0.004  # metres, `margin` of ik.Problem
 CLEAR = 0.005  # metres that all other shapes keep where a pull starts and where it meets its pair: 1 mm more than the solver keeps. No source
 
@@ -722,6 +723,24 @@ def prop_on_hand(bench, prop, frame):
     return name, clip, [shapes.Capsule("hand_r", prop, add(tuple(held["at"]), turned(turn, a)), add(tuple(held["at"]), turned(turn, b)), r, r) for a, b, r in parts]
 
 
+def clear_hold(rig, frame):
+    """The pose of the holding arm turned until what it holds lies free, for the stock of a rifle goes back along the forearm. The prop stays in the hand as
+    the grip says."""
+    dofs = [d for own in ("upperarm_r", "lowerarm_r", "hand_r") for d in rig.bones[rig.index[own]].dofs if d >= 0]
+    worst = lambda own: max(deep for deep, _ in nearest_pairs(rig, own, far=-0.05))
+    choice, best = random.Random(1), (worst(frame), frame)
+    for _ in range(600):
+        if best[0] < -2.0 * SOLVER_MARGIN:
+            break
+        # Half of the tries begin at the best pose so far and turn it a little.
+        near_by, own = choice.random() < 0.5, list(frame)
+        for d in dofs:
+            low, high = rig.dofs[d][2:]
+            own = turned_frame(rig, own, (d,), (best[1][d] + (high - low) * choice.gauss(0.0, 0.1) if near_by else low + (high - low) * choice.random()) - own[d])
+        best = min(best, (worst(own), own))
+    return best[1]
+
+
 def pull_things(bench, name, rig, pairs, frame, holding, limit=None):
     """Every pair with a thing as in C2: the pull must stop with both named, and the clip must keep them apart."""
     bad, told = [], []
@@ -760,9 +779,12 @@ def held_things(bench):
     # Only the hand that holds it is left out.
     layers = [layer for layer in body.layers if layer not in ("hand_r", "fingers_r", "thumb_r")] + ["floor"]
     rig = with_shapes(body, [*capsules, ground(body)], [*body.collide, *((prop, layer) for layer in layers)], [prop, "floor"])
+    frame = clear_hold(rig, frame)
     near = [(round(deep * 1000, 1), pair) for deep, pair in nearest_pairs(rig, frame) if deep > -SOLVER_MARGIN]
     if near:
-        raise Broken(f"the {prop} touches something where the pulls start: {near[:4]}")
+        raise Broken(f"no pose of the right arm keeps the {prop} away from the body: {near[:4]}")
+    bench.rewrite(name, lambda data: write_pose(rig, frame, data, "r"))
+    clip = bench.solved(name)
     wrong, told = pull_things(bench, name, rig, [(prop, layer) for layer in ("torso", "head", "thigh_l", "calf_l", "thigh_r", "lowerarm_l", "hand_l", "floor")], frame, "r")
     bad += wrong
     copy = plant.copy_of(clip)
