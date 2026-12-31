@@ -477,7 +477,7 @@ The file can name the ids of the game in `names`, so that a wrong item or person
 }
 ```
 
-A source with `at` takes the keys of an object or the `id` of each entry of a list, and `*` means each member. A source with `with` takes the nodes of a scene that have this property. A text is an id. Files count from the folder of the dialogue file. The standard kinds are `item`, `person`, `thought`, `skill` and `trait`. A kind without a list is not checked.
+A source with `at` takes the keys of an object or the `id` of each entry of a list, and `*` means each member. A source with `with` takes the nodes of a scene that have this property, or the names of the objects of a level (`.json`) whose `data` has this key. A text is an id. Files count from the folder of the dialogue file. The standard kinds are `item`, `person`, `thought`, `skill` and `trait`. A kind without a list is not checked.
 
 ### Edit talks in the editor
 
