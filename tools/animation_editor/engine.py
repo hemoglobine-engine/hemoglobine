@@ -1,0 +1,180 @@
+"""Rows A11 and R5 to R9: the old actions against the baseline, the clips of the engine, the compiler, the packed app and the clock."""
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+from . import regression
+from .bench import EDITOR, INDEPENDENT, Wrong, row
+from .session import ROOT, Broken, remove_tree
+
+BLOOD = os.environ.get("BLOOD", str(Path.home() / ".blood/bin/blood"))
+COMPILE_SECONDS = 1500  # no source, a full check on a busy Mac
+# What plan 28 changes on purpose in the answers of the old actions. Such a difference is printed and is no fault.
+MEANT = (
+    ("views", "new views (contract, `animation_view`)"), ("values", "sliders with the ranges of the rig (row L1)"), ("shows_controls", "handles on every body (row A12)"),
+    ("Only the human body has handles", "handles on every body (row A12)"), ("Expected -", "sliders with the ranges of the rig (row L1)"), ("The available views are", "new views (contract)"),
+    ("These overlays need the human pose editor", "overlays on every body (row A12)"), ("Choose a joint-key clip first", "`animation_joint` on a human (contract)"),
+)
+
+
+def baseline(bench, script):
+    folder = Path(bench.options.baseline_from)
+    file = folder / "states" / f"{script}.json"
+    if not file.exists():
+        raise Broken(f"no baseline at {file}. Make it with --baseline {folder} and the editor of the old revision")
+    return json.loads(file.read_text())
+
+
+def replayed(bench, scripts):
+    if bench.is_dwar:
+        raise Broken("the baseline is made with the sample hello, so this row runs there")
+    bad, count = [], 0
+    for script in scripts:
+        before = baseline(bench, script)
+        name = f"plan28_{script}"
+        bench.names += [name, "idle", "crouch_idle", "walk_f"]
+        after = regression.record(bench.editor, bench.assets, script)
+        (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
+        count += len(before)
+        for line in regression.difference(before, after):
+            reason = next((why for sign, why in MEANT if f"state {sign} " in line or sign in line and "refusal" in line), "")
+            if reason:
+                bench.note(f"meant, {reason}: {line}"[:300])
+            else:
+                bad.append(f"{script} {line}")
+        # The next script has a library without the clips of this one.
+        for path in list(bench.assets.glob("animation/*/*")) + list(bench.assets.glob("animation/*/*/*")) + list(bench.assets.glob("clip_corrections/*")):
+            if path.is_file() and path.name.split(".")[0] in bench.names:
+                path.unlink()
+        bench.editor.quit()
+        bench.editor.start()
+    if bad:
+        raise Wrong(f"{len(bad)} differences in {count} steps. " + " | ".join(own[:260] for own in bad[:6]))
+    return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {len(bench.notes)} meant differences", "equal"
+
+
+@row("A11", "camera", INDEPENDENT, parts=4)
+def pulls_without_a_grip(bench):
+    return replayed(bench, bench.mine(regression.DRAGS))
+
+
+@row("R5", "old", INDEPENDENT, parts=4)
+def old_actions(bench):
+    return replayed(bench, bench.mine(regression.SCRIPTS))
+
+
+def run(command, log, cwd=ROOT, seconds=COMPILE_SECONDS, **environment):
+    done = subprocess.run(list(map(str, command)), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=seconds, env=dict(os.environ, BLOOD=BLOOD, **environment))
+    Path(log).write_text(done.stdout)
+    return done.returncode, done.stdout
+
+
+def turnstile(options, *command):
+    return [options.turn, *command] if options.turn else list(command)
+
+
+def modules_verdict(root, log):
+    code, text = run([Path(root) / "tools/modules.py"], log, cwd=root)
+    return [f"exit {code}", *text.strip().splitlines()]
+
+
+def studio_check(options, root, log):
+    """The verdict of every built clip of the engine. The program is built through the turnstile and then started by itself, so a compiler never waits for the clips."""
+    studio = Path(root) / "samples/studio"
+    (studio / "out").mkdir(exist_ok=True)
+    code, text = run(turnstile(options, BLOOD, "build", "studio.main", "-o", "samples/studio/out/studio"), f"{log}.build", cwd=root)
+    if code:
+        raise Broken("the studio does not build: " + text.strip()[-300:])
+    code, text = run([studio / "out/studio", "check"], log, cwd=studio)
+    return [f"exit {code}", *text.strip().splitlines()]
+
+
+@row("R6", "clips", INDEPENDENT, parts=2)
+def clips_of_the_engine(bench):
+    if bench.part[0] == 1:
+        old = Path(bench.options.baseline_from) / "verdicts.json"
+        if not old.exists():
+            raise Broken(f"no baseline at {old}")
+        before = json.loads(old.read_text())
+        after = {"modules": modules_verdict(ROOT, bench.out / "modules.txt"), "studio": studio_check(bench.options, ROOT, bench.out / "studio.txt")}
+        (bench.out / "verdicts.json").write_text(json.dumps(after, indent=1))
+        bad = [f"{key}: {line}" for key in before for line in sorted(set(after[key]) ^ set(before[key]))]
+        if bad:
+            raise Wrong(f"{len(bad)} lines differ. " + " | ".join(bad[:8]))
+        return f"{len(before['studio'])} lines of the studio and {len(before['modules'])} of tools/modules.py", "equal to the baseline"
+    studio_check(bench.options, ROOT, bench.out / "studio-for-build.txt") if not (ROOT / "samples/studio/out/studio").exists() else None
+    fresh = bench.out.resolve() / "rebuild"
+    if fresh.exists():
+        remove_tree(fresh)
+    (fresh / "samples/studio").mkdir(parents=True)
+    (fresh / "assets/animation/built").mkdir(parents=True)
+    for source, target in ((ROOT / "assets", fresh / "assets"), (ROOT / "assets/animation", fresh / "assets/animation")):
+        for path in source.iterdir():
+            if path.name not in ("animation", "built"):
+                (target / path.name).symlink_to(path)
+    code, text = run([ROOT / "samples/studio/out/studio", "build"], bench.out / "rebuild.txt", cwd=ROOT / "samples/studio", STUDIO=str(fresh / "samples/studio"))
+    made = sorted((fresh / "assets/animation/built").glob("*.clip"))
+    other = [path.stem for path in made if path.read_bytes() != (ROOT / "assets/animation/built" / path.name).read_bytes()]
+    missing = sorted({path.stem for path in (ROOT / "assets/animation/built").glob("*.clip")} - {path.stem for path in made})
+    remove_tree(fresh)
+    if other or not made:
+        raise Wrong(f"{len(other)} of {len(made)} rebuilt clips have other bytes: {', '.join(other[:20])}. Exit {code}: {text.strip()[-200:]}")
+    bench.note(f"not rebuilt by `studio build`: {len(missing)} clips that other programs make")
+    return f"{len(made)} rebuilt clips have the bytes of the installed ones", "byte for byte"
+
+
+@row("R7", "compiler", INDEPENDENT)
+def compiler(bench):
+    changed = subprocess.run(["git", "diff", "--name-only", "--diff-filter=AM", bench.options.start], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+    blood = [path for path in changed if path.endswith(".blood")]
+    steps = [("check", turnstile(bench.options, BLOOD, "check", ".")), ("editor", turnstile(bench.options, BLOOD, "check", "game_editor.main")), ("modules", [ROOT / "tools/modules.py"]), ("whitespace", ["git", "diff", "--check", bench.options.start])]
+    if blood:
+        steps.insert(2, ("lint", [BLOOD, "lint", *blood]))
+    told, bad = [], []
+    for name, command in steps:
+        code, text = run(command, bench.out / f"r7-{name}.txt")
+        told.append(f"{name} {code}")
+        if code:
+            bad.append(f"{name} gives {code}: {text.strip()[-300:]}")
+    if bad:
+        raise Wrong(" | ".join(bad))
+    return ", ".join(told) + f", {len(blood)} changed .blood files", "all 0"
+
+
+@row("R8", "app", EDITOR)
+def the_packed_app(bench):
+    app = bench.options.app
+    if not app:
+        raise Broken("give the program inside of the app with --app 'out/Hemoglobine Editor.app/Contents/MacOS/…'")
+    command = [sys.executable, ROOT / "tools/animation_editor_check.py", "--project", bench.options.project, "--root", bench.root, "--editor", app, "--rows", "A1,A6,L3,C2", "--first-pairs", "4", "--out", bench.out / "app"]
+    if bench.options.capsules:
+        command += ["--capsules", bench.options.capsules]
+    code, text = run(command, bench.out / "app.txt")
+    lines = [line for line in text.splitlines() if line.startswith(("PASS", "FAIL"))]
+    if code or not lines:
+        raise Wrong(" | ".join(line for line in lines if line.startswith("FAIL"))[:600] or text.strip()[-300:])
+    return f"{len(lines)} rows pass on {app}", "A1, A6, L3 and four pairs of C2 pass"
+
+
+@row("R9", "clock", EDITOR)
+def time_of_a_step(bench):
+    name = bench.add("r9")
+    bench.do("animation_joint", name, "lowerarm_l.flex=70")
+    bench.settle()
+    free, blocked = [], []
+    for text, seen in (("z=-0.02", free), ("x=0.4", blocked)):
+        for _ in range(20):
+            bench.key(name, 2)
+            bench.select(name, "hand_l", "move", "world")
+            steps = bench.editor.animation()["undo_steps"]
+            begin = time.perf_counter()
+            bench.do("animation_move", name, text)
+            seen.append((time.perf_counter() - begin) * 1000)
+            now = bench.settle()["undo_steps"]
+            if now > steps:
+                bench.undo(name, now - steps)
+    return f"measured under load {os.getloadavg()[0]:.0f}: a free step {statistics.median(free):.0f} ms (most {max(free):.0f}), a step into a contact {statistics.median(blocked):.0f} ms (most {max(blocked):.0f}), each with the state in the reply", "decides nothing"
