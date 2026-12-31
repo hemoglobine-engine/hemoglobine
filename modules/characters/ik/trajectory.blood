@@ -100,7 +100,7 @@ fn Band.solve(band: Band, mut x: [f64]) {
         let end = std.num.min(wide, total - base)
         x[k] /= band.h[row + k - base]
         let f = x[k]
-        for j in k - base + 1..end { x[base + j] -= band.h[row + j] * f }
+        add_scaled(mut x, k + 1, band.h, row + k - base + 1, row + end, -f)
     }
     for turn in 0..total {
         let k = total - 1 - turn
@@ -209,6 +209,8 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
     let gap: f32 = 0.0
     let whole = if exact { most * HOLD_TURNS } else { most }
     let progress = [Progress {} for _ in 0..count]
+    let k = 1.0 / (trajectory.step * trajectory.step).to_f64()
+    let weights = [trajectory.smooth.to_f64() * std.f64.sqrt(rig.dofs[d.to_u64()].stiffness.to_f64()) * k * if d < 3 { trajectory.travel.to_f64() } else { 1.0 } for d in solver.free]
     let gaps: Vec<f32> = Vec.filled(count, 0.0)
     let seen: Vec<Seen> = [Seen { com: Vec.filled(n * 3, 0.0), moves: Vec.filled(n * rig.bones.len(), math.Vec3.ZERO), masses: [] } for _ in 0..count]
     let leads = trajectory.leads && trajectory.balance > 0.0 && count > 2
@@ -219,6 +221,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
         for i in 0..band.h.len() { band.h[i] = 0.0 }
         for i in 0..band.g.len() { band.g[i] = 0.0 }
         let sum: f64 = 0.0
+        let is_lost = false
         for t in 0..count {
             rig.apply(frames[t], mut pose)
             system.clear()
@@ -233,19 +236,24 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
             seen[t].masses = rig.mass_points(pose)
             if !leads || turns >= NEAR_TURNS { solver.move_masses(seen[t].masses, mut seen[t].moves) }
             if leads { sum += trajectory.follow(rig, n, seen[t], lead, t, mut band) }
+            // Each term is a square, so the sum only grows. A round that already costs more than the best one is lost, and its half of a `band` is never kept.
+            is_lost = sum > cost
+            if is_lost { break }
         }
         let (first, end) = trajectory.inner(count)
         for t in first..end {
-            sum += trajectory.smoothness(solver, rig, frames, t, mut band)
-            sum += trajectory.support(rig, n, seen, t, if leads { math.Vec3.ZERO } else { debts[t] }, leads && turns < NEAR_TURNS, mut band)
+            is_lost = is_lost || sum > cost
+            if is_lost { break }
+            sum += trajectory.smoothness(solver, weights, frames, t, mut band)
+            sum += trajectory.support(rig, solver.carried, seen, t, if leads { math.Vec3.ZERO } else { debts[t] }, leads && turns < NEAR_TURNS, mut band)
         }
-        if !trajectory.loops && !trajectory.cyclic { for t in [0u64, count - 1] { sum += trajectory.rest(rig, solver, frames, t, seen, mut band) } }
-        if sum <= cost {
+        if !is_lost && !trajectory.loops && !trajectory.cyclic { for t in [0u64, count - 1] { sum += trajectory.rest(rig, solver, frames, t, seen, mut band) } }
+        if !is_lost && sum <= cost {
             let gain = cost - sum
             cost = sum
             for t in 0..count { for i in 0..best[t].len() { best[t][i] = frames[t][i] } }
-            for i in 0..band.h.len() { kept.h[i] = band.h[i] }
-            for i in 0..band.g.len() { kept.g[i] = band.g[i] }
+            // The next step writes `band` anew.
+            std.mem.swap(mut kept, mut band)
             damp = std.f64.max(damp * 0.3, 1.0e-7)
             flat = if gain < std.f64.max(1.0e-5, 1.0e-3 * std.f64.pow(0.5, turns.to_f64())) * (1.0 + cost) { flat + 1 } else { 0 }
         } else {
@@ -294,14 +302,13 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
     Result { cost, rounds, gap, open: move open }
 }
 
-priv fn Trajectory.smoothness(trajectory: Trajectory, solver: Solver, rig: armature.Skeleton, frames: Vec<Vec<f32>>, t: u64, mut band: Band) -> f64 {
+priv fn Trajectory.smoothness(trajectory: Trajectory, solver: Solver, weights: [f64], frames: Vec<Vec<f32>>, t: u64, mut band: Band) -> f64 {
     let n = solver.free.len()
-    let k = 1.0 / (trajectory.step * trajectory.step).to_f64()
     let part: [f64; 3] = [1.0, -2.0, 1.0]
     let sum = 0.0
     for c in 0..n {
         let i = solver.free[c].to_u64()
-        let w = trajectory.smooth.to_f64() * std.f64.sqrt(rig.dofs[i].stiffness.to_f64()) * k * if i < 3 { trajectory.travel.to_f64() } else { 1.0 }
+        let w = weights[c]
         let r = 0.0
         for a in 0..3 {
             let f = beside(t, a, frames.len())
@@ -405,9 +412,10 @@ priv fn Trajectory.stand(trajectory: Trajectory, rig: armature.Skeleton, frames:
     worst
 }
 
-priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: [Seen], t: u64, debt: math.Vec3, only_load: bool, mut band: Band) -> f64 {
+priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, carried: Vec<Vec<u64>>, seen: [Seen], t: u64, debt: math.Vec3, only_load: bool, mut band: Band) -> f64 {
     let points: view Vec<math.Vec3> = trajectory.problems[t].support
     if trajectory.balance <= 0.0 || points.len() == 0 { return 0.0 }
+    let n = carried.len()
     let count = seen.len()
     let now = pressure(rig, seen[beside(t, 0, count)].masses, seen[t].masses, seen[beside(t, 2, count)].masses, trajectory.step)
     let k = 1.0 / (trajectory.step * trajectory.step).to_f64()
@@ -435,26 +443,29 @@ priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u6
     let bones = rig.bones.len()
     let middle: view Seen = seen[t]
     let pulls = [seen[beside(t, 0, count)].masses[b].add(seen[beside(t, 2, count)].masses[b]).sub(middle.masses[b].scale(2.0)).scale(k.to_f32()) for b in 0..bones]
+    let down = [GRAVITY + p.y.to_f64() for p in pulls]
+    let mass = [bone.mass.to_f64() for bone in rig.bones]
     for line in lines {
         if line.2 <= 0.0 { continue }
         let x = line.0.x.to_f64()
         let z = line.0.z.to_f64()
         let w = line.2.to_f64() / GRAVITY
         let up = if now.load > LIGHTEST { x * line.3.x.to_f64() + z * line.3.z.to_f64() } else { 0.0 }
+        let out = [x * p.x.to_f64() + z * p.z.to_f64() for p in middle.masses]
+        let aside = [x * p.x.to_f64() + z * p.z.to_f64() for p in pulls]
         let rows: Vec<Vec<f64>> = []
         for a in 0..3 {
+            let scaled = [m * part[a] for m in mass]
             let own: view Seen = seen[beside(t, a, count)]
             let row: Vec<f64> = Vec.with_capacity(n)
             for i in 0..n {
                 let v = -part[a] * up * own.com[i * 3 + 1]
-                for b in 0..bones {
-                    let mass = rig.bones[b].mass.to_f64()
+                for b in carried[i] {
                     let d = own.moves[i * bones + b]
-                    if mass <= 0.0 || d == math.Vec3.ZERO { continue }
-                    let p = middle.masses[b]
+                    let dy = d.y.to_f64()
                     let along = x * d.x.to_f64() + z * d.z.to_f64()
-                    v += mass * part[a] * (d.y.to_f64() * (x * p.x.to_f64() + z * p.z.to_f64()) - along * p.y.to_f64())
-                    if a == 1 { v += mass * ((GRAVITY + pulls[b].y.to_f64()) * along - (x * pulls[b].x.to_f64() + z * pulls[b].z.to_f64()) * d.y.to_f64()) }
+                    v += scaled[b] * (dy * out[b] - along * middle.masses[b].y.to_f64())
+                    if a == 1 { v += mass[b] * (down[b] * along - aside[b] * dy) }
                 }
                 row.push(w * v)
             }
@@ -509,6 +520,23 @@ priv fn Trajectory.rest(trajectory: Trajectory, rig: armature.Skeleton, solver: 
     sum
 }
 
+// Adds `share` times the entries `from` to `end` of a row, four at a time. Each sum is rounded as it would be alone.
+@inline priv fn add_scaled(mut to: [f64], at: u64, row: [f64], from: u64, end: u64, share: f64) {
+    let four = std.simd.f64x4.splat(share)
+    let j = from
+    let k = at
+    while j + 4 <= end {
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(to, k), std.simd.f64x4.mul(four, std.simd.f64x4.load_slice(row, j))), mut to, k)
+        j += 4
+        k += 4
+    }
+    while j < end {
+        to[k] += share * row[j]
+        j += 1
+        k += 1
+    }
+}
+
 fn Band.add_row(mut band: Band, rows: Vec<Vec<f64>>, t: u64, r: f64) {
     let n = band.n
     let at = [band.row(beside(t, a, band.frames)) for a in 0..3]
@@ -520,7 +548,7 @@ fn Band.add_row(mut band: Band, rows: Vec<Vec<f64>>, t: u64, r: f64) {
             if at[b] < at[a] { continue }
             let first = if a == b { i } else { 0 }
             let to = band.at(at[a] + i, at[b])
-            for j in first..n { band.h[to + j] += va * rows[b][j] }
+            add_scaled(mut band.h, to + first, rows[b], first, n, va)
         }
     } }
 }
@@ -545,15 +573,29 @@ priv fn Trajectory.step_of(trajectory: Trajectory, solver: Solver, rig: armature
             let own = row * wide + row % n
             band.h[own] += damp * (kept.h[own] + 1.0e-3)
         }
+        let held = [row for row in 0..total if fixed[row]]
+        let next_held: u64 = 0
         for row in 0..total {
             let base = row / n * n
             let end = std.num.min(wide, total - base)
+            if !fixed[row] {
+                // Only a fixed joint changes the row of a free one.
+                while next_held < held.len() && held[next_held] <= row { next_held += 1 }
+                let at = next_held
+                while at < held.len() && held[at] < base + end {
+                    let h = band.h[row * wide + held[at] - base]
+                    band.h[row * wide + held[at] - base] = 0.0
+                    if h != 0.0 { x[row] -= h * to[held[at]] }
+                    at += 1
+                }
+                continue
+            }
             for j in row - base..end {
                 let col = base + j
                 let h = band.h[row * wide + j]
-                if fixed[row] || fixed[col] { band.h[row * wide + j] = if col == row { 1.0 } else { 0.0 } }
+                band.h[row * wide + j] = if col == row { 1.0 } else { 0.0 }
                 if col == row || h == 0.0 { continue }
-                if fixed[row] { x[col] -= h * to[row] }
+                x[col] -= h * to[row]
                 if fixed[col] { x[row] -= h * to[col] }
             }
         }
