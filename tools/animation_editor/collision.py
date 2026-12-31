@@ -180,6 +180,9 @@ def way_in(rig, pair, frame, apart):
             if any(deep > -apart[other] + 0.0005 for deep, other in depths if other != pair):
                 break
             if next(deep for deep, other in depths if other == pair) < -BACK:
+                # The joint must be free to go on well into the other shape, or it ends at its limit just before the touch.
+                if pair_depth(rig, turned_frame(rig, start, dofs, by + sign * math.radians(8.0)), pair) < 0.005:
+                    break
                 return {"start": start, "handle": handle, "axis": axis, "degrees": math.degrees(by) + sign * ON}
     return None
 
