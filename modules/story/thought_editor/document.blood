@@ -1,0 +1,303 @@
+namespace thought_editor
+
+// The keys of a thought in the order in which a changed entry gets a new one.
+pub const KEYS: [str; 18] = ["id", "tag", "text", "journal", "when", "what", "from", "to", "count", "if", "again", "skill", "rank", "difficulty", "page", "prop", "at", "talk"]
+priv const NUMBERS: [str; 5] = ["from", "to", "count", "again", "rank"]
+// The keys of the file beside its list.
+pub const FILE_KEYS: [str; 2] = ["noticeMeters", "names"]
+
+// One member of a thought. `value` is JSON text, as the file holds it.
+@derive(Eq) pub struct Field { pub key: str, pub value: str }
+
+// `read` holds the members as they stood in the file. A new entry has none.
+pub struct Entry {
+    pub fields: Vec<Field> = []
+    // False for an entry that is no object. It keeps its text and cannot be edited.
+    pub is_readable: bool = true
+    priv read: Option<Vec<Field>> = .None
+    priv source: str = ""
+    priv before_comma: str = ""
+    priv lead: str = ""
+}
+
+// The file outside of its list, in pieces: bare text, the value of one of the `FILE_KEYS`, and the list itself.
+priv enum Piece { Text(str), Value(str, str), Thoughts }
+
+pub struct Document {
+    pub entries: Vec<Entry> = []
+    // False when the cut pieces do not give back the text of the file. Such a document is not saved.
+    pub is_exact: bool = true
+    priv pieces: Vec<Piece> = []
+    priv tail: str = ""
+    priv indent: str = "    "
+    priv is_lined: bool = true
+}
+
+priv fn is_space(b: u8) -> bool { b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d }
+
+priv fn skip_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn skip_string(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0x22 { return i + 1 }
+        i += if b == 0x5c { 2 } else { 1 }
+    }
+    text.len()
+}
+
+priv fn skip_value(text: str, at: u64) -> u64 {
+    if text.byte(at) == 0x22 { return skip_string(text, at) }
+    let depth: u64 = 0
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0x22 {
+            i = skip_string(text, i)
+            continue
+        }
+        if b == 0x7b || b == 0x5b { depth += 1 }
+        if b == 0x7d || b == 0x5d {
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        if depth == 0 && (is_space(b) || b == 0x2c) { return i }
+        i += 1
+    }
+    i
+}
+
+// The members of the object that begins at `at`: the key, where the value begins and where it ends.
+priv fn members(text: str, at: u64) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let i = skip_space(text, at + 1)
+    while i < text.len() && text.byte(i) != 0x7d {
+        let end = skip_string(text, i)
+        let key = (try std.json.decode<str>("${text[i..end]}")).ok() ?? "${text[i..end]}"
+        let start = skip_space(text, skip_space(text, end) + 1)
+        let last = skip_value(text, start)
+        out.push((key, start, last))
+        i = skip_space(text, last)
+        if i < text.len() && text.byte(i) == 0x2c { i = skip_space(text, i + 1) }
+    }
+    out
+}
+
+priv fn indent_at(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != 0x0a { start -= 1 }
+    let i = start
+    while i < at && (text.byte(i) == 0x20 || text.byte(i) == 0x09) { i += 1 }
+    "${text[start..i]}"
+}
+
+priv fn Document.read_entries(mut document: Document, text: str, begin: u64) -> u64 {
+    let last = begin
+    loop {
+        let comma = skip_space(text, last)
+        if comma >= text.len() { return last }
+        if text.byte(comma) == 0x5d {
+            document.tail = "${text[last..comma]}"
+            return comma
+        }
+        let is_first = last == begin
+        let start = if is_first { comma } else { skip_space(text, comma + 1) }
+        let end = skip_value(text, start)
+        let entry = Entry { source: "${text[start..end]}", is_readable: text.byte(start) == 0x7b }
+        if is_first { entry.lead = "${text[last..start]}" } else {
+            entry.before_comma = "${text[last..comma]}"
+            entry.lead = "${text[comma + 1..start]}"
+        }
+        if entry.is_readable { entry.fields = [Field { key: key.clone(), value: "${text[a..b]}" } for (key, a, b) in members(text, start)] }
+        entry.read = .Some(entry.fields.clone())
+        if is_first {
+            document.indent = indent_at(text, start)
+            document.is_lined = entry.source.contains("\n")
+        }
+        document.entries.push(move entry)
+        last = end
+    }
+    last
+}
+
+pub fn Document.read(text: str) -> Result<Document, str> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("the file is no JSON") }
+    if !(root.get_view("thoughts") is .Some(all) && all.is_array()) { return .Err("the file has no list thoughts") }
+    let document = Document {}
+    let done: u64 = 0
+    let has_list = false
+    for (key, start, end) in members(text, skip_space(text, 0)) {
+        if key == "thoughts" && !has_list {
+            has_list = true
+            document.pieces.push(.Text("${text[done..start + 1]}"))
+            document.pieces.push(.Thoughts)
+            done = document.read_entries(text, start + 1)
+        } else if data_tables.contains_name(FILE_KEYS, key) && document.file_value(key).is_none() {
+            document.pieces.push(.Text("${text[done..start]}"))
+            document.pieces.push(.Value(key.clone(), "${text[start..end]}"))
+            done = end
+        }
+    }
+    document.pieces.push(.Text("${text[done..]}"))
+    document.is_exact = document.text() == text
+    .Ok(document)
+}
+
+pub fn Entry.is_changed(entry: Entry) -> bool { entry.read != .Some(entry.fields.clone()) }
+
+pub fn Entry.value(entry: Entry, key: str) -> Option<str> {
+    for field in entry.fields { if field.key == key { return .Some(field.value.clone()) } }
+    .None
+}
+
+pub fn Entry.has(entry: Entry, key: str) -> bool { entry.fields.any({ field => field.key == key }) }
+
+priv fn words_of(value: std.json.Value) -> Option<Vec<str>> {
+    if value.as_str() is .Some(word) { return .Some([word]) }
+    if !value.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..value.len() { out.push(value.at_view(i)?.as_str()?) }
+    .Some(out)
+}
+
+// The text of a member as a person reads and types it. What has no such form stands there as JSON.
+pub fn Entry.text(entry: Entry, key: str) -> str {
+    let .Some(raw) = entry.value(key) else { return "" }
+    if key == "at" && raw.starts_with("[") && raw.ends_with("]") { return "${raw[1..raw.len() - 1]}".trim() }
+    let .Some(value) = (try { std.json.Value.parse(raw)? }).ok() else { return raw }
+    if key == "if" { return if words_of(value) is .Some(words) { dialogue_editor.conditions_text(words) } else { raw } }
+    value.as_str() ?? raw
+}
+
+pub fn Entry.id(entry: Entry) -> str { entry.text("id") }
+pub fn Entry.kind(entry: Entry) -> str { let kind = entry.text("when"); if kind == "" { "call" } else { kind } }
+
+// The members that a person can set here: those that every thought has, and those that its kind of trigger uses.
+pub fn Entry.field_names(entry: Entry) -> Vec<str> {
+    if !entry.is_readable { return [] }
+    let out: Vec<str> = ["id", "tag", "text", "journal", "when"]
+    for key in thoughts.trigger_keys(entry.kind()) { out.push(key.clone()) }
+    for key in ["if", "skill"] { out.push(key.clone()) }
+    if entry.text("skill") != "" { for key in ["rank", "difficulty"] { out.push(key.clone()) } }
+    out.push("talk")
+    // A member that does not belong here stays in sight, so that the person can take it away.
+    for field in entry.fields { if !out.contains(field.key) { out.push(field.key.clone()) } }
+    out
+}
+
+fn Entry.drop(mut entry: Entry, key: str) { entry.fields.retain({ field => field.key != key }) }
+
+priv fn place_of(key: str) -> u64 {
+    for i in 0..KEYS.len { if KEYS[i] == key { return i } }
+    KEYS.len
+}
+
+fn Entry.put(mut entry: Entry, key: str, value: str) {
+    for i in 0..entry.fields.len() { if entry.fields[i].key == key {
+        entry.fields[i].value = value.clone()
+        return
+    } }
+    let at = entry.fields.find_index({ field => place_of(field.key) > place_of(key) }) ?? entry.fields.len()
+    let _ = (try entry.fields.insert(at, Field { key: key.clone(), value: value.clone() })).ok()
+}
+
+// The JSON text for what a person has typed.
+fn json_of(key: str, text: str) -> Result<str, str> {
+    let words = text.trim()
+    if NUMBERS.any({ name => name == key }) {
+        let value = std.num.parse_f64(words) catch { std.Malformed { .. } => return .Err("$key is a number.") }
+        return .Ok(dialogue_editor.number_text(value))
+    }
+    if key == "at" {
+        let parts = [part.trim() for part in words.replace("[", "").replace("]", "").split(",")]
+        if parts.len() != 2 { return .Err("at is two numbers in metres, such as 12, 30.5.") }
+        let numbers: Vec<str> = []
+        for part in parts { numbers.push(dialogue_editor.number_text(std.num.parse_f64(part) catch { std.Malformed { .. } => return .Err("at is two numbers in metres, such as 12, 30.5.") })) }
+        return .Ok("[${std.text.join(numbers, ", ")}]")
+    }
+    if key == "if" {
+        let list = dialogue_editor.parse_conditions(words)
+        if list.len() == 1 { return .Ok(std.json.encode(list[0])) }
+        return .Ok("[${std.text.join([std.json.encode(word) for word in list], ", ")}]")
+    }
+    .Ok(std.json.encode(if key == "text" || key == "journal" || key == "tag" { text.clone() } else { words }))
+}
+
+pub fn Document.entry_text(document: Document, index: u64) -> str {
+    let entry: view Entry = document.entries[index]
+    if !entry.is_readable || !entry.is_changed() { return entry.source.clone() }
+    let is_lined = if entry.source == "" { document.is_lined } else { entry.source.contains("\n") }
+    let rows = ["${std.json.encode(field.key)}: ${field.value}" for field in entry.fields]
+    if !is_lined { return "{ ${std.text.join(rows, ", ")} }" }
+    "{\n${std.text.join(["${document.indent}  $row" for row in rows], ",\n")}\n${document.indent}}"
+}
+
+pub fn Document.file_value(document: Document, key: str) -> Option<str> {
+    for piece in document.pieces { if piece is .Value(name, value) { if name == key { return .Some(value.clone()) } } }
+    .None
+}
+
+fn Document.set_file_value(mut document: Document, key: str, value: str) {
+    for i in 0..document.pieces.len() { if document.pieces[i] is .Value(name, _) { if name == key {
+        document.pieces[i] = .Value(key.clone(), value.clone())
+        return
+    } } }
+    // A new member begins the file, right behind its first brace.
+    let .Text(first) = document.pieces[0].clone() else { return }
+    let open = skip_space(first, 0) + 1
+    document.pieces[0] = .Text(",${first[open..]}")
+    let _ = (try document.pieces.insert(0, .Value(key.clone(), value.clone()))).ok()
+    let _ = (try document.pieces.insert(0, .Text("${first[..open]}\n  ${std.json.encode(key)}: "))).ok()
+}
+
+pub fn Document.text(document: Document) -> str {
+    let out = ""
+    for piece in document.pieces { match piece {
+        .Text(text) => out.push(text)
+        .Value(_, value) => out.push(value)
+        .Thoughts => {
+            for i in 0..document.entries.len() {
+                let entry: view Entry = document.entries[i]
+                if i > 0 { out.push("${entry.before_comma},") }
+                out.push(if entry.lead == "" && document.is_lined && entry.source == "" { "\n${document.indent}" } else { entry.lead.clone() })
+                out.push(document.entry_text(i))
+            }
+            out.push(if document.tail == "" && document.is_lined && !document.entries.is_empty() && document.entries.any({ entry => entry.source == "" }) { "\n  " } else { document.tail.clone() })
+        }
+    } }
+    out
+}
+
+pub fn Document.ids(document: Document) -> Vec<str> { [entry.id() for entry in document.entries] }
+pub fn Document.index_of(document: Document, id: str) -> Option<u64> { document.entries.find_index({ entry => entry.id() == id }) }
+
+// The files of a project that hold thoughts, from its folder on.
+pub fn find_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for prefix in ["", "assets/"] {
+        let entries = std.sys.Fs.list("$folder/$prefix") catch { std.sys.IoError { .. } => continue }
+        let names = [e.name.clone() for e in entries if e.kind != .Dir && e.name.ends_with(".json")]
+        names.sort()
+        for name in names {
+            let .Some(file) = (try { data_tables.read_json("$folder/$prefix$name")? }).ok() else { continue }
+            if file.is_object() && file.get_view("thoughts") is .Some(list) && list.is_array() { out.push("$prefix$name") }
+        }
+    }
+    out
+}
+
+// The ids of the talks of a project. Empty when it has none, and then nobody checks them.
+pub fn find_talks(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for path in dialogue_editor.find_files(folder) {
+        let .Some(file) = (try { data_tables.read_json("$folder/$path")? }).ok() else { continue }
+        if file.get_view("talks") is .Some(talks) { for id in data_tables.object_keys(talks) { out.push(id.clone()) } }
+    }
+    out
+}

@@ -40,7 +40,7 @@ A group holds modules of one subject. It says nothing about which module may use
 | `modules/battle/` | `combat`, `waves`, `traps`, `turns`, `command_queue`, `fog_of_war`, `fog_of_war_view`, `scope`, `scope_view` |
 | `modules/survival/` | `health`, `needs`, `stats`, `rest`, `status_effects` |
 | `modules/items/` | `inventory`, `item_condition`, `dropped_items`, `loot`, `crafting`, `gathering`, `interaction` |
-| `modules/story/` | `dialogue`, `dialogue_editor`, `talks`, `quests`, `barks`, `journal`, `thoughts`, `map`, `cutscenes` |
+| `modules/story/` | `dialogue`, `dialogue_editor`, `talks`, `quests`, `barks`, `journal`, `thoughts`, `thought_editor`, `map`, `cutscenes` |
 
 ## Tables
 
@@ -61,7 +61,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads, and reads the ids of a game as its own enums. `TableFile` holds one parsed file for several readers | |
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, a pointer that a stick moves, a button that tells a tap from a hold, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
-| `geometry` | Small maths that all modules share: angles and directions, a turn with a limit, the point of the compass, cells around a centre in a spiral, ranges, interpolation, smooth steps | |
+| `geometry` | Small maths that all modules share: angles and directions, a turn with a limit, the point of the compass, cells around a centre in a spiral, the rotation of a thing that lies on a slope, ranges, interpolation, smooth steps | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping by polygons and boxes, soft lines with few points, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup, the points of an arc, a spiral, a rounded rectangle and an SVG path, places at an even distance along a line, a line that sways to its sides, and lines that hatch a polygon. `cover_strip` gives a strip that covers shapes with fewer empty pixels than their box | |
 | `format` | Display names, letters for a number, lists of words, path components, numbers, distances, durations, ages and clock times | |
 | `checksum` | 64-bit FNV-1a for checking file contents, and `StateHash`, which takes the numbers of a state and gives one number for all of them | `interfaces` |
@@ -234,6 +234,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
 | `journal` | Journal entries that the game adds or the player writes, edits and crosses out, changes since a version, and offers that wait for an answer | |
 | `thoughts` | Thoughts of the player's character from a file: a tag, a text and the words for the journal, and what brings each one, a ground, an hour, an event with a count, a thing in sight or a condition, with a skill check and a time until it comes again. They wait for a quiet moment as offers of `journal`, and a thought can start a talk. A name that the game does not know is an error | `barks`, `data_tables`, `dialogue`, `journal` |
+| `thought_editor` | The work of a person on a file of `thoughts`, without a window: the file cut into its entries so that an entry that nobody changed keeps its bytes, the fields that each kind of trigger uses, edits with undo, the checks of the parser for each entry, and a preview that says which thought comes when the hour, the ground, an event or a thing in sight changes, and why another one stays away | `barks`, `data_tables`, `dialogue`, `dialogue_editor`, `journal`, `thoughts` |
 | `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil. `Scope.skyline_pitch` gives the pitch that shows the skyline | `camera`, `camera_rig`, `geometry` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
@@ -493,6 +494,50 @@ A dialogue file of the project opens from the list **Files** at the left of the 
 - `tools/check_dialogue.sh [FOLDER or FILE]` prints the same problems in a shell. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
 
 The tab reads the keys of `dialogue.Story`. A game that reads its talks with a parser of its own has other keys, and the tab does not open its file.
+
+## Thoughts
+
+A thought is a short text that comes to the character of the player: a tag, a text, and the words that go into the journal when the player keeps it. `thoughts.Thoughts.load` reads them from a file:
+
+```json
+{
+  "noticeMeters": 15,
+  "names": { "surfaces": ["grass", "snow"], "events": ["catch"], "skills": ["keen"], "maxText": 140 },
+  "thoughts": [
+    { "id": "snow", "tag": "snow", "text": "Snow slows me down.", "journal": "Every step is loud.", "when": "ground", "what": "snow" },
+    { "id": "third", "tag": "fish", "text": "Three already.", "journal": "Good water.", "when": "event", "what": "catch", "count": 3 },
+    { "id": "sign", "tag": "sign", "text": "An old sign.", "journal": "Somebody kept this road.", "when": "notice", "prop": "Sign3", "skill": "keen", "rank": 2 }
+  ]
+}
+```
+
+| `when` | Fields | It comes |
+|---|---|---|
+| `ground` | `what`, `count`, `again` | when the person steps on this ground |
+| `hour` | `from`, `to`, `count`, `again` | when this part of the day begins. It can go over midnight |
+| `event` | `what`, `count`, `again` | when the game sends this event, or at the `count`th time |
+| `notice` | `page`, and `prop` or `at` | once, within `noticeMeters` of a thing, or of a place `[x, z]` in metres |
+| `condition` | `again` | when `if` and the skill turn true |
+| none | `again` | when the game or a talk calls it |
+
+Each thought can have `if` with conditions as in a talk, a `skill` with a `rank` or a `difficulty`, and a `talk` that starts with it. `again` is the time until it may come once more, in the unit of `barks.Context.time`. Without it a thought comes once.
+
+- The game gives `thoughts.Names`: its surfaces, events, skills, pages, things, talks and difficulties, the bonus that stands in for the dice, and the most letters of each text. The file can hold the same in `names`, for the editor and the check. A wrong name is an error, and so is a difference between the two. A list that neither gives is not checked.
+- `update` takes a `barks.Context`, the ranks in the order of `Names.skills` and a function that gives the value behind a name. `send_event` and `call` take the same. A new thought waits for a quiet moment (`can_show`) and then goes into `journal.Offers` by its index.
+- `place_things` says where the things of a page stand, and gives back the names that are not there. `move_thing` follows a thing that moves.
+- `pending_talks` holds the talks that the thoughts have started. The game takes them out.
+- `keep` turns an offer into an entry of the journal. `open_ids` and `restore_offers` save the offers by their ids, and `save_state` and `restore` do the rest.
+- `hud.Banner.draw_styled` shows the tag of a new thought in the look that the game gives with `hud.BannerStyle`.
+
+### Edit thoughts in the editor
+
+A JSON file with a list `thoughts`, in the folder of the project or in its folder `assets`, opens from the list **Files** as a tab in the middle. The list **Thoughts** at the left and the table in the middle show every thought with what brings it. The filter looks through all fields. The inspector shows the texts, the trigger with only the fields that this kind uses, the condition and the talk. **File** holds `noticeMeters` and `names`.
+
+- Where the file names what a field can hold, the field is a menu. The menu of **Starts talk** has the talks of the project.
+- Another kind of trigger drops the fields that it does not use. Undo brings them back.
+- **Play** sets the hour, the ground, what is in sight and whether the moment is quiet, and sends events. Each step names the thoughts that come, and why another one stays away. The ranks and the values stand at the right.
+- Save refuses while the parser finds an error or the file has changed on disk. An entry that nobody changed keeps its bytes.
+- `tools/check_thoughts.sh [FOLDER or FILE]` prints the same problems in a shell. Its exit code is 0 without an error, 1 with one and 2 when it cannot check. With a folder it also checks the talks.
 
 ## Quests
 

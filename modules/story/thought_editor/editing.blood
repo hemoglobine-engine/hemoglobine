@@ -1,0 +1,140 @@
+namespace thought_editor
+
+pub const UNDO_STEPS: u64 = 300
+priv const MISSING: str = "There is no such thought."
+priv const UNREADABLE: str = "This entry is no object. Change the file in a text editor."
+
+pub struct Editing {
+    pub document: Document
+    priv original: str
+    priv undone: Vec<Document> = []
+    priv redone: Vec<Document> = []
+    // Thoughts that were made here and still have the id that they got. Their id follows their tag.
+    priv made: Vec<str> = []
+    pub is_changed: bool = false
+}
+
+pub fn Editing.open(text: str) -> Result<Editing, str> {
+    match Document.read(text) { .Err(reason) => .Err(reason), .Ok(document) => .Ok(Editing { document, original: text.clone() }) }
+}
+
+pub fn Editing.history_counts(editing: Editing) -> (u64, u64) { (editing.undone.len(), editing.redone.len()) }
+
+priv fn Editing.compare(mut editing: Editing) { editing.is_changed = editing.document.text() != editing.original }
+
+priv fn Editing.remember(mut editing: Editing) {
+    editing.undone.push(editing.document.clone())
+    if editing.undone.len() > UNDO_STEPS { let _ = (try editing.undone.remove(0)).ok() }
+    editing.redone.clear()
+}
+
+pub fn Editing.undo(mut editing: Editing) -> bool {
+    let .Some(previous) = (try editing.undone.pop()).ok() else { return false }
+    editing.redone.push(std.mem.replace(mut editing.document, move previous))
+    editing.compare()
+    true
+}
+
+pub fn Editing.redo(mut editing: Editing) -> bool {
+    let .Some(next) = (try editing.redone.pop()).ok() else { return false }
+    editing.undone.push(std.mem.replace(mut editing.document, move next))
+    editing.compare()
+    true
+}
+
+priv fn Editing.other_ids(editing: Editing, index: u64) -> Vec<str> { [editing.document.entries[i].id() for i in 0..editing.document.entries.len() if i != index] }
+
+// An empty text takes an optional member away. A new kind of trigger drops the members that it does not use.
+pub fn Editing.set_field(mut editing: Editing, index: u64, key: str, text: str) -> Option<str> {
+    if index >= editing.document.entries.len() { return .Some(MISSING) }
+    let entry = editing.document.entries[index].clone()
+    if !entry.is_readable { return .Some(UNREADABLE) }
+    if !entry.field_names().contains(key) { return .Some("There is no field $key here.") }
+    let words = text.trim()
+    let old = entry.id()
+    if key == "id" {
+        if words == "" || words.contains(" ") { return .Some("An id holds no space and is not empty.") }
+        if editing.other_ids(index).contains(words) { return .Some("Another thought has the id $words.") }
+    }
+    if key == "when" {
+        if !data_tables.contains_name(thoughts.KINDS, words) { return .Some("The triggers are ${std.text.join(thoughts.KINDS.to_vec(), ", ")}.") }
+        let used = thoughts.trigger_keys(words)
+        for name in thoughts.TRIGGER_KEYS { if !used.contains(name) { entry.drop(name) } }
+        // The names of grounds and events have nothing in common.
+        if words != entry.kind() { entry.drop("what") }
+    }
+    if words == "" && !["tag", "text", "journal"].contains(key) || key == "when" && words == "call" {
+        entry.drop(key)
+        if key == "skill" { for name in ["rank", "difficulty"] { entry.drop(name) } }
+    } else {
+        match json_of(key, text) { .Err(reason) => return .Some(reason), .Ok(value) => entry.put(key, value) }
+        for (one, other) in [("prop", "at"), ("at", "prop"), ("rank", "difficulty"), ("difficulty", "rank")] { if key == one { entry.drop(other) } }
+    }
+    if key == "tag" && editing.made.contains(old) {
+        let base = dialogue_editor.slug(words, 3)
+        if base != "" {
+            let id = dialogue_editor.free_id(base, editing.other_ids(index))
+            entry.put("id", std.json.encode(id))
+            editing.made.push(id)
+        }
+    }
+    if key == "id" { editing.made.retain({ name => name != old }) }
+    if entry.fields == editing.document.entries[index].fields { return .None }
+    editing.remember()
+    editing.document.entries[index] = move entry
+    editing.compare()
+    .None
+}
+
+pub fn Editing.set_file_value(mut editing: Editing, key: str, text: str) -> Option<str> {
+    let words = text.trim()
+    if !data_tables.contains_name(FILE_KEYS, key) { return .Some("The file has no field $key.") }
+    let value = std.json.Value.parse(words) catch { std.json.Bad { .. } => return .Some(if key == "names" { "names must be an object." } else { "$key is a number." }) }
+    if key == "names" && !value.is_object() { return .Some("names must be an object.") }
+    if key != "names" && value.as_f64().is_none() { return .Some("$key is a number.") }
+    if editing.document.file_value(key) == .Some(words) { return .None }
+    editing.remember()
+    editing.document.set_file_value(key, words)
+    editing.compare()
+    .None
+}
+
+priv fn Editing.insert(mut editing: Editing, at: u64, move entry: Entry) {
+    editing.remember()
+    // The first entry has no comma, so its neighbour takes over how the others stand apart.
+    if at == 0 && !editing.document.entries.is_empty() { entry.lead = editing.document.entries[0].lead.clone() }
+    let _ = (try editing.document.entries.insert(at, move entry)).ok()
+    editing.compare()
+}
+
+priv fn Document.gap(document: Document) -> str { if document.entries.is_empty() { "" } else { document.entries[document.entries.len() - 1].lead.clone() } }
+
+// Gives back the index of the new thought.
+pub fn Editing.add(mut editing: Editing) -> u64 {
+    let id = dialogue_editor.free_id("thought", editing.document.ids())
+    let entry = Entry { lead: editing.document.gap() }
+    entry.put("id", std.json.encode(id))
+    for key in ["tag", "text", "journal"] { entry.put(key, "\"\"") }
+    editing.made.push(id)
+    let at = editing.document.entries.len()
+    editing.insert(at, move entry)
+    at
+}
+
+pub fn Editing.duplicate(mut editing: Editing, index: u64) -> Result<u64, str> {
+    if index >= editing.document.entries.len() { return .Err(MISSING) }
+    let from: view Entry = editing.document.entries[index]
+    if !from.is_readable { return .Err(UNREADABLE) }
+    let entry = Entry { fields: from.fields.clone(), lead: editing.document.gap() }
+    entry.put("id", std.json.encode(dialogue_editor.free_id(from.id(), editing.document.ids())))
+    editing.insert(index + 1, move entry)
+    .Ok(index + 1)
+}
+
+pub fn Editing.remove(mut editing: Editing, index: u64) -> Option<str> {
+    if index >= editing.document.entries.len() { return .Some(MISSING) }
+    editing.remember()
+    let _ = (try editing.document.entries.remove(index)).ok()
+    editing.compare()
+    .None
+}
