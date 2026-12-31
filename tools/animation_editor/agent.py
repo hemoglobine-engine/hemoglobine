@@ -1,6 +1,8 @@
 """Rows M: what an agent can do without a mouse."""
 import json
 import re
+import threading
+import time
 
 from .bench import EDITOR, MIXED, Wrong, python, row
 from .coverage import BOOK, rows_of
@@ -71,7 +73,9 @@ def a_motion_from_nothing(bench):
     name = bench.add("m3")
     start = bench.bytes(name)
     begun = bench.settle()["undo_steps"]
-    for joint, handle, action, text in (("hand_r", "move", "animation_move", "xyz=0,0.12,-0.15"), ("lowerarm_r", "turn", "animation_turn", "flex=15"), ("spine", "turn", "animation_turn", "twist=10"), ("foot_l", "move", "animation_move", "y=0.04")):
+    # Both feet stay where they stand. A foot in the air needs the weight on the other one first, and then the motion would be about balance. Both arms
+    # move, because a limb that stands still in a body that moves is a fault (row C10).
+    for joint, handle, action, text in (("hand_r", "move", "animation_move", "xyz=0.05,0.12,-0.15"), ("lowerarm_r", "turn", "animation_turn", "flex=15"), ("spine", "turn", "animation_turn", "twist=10"), ("upperarm_l", "turn", "animation_turn", "side=25")):
         bench.select(name, joint, handle, "world" if handle == "move" else "local")
         bench.do(action, name, text)
         bench.settle()
@@ -100,3 +104,57 @@ def a_motion_from_nothing(bench):
     if bench.bytes(name) != start:
         raise Wrong(f"{steps} undos do not give the start bytes")
     return f"{steps} edits by actions, {', '.join(codes)}, sheet {file}, {steps} undos to the start bytes. The file goes when the group ends", "works without a mouse, and nothing stays"
+
+
+@row("X1", "answers", EDITOR)
+def every_action_is_answered(bench):
+    """Not a row of the plan: actions that follow each other without a pause, during a pull, during a solve and after an undo. Each must be answered, by the
+    state or by a refusal, and none may leave the editor unable to answer the next."""
+    from .session import Editor
+    name = bench.add("x1", extend=2)
+    second = Editor(bench.editor.program, bench.editor.root, bench.out, name="second")
+    second.connect(bench.editor.address)
+    slowest, count, refused, waits = (0.0, ""), 0, {}, []
+
+    def send(action, text=""):
+        nonlocal slowest, count
+        begin = time.monotonic()
+        try:
+            bench.editor.do(action, name, text)
+        except Refused as problem:
+            refused[str(problem)] = refused.get(str(problem), 0) + 1
+        count += 1
+        slowest = max(slowest, (time.monotonic() - begin, f"{action} {text}"))
+
+    def watch(done):
+        while not done.is_set():
+            begin = time.monotonic()
+            second.state()
+            waits.append(time.monotonic() - begin)
+            time.sleep(0.05)
+
+    done = threading.Event()
+    other = threading.Thread(target=watch, args=(done,), daemon=True)
+    other.start()
+    # A pull into the body, one that is free, turns, and the same with an undo, a redo, another key, another joint, a check or a value right behind them.
+    pulls = [("hand_l", "animation_move", "x=0.4"), ("hand_l", "animation_move", "z=-0.05"), ("pelvis", "animation_move", "y=-0.05"), ("foot_l", "animation_move", "y=0.05"), ("upperarm_l", "animation_turn", "side=-60"), ("spine", "animation_turn", "flex=30"), ("lowerarm_r", "animation_turn", "flex=20")]
+    behind = [("animation_undo", ""), ("animation_redo", ""), ("animation_key", "3"), ("animation_select", ""), ("animation_check", ""), ("animation_value", "bend=5"), ("animation_time", "0.2"), ("animation_key", "extend"), ("animation_undo", ""), ("animation_undo", "")]
+    try:
+        for number, (joint, action, text) in enumerate(pulls * 3):
+            send("animation_key", "2")
+            send("animation_select", joint)
+            send(action, text)
+            send(*behind[number % len(behind)])
+            send(action, text)
+            send(*behind[(number + 3) % len(behind)])
+    finally:
+        done.set()
+        other.join(200)
+    state = bench.settle()
+    waits.sort()
+    second.connection.close()
+    for text, times in refused.items():
+        bench.note(f"{times} x '{text}'")
+    if other.is_alive() or state["status"] not in ("Solved", "Approved", "Not solved"):
+        raise Wrong(f"after {count} actions the editor is {state['status']}, and the second reader {'waits' if other.is_alive() else 'is done'}")
+    return f"{count} actions without a pause, all answered, {sum(refused.values())} refused, the slowest {slowest[0]:.1f} s ({slowest[1]}). `state` for a second reader: middle {waits[len(waits) // 2] * 1000:.0f} ms, most {waits[-1]:.1f} s, {len(waits)} reads. Then {state['status']}", "every action gets an answer, and the clip settles"

@@ -243,12 +243,14 @@ def illegal_file(bench):
     bench.key(name, 2)
     state = bench.select(name, "foot_l", "turn", "local")
     shown = value_of(state, "flex")
-    lines = " ".join([state["error"], *state["issues"], *(f["text"] for f in state["faults"]), str(bench.editor.state().get("problems"))])
+    lines = [state["error"], *state["issues"], *(f["text"] for f in state["faults"])]
+    # The ankle by either name together with its limit. That a toe misses its place because of the ankle says nothing about the file.
+    named = [line for line in lines if re.search(r"foot_l\.flex|left ankle", line, re.I) and re.search(r"limit|range", line, re.I)]
     if shown > bench.rig().handle_range("foot_l", "flex")[1] + TURN_SLACK:
         raise Wrong(f"the stage shows {shown:.1f} degrees")
-    if not re.search(r"foot_l|left ankle|ankle|left foot", lines, re.I):
-        raise Wrong(f"it shows {shown:.1f} degrees, and Problems does not name the foot: {lines[:200]}")
-    return f"shows {shown:.1f} degrees, Problems: {next((l for l in [state['error'], *state['issues'], *(f['text'] for f in state['faults'])] if l), lines)[:120]}", "a legal pose and a line in Problems"
+    if not named:
+        raise Wrong(f"it shows {shown:.1f} degrees, and Problems does not say that the ankle of the file is past its limit: {lines[:3]}")
+    return f"shows {shown:.1f} degrees, Problems: '{named[0]}'", "a legal pose and a line in Problems"
 
 
 @row("L10", "gates", MIXED)

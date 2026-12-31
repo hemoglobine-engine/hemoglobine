@@ -59,10 +59,11 @@ def three_and_three(bench):
 def no_step_for_a_blocked_pull(bench):
     name = bench.add("u2")
     told = []
-    state = bench.select(name, "calf_l", "turn", "local")
-    bench.turn(name, "flex=-200")
+    # The neck: nothing is near the head on this way, so the end of the range comes before any contact.
+    bench.select(name, "neck", "turn", "local")
+    bench.turn(name, "twist=200")
     before, steps = bench.bytes(name), bench.settle()["undo_steps"]
-    state = bench.turn(name, "flex=-10")
+    state = bench.turn(name, "twist=10")
     if state["blocked_by"] != "limit" or state["undo_steps"] != steps or bench.bytes(name) != before:
         raise Wrong(f"at the limit: blocked by '{state['blocked_by']}', {state['undo_steps'] - steps} new steps, {'the same' if bench.bytes(name) == before else 'other'} bytes")
     told.append(f"limit: '{state['blocked_reason']}'")
