@@ -922,7 +922,7 @@ def keys_of_a_hold(thing, way):
 
 def picture_of_a_hold(bench, name, case, time):
     """The right hand on its thing from its own side, with the shapes of the body, for the eye of a person."""
-    bench.do("animation_view", name, "hand_r")
+    bench.editor.do("animation_view", "hand_r")  # this action takes the view as its name
     bench.do("animation_time", name, f"{time:g}")
     if not bench.editor.animation().get("shows_body_shapes"):
         bench.do("animation_wall_shapes", name, "body")
