@@ -264,5 +264,3 @@ def time_of_a_step(bench):
         slow = max(own, key=lambda row: row[2])
         parts.append(f"{label}: work {statistics.median(row[2] for row in own):.0f} ms in the middle, at most {slow[2]:.0f} ({slow[3]}), clock at most {max(row[1] for row in own):.0f} ms")
     return f"measured under load {os.getloadavg()[0]:.0f}, {'; '.join(parts)}", "decides nothing"
-
-

@@ -305,4 +305,3 @@ def box_sticks(shape):
     count = max(int(math.ceil((wide - deep) / max(deep, 1e-4))), 0)
     offsets = [0.0] if count == 0 else [(wide - deep) * (2.0 * i / count - 1.0) for i in range(count + 1)]
     return [(add(a, scale(way, x)), add(b, scale(way, x)), deep) for x in offsets]
-
