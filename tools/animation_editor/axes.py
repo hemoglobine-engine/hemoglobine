@@ -3,7 +3,7 @@ import json
 import math
 
 from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, degrees_between, near, row, value_of
-from .rig import about, add, dot, length, scale, sub, times, turned, unit
+from .rig import about, add, dot, length, mirrored, scale, sub, times, turned, turned_frame, unit
 from .session import Refused
 
 WORLD = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
@@ -19,9 +19,12 @@ TURN_SLACK = 0.1  # degrees, plan 28 row A6
 CONTROLS = {"hand": "hand_l", "elbow": "lowerarm_l", "foot": "foot_r", "hips": "pelvis", "look": "look"}
 
 
-def key_goal(source, kind, at=1):
+def key_goal(source, kind, posture, at=1):
     """The numbers of the goal that a control writes, as they count at a key: the last key up to it that names them."""
     found = {}
+    if kind == "foot":  # a foot that no key names stands where the posture of the style puts it
+        x, z = next(own["at"] for own in posture["feet"] if own["foot"] == "r")
+        found = {"x": x, "z": z, "y": 0.0}
     for key in source["keys"][:at + 1]:
         if kind == "look" and key.get("look"):
             found = dict(zip("xyz", key["look"]["at"]))
@@ -38,13 +41,32 @@ def key_goal(source, kind, at=1):
     return found
 
 
+def arms_out(bench, name):
+    """Both arms away from the legs, at both keys, so that a hand has room on every side and lowered hips do not bring the thighs to the thumbs."""
+    for key in (1, 2):
+        bench.key(name, key)
+        for text in ("upperarm_l.side=30", "upperarm_r.side=30", "lowerarm_l.flex=30", "lowerarm_r.flex=30"):
+            bench.do("animation_joint", name, text)
+            bench.settle()
+
+
+def site_place(rig, pose, name):
+    """The place of a site and the turn of its bone. The file names the left ones only."""
+    right = name.endswith("_r")
+    site = next(own for own in rig.data["sites"] if own["name"] == (name[:-1] + "l" if right else name))
+    at = (-site["at"][0], *site["at"][1:]) if right else tuple(site["at"])
+    i = rig.index[mirrored(site["bone"]) if right else site["bone"]]
+    # The places of the file are those of the standing body.
+    return add(pose[0][i], turned(pose[1][i], sub(at, rig.bones[i].rest))), pose[1][i]
+
+
 def limb_place(bench, name, kind, moment):
-    """Where a control is in the clip that the game would get."""
+    """Where the thing that a control pulls is in the clip that the game would get, and the turn of the bone that it sits on. The control of a hand is its palm."""
     rig, clip = bench.rig(), bench.solved(name)
     pose = places, turns = rig.pose(*clip.at(moment))
-    if kind == "look":
-        return eye_place(rig, pose)
-    i = rig.index[{"hand": "hand_l", "elbow": "lowerarm_l", "foot": "foot_r", "hips": "pelvis"}[kind]]
+    if kind in ("hand", "look"):
+        return site_place(rig, pose, "palm_l" if kind == "hand" else rig.data.get("eye", "eye"))
+    i = rig.index[CONTROLS[kind]]
     return places[i], turns[i]
 
 
@@ -75,85 +97,153 @@ def handles_of_the_rig(bench):
 
 
 def move_grid(bench, local):
-    """Moves each control along each axis of one space, and compares what the source holds afterwards."""
+    """Moves each control along each axis of one space, and compares what the source or the clip holds afterwards."""
     name = bench.add("a4" if local else "a3")
-    # One foot is off the ground and the hips are lowered, so that every control can go both ways.
-    bench.do("animation_value", name, "crouch=0.15")
-    bench.settle()
+    arms_out(bench, name)
+    posture = json.loads((bench.assets / "animation/style.json").read_text())["postures"][0]
     moment = bench.editor.animation()["key_times"][1]
-    bad, done = [], 0
+    rig, bad, done = bench.rig(), [], 0
+    space = "local" if local else "world"
     for kind, joint in CONTROLS.items():
         for axis in "xyz":
             bench.key(name, 2)
-            bench.select(name, joint, "move", "local" if local else "world")
-            before = bench.source(name)
-            old = key_goal(before, kind)
-            place = limb_place(bench, name, kind, moment)
+            clip = bench.solved(name)
+            old, place = key_goal(bench.source(name), kind, posture), limb_place(bench, name, kind, moment)
             old = old or (dict(zip("xyz", FREE_LOOK)) if kind == "look" else old)
-            bench.key(name, 2)
-            bench.select(name, joint, "move", "local" if local else "world")
+            bench.select(name, joint, "move", space)
             way = turned(place[1], WORLD[axis]) if local else WORLD[axis]
-            # A foot on the ground can only go up.
+            # The legs of a standing body are nearly straight, so its hips go down and its feet go up, whatever way the axis points.
             amount = STEP
+            if kind == "hips" and way[1] > 0.5 or kind == "foot" and way[1] < -0.5:
+                amount = -STEP
+            wanted = scale(way, amount)
             try:
                 reply = bench.move(name, f"{axis}={amount}")
             except Refused as problem:
                 bad.append(f"{kind} {axis}: refused, {problem}")
                 continue
             done += 1
-            blocked = reply["blocked_by"]
             told = reply["applied"]
-            wanted = [c * amount for c in way]
-            goal = key_goal(bench.source(name), kind)
             miss = ""
-            if blocked:
-                miss = f"blocked by {blocked}: {reply['blocked_reason']}"
-            elif kind == "look":
-                miss = look_miss(place[0], old, goal, wanted)
-            else:
-                if max(abs(a - b) for a, b in zip(told, wanted)) > FIELD:
-                    miss = f"applied {[round(x, 4) for x in told]} and not {[round(x, 4) for x in wanted]}"
-                elif kind == "foot":
-                    moved = [goal.get(c, 0.0) - old.get(c, 0.0) for c in "xyz"]
-                    if max(abs(a - b) for a, b in zip(moved, wanted)) > FIELD:
-                        miss = f"feet.at and lift changed by {[round(x, 4) for x in moved]} and not {[round(x, 4) for x in wanted]}"
+            now = None
+            if kind in ("hand", "elbow"):
+                now = sub(limb_place(bench, name, kind, moment)[0], place[0])
+            reach = farthest_elbow(rig, clip.at(moment)[0], wanted) if kind == "elbow" else wanted
+            if kind == "elbow" and off(reach, wanted) > FIELD:
+                # Decision of the coordinator, 2026-12-31: a place that no pose of the arm reaches gives the farthest one on the axis, and the pull says why it stops.
+                if off(now, reach) > ARM_SLACK or off(told, now) > ARM_SLACK or not reply["blocked_by"] or not reply["blocked_reason"]:
+                    miss = f"out of reach: the bones allow {millimetres(reach)} mm of {millimetres(wanted)} on this axis, the clip goes {millimetres(now)}, the reply says {millimetres(told)}, blocked by '{reply['blocked_by']}' {reply['blocked_reason']}"
                 else:
-                    now = limb_place(bench, name, kind, moment)[0]
-                    moved = sub(now, place[0])
-                    slack = ARM_SLACK if kind != "hips" else hips_slack()
-                    if max(abs(a - b) for a, b in zip(moved, wanted)) > slack:
-                        miss = f"the clip moves it by {[round(x, 4) for x in moved]} and not {[round(x, 4) for x in wanted]}, slack {slack * 1000:.1f} mm"
+                    bench.note(f"{kind} {axis}: {millimetres(reach)} of {millimetres(wanted)} mm is as far as the bones allow: '{reply['blocked_reason']}'")
+            elif reply["blocked_by"]:
+                miss = f"blocked by {reply['blocked_by']} after {[round(x * 100, 1) for x in told]} of {[round(x * 100, 1) for x in wanted]} cm: {reply['blocked_reason']}"
+            elif kind == "look":
+                miss = look_miss(place[0], old, key_goal(bench.source(name), kind, posture), wanted)
+            elif kind == "foot":
+                goal = key_goal(bench.source(name), kind, posture)
+                moved = [goal.get(c, 0.0) - old.get(c, 0.0) for c in "xyz"]
+                if off(told, wanted) > FIELD or off(moved, wanted) > FIELD:
+                    miss = f"feet.at and lift changed by {millimetres(moved)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}"
+            elif kind == "hips":
+                miss = hips_miss(bench, name, old, key_goal(bench.source(name), kind, posture), posture, wanted, told)
+                after = sub(limb_place(bench, name, kind, moment)[0], place[0]) if bench.settle()["status"] == "Solved" else None
+                bench.note(f"hips {axis}: the goal is {millimetres(wanted)} mm, the solved clip moves the hips by {millimetres(after) if after else 'nothing, it is open'}")
+            elif off(told, now) > ARM_SLACK or off(now, wanted) > ARM_SLACK:
+                miss = f"the clip moves it by {millimetres(now)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}, slack {ARM_SLACK * 1000:.1f}"
             if miss:
                 bad.append(f"{kind} {axis}: {miss}")
-            bench.undo(name)
+            if reply["undo_steps"]:
+                bench.undo(name)
     if bad:
-        raise Wrong(f"{len(bad)} of {len(CONTROLS) * 3} moves are wrong. " + " | ".join(bad))
+        raise Wrong(f"{len(CONTROLS) * 3 - len(bad)} of {len(CONTROLS) * 3} moves are right. " + " | ".join(bad))
     return f"{done} of {len(CONTROLS) * 3} moves of {STEP * 100:.0f} cm change that axis only", "every control and axis, to the resolution of its field"
 
 
-def hips_slack():
-    # The crouch is written to 0.001 of the travel of a leg and the weight to 0.01 of half the way between the feet: at most 1 mm each.
-    return 0.002
+def nearest_elbow(rig, frame, goal):
+    """How near the left elbow comes to a place: the collarbone and the shoulder are turned inside of their ranges until nothing brings it nearer."""
+    bones, elbow = rig.above(["lowerarm_l"]), rig.index["lowerarm_l"]
+    far_from = lambda own: length(sub(rig.part_pose(own, bones)[0][elbow], goal))
+    dofs = [rig.dof[own] for own in ("clavicle_l.flex", "clavicle_l.side", "upperarm_l.flex", "upperarm_l.side")]
+    best, step = far_from(frame), math.radians(10.0)
+    while step > 1e-5:
+        better = False
+        for d in dofs:
+            for way in (step, -step):
+                moved = turned_frame(rig, frame, (d,), way)
+                far = far_from(moved)
+                if far < best - 1e-9:
+                    frame, best, better = moved, far, True
+        if not better:
+            step /= 2
+    return best
 
 
-def eye_place(rig, pose):
-    """The eye of the rig, and the turn of the head that it sits on."""
-    site = next(own for own in rig.data["sites"] if own["name"] == rig.data.get("eye", "eye"))
-    i = rig.index[site["bone"]]
-    return add(pose[0][i], turned(pose[1][i], sub(site["at"], rig.bones[i].rest))), pose[1][i]
+def farthest_elbow(rig, frame, wanted):
+    """The farthest place on the way of a pull that a pose of the arm reaches, to the write resolution of a place."""
+    start = rig.part_pose(frame, rig.above(["lowerarm_l"]))[0][rig.index["lowerarm_l"]]
+    reaches = lambda share: nearest_elbow(rig, frame, add(start, scale(wanted, share))) < FIELD / 2
+    if reaches(1.0):
+        return wanted
+    low, high = 0.0, 1.0
+    while (high - low) * length(wanted) > FIELD / 2:
+        middle = (low + high) / 2
+        low, high = (middle, high) if reaches(middle) else (low, middle)
+    return scale(wanted, low)
+
+
+def leg_travel(rig):
+    """How far the hips can go down over a foot: the reach of a straight leg less that of a folded one, as `leg_of` in authoring/hips.blood finds it."""
+    thigh, calf, foot = (rig.bones[rig.index[name]] for name in ("thigh_l", "calf_l", "foot_l"))
+    _, _, low, high = rig.dofs[calf.dofs[0]]
+    way, shin = sub(calf.rest, thigh.rest), sub(foot.rest, calf.rest)
+    reach = [length(add(way, turned(about(calf.flex, low + (high - low) * k / 256), shin))) for k in range(257)]
+    return max(reach) - min(reach)
+
+
+def hips_miss(bench, name, old, new, posture, wanted, told):
+    """The goals of the hips: `crouch` as a share of the travel of the legs, `weight` as a share of half the way from one foot to the other. The solver keeps
+    the balance, so the hips of the clip also go where the body needs them, and only the goals are judged here."""
+    travel = leg_travel(bench.rig())
+    left, right = (next(own["at"] for own in posture["feet"] if own["foot"] == side) for side in "lr")
+    line = (right[0] - left[0], 0.0, right[1] - left[1])
+    half = length(line) / 2
+    down = -(new.get("crouch", 0.0) - old.get("crouch", 0.0)) * travel
+    across = (new.get("weight", 0.0) - old.get("weight", 0.0)) * half
+    along = scale(unit(line), across)
+    # `body.forward` is the way of the hips along world Z, in metres to the front (plan 28, round 2).
+    ahead = new.get("forward", 0.0) - old.get("forward", 0.0)
+    moved = (along[0], down, along[2] - ahead)
+    others = {key for key in new if new.get(key) != old.get(key)} - {"crouch", "weight", "forward"}
+    slack = max(0.0005 * travel, 0.005 * half) + FIELD  # crouch is written to 0.001 and weight to 0.01
+    if off(moved, wanted) > slack:
+        return f"crouch and weight move the goal by {millimetres(moved)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}" + (f", {sorted(others)} changed too" if others else "")
+    return ""
+
+
+def off(a, b):
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def millimetres(way):
+    return [round(x * 1000, 1) for x in way]
 
 
 def look_miss(eye, old, goal, wanted):
-    """The look target keeps its distance. The pull turns the way of the eyes, as if it held a stick of `LOOK_LEVER` in front of them, so what counts
-    is how far the end of that stick goes along the axis and beside it."""
+    """The part of a pull across the gaze turns the way of the eyes, as if it held a stick of `LOOK_LEVER` in front of them. The part along the gaze moves
+    the target nearer or farther by its amount (decision of the coordinator, 2026-12-31)."""
     if not old or not goal:
         return "the key names no look target"
-    before, after = (scale(unit(sub([own[c] for c in "xyz"], eye)), LOOK_LEVER) for own in (old, goal))
-    reached = scale(unit(add(before, wanted)), LOOK_LEVER)
-    miss = length(sub(after, reached))
+    before, after = (sub([own[c] for c in "xyz"], eye) for own in (old, goal))
+    gaze = unit(before)
+    along = dot(wanted, gaze)
+    across = sub(wanted, scale(gaze, along))
+    end = scale(unit(add(scale(gaze, LOOK_LEVER), across)), LOOK_LEVER)
+    turn = length(sub(scale(unit(after), LOOK_LEVER), end))
     # The target is written to 1 cm at some metres, and the head follows the eyes while the clip is solved, which moves the eye by a few millimetres.
-    slack = 0.003  # no source
-    return "" if miss <= slack else f"the end of the look lies {miss * 1000:.1f} mm beside its place, for a pull of {length(wanted) * 100:.0f} cm"
+    farther = length(after) - length(before) - along
+    if turn > 0.003 or abs(farther) > 0.015:  # no source: 1 cm of the field and half of it again
+        return f"the end of the look lies {turn * 1000:.1f} mm beside its place, and the target went {(length(after) - length(before)) * 100:.1f} cm away for {along * 100:.1f}"
+    return ""
 
 
 @row("A3", "axes", INDEPENDENT)
@@ -169,27 +259,33 @@ def move_along_the_bone(bench):
 @row("A5", "axes", INDEPENDENT)
 def move_in_a_plane(bench):
     name = bench.add("a5")
-    bench.do("animation_value", name, "crouch=0.15")
-    bench.settle()
+    arms_out(bench, name)
+    posture = json.loads((bench.assets / "animation/style.json").read_text())["postures"][0]
     moment, bad, done = bench.editor.animation()["key_times"][1], [], 0
     for space in ("world", "local"):
         for kind in ("hand", "foot"):
             for plane, normal in (("xy", "z"), ("yz", "x"), ("xz", "y")):
                 bench.key(name, 2)
+                before, old = limb_place(bench, name, kind, moment), key_goal(bench.source(name), kind, posture)
                 bench.select(name, CONTROLS[kind], "move", space)
-                before = limb_place(bench, name, kind, moment)
                 reply = bench.move(name, f"{plane}=0.04,0.03")
-                after = limb_place(bench, name, kind, moment)
+                if kind == "foot":
+                    goal = key_goal(bench.source(name), kind, posture)
+                    moved, slack = [goal.get(c, 0.0) - old.get(c, 0.0) for c in "xyz"], FIELD
+                else:
+                    moved, slack = sub(limb_place(bench, name, kind, moment)[0], before[0]), ARM_SLACK
                 across = turned(before[1], WORLD[normal]) if space == "local" else WORLD[normal]
-                out, moved = dot(sub(after[0], before[0]), across), length(sub(after[0], before[0]))
-                told = dot(reply["applied"], across)
+                out, told = dot(moved, across), dot(reply["applied"], across)
                 done += 1
-                if abs(out) > ARM_SLACK or abs(told) > FIELD or moved < 0.01 and not reply["blocked_by"]:
-                    bad.append(f"{kind} {space} {plane}: {out * 1000:.2f} mm along {normal}, reply {told * 1000:.2f} mm, moved {moved * 1000:.1f} mm")
-                bench.undo(name)
+                if abs(out) > slack or abs(told) > slack or length(moved) < 0.01 and not reply["blocked_by"]:
+                    bad.append(f"{kind} {space} {plane}: {out * 1000:.2f} mm along {normal}, the reply says {told * 1000:.2f}, moved {millimetres(moved)}, blocked by '{reply['blocked_by']}'")
+                elif reply["blocked_by"]:
+                    bench.note(f"{kind} {space} {plane} blocked by {reply['blocked_by']} after {length(reply['applied']) * 100:.1f} of 5 cm: {reply['blocked_reason']}")
+                if reply["undo_steps"]:
+                    bench.undo(name)
     if bad:
-        raise Wrong(f"{len(bad)} of {done} planes. " + " | ".join(bad))
-    return f"{done} moves in planes, none leaves its plane by more than {ARM_SLACK * 1000:.1f} mm", "no change along the normal"
+        raise Wrong(f"{done - len(bad)} of {done} planes are right. " + " | ".join(bad))
+    return f"{done} moves in planes, none leaves its plane by more than {ARM_SLACK * 1000:.1f} mm, {len(bench.notes)} of them stopped earlier", "no change along the normal"
 
 
 def expected_turn(bench, joint, state, axis, by):

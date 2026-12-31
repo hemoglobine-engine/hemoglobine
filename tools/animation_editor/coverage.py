@@ -4,7 +4,7 @@ import json
 
 from . import plant
 from .bench import GATE, INDEPENDENT, Wrong, brief, fault_named, near, python, row
-from .collision import is_crossing_of
+from .collision import is_crossing_of, plant_pair
 from .rig import length, sub
 from .session import ROOT, Broken
 
@@ -79,7 +79,7 @@ def every_gate_sees_its_fault(bench):
     cases = {case: (lambda clip, own=own: own(rig, clip)) for case, own in plant.PLANTS.items()}
     if rig.capsules:
         for pair in plant.pair_classes(rig):
-            cases["cross_" + "_".join(pair)] = lambda clip, pair=pair: plant.crossing(rig, clip, pair)
+            cases["cross_" + "_".join(pair)] = lambda clip, pair=pair: plant_pair(bench, clip, pair)
     else:
         raise Broken("no capsules for this body, so no crossing can be planted. Give the table of the preview program with --capsules")
     limits = {"crossing": 0.01 * rig.height}

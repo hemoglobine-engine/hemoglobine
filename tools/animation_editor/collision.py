@@ -1,20 +1,26 @@
 """Rows C: the pairs, the drags that must stop at a contact, the crossings between two frames, slides, twists and frozen limbs."""
+from copy import copy as like
+import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import random
 import re
+import subprocess
 import time
 
 from . import plant, shapes
 from .bench import EDITOR, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
-from .replay import SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks, held_props
-from .rig import Skeleton, back, length, lerp, mirrored, scale, sub, turned, unit
+from .replay import SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
+from .rig import Clip, Skeleton, add, back, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
 from .session import ROOT, Broken, Refused
 
 THROUGH = 0.10  # metres, plan 28 row C2
 BOOK_BODY = 0.01  # of the height, GATE-14: what the book accepts between body parts of a clip that no solver made
 PROP_GROUND = 0.005  # metres, animation_check/motion.blood prop_ground
 # animation_check/fault_words.blood WORDS: what the editor calls a layer in a sentence for a person.
-WORDS = {"torso": "trunk", "neck": "neck", "head": "head", "upperarm": "upper arm", "lowerarm": "forearm", "hand": "hand", "fingers": "fingers", "thumb": "thumb", "thigh": "thigh", "calf": "shin", "foot": "foot"}
+WORDS = {"torso": "trunk", "neck": "neck", "head": "head", "upperarm": "upper arm", "lowerarm": "forearm", "hand": "hand", "fingers": "fingers", "thumb": "thumb", "thigh": "thigh", "calf": "shin", "foot": "foot", "floor": "ground"}
 
 
 def kind_of(layer):
@@ -24,7 +30,7 @@ def kind_of(layer):
 def names_layer(text, layer):
     """Whether a sentence names a layer, with its side. `left` alone is not enough: "The left hand touches the right thigh" does not name the right hand."""
     side = {"_l": "left ", "_r": "right "}.get(layer[-2:], "")
-    return re.search(rf"\b{side}{WORDS[kind_of(layer)]}\b", text.lower()) is not None
+    return re.search(rf"\b{side}{WORDS.get(kind_of(layer), layer)}\b", text.lower()) is not None
 
 
 def is_crossing_of(fault, pair):
@@ -40,7 +46,6 @@ def pair_matrix(bench):
     pose = rig.pose(rig.rest_angles())
     ends = [(c, shapes.ends(rig, c, pose)) for c in rig.capsules]
     pairs = {frozenset(pair) for pair in rig.collide}
-    # The shapes of the baseline, measured by the same program from the skeleton file of `80438a32`.
     lines, bad = [], []
     for i, a in enumerate(rig.layers):
         for b in rig.layers[:i]:
@@ -52,131 +57,332 @@ def pair_matrix(bench):
     bad += [f"{a} with {b} has no mirror" for a, b in rig.collide if frozenset((mirrored(a), mirrored(b))) not in pairs]
     (bench.out / "pairs.txt").write_text("\n".join(lines) + "\n")
     miss = 0.0
-    if bench.options.old_skeleton:
+    if bench.options.old_skeleton and bench.options.old_capsules:
         old = Skeleton(bench.options.old_skeleton)
-        shapes.load(old, bench.cache)
-        miss = max(abs(x - y) for p, q in zip(old.capsules, rig.capsules) for x, y in zip(p.row()[2:], q.row()[2:]))
+        shapes.load(old, bench.options.old_capsules)
+        # Either end of a capsule can come first.
+        miss = max(min(max(abs(x - y) for x, y in zip(a, b)) for b in (q.row()[2:], [*q.b, *q.a, q.rb, q.ra])) for p, q in zip(old.capsules, rig.capsules) for a in [p.row()[2:]])
         gone = [pair for pair in old.collide if frozenset(pair) not in pairs]
         if len(old.capsules) != len(rig.capsules) or miss > 1e-6 or gone:
             bad.append(f"the shapes of the old pairs changed by {miss * 1000:.3f} mm, lost pairs {gone}")
     else:
-        bench.note("shapes not compared with the baseline: give --old-skeleton")
+        bench.note("shapes not compared with the baseline: give --old-skeleton and --old-capsules")
     if bad:
         raise Wrong(f"{len(bad)} faults of {len(lines)} pairs. " + " | ".join(bad[:12]))
     return f"{len(lines)} pairs of {len(rig.layers)} layers: {sum(' collide ' in l for l in lines)} collide, {sum(' adjacent ' in l for l in lines)} adjacent, {sum('overlaps' in l for l in lines)} overlap at rest. Shapes moved by {miss * 1000:.3f} mm", "one state for every pair, left and right mirror, old shapes equal"
 
 
 ARM, LEG = ("upperarm", "lowerarm", "hand", "fingers", "thumb"), ("thigh", "calf", "foot")
-CLEAR = 0.012  # metres between any two shapes where a drag starts: three times the 4 mm that the solver keeps (`margin` of ik.Problem). No source
+SOLVER_MARGIN = 0.004  # metres, `margin` of ik.Problem
+CLEAR = 0.005  # metres that all other shapes keep where a pull starts and where it meets its pair: 1 mm more than the solver keeps. No source
 
 
-def nearest_pairs(rig, frame):
-    """The depth of every pair of the matrix in one pose, the deepest first."""
-    pose = rig.pose(frame)
-    ends = {}
+def nearest_pairs(rig, frame, bones=None, far=-0.03, rounds=24):
+    """The depth of every pair of the matrix in one pose, the deepest first. Below zero is a gap, and a wide gap may be told too small but never too wide."""
+    pose = rig.part_pose(frame, bones) if bones else rig.pose(frame)
+    ends, balls = {}, {}
     for c in rig.capsules:
         ends.setdefault(c.layer, []).append((c, shapes.ends(rig, c, pose)))
-    return sorted(((max(shapes.depth(p, pe, q, qe) for p, pe in ends[a] for q, qe in ends[b]), (a, b)) for a, b in rig.collide), reverse=True)
+    for layer, own in ends.items():
+        points = [p for _, two in own for p in two]
+        middle = scale([sum(p[i] for p in points) for i in range(3)], 1.0 / len(points))
+        balls[layer] = (middle, max(length(sub(p, middle)) + max(c.ra, c.rb) for c, two in own for p in two))
+    out = []
+    for a, b in rig.collide:
+        # A ball around each layer answers for most of the pairs.
+        gap = length(sub(balls[a][0], balls[b][0])) - balls[a][1] - balls[b][1]
+        out.append((-gap if gap > -far else max(shapes.depth(p, pe, q, qe, far, rounds) for p, pe in ends[a] for q, qe in ends[b]), (a, b)))
+    return sorted(out, reverse=True)
 
 
-def start_before(rig, frame, pair):
-    """A pose in which nothing touches and from which a straight way of the joints leads one layer through the other, or None when no legal pose brings them together."""
-    best, reach = None, -math.inf
-    for seed in range(1, 6):
-        target, depth = plant.cross_pose(rig, frame, pair, plant.DEEP, seed)
-        reach = max(reach, depth)
-        if depth <= SOLVED:
-            if seed == 2:  # twelve searches from other angles found no way, so the ranges and the lengths of the bones keep them apart
-                break
+TRIES = 3000  # random poses for one pair. No source
+BACK, ON = 0.012, 30.0  # metres that a pull starts before the contact, and degrees that it goes on behind it: 10 cm at the end of a hand (0.19 m). No source
+
+
+def coordinates(rig, pair):
+    """The joint angles that a search turns for a pair, alone or together: those of both limbs, the spine, and the fingers of a hand as one, since a palm
+    or a forearm only gets to a place when the fingers are out of the way."""
+    out = [(d,) for d in dict.fromkeys(plant.limb_dofs(rig, pair[0]) + plant.limb_dofs(rig, pair[1]))]
+    fixed_ones = [layer for layer in pair if layer not in rig.layers]
+    if not out or any(kind_of(layer) in LEG for layer in pair) or fixed_ones and any(layer == "torso" for layer in pair):
+        out += [tuple(rig.chain_shares("spine", axis)) for axis in ("flex", "side", "twist")]
+    for side in {layer[-1] for layer in pair if kind_of(layer) in ("hand", "thumb", "lowerarm", "fingers")}:
+        digits = [bone for bone in rig.bones if bone.group == "fingers" and bone.name.endswith(f"_{side}") and bone.twist_of < 0 and bone.bend_of < 0]
+        out = [own for own in out if isinstance(own[0], tuple) or rig.bones[rig.dofs[own[0]][0]].group != "fingers"]
+        out.append(tuple(bone.dofs[0] for bone in digits if not bone.name.startswith("thumb") and bone.dofs[0] >= 0))
+        out += [(d,) for bone in digits if bone.name.startswith("thumb_01") for d in bone.dofs if d >= 0]
+    return out
+
+
+def pair_depth(rig, frame, pair, measure=shapes.depth):
+    sides = [[c for c in rig.capsules if c.layer == layer] for layer in pair]
+    pose = rig.part_pose(frame, rig.above({c.bone for side in sides for c in side}))
+    own = [[(c, shapes.ends(rig, c, pose)) for c in side] for side in sides]
+    return max(measure(p, pe, q, qe) for p, pe in own[0] for q, qe in own[1])
+
+
+def light_touches(rig, pair, frame, apart, groups, seed):
+    """Poses in which this pair just touches and every other pair keeps its distance: the limbs go to a random pose and from there the shortest way to a
+    touch of the pair, and the poses in which something else came near are left out. Each try takes some milliseconds, so there can be many."""
+    choice, bones = random.Random(f"{seed}{pair}"), rig.above({c.bone for c in rig.capsules})
+    for _ in range(TRIES):
+        own = list(frame)
+        for group in groups:
+            chain = isinstance(group[0], tuple)
+            low, high = (sum(rig.dofs[d][k] for d, _ in group) for k in (2, 3)) if chain else rig.dofs[group[0]][2:]
+            now = sum(own[d] for d, _ in group) if chain else own[group[0]]
+            own = turned_frame(rig, own, group, low + (high - low) * choice.random() - now)
+        # The search turns the limbs and leaves the spine as it is, which has only one way to share a turn among its bones.
+        touching, depth = plant.cross_pose(rig, own, pair, 0.002, seed, tries=1, spine_turns=False)
+        if depth < 0.0:
             continue
-        # A pair that touches already where the body stands says nothing about this way.
-        standing = {own for deep, own in nearest_pairs(rig, frame) if deep > -CLEAR}
-        low, first = 0.0, None
-        for step in range(1, 41):
-            now = [x + (y - x) * step / 40 for x, y in zip(frame, target)]
-            touching = [own for deep, own in nearest_pairs(rig, now) if deep > -CLEAR and own not in standing]
-            if touching:
-                first = touching
-                break
-            low = step / 40
-        found = ([x + (y - x) * low for x, y in zip(frame, target)], target, first)
-        if first and pair in first:
-            return found, reach
-        best = best or found
-    return best, reach
-
-
-def write_pose(rig, frame, key):
-    """A pose as the fields of a key: the arms by their angles, the trunk by its sums, and all other joints by name."""
-    value = lambda name: round(math.degrees(frame[rig.dof[name]]), 1)
-    key["hands"] = [{"hand": side, "angles": [{"dof": f"{bone}.{axis}", "degrees": value(f"{bone}_{side}.{axis}")} for bone in ("clavicle", "upperarm", "lowerarm", "hand") for axis in ("flex", "side", "twist") if f"{bone}_{side}.{axis}" in rig.dof]} for side in "lr"]
-    total = lambda axis: round(sum(math.degrees(frame[rig.bones[b].dofs[axis]]) for b in rig.handle_bones("spine")), 1)
-    key["body"] = {"bend": total(0), "side": total(1), "twist": total(2)}
-    joints = [name for name in rig.dof_names if name.split(".")[0].rsplit("_", 1)[0] in ("neck", "head", "thigh", "calf") or name.startswith("head.")]
-    key["joints"] = [{"dof": name, "degrees": value(name)} for name in joints if abs(value(name)) >= 0.1]
-    legs = [side for side in "lr" if any(abs(value(f"{bone}_{side}.flex")) > 1 for bone in ("thigh", "calf"))]
-    if legs:
-        key["feet"] = [{"foot": side, "free": True} for side in legs[:1]]  # the other foot carries the body
-
-
-def drag_pair(bench, name, pair, clean):
-    """Starts beside the contact and pulls the first layer 10 cm through the other: by the handle of its limb, and else by the joint that has the longest way to go."""
-    rig, tried = bench.rig(), []
-    found, reach = start_before(rig, clean.frames[-1], pair)
-    base = bench.settle()["undo_steps"]
-    if not found:
-        return None, f"out of reach, {-reach * 1000:.0f} mm apart at best", base, reach
-    start, target, _ = found
-    bench.rewrite(name, lambda data: write_pose(rig, start, data["keys"][-1]))
-    state = bench.settle()
-    bench.key(name, 2)
-    if state["error"]:
-        return None, f"the start does not solve: {state['error']}", base, reach
-    a, b = pair if kind_of(pair[0]) in ARM + LEG else pair[::-1]
-    pulls = []
-    for layer, other in ((a, b), (b, a)):
-        if kind_of(layer) not in ARM + LEG:
+        # The search goes in wide steps and ends somewhere in the other shape. The way back is halved until the two only touch.
+        low, high = 0.0, 1.0
+        if pair_depth(rig, own, pair, shapes.axis_depth) < 0.0:
+            for _ in range(12):
+                middle = (low + high) / 2
+                deep = pair_depth(rig, [x + (y - x) * middle for x, y in zip(own, touching)], pair, shapes.axis_depth)
+                low, high = (low, middle) if deep > 0.001 else (middle, high)
+            touching = [x + (y - x) * high for x, y in zip(own, touching)]
+        elif depth > 0.01:
             continue
-        control = {"hand": "hand", "fingers": "hand", "thumb": "hand", "lowerarm": "lowerarm", "upperarm": "lowerarm"}.get(kind_of(layer), "foot") + layer[-2:]
-        old, new = (layer_middle(rig, rig.pose(frame), layer) for frame in (start, target))
-        way = sub(new, old)
-        if length(way) > 0.001:
-            offset = scale(unit(way), length(way) + THROUGH)
-            pulls.append((control, "animation_move", "xyz=" + ",".join(f"{x:.4f}" for x in offset)))
-    changes = sorted(((abs(target[d] - start[d]), d) for d in range(6, len(rig.dofs))), reverse=True)
-    for change, d in changes[:6]:
+        if all(deep < -apart[other] for deep, other in nearest_pairs(rig, touching, bones, -CLEAR - 0.001, 8) if other != pair):
+            yield touching
+
+
+def way_in(rig, pair, frame, apart):
+    """The turn of one joint that leads into the pair the fastest, and how far back it has to start so that nothing touches there. None when each of them
+    meets something else on its way."""
+    joints = {}
+    for d in range(6, len(rig.dofs)):
         bone, axis = rig.dof_names[d].split(".")
-        handle = "spine" if bone.startswith("spine") else "neck" if bone.startswith("neck") else bone
-        # The way of the joint and 30 degrees more, which moves the end of a hand's length by 10 cm (0.19 m, hand and fingers).
-        if change > math.radians(0.5):
-            pulls.append((handle, "animation_turn", f"{axis}={math.degrees(target[d] - start[d]) + math.copysign(30.0, target[d] - start[d]):.1f}"))
-    for handle, action, text in pulls:
-        reply = stop(bench, name, handle, action, text, pair, tried)
-        if reply:
-            return reply, f"{handle} {text}", base, reach
-    return None, "; ".join(tried[-6:]), base, reach
+        handle = "spine" if bone.startswith("spine") else bone
+        if handle.startswith("neck"):  # its two bones turn together, and only `joints` holds them one by one
+            continue
+        joints.setdefault((handle, axis), rig.chain_shares(handle, axis))
+    small, ways = math.radians(2.0), []
+    here = pair_depth(rig, frame, pair, shapes.axis_depth)
+    for (handle, axis), dofs in joints.items():
+        for sign in (1.0, -1.0):
+            # A handle shares its turn among the bones of a chain as the couplings do. Even shares are near enough for a start.
+            gain = pair_depth(rig, turned_frame(rig, frame, dofs, sign * small), pair, shapes.axis_depth) - here
+            if gain > 0.0005:
+                ways.append((gain, handle, axis, dofs, sign))
+    for gain, handle, axis, dofs, sign in sorted(ways, key=lambda own: -own[0])[:8]:
+        for tenth in range(1, 25):
+            by = sign * math.radians(2.0) * tenth
+            start = turned_frame(rig, frame, dofs, -by)
+            depths = nearest_pairs(rig, start, far=-CLEAR - 0.001)
+            if any(deep > -apart[other] + 0.0005 for deep, other in depths if other != pair):
+                break
+            if next(deep for deep, other in depths if other == pair) < -BACK:
+                return {"start": start, "handle": handle, "axis": axis, "degrees": math.degrees(by) + sign * ON}
+    return None
+
+
+def starts_before(rig, pair, cache=None, frame=None):
+    """The start of a pull that meets this pair before any other, a pose in which the two layers lie deep in each other, and how deep a legal pose brings
+    them. The depth is below zero when no pose of the search brings them together.
+
+    A search takes from seconds to minutes, so its answer stays on the disk for this rig and these shapes."""
+    text = json.dumps([rig.data["bones"], [c.row() for c in rig.capsules], rig.collide, "chain", TRIES, CLEAR, BACK, ON, plant.DEEP, *([frame] if frame else [])], sort_keys=True)
+    file = cache and Path(cache) / f"starts-{hashlib.sha256(text.encode()).hexdigest()[:16]}" / f"{pair[0]}-{pair[1]}.json"
+    if file and file.exists():
+        return json.loads(file.read_text())
+    first = frame or open_pose(rig)
+    apart = {own: min(CLEAR, -deep) for deep, own in nearest_pairs(rig, first)}
+    groups, out = coordinates(rig, pair), {"target": None, "reach": -math.inf, "way": None}
+    twin = file and file.with_name(f"{mirrored(pair[0])}-{mirrored(pair[1])}.json")
+    if twin and twin.exists() and not frame:
+        # The other side of the body, measured again on this side: the two halves of a skin are not quite equal.
+        own = json.loads(twin.read_text())
+        if own["target"] is None:
+            return keep_starts(file, own)
+        out["target"] = rig.mirror(own["target"])
+        out["reach"] = pair_depth(rig, out["target"], pair)
+        if own["way"]:
+            start = rig.mirror(own["way"]["start"])
+            if all(deep < -apart[other] + 0.0005 for deep, other in nearest_pairs(rig, start)):
+                middle = own["way"]["handle"] in ("spine", "neck", "head", "pelvis")
+                sign = -1.0 if middle and own["way"]["axis"] != "flex" else 1.0
+                out["way"] = {"start": start, "handle": mirrored(own["way"]["handle"]), "axis": own["way"]["axis"], "degrees": sign * own["way"]["degrees"]}
+        if out["way"]:
+            return keep_starts(file, out)
+    for seed in range(1, 4):  # nine searches from other angles. When they find no way, the ranges and the lengths of the bones keep the two apart
+        target, depth = plant.cross_pose(rig, first, pair, plant.DEEP, seed, tries=3)
+        if depth > out["reach"]:
+            out["reach"], out["target"] = depth, target if depth > SOLVED else None
+        if out["target"]:
+            break
+    if out["target"]:
+        for touching in light_touches(rig, pair, first, apart, groups, 1):
+            out["way"] = way_in(rig, pair, touching, apart)
+            if out["way"]:
+                break
+    return keep_starts(file, out) if file else out
+
+
+def keep_starts(file, out):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    part = file.with_suffix(f".{os.getpid()}.part")
+    part.write_text(json.dumps(out))
+    part.replace(file)
+    return out
+
+
+HANGS = 0.2  # metres that the hanging body is lifted. A pointed foot reaches 0.12 m lower than a standing one, so no leg meets the ground. No source
+
+
+def open_pose(rig):
+    """The rest pose with its arms and legs a little apart, so that no two shapes of the matrix are near each other. The thighs of this
+    body come no farther apart than 12 mm in any pose of a standing person."""
+    frame = rig.rest_angles()
+    for name, degrees in (("upperarm_l.side", 25), ("upperarm_r.side", 25), ("lowerarm_l.flex", 15), ("lowerarm_r.flex", 15), ("thigh_l.side", -4), ("thigh_r.side", -4), ("thigh_l.flex", 30), ("thigh_r.flex", -10)):
+        frame[rig.dof[name]] = math.radians(degrees)
+    near = [(round(deep * 1000, 1), pair) for deep, pair in nearest_pairs(rig, frame) if deep > -SOLVER_MARGIN]
+    if near:
+        raise Broken(f"the open pose of the driver is not open: {near[:4]}")
+    return frame
+
+
+def write_pose(rig, frame, data, holding=""):
+    """A pose as both keys of a clip that stands still. The body rests on its hips where it stands, as on a seat, so both legs are free and no balance
+    is needed: every joint keeps the angle that the driver gives it, and the solver has nothing to look for."""
+    # Towards zero, so that a joint at the edge of its cone is not written a little outside of it.
+    value = lambda name: math.trunc(math.degrees(frame[rig.dof[name]]) * 10.0) / 10.0
+    named = lambda side, bones: [{"dof": f"{bone}.{axis}", "degrees": value(f"{bone}_{side}.{axis}")} for bone in bones for axis in ("flex", "side", "twist") if f"{bone}_{side}.{axis}" in rig.dof]
+    digits = [bone.name[:-2] for bone in rig.bones if bone.group in ("fingers", "hand") and bone.name.endswith("_l") and bone.name != "hand_l" and any(d >= 0 for d in bone.dofs)]
+    total = lambda axis: round(sum(math.degrees(frame[rig.bones[b].dofs[axis]]) for b in rig.handle_bones("spine")), 1)
+    pose = rig.pose(frame)
+    rests = []
+    for side in "lr":
+        site = next(own for own in rig.data["sites"] if own["name"] == "hip_l")
+        at = tuple(-x if side == "r" and i == 0 else x for i, x in enumerate(site["at"]))
+        capsule = next(c for c in rig.capsules if c.bone == site["bone"] and c.layer in rig.layers)
+        i = rig.index[capsule.bone]
+        local = sub(at, rig.bones[i].rest)
+        share, _ = shapes.closest(local, local, capsule.a, capsule.b)[::-1]
+        centre = lerp(capsule.a, capsule.b, share)
+        place = add(pose[0][i], turned(pose[1][i], centre))
+        rests.append({"part": f"hip_{side}", "at": [round(place[0], 3), round(place[1] + HANGS - capsule.ra - (capsule.rb - capsule.ra) * share, 3), round(place[2], 3)]})
+    joints = [name for name in rig.dof_names if name.split(".")[0].rsplit("_", 1)[0] in ("neck", "thigh", "calf", "foot", "ball") or name.startswith("head.")]
+    key = {"body": {"bend": total(0), "side": -total(1), "twist": total(2)}, "rests": rests, "feet": [{"foot": side, "free": True} for side in "lr"],
+           # The grip gives a hand that holds something its fingers.
+           "hands": [{"hand": side, "angles": named(side, ("clavicle", "upperarm", "lowerarm", "hand", *(() if side == holding else digits)))} for side in "lr"],
+           "joints": [{"dof": name, "degrees": value(name)} for name in joints]}
+    data["keys"] = [dict(key, time=0.0), dict(key, time=0.5)]
+
+
+def plant_pair(bench, clip, pair):
+    """The crossing of a pair in a copy of a clip, from the pose that the search for the pulls has found."""
+    own = starts_before(bench.rig(), pair, bench.cache)
+    return plant.crossing(bench.rig(), clip, pair, known=(own["target"], own["reach"]) if own["target"] else (clip.frames[0], own["reach"]))
+
+
+def pulls_of(rig, own, pair, moves_first):
+    """The turn that leads into the pair, and the pull of the handle of the limb that goes the same way and 10 cm on."""
+    way, pulls = own["way"], []
+    turn = (way["handle"], "animation_turn", f"{way['axis']}={way['degrees']:.1f}")
+    # Where the two touch: the pull goes on from there by 10 cm, and not so far that the limb comes out on the other side.
+    on = turned_frame(rig, way["start"], rig.chain_shares(way["handle"], way["axis"]), math.radians(way["degrees"] - math.copysign(ON, way["degrees"])))
+    for layer in pair:
+        control = {"hand": "hand", "fingers": "hand", "thumb": "hand", "lowerarm": "lowerarm", "upperarm": "lowerarm"}.get(kind_of(layer))
+        # The handle of a foot puts it on the ground, and the body of these clips hangs. So a leg is pulled by its joints.
+        if control and layer in rig.layers:
+            old, new = (layer_middle(rig, rig.pose(frame), layer) for frame in (way["start"], on))
+            if length(sub(new, old)) > 0.003:
+                offset = scale(unit(sub(new, old)), length(sub(new, old)) + THROUGH)
+                pulls.append((control + layer[-2:], "animation_move", "xyz=" + ",".join(f"{x:.4f}" for x in offset)))
+    return pulls + [turn] if moves_first else [turn] + pulls
+
+
+def drag_pair(bench, name, pair, rig=None, frame=None, holding="", moves_first=False):
+    """Starts beside the contact, where nothing else is near, and pulls until the editor stops at this pair."""
+    rig, tried = rig or bench.rig(), []
+    own = starts_before(rig, pair, bench.cache, frame)
+    if own["target"] is None:
+        return None, f"out of reach, {-own['reach'] * 1000:.0f} mm apart at best", own["reach"]
+    if own["way"] is None:
+        return None, "the driver finds no pull that meets this pair before another one", own["reach"]
+    bench.do("animation", name)
+    for handle, action, text in pulls_of(rig, own, pair, moves_first):
+        # Every pull begins from the start pose as the file gives it, so an earlier one leaves nothing behind.
+        bench.rewrite(name, lambda data: write_pose(rig, own["way"]["start"], data, holding))
+        problem = show_start(bench, name, rig, own["way"]["start"], handle, "move" if action == "animation_move" else "turn")
+        if problem:
+            return None, problem, own["reach"]
+        try:
+            reply = bench.do(action, name, text)
+        except Refused as said:
+            tried.append(f"{handle}: {said}")
+            continue
+        if reply["blocked_by"] == "contact" and all(names_layer(reply["blocked_reason"], layer) for layer in pair):
+            return dict(reply, handle=handle, text=text), "; ".join([*tried, f"{handle} {text}: '{reply['blocked_reason']}'"]), own["reach"]
+        tried.append(f"{handle} {text}: {reply['blocked_by'] or 'free'} {reply['blocked_reason']} after {[round(x, 3) for x in reply['applied']]}")
+    return None, "; ".join(tried), own["reach"]
+
+
+def start_miss(rig, clip, frame, handle, slack=1.5):
+    """The joint that differs most between the pulled key and the pose that the driver wrote for it, apart from the limb that was pulled. A larger
+    difference means that all that the driver knows about the start is about another pose. The spine of the solver differs by up to a degree from even shares."""
+    limb = rig.index[handle] if handle in rig.index else None
+    while limb and rig.bones[limb].parent > 0 and mirrored(rig.bones[rig.bones[limb].parent].name) != rig.bones[rig.bones[limb].parent].name:
+        limb = rig.bones[limb].parent
+    pulled = {i for i in range(len(rig.bones)) if limb is not None and limb in rig.above([rig.bones[i].name])}
+    pulled |= {i for i in rig.handle_bones(handle)}
+    far, d = max((abs(math.degrees(x - y)), d) for d, (x, y) in enumerate(zip(clip.frames[-1], frame)) if d > 5 and rig.dofs[d][0] not in pulled)
+    return f"{rig.dof_names[d]} is {math.degrees(clip.frames[-1][d]):.1f} and not {math.degrees(frame[d]):.1f}" if far > slack else ""
+
+
+def show_start(bench, name, rig, frame, handle, mode, seconds=60.0):
+    """Waits until the stage shows the start: a pull begins from the pose that is drawn. The solve of this start proves nothing, so nobody waits for it."""
+    bench.do("animation_key", name, "2")
+    bench.do("animation_select", name, handle)
+    bench.do("animation_handle", name, mode)
+    bench.do("animation_space", name, "world" if mode == "move" else "local")
+    end, wanted = time.monotonic() + seconds, {}
+    for k, axis in enumerate(("flex", "side", "twist")):
+        dofs = [rig.bones[i].dofs[k] for i in rig.handle_bones(handle) if rig.bones[i].dofs[k] >= 0]
+        if dofs:
+            wanted[axis] = math.degrees(sum(frame[d] for d in dofs))
+    while True:
+        state = bench.editor.animation()
+        shown = {own["axis"]: own["value"] for own in (state.get("joint") or {}).get("axes", [])}
+        if state["error"]:
+            return f"the start has an error: {state['error']}"
+        # Every bone of a chain is written to 0.1 degrees.
+        if shown and all(abs(shown.get(axis, 1e9) - value) < 0.6 for axis, value in wanted.items()):
+            return ""
+        if time.monotonic() > end:
+            return f"the stage does not show the start: {handle} is {shown} and not { {axis: round(value, 1) for axis, value in wanted.items()} }"
+        time.sleep(0.03)
+
+
+def both_depths(rig, clip, pair):
+    """The deepest that a pair lies in each other at any pose of the replay, in mm: as `ik.touch` counts it, which the solver holds, and truly."""
+    replay, near, true = Replay(rig, clip), -math.inf, -math.inf
+    for pose in replay.poses:
+        ends = [(c.layer, c, shapes.ends(rig, c, pose)) for c in rig.capsules if c.layer in pair]
+        for i, a in enumerate(ends):
+            for b in ends[:i]:
+                if a[0] != b[0]:
+                    near = max(near, shapes.axis_depth(a[1], a[2], b[1], b[2]))
+                    true = max(true, shapes.depth(a[1], a[2], b[1], b[2], far=-0.5))
+    return near * 1000, true * 1000
+
+
+def told_depths(rig, clip, crossings):
+    """Each crossing with both numbers. One that only the true distance sees comes from the formula of the solver at a shape with a thick end."""
+    out = []
+    for own in crossings:
+        near, true = both_depths(rig, clip, (own["what"], own["with"]))
+        out.append(f"{own['what']} with {own['with']} {near:.2f} mm by ik.touch, {true:.2f} mm truly at {own['time']:.3f} s{' (ONLY BY THE TRUE DISTANCE)' if near <= SOLVED * 1000 else ''}")
+    return out
 
 
 def layer_middle(rig, pose, layer):
     places = [lerp(*shapes.ends(rig, c, pose), 0.5) for c in rig.capsules if c.layer == layer]
     return scale([sum(p[i] for p in places) for i in range(3)], 1.0 / len(places))
-
-
-def stop(bench, name, handle, action, text, pair, tried):
-    state = bench.settle()
-    try:
-        bench.select(name, handle, "move" if action == "animation_move" else "turn", "world" if action == "animation_move" else "local")
-        reply = bench.do(action, name, text)
-    except Refused as problem:
-        tried.append(f"{handle}: {problem}")
-        return None
-    if reply["blocked_by"] == "contact" and all(names_layer(reply["blocked_reason"], layer) for layer in pair):
-        return dict(reply, handle=handle, text=text)
-    tried.append(f"{handle} {text}: {reply['blocked_by'] or 'free'} {reply['blocked_reason']}")
-    after = bench.settle()
-    if after["undo_steps"] > state["undo_steps"]:
-        bench.undo(name, after["undo_steps"] - state["undo_steps"])
-    return None
 
 
 def pose_clip(bench, name):
@@ -186,57 +392,144 @@ def pose_clip(bench, name):
         return None
 
 
+def standing_pull(bench, pair):
+    """The same pair once on a body that stands, where the solver also moves the hips to keep the balance. What has to hold there is the clip: no
+    shapes in each other at any moment. Another contact may well come first, so the name of the pair is only told."""
+    rig, tag = bench.rig(), f"plan28_{bench.group}_{bench.part[0]}_c2stands"
+    if tag not in bench.names:
+        name = bench.add("c2stands", extend=1)
+        for key in (2, 3):
+            bench.key(name, key)
+            for text in ("crouch=0.45", "bend=40"):
+                bench.do("animation_value", name, text)
+                bench.settle()
+            for text in ("upperarm_l.flex=60", "upperarm_r.flex=60", "upperarm_l.side=20", "upperarm_r.side=20"):
+                bench.do("animation_joint", name, text)
+                bench.settle()
+    name = tag
+    bench.do("animation", name)
+    state = bench.key(name, 3)
+    clip = pose_clip(bench, name)
+    if not clip:
+        return "", f"the start is open, so nothing was pulled: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}"
+    a, b = pair if kind_of(pair[0]) == "foot" else pair[::-1]
+    mover, other = (b, a) if kind_of(b) in ARM else (a, b)
+    pose = rig.pose(*clip.at(state["seconds"]))
+    way = sub(layer_middle(rig, pose, other), layer_middle(rig, pose, mover))
+    offset = scale(unit(way), length(way) + THROUGH)
+    control = ("hand" if kind_of(mover) in ("hand", "fingers", "thumb") else "lowerarm" if kind_of(mover) in ARM else "foot") + mover[-2:]
+    base = state["undo_steps"]
+    bench.select(name, control, "move", "world")
+    try:
+        reply = bench.do("animation_move", name, "xyz=" + ",".join(f"{x:.4f}" for x in offset))
+    except Refused as problem:
+        return "", f"{control}: {problem}"
+    after = pose_clip(bench, name)
+    state = bench.settle()
+    said = f"{control} {length(reply['applied']) * 100:.0f} of {length(offset) * 100:.0f} cm, {reply['blocked_by'] or 'free'} {reply['blocked_reason']}"
+    wrong = ""
+    if after:
+        deep = Replay(rig, after).crossings(rig.collide, SOLVED)
+        if deep:
+            wrong = "; ".join(told_depths(rig, after, deep)[:3])
+        said += f", solved, {'crosses' if deep else 'no crossing'}"
+    else:
+        said += f", open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}"
+        if not state["issues"] and not state["faults"]:
+            wrong = "open without a word"
+    if state["undo_steps"] > base:
+        bench.undo(name, state["undo_steps"] - base)
+    return wrong, said
+
+
 @row("C2", "drags", MIXED, parts=16)
 def every_pair(bench):
     """One drag for each pair of the matrix, and the same crossing planted into a copy of the clip file."""
     rig = bench.rig()
     if not rig.capsules:
         raise Broken("no capsules for this body. Give the table of the preview program with --capsules")
-    pairs, limit = bench.mine(rig.collide), BOOK_BODY * rig.height
-    name, bad, good, deepest, apart = bench.add("c2"), [], 0, 0.0, []
-    clean = bench.solved(name)
+    wanted = [pair for pair in rig.collide if not (bench.options.without_legs and any(kind_of(layer) in LEG for layer in pair))]
+    pairs, limit = bench.mine(wanted), BOOK_BODY * rig.height
+    name, bad, apart, planted, lines = bench.add("c2"), {}, [], {}, []
+    clean, folder = bench.solved(name), bench.out / f"c2-{bench.part[0]}"
+    folder.mkdir(exist_ok=True)
+
+    def tell(text):
+        """One line for each pair as soon as it is known, so that a long run shows where it is."""
+        lines.append(text)
+        (folder / "pairs.txt").write_text("\n".join(lines) + "\n")
+
     for number, pair in enumerate(pairs):
-        label, problem = " with ".join(pair), ""
-        bench.do("animation", name)
-        bench.key(name, 2)
-        found, how, base, reach = drag_pair(bench, name, pair, clean)
+        label, problem, begin = " with ".join(pair), "", time.monotonic()
+        found, how, reach = drag_pair(bench, name, pair, moves_first=number % 2 == 1)
         if reach <= SOLVED:
             apart.append(f"{label} ({-reach * 1000:.0f} mm)")
         elif not found:
             problem = f"no pull ended at this pair. {how}"
         else:
-            state = bench.settle()
             clip = pose_clip(bench, name)
-            if clip:
+            state = bench.editor.animation()
+            other = clip and start_miss(rig, clip, starts_before(rig, pair, bench.cache)["way"]["start"], found["handle"])
+            if other:
+                problem = f"cannot be judged, the pulled key does not hold the pose of the driver: {other}"
+            elif clip:
+                near, true = both_depths(rig, clip, pair)
+                how += f". The pair is {near:.2f} mm deep by ik.touch and {true:.2f} mm truly"
                 deep = Replay(rig, clip).crossings(rig.collide, SOLVED)
-                deepest = max([deepest, *(own["value"] for own in deep)])
                 if deep:
-                    problem = f"the clip crosses: {brief(deep)}"
-            elif not state["issues"] and not state["faults"]:
-                problem = f"the clip is {state['status']} and names nothing"
+                    problem = f"the clip crosses: {'; '.join(told_depths(rig, clip, deep)[:3])}"
             else:
                 # The pull stopped and named the pair, but nobody has measured how deep the shapes lie, so the row does not hold yet.
-                problem = f"depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']])[0]}"
-        now = bench.settle()["undo_steps"]
-        if now > base:
-            bench.undo(name, now - base)
+                problem = f"depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}"
+        if any(kind_of(layer) == "foot" for layer in pair) and reach > SOLVED:
+            standing, said = standing_pull(bench, pair)
+            tell(f"      {label}, standing: {said}")
+            if standing:
+                problem += f" Standing: {standing}"
         copy = plant.copy_of(clean)
-        _, _, at, depth = plant.crossing(rig, copy, pair)
-        if depth <= limit:
-            bench.note(f"{label}: not planted. The deepest legal pose that the driver finds is {depth * 1000:.1f} mm, and the gate of a clip without a source starts at {limit * 1000:.1f} (GATE-14)")
+        _, _, at, depth = plant_pair(bench, copy, pair)
+        if depth > limit:
+            planted[plant.write(copy, folder, f"c2_{pair[0]}_{pair[1]}")] = (label, pair, at, depth)
         else:
-            state = bench.judge(copy, f"c2x{number}")
-            own = [f for f in state["faults"] if f["kind"] == "crossing"]
-            if not any(is_crossing_of(f, pair) and f["from"] - 0.02 <= at <= f["to"] + 0.02 for f in own):
-                problem += f" Planted {depth * 1000:.0f} mm at {at:.2f} s, the gate says {brief(own)}"
-        good += not problem
-        bench.note(f"{label}: {'FAIL ' + problem if problem else 'out of reach' if reach <= SOLVED else 'PASS ' + how}")
+            tell(f"      {label}: not planted. The deepest legal pose that the driver finds is {depth * 1000:.1f} mm, and the gate of a clip without a source starts at {limit * 1000:.1f} (GATE-14)")
         if problem:
-            bad.append(f"{label}: {problem}")
-    ends = f"{len(pairs)} pairs of this part, {len(rig.collide)} in all, none skipped" + (f", {len(apart)} that no legal pose brings together: {', '.join(apart)}" if apart else "")
+            bad[label] = problem
+        tell(f"{'FAIL' if problem else 'APART' if reach <= SOLVED else 'PASS'} {label}, {time.monotonic() - begin:.0f} s: {problem or how}")
+    # The same gate as in the editor, on all copies at once. Row P3 lets the editor itself judge one pair of every class.
+    said = gates_say(bench, list(planted))
+    for path, (label, pair, at, depth) in planted.items():
+        if not any(own["kind"] == "crossing" and {own["what"], own["with"]} == set(pair) and own["from"] - 0.02 <= at <= own["to"] + 0.02 for own in said[path.stem]):
+            bad[label] = bad.get(label, "") + f" Planted {depth * 1000:.0f} mm at {at:.2f} s, and the gate says {brief(said[path.stem])}"
+    good = len(pairs) - len(bad)
+    tell(f"{len(planted)} planted copies judged by `gates`")
+    for text in lines:
+        bench.note(text)
+    ends = f"{len(pairs)} pairs of this part, {len(rig.collide)} in all, " + (f"{len(rig.collide) - len(wanted)} WITH A LEG LEFT OUT by --without-legs" if len(wanted) < len(rig.collide) else "none skipped") + (f", {len(apart)} that no legal pose brings together: {', '.join(apart)}" if apart else "")
     if bad:
-        raise Wrong(f"{good} hold of {ends}. " + " | ".join(bad[:6]))
-    return f"{ends}. Deepest {deepest * 1000:.2f} mm over the limit of 0.5", "the pull stops with the pair named, at most 0.5 mm at every pose and between them, and the planted crossing is a FAIL"
+        raise Wrong(f"{good} hold of {ends}. " + " | ".join(f"{label}: {text}" for label, text in list(bad.items())[:8]))
+    return f"{ends}. No replay of a pulled clip crosses by more than 0.5 mm", "the pull stops with the pair named, at most 0.5 mm at every pose and between them, and the planted crossing is a FAIL"
+
+
+def gates_say(bench, paths):
+    """What `run.sh gates` says about clip files: the faults of each clip by its name."""
+    if not paths:
+        return {}
+    studio = Path(bench.options.studio or ROOT / "samples/studio/out/studio").resolve()
+    done = subprocess.run([str(studio), "gates", *(str(path.resolve()) for path in paths)], cwd=ROOT / "samples/studio", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    found, own = {}, None
+    for line in done.stdout.splitlines():
+        head = re.match(r"(\S+): (\d+) faults, ", line)
+        if head:
+            own = found.setdefault(head[1], [])
+        elif own is not None and line.startswith("  ") and line.count("|") >= 4:
+            kind, what, other, when, size, *_ = (part.strip() for part in line.split("|"))
+            start, end, worst = map(float, re.match(r"(\S+) to (\S+) s, worst at (\S+) s", when).groups())
+            value, most = map(float, re.match(r"(\S+) of (\S+)", size).groups())
+            own.append({"kind": kind, "what": what, "with": other, "from": start, "to": end, "time": worst, "value": value, "limit": most})
+    missing = [path.stem for path in paths if path.stem not in found]
+    if missing:
+        raise Broken(f"`gates` judged no {', '.join(missing[:4])}: {done.stdout.strip()[-200:]}")
+    return found
 
 
 @row("C3", "between", MIXED)
@@ -259,18 +552,32 @@ def through_the_trunk(bench):
     hit = next((f for f in state["faults"] if f["kind"] == "crossing" and f["from"] <= cut * copy.step and f["to"] >= (cut - 1) * copy.step), None)
     if not hit:
         raise Wrong(f"the planted file passes. Python finds {brief(seen)}, the gate {brief(state['faults'])}")
-    # The same as keys: the solver must hold the trunk, or say what it could not hold.
+    # The same as keys, a tenth of a second apart, on a body that hangs, so that no balance is lost beside it: the solver must hold the trunk or say
+    # that it could not.
+    front, behind = side_poses(rig, open_pose(rig))
+
     def keys(data):
-        angles = lambda frame: [{"dof": f"{bone}.{axis}", "degrees": round(math.degrees(frame[rig.dof[f"{bone}_l.{axis}"]]), 1)} for bone in ("clavicle", "upperarm", "lowerarm", "hand") for axis in ("flex", "side", "twist") if f"{bone}_l.{axis}" in rig.dof]
-        data["keys"] = [{"time": 0.0, "hands": [{"hand": "l", "angles": angles(front)}]}, {"time": 0.1, "hands": [{"hand": "l", "angles": angles(behind)}]}, {"time": 0.6}]
+        write_pose(rig, front, data)
+        first = data["keys"][0]
+        write_pose(rig, behind, data)
+        second = data["keys"][1]
+        data["keys"] = [dict(first, time=0.0), dict(second, time=0.1), dict(second, time=0.6)]
     bench.do("animation", name)
     bench.rewrite(name, keys)
     state = bench.settle()
     clip = pose_clip(bench, name) if state["status"] == "Solved" else None
-    crossed = Replay(rig, clip).crossings(rig.collide, SOLVED) if clip else []
-    if crossed or not clip and not state["issues"] and not state["faults"]:
-        raise Wrong(f"{state['status']} with {brief(crossed)}, issues {state['issues'][:2]}")
-    return f"planted: {brief([hit])}. Keys: {state['status']}, {'no crossing at any moment' if clip else (state['issues'] or [f['text'] for f in state['faults']])[0]}", "the planted file fails, and the solver holds the trunk or names the lost hold"
+    if clip:
+        crossed = Replay(rig, clip).crossings(rig.collide, SOLVED)
+        if crossed:
+            raise Wrong(f"Solved, and the arm goes through the body: {brief(crossed)}")
+        return f"planted: {brief([hit])}. Keys: Solved, no crossing at any of {len(Replay(rig, clip).times)} poses or between them", "the planted file fails, and the solver holds the trunk or names the lost hold"
+    # The solver may lead the arm around the trunk and lose another hold on that way. What it lost must be named, with a shape of this arm in it.
+    arm = ("upperarm_l", "lowerarm_l", "hand_l", "fingers_l", "thumb_l")
+    named = [f["text"] for f in state["faults"] if f["kind"] == "crossing" and (f["what"] in arm or f["with"] in arm)]
+    named += [line for line in state["issues"] if " is inside " in line and re.search(r"\b(upperarm|lowerarm|hand|index|middle|ring|pinky|thumb)_(\w+_)?l\b", line)]
+    if not named:
+        raise Wrong(f"{state['status']}, and nothing names what the arm went through: {state['issues'][:3]}, {[f['text'] for f in state['faults']][:2]}")
+    return f"planted: {brief([hit])}. Keys: {state['status']}, '{named[0]}'", "the planted file fails, and the solver holds the trunk or names the lost hold"
 
 
 def poses_cross(rig, frame, above=SOLVED):
@@ -303,211 +610,237 @@ def side_poses(rig, frame):
     return best["front"][1], best["behind"][1]
 
 
-@row("C4", "between", EDITOR)
+@row("C4", "between", MIXED)
 def while_it_solves(bench):
-    rig = bench.rig()
-    name = bench.add("c4", extend=6)
-    # The palm in the middle of the trunk, which the draft cannot hold out.
-    middle = rig.pose(rig.rest_angles())[0][rig.index["spine_03"]]
+    """The left arm goes from in front of the trunk to behind it and back. A draft goes the straight way of the joints, and that way leads through the
+    body: Python measures it on the same keys. The clip is long, so that the solve lasts."""
+    rig, name = bench.rig(), bench.add("c4")
+    front, behind = side_poses(rig, open_pose(rig))
+    way = Clip.of(rig, [front, behind, front], 3.0)
+    through = Replay(rig, way).crossings(rig.collide, BOOK_BODY * rig.height)
+    if not through:
+        raise Broken("the straight way of the joints does not lead through the body")
 
-    def inside(data):
-        for key in data["keys"][1:]:
-            key["hands"] = [{"hand": "l", "at": [round(x, 3) for x in middle]}]
+    def keys(data, shift=0.0):
+        found = []
+        for time_, frame in ((0.0, front), (3.0, behind), (6.0 + shift, front)):
+            write_pose(rig, frame, data)
+            found.append(dict(data["keys"][0], time=time_))
+        data["keys"] = found
     bench.settle()
-    before = bench.editor.animation()["undo_steps"]
     data = json.loads(bench.path(name).read_text())
-    inside(data)
-    bench.path(name).write_text(json.dumps(data) + "\n")
-    seen, publish, end = [], [], time.monotonic() + 40
-    while time.monotonic() < end:
-        state = bench.editor.animation()
-        if state["undo_steps"] > before:
-            if state["status"] != "Checking":
-                break
-            if not publish:
-                bench.do("animation_key", name, "3")  # a time is refused until the solve ends, a key is not
-                publish.append(bench.editor.refusal("animation_publish", name))
-            seen.append((state["can_publish"], [f for f in state["faults"] if f["kind"] == "crossing"], state["waits_for_game"]))
-        time.sleep(0.02)
+    seen, refused, asked = [], "", None
+    # The first time the editor is only watched. The second time it is asked to judge the draft.
+    for number, ask in enumerate((False, True)):
+        before = bench.editor.animation()["undo_steps"]
+        keys(data, number * 0.1)
+        bench.path(name).write_text(json.dumps(data) + "\n")
+        end, asked_now = time.monotonic() + 90, False
+        while time.monotonic() < end:
+            state = bench.editor.animation()
+            if state["undo_steps"] > before:
+                if state["status"] != "Checking":
+                    break
+                if ask and not asked_now and state["duration"] > 5:
+                    asked_now, asked = True, [f for f in bench.do("animation_check", name)["faults"] if f["kind"] == "crossing"]
+                if not ask:
+                    refused = refused or bench.editor.refusal("animation_publish", name) or "done"
+                    seen.append((state["can_publish"], [f for f in state["faults"] if f["kind"] == "crossing"]))
+            time.sleep(0.02)
     if not seen:
         raise Broken("the solve ended before the first state, so nothing was pending")
     marked = [own for own in seen if own[1]]
-    if any(own[0] for own in seen) or not publish[0] or not marked:
-        raise Wrong(f"{len(seen)} states while it solves: can_publish {any(own[0] for own in seen)}, publish says '{publish[0] or 'done'}', {len(marked)} with a marked crossing")
-    return f"{len(seen)} states while it solves, {len(marked)} mark {brief(marked[-1][1], 1)}, publish: '{publish[0]}'", "draft crossings are marked, and the game waits"
+    if any(own[0] for own in seen) or refused == "done":
+        raise Wrong(f"{len(seen)} states while it solves: can_publish {any(own[0] for own in seen)}, publish says '{refused}'")
+    if not marked:
+        raise Wrong(f"{len(seen)} states while it solves, and none marks a crossing. The way of the draft crosses {brief(through, 2)}. `animation_check` on the draft says {brief(asked, 2) if asked is not None else 'nothing, it was never seen'}")
+    return f"{len(seen)} states while it solves, {len(marked)} mark {brief(marked[-1][1], 1)}, publish: '{refused}'", "draft crossings are marked, and the game waits"
 
 
-def held_fixture(bench, prop):
-    """A clip with a prop in the right hand. No action takes a prop into a hand, so the driver writes that field, as another program would."""
-    tag = f"c5{prop}"
-    name = bench.add(tag)
+def with_shapes(rig, capsules, pairs, layers):
+    """The rig with more shapes: a prop as shapes of the hand that holds it, and what stands in the world as shapes of the hips, which the hanging body
+    never moves. So the search, the pulls and the replay treat them as they treat a limb."""
+    out = like(rig)
+    out.capsules = list(rig.capsules) + capsules
+    out.collide = pairs
+    out.layers = rig.layers
+    out.others = layers
+    return out
+
+
+def fixed(rig, layer, a, b, radius):
+    """A stick of the world. Its place is given as if the body stood, since the whole scene hangs with it."""
+    rest = rig.bones[0].rest
+    return shapes.Capsule(rig.bones[0].name, layer, sub(a, rest), sub(b, rest), radius, radius)
+
+
+def ground(rig):
+    """The flat ground as a ball of a kilometre, which is 0.5 mm lower a metre away from the body. It lies `HANGS` under the soles."""
+    level = -HANGS
+    return fixed(rig, "floor", (0.0, level - 1000.0, 0.0), (0.0, level - 1000.0, 0.0), 1000.0)
+
+
+def prop_on_hand(bench, prop, frame):
+    """Lets the editor put a prop into the right hand of a body that hangs, and takes from the clip where it is. No action gives a prop to a hand, so
+    the driver writes that field, as another program would."""
+    rig, name = bench.rig(), bench.add(f"c5{prop}")
     grips = json.loads((bench.assets / "props" / f"{prop}.json").read_text())["grips"]
     grip = next(own["name"] for own in grips if own.get("hand", "r") == "r")
-    bench.rewrite(name, lambda data: data.update(held=[{"prop": prop, "hand": "r", "grip": grip}], keys=[
-        dict(key, hands=[{"hand": "r", "angles": [{"dof": "upperarm.flex", "degrees": 40}, {"dof": "upperarm.side", "degrees": 25}, {"dof": "lowerarm.flex", "degrees": 70}]}]) for key in data["keys"]]))
-    state = bench.settle()
-    bench.key(name, 2)
-    if state["error"]:
-        raise Broken(f"{prop} in the right hand: {state['error']}")
-    return name
+
+    def change(data):
+        write_pose(rig, frame, data, "r")
+        data["held"] = [{"prop": prop, "hand": "r", "grip": grip}]
+    bench.rewrite(name, change)
+    clip = bench.solved(name)
+    held = clip.head["held"][0]
+    turn = tuple(held["turn"]) if len(held["turn"]) == 4 else (0.0, 0.0, 0.0, 1.0)
+    parts = Prop(bench.assets / "props" / f"{prop}.json").parts
+    return name, clip, [shapes.Capsule("hand_r", prop, add(tuple(held["at"]), turned(turn, a)), add(tuple(held["at"]), turned(turn, b)), r, r) for a, b, r in parts]
 
 
-def push(bench, name, prop_or_thing, layers, props, extra_pairs, solids=None):
-    """Pulls the right hand towards each target and measures what the clip then does with the prop or the thing."""
-    rig, bad, told = bench.rig(), [], []
-    for label, target in layers:
-        bench.key(name, 2)
-        base = bench.settle()["undo_steps"]
+def pull_things(bench, name, rig, pairs, frame, holding, limit=None):
+    """Every pair with a thing as in C2: the pull must stop with both named, and the clip must keep them apart."""
+    bad, told = [], []
+    for pair in pairs:
+        label = " with ".join(pair)
+        found, how, reach = drag_pair(bench, name, pair, rig, frame, holding)
+        if reach <= SOLVED:
+            told.append(f"{label} out of reach, {-reach * 1000:.0f} mm")
+            continue
+        if not found:
+            bad.append(f"{label}: no pull ended at this pair. {how}")
+            continue
         clip = pose_clip(bench, name)
         if not clip:
-            raise Broken(f"the start of {name} is open: {bench.settle()['issues'][:2]}")
-        pose = rig.pose(*clip.at(bench.settle()["seconds"]))
-        goal = target(pose)
-        hand = pose[0][rig.index["hand_r"]]
-        far = length(sub(goal, hand)) + THROUGH
-        offset = scale(unit(sub(goal, hand)), far)
-        bench.select(name, "hand_r", "move", "world")
-        try:
-            reply = bench.move(name, "xyz=" + ",".join(f"{x:.4f}" for x in offset))
-        except Refused as problem:
-            bad.append(f"{label}: refused, {problem}")
-            continue
-        after = pose_clip(bench, name)
-        if after:
-            replay = Replay(rig, after)
-            extra = held_props(rig, after, props) if props else None
-            shapes_at = (lambda pose, time: (extra(pose, time) if extra else []) + (solids or []))
-            found = replay.crossings(extra_pairs, SOLVED, shapes_at)
-            if props:
-                low = min((min(e[1] for e in ends) - max(c.ra, c.rb) for p, t in zip(replay.poses, replay.times) for _, c, ends in extra(p, t)), default=0.0)
-                if low < -PROP_GROUND - 0.0005:
-                    found.append(dict(kind="crossing", what=prop_or_thing, **{"with": "floor"}, value=-low, limit=PROP_GROUND, time=0.0))
-            if found:
-                bad.append(f"{label}: {brief(found)}")
-            elif reply["blocked_by"] != "contact" and length(sub(reply["applied"], offset)) < 0.01:
-                bad.append(f"{label}: the pull went {far * 100:.0f} cm through it and nothing stopped it")
-            else:
-                told.append(f"{label} {reply['blocked_by'] or 'held by the solver'} after {length(reply['applied']) * 100:.0f} of {far * 100:.0f} cm")
-        else:
             state = bench.settle()
             bad.append(f"{label}: depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}")
-        now = bench.settle()["undo_steps"]
-        if now > base:
-            bench.undo(name, now - base)
+            continue
+        near, true = both_depths(rig, clip, pair)
+        # A prop may go 5 mm into the ground, and nothing else more than the precision of the solver.
+        deep = [own for own in Replay(rig, clip).crossings(rig.collide, SOLVED) if not ("floor" in (own["what"], own["with"]) and own["value"] <= PROP_GROUND)]
+        if deep:
+            bad.append(f"{label}: {'; '.join(told_depths(rig, clip, deep)[:3])}")
+        else:
+            told.append(f"{label} {near:.2f}/{true:.2f} mm")
     return bad, told
 
 
-def body_targets(rig):
-    at = lambda bone: (lambda pose: pose[0][rig.index[bone]])
-    floor = lambda pose: (pose[0][rig.index["hand_r"]][0], -0.1, pose[0][rig.index["hand_r"]][2])
-    return [("trunk", at("spine_04")), ("head", at("head")), ("legs", at("calf_l")), ("other arm", at("lowerarm_l")), ("floor", floor)]
-
-
-@row("C5", "things", MIXED)
+@row("C5", "held", MIXED, parts=2)
 def held_things(bench):
-    rig, bad, told = bench.rig(), [], []
-    for prop in ("rifle", "shovel"):
-        name = held_fixture(bench, prop)
-        own = Prop(bench.assets / "props" / f"{prop}.json")
-        # The hand that holds it, its fingers and its thumb are left out, and the forearm behind it.
-        layers = [layer for layer in rig.layers if layer not in ("hand_r", "fingers_r", "thumb_r", "lowerarm_r")]
-        wrong, right = push(bench, name, prop, body_targets(rig), {prop: own}, [(prop, layer) for layer in layers])
-        bad += [f"{prop}: {x}" for x in wrong]
-        told += [f"{prop} {x}" for x in right]
-        clip = pose_clip(bench, name)
-        if clip:
-            copy = plant.copy_of(clip)
-            placed = plant_prop(rig, copy, own, prop)
-            state = bench.judge(copy, f"c5{prop}x")
-            if not any(f["kind"] == "crossing" and prop in (f["what"], f["with"]) for f in state["faults"]):
-                bad.append(f"{prop} planted {placed}: the gate says {brief(state['faults'])}")
+    prop = ("rifle", "shovel")[bench.part[0] - 1]
+    body, bad = bench.rig(), []
+    frame = open_pose(body)
+    for text, degrees in (("upperarm_r.flex", 45), ("upperarm_r.side", 30), ("lowerarm_r.flex", 80)):
+        frame[body.dof[text]] = math.radians(degrees)
+    name, clip, capsules = prop_on_hand(bench, prop, frame)
+    # Only the hand that holds it is left out.
+    layers = [layer for layer in body.layers if layer not in ("hand_r", "fingers_r", "thumb_r")] + ["floor"]
+    rig = with_shapes(body, [*capsules, ground(body)], [*body.collide, *((prop, layer) for layer in layers)], [prop, "floor"])
+    near = [(round(deep * 1000, 1), pair) for deep, pair in nearest_pairs(rig, frame) if deep > -SOLVER_MARGIN]
+    if near:
+        raise Broken(f"the {prop} touches something where the pulls start: {near[:4]}")
+    wrong, told = pull_things(bench, name, rig, [(prop, layer) for layer in ("torso", "head", "thigh_l", "calf_l", "thigh_r", "lowerarm_l", "hand_l", "floor")], frame, "r")
+    bad += wrong
+    copy = plant.copy_of(clip)
+    placed = plant_prop(body, copy)
+    state = bench.judge(copy, f"c5{prop}x")
+    if not any(f["kind"] == "crossing" and {prop, "torso"} == {f["what"], f["with"]} for f in state["faults"]):
+        bad.append(f"{prop} planted {placed}: the gate says {brief(state['faults'])}")
     if bad:
-        raise Wrong(" | ".join(bad))
-    return "; ".join(told), "a pull stops or the clip names it, at most 0.5 mm, a prop at most 5 mm in the ground, and the planted crossing is a FAIL"
+        raise Wrong(f"{prop}: {len(told)} hold. " + " | ".join(bad))
+    return f"{prop}: " + ", ".join(told) + " (by ik.touch / truly). Planted in the chest: FAIL", "a pull stops with the pair named, at most 0.5 mm, a prop at most 5 mm in the ground, and the planted crossing is a FAIL"
 
 
-def plant_prop(rig, clip, prop, name):
+def plant_prop(rig, clip):
     """The held prop moved against its hand so that it lies in the chest. The clip file holds that place, and no joint moves."""
     f = clip.count // 2
     places, turns = rig.pose(clip.frames[f], clip.roots[f])
-    held = clip.head["held"][0]
     i = rig.index["hand_r"]
-    way = sub(places[rig.index["spine_04"]], places[i])
-    held["at"] = list(turned(back(turns[i]), way))
+    clip.head["held"] = [dict(clip.head["held"][0], at=list(turned(back(turns[i]), sub(places[rig.index["spine_04"]], places[i]))))]
     return "in the chest"
 
 
-@row("C6", "things", MIXED)
+@row("C6", "scene", MIXED, parts=2)
 def things_of_the_scene(bench):
-    rig, bad, told = bench.rig(), [], []
-    # A box and a bar in front of the right hand. A box of the scene has the form of a flat part of a prop.
-    box = {"from": [0.0, 0.0, 0.1], "to": [0.0, 0.0, -0.1], "radius": 0.15, "flat": [0.0, 0.1, 0.0]}
-    bar = {"from": [-0.3, 0.0, 0.0], "to": [0.3, 0.0, 0.0], "radius": 0.02}
-    for thing, shape, at in (("box", box, [0.25, 1.05, -0.45]), ("bar", bar, [0.25, 1.05, -0.45])):
-        name = bench.add(f"c6{thing}")
-        bench.rewrite(name, lambda data: data.update(scene=[{"name": thing, "at": at, "points": [], "shapes": [shape]}]))
-        state = bench.settle()
-        if state["error"]:
-            raise Broken(f"a scene with a {thing}: {state['error']}")
-        parts = Prop.__new__(Prop)
-        parts.parts = box_sticks(shape) if shape.get("flat") else [(tuple(shape["from"]), tuple(shape["to"]), shape["radius"])]
-        solids = parts.placed(tuple(at), (0.0, 0.0, 0.0, 1.0), thing)
-        wrong, right = push(bench, name, thing, [("hand", lambda pose: tuple(at))], None, [(thing, layer) for layer in rig.layers], solids)
-        bad += [f"{thing}: {x}" for x in wrong]
-        told += [f"{thing} {x}" for x in right]
-        # The trunk: the hips bend forward into it.
-        bench.key(name, 2)
-        base = bench.settle()["undo_steps"]
-        bench.select(name, "spine", "turn", "local")
-        reply = bench.turn(name, "flex=60")
-        after = pose_clip(bench, name)
-        if after:
-            found = Replay(rig, after).crossings([(thing, layer) for layer in rig.layers], SOLVED, lambda pose, time: solids)
-            if found:
-                bad.append(f"{thing} with the trunk: {brief(found)}")
-            told.append(f"{thing} trunk {reply['blocked_by'] or 'free'}")
-        else:
-            state = bench.settle()
-            bad.append(f"{thing} with the trunk: depth not measured, the clip is open: {(state['issues'] or ['without a word'])[0]}")
-        now = bench.settle()["undo_steps"]
-        if now > base:
-            bench.undo(name, now - base)
+    """A box or a bar in front of the body. A box of a scene has the form of a flat part of a prop."""
+    thing = ("box", "bar")[bench.part[0] - 1]
+    shape = {"box": {"from": [0.0, 0.0, 0.1], "to": [0.0, 0.0, -0.1], "radius": 0.15, "flat": [0.0, 0.1, 0.0]}, "bar": {"from": [-0.3, 0.0, 0.0], "to": [0.3, 0.0, 0.0], "radius": 0.02}}[thing]
+    at = (0.0, 1.15, -0.5)  # in front of the chest, where a bent trunk and both hands come. No source
+    body = bench.rig()
+    sticks = box_sticks(shape) if shape.get("flat") else [(tuple(shape["from"]), tuple(shape["to"]), shape["radius"])]
+    capsules = [fixed(body, thing, add(at, a), add(at, b), r) for a, b, r in sticks]
+    frame, bad, told = open_pose(body), [], []
+    name = bench.add(f"c6{thing}")
+
+    def scene(data):
+        data["scene"] = [{"name": thing, "at": [at[0], round(at[1] + HANGS, 4), at[2]], "points": [], "shapes": [shape]}]
+    bench.rewrite(name, scene)
+    rig = with_shapes(body, capsules, [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
+    wrong, right = pull_things(bench, name, rig, [("fingers_r", thing), ("lowerarm_l", thing), ("torso", thing), ("head", thing), ("foot_l", thing)], frame, "")
+    bad, told = bad + wrong, told + right
+    # A prop in the hand against the same thing.
+    for text, degrees in (("upperarm_r.flex", 45), ("upperarm_r.side", 45), ("lowerarm_r.flex", 40)):
+        frame[body.dof[text]] = math.radians(degrees)
+    held, clip, prop = prop_on_hand(bench, "shovel", frame)
+    bench.rewrite(held, scene)
+    rig = with_shapes(body, [*prop, *capsules], [*body.collide, ("shovel", thing)], ["shovel", thing])
+    if max(deep for deep, _ in nearest_pairs(rig, frame)) > 0:
+        raise Broken(f"the shovel touches the {thing} where the pull starts")
+    wrong, right = pull_things(bench, held, rig, [("shovel", thing)], frame, "r")
+    bad, told = bad + wrong, told + right
     if bad:
-        raise Wrong(" | ".join(bad))
-    return "; ".join(told), "as C2, against a box and a bar"
+        raise Wrong(f"{thing}: {len(told)} hold ({', '.join(told)}). " + " | ".join(bad))
+    return f"{thing}: " + ", ".join(told) + " (by ik.touch / truly)", "as C2, against a box and a bar, with a hand, the trunk and a prop"
 
 
 @row("C7", "repeat", MIXED)
 def a_blocked_pull(bench):
     name = bench.add("c7")
     bench.do("animation_joint", name, "lowerarm_l.flex=70")
-    start = bench.bytes(name)
-    bench.select(name, "hand_l", "move", "world")
-    first = bench.move(name, "x=0.4")
-    if first["blocked_by"] != "contact":
-        raise Wrong(f"the hand goes 40 cm to the right through the body: blocked by '{first['blocked_by']}', applied {first['applied']}")
-    held, place, other = bench.bytes(name), bench.editor.animation()["joint"]["position"], 0
-    clock = []
-    for _ in range(100):
-        begin = time.monotonic()
-        reply = bench.do("animation_move", name, "x=0.4")
-        clock.append(time.monotonic() - begin)
-        other += reply["blocked_by"] != "contact"
-    state = bench.settle()
-    miss = max(abs(a - b) for a, b in zip(state["joint"]["position"], place))
-    if bench.bytes(name) != held or miss > 1e-6 or other or state["undo_steps"] != first["undo_steps"]:
-        raise Wrong(f"after 100 more pulls the source has {'the same' if bench.bytes(name) == held else 'other'} bytes, the hand moved by {miss * 1000:.4f} mm, {other} replies were no contact, {state['undo_steps'] - first['undo_steps']} new steps")
-    bench.move(name, f"x={-first['applied'][0]:.6f}")
-    back = bench.bytes(name)
-    bench.undo(name, bench.editor.animation()["undo_steps"] - first["undo_steps"] + 1)
-    undone = bench.bytes(name)
-    if undone != start:
-        raise Wrong("undo does not give the start bytes")
-    if back != start:
-        bench.note("the pull back by the applied way gives other digits than the start: each action begins a drag of its own from a rounded pose. Within one drag of the mouse the way counts from its beginning (row A10, MOUSE)")
-        raise Wrong(f"100 repeats are identical, and the pull back by {-first['applied'][0]:.4f} m does not return the start bytes. Undo does")
+    start, told = bench.bytes(name), []
+    # A move: the hand to the right through the body. A turn: the arm to the body about one axis.
+    for joint, handle, space, action, text in (("hand_l", "move", "world", "animation_move", "x=0.4"), ("upperarm_l", "turn", "local", "animation_turn", "side=-60")):
+        place_before = bench.select(name, joint, handle, space)["joint"]["position"]
+        first = dict(bench.do(action, name, text))
+        first["undo_steps"] = bench.settle()["undo_steps"]
+        if first["blocked_by"] != "contact":
+            raise Wrong(f"{action} {text}: blocked by '{first['blocked_by']}', applied {first['applied']}")
+        held, place, other, clock = bench.bytes(name), bench.editor.animation()["joint"], 0, []
+        for _ in range(100):
+            begin = time.monotonic()
+            reply = bench.do(action, name, text)
+            clock.append((time.monotonic() - begin) * 1000)
+            other += reply["blocked_by"] != "contact"
+        state = bench.settle()
+        miss = max(abs(a - b) for a, b in zip([*state["joint"]["position"], *(own["value"] for own in state["joint"]["axes"])], [*place["position"], *(own["value"] for own in place["axes"])]))
+        same = bench.bytes(name) == held
+        if not same or miss > 1e-6 or other or state["undo_steps"] != first["undo_steps"]:
+            raise Wrong(f"after 100 more of {action} {text} the source has {'the same' if same else 'other'} bytes, the joint differs by {miss:.6f}, {other} replies were no contact, {state['undo_steps'] - first['undo_steps']} new steps")
+        told.append(f"{action} {text}: 100 repeats identical, {sorted(clock)[50]:.0f} ms each (most {max(clock):.0f})")
+        if action == "animation_turn":
+            applied = first["applied"][1]
+            bench.turn(name, f"side={-applied:.4f}")
+            now = bench.bytes(name)
+            if now != start:
+                old, new = (json.dumps(json.loads(own)["keys"]) for own in (start, now))
+                at = next((i for i, (x, y) in enumerate(zip(old, new)) if x != y), min(len(old), len(new)))
+                raise Wrong(f"{told[-1]}, and the turn back by {-applied:.2f} degrees does not return the start bytes: …{old[max(at - 60, 0):at + 40]}… became …{new[max(at - 60, 0):at + 40]}…")
+            told.append("the turn back gives the start bytes")
+        else:
+            # Seven joints have many poses for one place of the palm, and an action begins a drag of its own, so the way back leads to the place and
+            # not to the numbers. Inside of one drag the way counts from its beginning, and only a mouse stays in one drag (row A10).
+            back_state = bench.move(name, "xyz=" + ",".join(f"{-x:.6f}" for x in first["applied"]))
+            far = length(sub(back_state["joint"]["position"], place_before))
+            if far > 0.004:  # authoring/keys.blood REACH_REST: nearer than this a hand has reached its goal
+                raise Wrong(f"{told[-1]}, and the pull back leaves the wrist {far * 1000:.1f} mm from its start")
+            told.append(f"the pull back brings the wrist to {far * 1000:.2f} mm of its start")
+        now = bench.editor.animation()["undo_steps"]
+        while now and bench.bytes(name) != start:
+            now = bench.undo(name)["undo_steps"]
+        if bench.bytes(name) != start:
+            raise Wrong("undo does not give the start bytes")
     gates = book_gates(bench, name)
-    return f"100 repeats identical, back to the start bytes, {gates}", "identical, back to the start, GATE-10, GATE-11 and GATE-41 pass"
+    return f"{'; '.join(told)}; undo gives the start bytes; {gates}", "identical, back to the start, GATE-10, GATE-11 and GATE-41 pass"
 
 
 def book_gates(bench, name, wanted=("GATE-10", "GATE-11", "GATE-41")):

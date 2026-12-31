@@ -222,6 +222,17 @@ class Skeleton:
         v = to_vector(times(undo, q) if bone.twist_first else times(q, undo))
         return dot(v, bone.flex), dot(v, bone.side), twist
 
+    def mirror(self, angles):
+        """The same pose with left and right exchanged, as `Skeleton.mirror_angles` does it."""
+        out = list(angles)
+        out[0] = -angles[0]
+        for bone in self.bones:
+            other = self.bones[self.index[mirrored(bone.name)]]
+            for k in range(3):
+                if bone.dofs[k] >= 0 and other.dofs[k] >= 0:
+                    out[bone.dofs[k]] = -angles[other.dofs[k]] if other is bone and k > 0 else angles[other.dofs[k]]
+        return out
+
     def swing_share(self, bone, angles):
         """1 is the edge of the cone of a joint with flex and side."""
         total = 0.0
@@ -296,6 +307,13 @@ class Skeleton:
         found = [self.dofs[self.bones[i].dofs[k]] for i in self.handle_bones(name) if self.bones[i].dofs[k] >= 0]
         return (math.degrees(sum(d[2] for d in found)), math.degrees(sum(d[3] for d in found))) if found else None
 
+    def chain_shares(self, name, axis):
+        """The joint angles that turn with a handle, each with its part of the turn: the spine shares it as the couplings of the file say."""
+        k, couplings = AXES.index(axis), {own["dof"]: own for own in self.data.get("couplings", [])}
+        own = [(self.bones[i].dofs[k], couplings.get(f"{self.bones[i].name}.{axis}", {}).get("share", 1.0)) for i in self.handle_bones(name) if self.bones[i].dofs[k] >= 0]
+        whole = sum(share for _, share in own) if len(own) > 1 else 1.0
+        return [(d, share / whole if len(own) > 1 else 1.0) for d, share in own]
+
     def handle_axes(self, name):
         return [axis for axis in AXES if self.handle_range(name, axis)]
 
@@ -330,6 +348,20 @@ class Skeleton:
         return self._shaped
 
 
+def turned_frame(rig, frame, dofs, by):
+    """The frame with some joint angles turned, inside of the ranges and the cones. A joint angle can stand with its share of the turn."""
+    out = list(frame)
+    for own in dofs:
+        d, share = own if isinstance(own, tuple) else (own, 1.0)
+        out[d] = min(max(out[d] + by * share, rig.dofs[d][2]), rig.dofs[d][3])
+        bone = rig.bones[rig.dofs[d][0]]
+        share = rig.swing_share(bone, out)
+        if share > 1.0:
+            for own in bone.dofs[:2]:
+                out[own] /= share
+    return out
+
+
 class Clip:
     def __init__(self, path=None, data=None):
         data = Path(path).read_bytes() if data is None else data
@@ -343,6 +375,15 @@ class Clip:
         self.frames = [list(values[f * self.width:(f + 1) * self.width]) for f in range(self.count)]
         rest = values[self.width * self.count:]
         self.roots = [tuple(rest[f * 3:f * 3 + 3]) for f in range(self.count)]
+
+    @classmethod
+    def of(cls, rig, frames, step):
+        """A clip that stands at its place, from poses in even steps."""
+        own = cls.__new__(cls)
+        own.width, own.count, own.step, own.loops = len(rig.dofs), len(frames), step, False
+        own.frames, own.roots = [list(frame) for frame in frames], [(0.0, 0.0, 0.0)] * len(frames)
+        own.head = {"name": "", "width": own.width, "count": own.count, "step": step, "loops": False, "events": [], "contacts": [], "held": []}
+        return own
 
     def encode(self):
         """The same bytes as `Clip.encode` for the numbers. The head is written again only when it was changed."""
