@@ -557,6 +557,17 @@ What the bands do not do:
 - The picture that flat water mirrors shows no bands. Blended surfaces, glass, terrain, grass and the instances of streamed level cells take none.
 - `samples/room` shows both bands on its walls, floor and wooden props.
 
+## A renderer of your own
+
+A game that draws its whole picture itself still starts and runs through `application.App`:
+
+- Give your renderer `app.renderer.gpu.with_same_queue()`, so that the graphics card keeps the order of the work of both.
+- Set `app.display_output.automatic = false` if your last pass writes `Bgra8`. Otherwise the picture can be `Rgba16F` on an HDR screen.
+- Send your camera through `app.begin_scene(camera).cam` in each frame, and draw with the answer. Then `look` and `set_camera` of the harness work.
+- Draw into `context.frame` and `context.target`, then call `app.end_frame` in place of `present`.
+
+The frame has no overlay of the engine then: no accessibility page, no captions, no frame counter and no profiler table. Draw `app.fps_counter` and `app.profiler` on a canvas of your own. `Runner.set_rate_reduction` lowers the refresh rate of the window.
+
 ## Particles, lines and your own drawing in the scene
 
 A game opens the scene pass itself when it draws more than models. These lines replace `app.present`:
