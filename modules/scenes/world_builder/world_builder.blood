@@ -1,0 +1,252 @@
+namespace world_builder
+
+// What the ground plan of an object stops. The box has half sizes, and the corners of the polygon go round once.
+pub enum Footprint {
+    Free
+    Circle(f32)
+    Box(f32, f32)
+    Polygon(Vec<math.Vec2>)
+}
+
+@derive(Copy, Eq) pub enum Material { Wood, Stone, Sand, Metal }
+
+pub fn Material.from_name(name: str) -> Option<Material> { match name { "wood" => .Some(.Wood), "stone" => .Some(.Stone), "sand" => .Some(.Sand), "metal" => .Some(.Metal), _ => .None } }
+
+// A thing of the world with its id, its place and what it stops. Places are in metres and angles in radians, from x to z.
+pub struct Object {
+    pub id: str
+    pub kind: str
+    pub model: str
+    pub position: math.Vec3
+    pub angle: f32
+    pub footprint: Footprint
+    pub height: f32
+    pub walkable: bool
+    pub is_low: bool
+    pub climbable: bool
+    pub material: Material = .Stone
+    pub max_health: f32 = 0.0
+    // How high the cover is that it gives.
+    pub cover: f32 = 1.0e9
+}
+
+// When a placed model shows: always, or as a part of a structure that opens for the view.
+@derive(Copy, Eq) pub enum Visibility { Always, Exterior, Cutaway, Door, Interior, Roof, Tunnel }
+
+@derive(Copy, Eq) pub enum Cloth { None, Hanging, Flying }
+
+@derive(Copy) pub struct PlacedModel {
+    pub model: u32
+    pub position: math.Vec3
+    pub rotation: math.Mat3
+    pub scale: f32
+    // The game shows it from this level of detail on.
+    pub min_detail: f32 = 0.0
+    pub near_only: bool = false
+    pub skin: u32 = 0
+    pub cloth: Cloth = .None
+    pub object: u32
+    pub visibility: Visibility = .Always
+    pub structure: u32 = 0
+    pub door: u32 = 0
+}
+
+// A piece of a fence or of a wire that stands whole first. The other two models wait hidden at the same place.
+@derive(Copy) pub struct BreakableSection { pub object: u32, pub intact_model: u32, pub broken_model: u32, pub cut_model: u32, pub start: math.Vec3, pub end: math.Vec3, pub bay_count: u64 }
+
+pub struct RoofCover { pub id: str, pub center: math.Vec2, pub angle: f32, pub height: f32, pub half_extents: math.Vec2, pub is_tower: bool }
+
+@derive(Copy) pub struct BedSpot { pub position: math.Vec3, pub height: f32, pub head_direction: math.Vec2, pub exit_direction: math.Vec2, pub half_extents: math.Vec2 }
+
+pub struct Tunnel { pub id: str, pub path: Vec<math.Vec3>, pub half_width: f32 }
+
+@derive(Copy) pub struct WallSpan { pub start: math.Vec2, pub end: math.Vec2, pub thickness: f32, pub height: f32, pub floor_height: f32 }
+
+// A structure with walls. Its floors are boxes in its own frame, two corners and the height above `ground_height`, and what stands on one stands level.
+pub struct Building {
+    pub id: str
+    pub kind: str
+    pub model: str
+    pub center: math.Vec2
+    pub x_axis: math.Vec2
+    pub length: f32
+    pub width: f32
+    pub ground_height: f32
+    pub height: f32
+    pub floor_count: u64 = 1
+    pub floors: Vec<[f32; 5]> = []
+    pub placed_model: u32
+    pub object: u32
+    pub variant: u64 = 0
+}
+
+pub struct Variant { pub kind: str, pub number: u64, pub position: math.Vec2 }
+
+// The boxes and models of a world on their way into the lists of a game. Each call that adds something gives its index.
+pub struct Builder {
+    pub objects: Vec<Object> = []
+    pub placed_models: Vec<PlacedModel> = []
+    pub model_names: Vec<str> = []
+    pub generated_models: Vec<models.Model> = []
+    pub breakable_sections: Vec<BreakableSection> = []
+    pub roof_covers: Vec<RoofCover> = []
+    pub beds: Vec<BedSpot> = []
+    pub tunnels: Vec<Tunnel> = []
+    pub buildings: Vec<Building> = []
+    pub wires: Vec<curves.HangingLine> = []
+    // The whole and the fallen model of a thing that can fall. The second one waits hidden.
+    pub model_pairs: Vec<(u32, u32)> = []
+    pub variants: Vec<Variant> = []
+    pub model_pools: Vec<placed_objects.PoolDefinition> = []
+    // The placed models that wait until the game shows them.
+    pub hidden_models: Vec<u32> = []
+    priv model_ids: Map<str, u32>
+}
+
+// No source: how far from the middle of a building its floors are asked for.
+priv const FLOOR_REACH: f32 = 10.0
+// The number of a generated model until `finish` puts it behind those with a file.
+priv const GENERATED_MODEL_FLAG: u32 = 1 << 20
+
+pub fn Builder.new() -> Builder { Builder { model_ids: Map.new() } }
+
+pub fn yaw_rotation(angle: f32) -> math.Mat3 { math.Mat3.from_rotation_y(-angle) }
+
+pub fn scaled(m: math.Mat3, x: f32, y: f32, z: f32) -> math.Mat3 { math.Mat3.from_cols(m.x_axis.scale(x), m.y_axis.scale(y), m.z_axis.scale(z)) }
+
+pub fn align_up(up: math.Vec3) -> math.Mat3 { if up.y >= 0.9999 { math.Mat3.IDENTITY } else { math.Mat3.from_quat(math.Quat.from_rotation_arc(math.Vec3.Y, up)) } }
+
+pub fn rotation_facing(direction: math.Vec2) -> math.Mat3 { math.Mat3.from_cols(math.Vec3.new(direction.x, 0.0, direction.y), math.Vec3.Y, math.Vec3.new(-direction.y, 0.0, direction.x)) }
+
+pub fn at_height(p: math.Vec2, height: f32) -> math.Vec3 { math.Vec3.new(p.x, height, p.y) }
+
+pub fn on_ground<G: interfaces.Terrain>(ground: G, p: math.Vec2) -> math.Vec3 { at_height(p, ground.height(p)) }
+
+pub fn Builder.add_object(mut builder: Builder, move object: Object) -> u32 {
+    builder.objects.push(move object)
+    (builder.objects.len() - 1).to_u32()
+}
+
+pub fn Builder.add_wall(mut builder: Builder, id: str, kind: str, wall: WallSpan) -> u32 {
+    let along = wall.end.sub(wall.start)
+    builder.add_object(Object {
+        id: id.clone(), kind: kind.clone(), model: "", position: at_height(wall.start.add(wall.end).scale(0.5), wall.floor_height), angle: geometry.angle_from_direction(along)
+        footprint: .Box(along.length() * 0.5, wall.thickness * 0.5), height: wall.height, walkable: false, is_low: false, climbable: false
+    })
+}
+
+pub fn Builder.add_post(mut builder: Builder, id: str, kind: str, at: math.Vec3, radius: f32, height: f32, is_low: bool = false) -> u32 {
+    builder.add_object(Object { id: id.clone(), kind: kind.clone(), model: "", position: at, angle: 0.0, footprint: .Circle(radius), height, walkable: false, is_low, climbable: false })
+}
+
+pub fn Builder.get_model_id(mut builder: Builder, name: str) -> u32 {
+    if builder.model_ids.lookup(name) is .Some(known) { return known }
+    let id = builder.model_names.len().to_u32()
+    builder.model_names.push(name.clone())
+    builder.model_ids.insert(name.clone(), id)
+    id
+}
+
+pub fn Builder.add_generated_model(mut builder: Builder, move model: models.Model) -> u32 {
+    builder.generated_models.push(move model)
+    GENERATED_MODEL_FLAG + (builder.generated_models.len() - 1).to_u32()
+}
+
+// The model belongs to the last object.
+pub fn Builder.place_model_id(mut builder: Builder, model: u32, at: math.Vec3, turn: math.Mat3, scale: f32 = 1.0) -> u32 {
+    builder.placed_models.push(PlacedModel { model, position: at, rotation: turn, scale, object: std.num.max(builder.objects.len(), 1).to_u32() - 1 })
+    (builder.placed_models.len() - 1).to_u32()
+}
+
+pub fn Builder.place_model(mut builder: Builder, name: str, at: math.Vec3, turn: math.Mat3, scale: f32 = 1.0) -> u32 {
+    let model = builder.get_model_id(name)
+    builder.place_model_id(model, at, turn, scale)
+}
+
+// A model that is 2 m long along x reaches from one point to the other.
+pub fn Builder.place_stretched_model(mut builder: Builder, name: str, a: math.Vec3, b: math.Vec3, height: f32) -> u32 {
+    let x = b.sub(a).scale(0.5)
+    let side = math.Vec3.new(-x.z, 0.0, x.x).normalize_or_zero()
+    let up = side.cross(x).normalize_or_zero()
+    builder.place_model(name, a.add(b).scale(0.5), math.Mat3.from_cols(x, up.scale(height), side))
+}
+
+pub fn Builder.floor_height_at(builder: Builder, p: math.Vec2) -> Option<f32> {
+    for building in builder.buildings {
+        let d = p.sub(building.center)
+        if d.length_sq() > FLOOR_REACH * FLOOR_REACH { continue }
+        let x = d.dot(building.x_axis)
+        let y = d.x * -building.x_axis.y + d.y * building.x_axis.x
+        for floor in building.floors { if x >= floor[0] && x <= floor[2] && y >= floor[1] && y <= floor[3] { return .Some(building.ground_height + floor[4]) } }
+    }
+    .None
+}
+
+// The height and the turn of a thing on its four corners: level on a floor, and leaning with the slope on the ground.
+pub fn Builder.ground_placement<G: interfaces.Terrain>(builder: Builder, ground: G, p: math.Vec2, angle: f32, length: f32, width: f32) -> (f32, math.Mat3) {
+    if builder.floor_height_at(p) is .Some(height) { return (height, yaw_rotation(angle)) }
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let f = math.Vec2.new(cos, sin)
+    let q = math.Vec2.new(-sin, cos)
+    let h: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4 { h[k] = ground.height(p.add(f.scale(if k < 2 { length * 0.5 } else { length * -0.5 })).add(q.scale(if k % 2 == 0 { width * 0.5 } else { width * -0.5 }))) }
+    let along = (h[0] + h[1] - h[2] - h[3]) * 0.5 / std.f32.max(length, 0.1)
+    let across = (h[0] + h[2] - h[1] - h[3]) * 0.5 / std.f32.max(width, 0.1)
+    let up = math.Vec3.Y.sub(math.Vec3.new(f.x, 0.0, f.y).scale(along)).sub(math.Vec3.new(q.x, 0.0, q.y).scale(across)).normalize_or_zero()
+    ((h[0] + h[1] + h[2] + h[3]) * 0.25, align_up(up).mul(yaw_rotation(angle)))
+}
+
+// One of `count` looks from the name, other than the nearest ones of its kind within `reach` as long as there is another.
+pub fn Builder.pick_variant(mut builder: Builder, kind: str, id: str, at: math.Vec2, count: u64, reach: f32) -> u64 {
+    let picked = (rand.hash_key(0, id) % count.to_u32()).to_u64()
+    if count > 1 {
+        let taken: Vec<u64> = []
+        let last: f32 = -1.0
+        while taken.len() < count - 1 {
+            let near = reach * reach
+            let found: Option<u64> = .None
+            for known in builder.variants {
+                let distance = known.position.distance_sq(at)
+                if known.kind == kind && distance > last && distance < near {
+                    near = distance
+                    found = .Some(known.number)
+                }
+            }
+            let .Some(number) = found else { break }
+            last = near
+            if !taken.contains(number) { taken.push(number) }
+        }
+        while taken.contains(picked) { picked = (picked + 1) % count }
+    }
+    builder.variants.push(Variant { kind: kind.clone(), number: picked, position: at })
+    picked
+}
+
+// Models that the game places later while it runs.
+pub fn Builder.add_pool(mut builder: Builder, model: str, size: u64, scale: f32 = 1.0) {
+    let template = placed_objects.Instance { model: builder.get_model_id(model), position: math.Vec3.ZERO, scale }
+    builder.model_pools.push(placed_objects.PoolDefinition { name: model.clone(), template, size })
+}
+
+// The points are the two ends of each line. `gone` is the level of detail at which the lines end.
+pub fn Builder.add_line_model(mut builder: Builder, name: str, lines: Vec<math.Vec3>, width: f32, gone: f32) -> Option<u32> {
+    if lines.len() < 2 { return .None }
+    let model = builder.add_generated_model(models.Model.from_lines(name, lines, width, gone))
+    .Some(builder.place_model_id(model, math.Vec3.ZERO, math.Mat3.IDENTITY))
+}
+
+// Gives the generated models their numbers behind those with a file. Nothing gets a model after it.
+pub fn Builder.finish(mut builder: Builder) {
+    let first = builder.model_names.len().to_u32()
+    for placed in mut builder.placed_models { if placed.model >= GENERATED_MODEL_FLAG { placed.model = placed.model - GENERATED_MODEL_FLAG + first } }
+    for model in builder.generated_models { builder.model_names.push(model.name.clone()) }
+    for section in builder.breakable_sections { for model in [section.broken_model, section.cut_model] { builder.hidden_models.push(model) } }
+    for (_, fallen) in builder.model_pairs { builder.hidden_models.push(fallen) }
+}
+
+// The first state of each placed model, and the pools.
+pub fn first_instances(placed: [PlacedModel], hidden: [u32], pools: [placed_objects.PoolDefinition]) -> placed_objects.InstanceSet {
+    let first = [placed_objects.Instance { model: one.model, position: one.position, rotation: one.rotation, scale: one.scale, skin: one.skin } for one in placed]
+    for i in hidden { first[i.to_u64()].visible = false }
+    placed_objects.InstanceSet.new(move first, pools)
+}

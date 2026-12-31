@@ -1,0 +1,116 @@
+namespace world_builder
+
+// Another model of a thing. `offset` is its place in the frame of the thing at size 1: along it, up and across.
+@derive(std.Json) pub struct ThingPart { pub model: str, pub offset: Vec<f32> = [], pub cloth: str = "", pub is_hidden: bool = false }
+
+// What a kind of a level is made of, in metres. `shape` is circle, box or free, and free stops nothing.
+@derive(std.Json) pub struct ThingKind {
+    // The kind itself names the model when this is empty.
+    pub model: str = ""
+    pub shape: str = "box"
+    pub radius: f32 = 0.0
+    pub length: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub walkable: bool = false
+    pub is_low: bool = false
+    pub climbable: bool = false
+    pub material: str = "stone"
+    pub health: f32 = 0.0
+    pub cover: f32 = 1.0e9
+    pub model_scale: f32 = 1.0
+    pub near_only: bool = false
+    // The game gives the model itself, for example a stone of its own seed.
+    pub is_generated: bool = false
+    // It stands upright at the height of the ground under this point of it, and does not lean with the slope.
+    pub upright_at: Vec<f32> = []
+    pub parts: Vec<ThingPart> = []
+}
+
+// `kind` is what the object is called, and `thing` the row that says what it is made of.
+pub struct ThingPlace { pub id: str, pub kind: str, pub thing: str, pub position: math.Vec2, pub angle: f32 = 0.0, pub size: f32 = 1.0 }
+
+// `turn` has no size. The models follow from `first_model` on, its own one first.
+@derive(Copy) pub struct PlacedThing { pub object: u32, pub position: math.Vec3, pub turn: math.Mat3, pub length: f32, pub width: f32, pub height: f32, pub first_model: u32 }
+
+pub struct ThingKinds { priv rows: Map<str, ThingKind> }
+
+pub fn ThingKinds.new() -> ThingKinds { ThingKinds { rows: Map.new() } }
+
+// Every kind of the table that has a `thing`, and the style `things` for those that no palette shows.
+pub fn ThingKinds.from_table(table: levels.KindTable) -> ThingKinds fails { data_tables.DataError } {
+    let kinds = ThingKinds.new()
+    for look in table.looks { if look.thing != "" { kinds.read(table.file, look.name, look.thing)? } }
+    for (name, text) in table.styles {
+        if name != "things" { continue }
+        let things = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail data_tables.make_error("${table.file}: styles.things is no JSON") }
+        for kind in data_tables.object_keys(things) { if things.get_view(kind) is .Some(row) { kinds.read(table.file, kind, row.encode())? } }
+    }
+    kinds
+}
+
+priv fn ThingKinds.read(mut kinds: ThingKinds, file: str, name: str, text: str) fails { data_tables.DataError } {
+    let row = levels.decode_data<ThingKind>(text) catch { levels.DataProblem { key, problem } => fail data_tables.make_error("$file: $name: thing.$key $problem") }
+    kinds.add(file, name, move row)?
+}
+
+pub fn ThingKinds.add(mut kinds: ThingKinds, file: str, name: str, move row: ThingKind) fails { data_tables.DataError } {
+    if row.shape != "circle" && row.shape != "box" && row.shape != "free" { fail data_tables.make_error("$file: $name: thing.shape must be circle, box or free") }
+    if Material.from_name(row.material).is_none() { fail data_tables.make_error("$file: $name: thing.material names the unknown material ${row.material}") }
+    if row.shape == "circle" {
+        row.length = row.radius * 2.0
+        row.width = row.length
+    }
+    kinds.rows.insert(name.clone(), move row)
+}
+
+pub fn ThingKinds.find(kinds: ThingKinds, name: str) -> Option<view ThingKind> { kinds.rows.get_view_str(name) }
+
+priv fn cloth_of(name: str) -> Cloth { match name { "hanging" => .Hanging, "flying" => .Flying, _ => .None } }
+
+// Puts a thing on the ground or on a floor, with its solid, its model and its parts.
+pub fn Builder.place_thing<G: interfaces.Terrain>(mut builder: Builder, kinds: ThingKinds, place: ThingPlace, ground: G) -> PlacedThing fails { data_tables.DataError } {
+    let .Some(kind) = kinds.find(place.thing) else { fail data_tables.make_error("${place.id}: the kind ${place.thing} is unknown") }
+    let size = place.size
+    let (length, width, height) = (kind.length * size, kind.width * size, kind.height * size)
+    let (sin, cos) = std.f32.sin_cos(place.angle)
+    let (level, turn) = if kind.upright_at.len() == 2 {
+        let at = place.position.add(math.Vec2.new(cos, sin).scale(kind.upright_at[0] * size)).add(math.Vec2.new(-sin, cos).scale(kind.upright_at[1] * size))
+        (ground.height(at), yaw_rotation(place.angle))
+    } else { builder.ground_placement(ground, place.position, place.angle, length, width) }
+    let position = at_height(place.position, level)
+    let model = if kind.model == "" { place.thing.clone() } else { kind.model.clone() }
+    let footprint: Footprint = match kind.shape { "circle" => .Circle(length * 0.5), "box" => .Box(length * 0.5, width * 0.5), _ => .Free }
+    let object = builder.add_object(Object {
+        id: place.id.clone(), kind: place.kind.clone(), model: model.clone(), position, angle: place.angle, footprint: move footprint, height, walkable: kind.walkable, is_low: kind.is_low
+        climbable: kind.climbable, material: Material.from_name(kind.material) ?? .Stone, max_health: kind.health, cover: kind.cover * size
+    })
+    let placed = PlacedThing { object, position, turn, length, width, height, first_model: builder.placed_models.len().to_u32() }
+    if kind.is_generated { return placed }
+    let scale = size * kind.model_scale
+    let full = scaled(turn, scale, scale, scale)
+    let own = builder.place_model(model, position, full, scale)
+    builder.placed_models[own.to_u64()].near_only = kind.near_only
+    for part in kind.parts {
+        let at = if part.offset.len() == 3 {
+            let across = place.position.add(math.Vec2.new(cos, sin).scale(part.offset[0] * size)).add(math.Vec2.new(-sin, cos).scale(part.offset[2] * size))
+            at_height(across, level + part.offset[1] * size)
+        } else { position }
+        let other = builder.place_model(part.model, at, full, scale)
+        builder.placed_models[other.to_u64()].cloth = cloth_of(part.cloth)
+        if part.is_hidden { builder.hidden_models.push(other) }
+    }
+    placed
+}
+
+// Lays a model flat on the slope, such as a blanket.
+pub fn Builder.lay_model<G: interfaces.Terrain>(mut builder: Builder, name: str, ground: G, at: math.Vec2, angle: f32) -> u32 {
+    let turn = align_up(interfaces.ground_normal(ground.slope(at))).mul(yaw_rotation(angle))
+    builder.place_model(name, on_ground(ground, at), turn)
+}
+
+// A turn from the number of a thing in its list: `spread` around `middle`, in radians, so that no two neighbours stand alike.
+pub fn turn_by_number(number: u64, middle: f32, spread: f32, step: f32 = 0.37) -> f32 {
+    let way = number.to_f32() * step
+    middle + (way - way.floor() - 0.5) * spread
+}
