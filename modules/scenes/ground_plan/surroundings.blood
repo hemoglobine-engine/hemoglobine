@@ -1,0 +1,266 @@
+namespace ground_plan
+
+priv const EDGE_SAMPLE_STEP: f32 = 4.0
+priv const TREE_CELL: f32 = 12.0
+priv const VIEW_STEP: f32 = 10.0
+priv const VIEW_DIRECTIONS: u64 = 1080
+priv const EYE_SPACING: f32 = 40.0
+
+// The land outside of a plan: how far it goes, and how its woods thin out.
+@derive(std.Json) pub struct SurroundingsStyle {
+    pub extent: f32 = 1000.0
+    pub curvature_radius: f32 = 1.0e9
+    pub tree_spacing: f32 = 1.5
+    pub tree_seed: u32 = 1
+    pub tree_densities: Vec<plants.FringeStage> = []
+    // The same around a ground that is repeated, where the trees of its copies go on.
+    pub repeated_densities: Vec<plants.FringeStage> = []
+    // Behind this distance a tree only stands where an eye at this height above the plan can see it.
+    pub hidden_from: f32 = 75.0
+    pub eye_height: f32 = 22.0
+    pub tree_height: f32 = 9.0
+    // The size of a tree for which its drawing is made, and how many drawings each kind has.
+    pub drawing_scale: f64 = 1.0
+    pub drawings_per_kind: u32 = 1
+}
+
+@derive(Copy) pub struct DistantTree { pub x: f32, pub y: f32, pub z: f32, pub scale: f32, pub drawing: u32 }
+
+impl asset_cache.Row for DistantTree {
+    fn word_count(tree: DistantTree) -> u64 { 5 }
+    fn write(tree: DistantTree, mut out: [u32]) {
+        out[0] = tree.x.to_bits()
+        out[1] = tree.y.to_bits()
+        out[2] = tree.z.to_bits()
+        out[3] = tree.scale.to_bits()
+        out[4] = tree.drawing
+    }
+    fn read(tree: DistantTree, from: [u32]) -> DistantTree {
+        DistantTree { x: std.f32.from_bits(from[0]), y: std.f32.from_bits(from[1]), z: std.f32.from_bits(from[2]), scale: std.f32.from_bits(from[3]), drawing: from[4] }
+    }
+}
+
+priv struct WideLine { line: Vec<math.Vec2>, half_width: f32, low: math.Vec2, high: math.Vec2 }
+
+priv fn WideLine.new(line: [math.Vec2], half_width: f32) -> WideLine {
+    let (low, high) = polygons.bounds(line)
+    let margin = math.Vec2.new(half_width + 12.0, half_width + 12.0)
+    WideLine { line: line.to_vec(), half_width, low: low.sub(margin), high: high.add(margin) }
+}
+
+priv fn WideLine.is_near(line: WideLine, p: math.Vec2, room: f32) -> bool {
+    p.x >= line.low.x && p.y >= line.low.y && p.x < line.high.x && p.y < line.high.y && polygons.polyline_distance(line.line, p) < line.half_width + room
+}
+
+// A coarse map of the land around a plan, with the rivers and the roads that go on there.
+pub struct Surroundings { map: landscape.BackdropSource, streams: Vec<landscape.Stream>, road_lines: Vec<Vec<math.Vec2>>, is_wood: Vec<bool> }
+
+priv fn read_line(mut table: data_tables.TableReader, unit: f32) -> Vec<math.Vec2> fails { data_tables.DataError } {
+    let points = [math.Vec2.new(point[0].to_f32() * unit, point[1].to_f32() * unit) for point in table.number_rows("points", 2)?]
+    if points.len() < 2 { fail table.make_error("points", "must have two points or more") }
+    points
+}
+
+fn SurroundingsStyle.backdrop(style: SurroundingsStyle, cols: u64, rows: u64, cell_size: f32, margin: f32, move heights: Vec<f32>) -> landscape.BackdropSource {
+    landscape.BackdropSource { cols, rows, cell_size, margin, heights, extent: style.extent, curvature_radius: style.curvature_radius }
+}
+
+// The file has the heights in centimetres and the woods as rows of # and dots. Its lengths are in units of `unit` metres, and the levels of its rivers in levels.
+pub fn Surroundings.load(path: str, style: GroundStyle, unit: f32) -> Surroundings needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let table = data_tables.open_table(path)?
+    let (cols, rows) = (table.count("cols")?, table.count("rows")?)
+    if cols < 2 || rows < 2 { fail table.make_error("cols", "and rows must be 2 or more") }
+    let height_rows = table.number_rows("heights_cm", cols)?
+    if height_rows.len() != rows { fail table.make_error("heights_cm", "has ${height_rows.len()} rows, but rows is $rows") }
+    let heights: Vec<f32> = Vec.with_capacity(cols * rows)
+    for row in height_rows { for height in row { heights.push(height.to_f32() / 100.0) } }
+    let wood_rows = table.texts("woods")?
+    if wood_rows.len() != rows { fail table.make_error("woods", "has ${wood_rows.len()} rows, but rows is $rows") }
+    let is_wood: Vec<bool> = Vec.with_capacity(cols * rows)
+    for i in 0..wood_rows.len() {
+        if wood_rows[i].len() != cols { fail table.make_error("woods", "row ${i + 1} must have $cols letters") }
+        for letter in std.bytes.of_str(wood_rows[i]) {
+            if letter != '#' && letter != '.' { fail table.make_error("woods", "row ${i + 1} may hold only # and .") }
+            is_wood.push(letter == '#')
+        }
+    }
+    let map = style.surroundings.backdrop(cols, rows, table.number_f32("cell")? * unit, table.number_f32("margin")? * unit, move heights)
+    let out = Surroundings { map, streams: [], road_lines: [], is_wood }
+    let rivers = table.rows("rivers")?
+    for river in mut rivers {
+        river.skip_keys(["name"])
+        out.streams.push(landscape.Stream { line: read_line(mut river, unit)?, half_width: river.number_f32("half")? * unit, level: river.number_f32("level")? * style.level_height.to_f32() })
+        river.finish()?
+    }
+    let roads = table.rows("ways")?
+    for road in mut roads {
+        road.skip_keys(["name", "kind"])
+        out.road_lines.push(read_line(mut road, unit)?)
+        road.finish()?
+    }
+    table.finish()?
+    out
+}
+
+priv const ROAD_REACH: f32 = 4.0
+
+priv fn find_road_from(ways: [Way], from: math.Vec2) -> Option<u64> {
+    let best = ROAD_REACH
+    let found: Option<u64> = .None
+    for i in 0..ways.len() {
+        let line: view Vec<math.Vec2> = ways[i].path
+        let distance = std.f32.min(line[0].distance(from), line[line.len() - 1].distance(from))
+        if distance < best && !ways[i].is_trench() {
+            best = distance
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+// Lets the roads of the plan go on outside of it, and builds the land there.
+priv fn Surroundings.extend(around: Surroundings, mut ground: BuiltGround) needs { std.tasks.Tasks } {
+    let roads: Vec<landscape.BackdropRoad> = []
+    for line in around.road_lines {
+        let from = line[0]
+        let .Some(i) = find_road_from(ground.ways, from) else { continue }
+        roads.push(landscape.BackdropRoad { line: line.clone(), half_width: ground.ways[i].half_width })
+        let path = ground.ways[i].path.clone()
+        if path[0].distance(from) < path[path.len() - 1].distance(from) { path.reverse() }
+        while path.len() > 1 && (ground.terrain.outside_distance(path[path.len() - 1].x, path[path.len() - 1].y) > 0.0 || path[path.len() - 1].distance(from) < 0.5) { path.truncate(path.len() - 1) }
+        for p in line { path.push(p) }
+        ground.ways[i].path = path
+    }
+    ground.terrain.build_backdrop(around.map, around.streams.clone(), roads)
+}
+
+priv struct DistantWoods { width: f32, depth: f32, rivers: Vec<WideLine>, roads: Vec<WideLine>, edge_density: Vec<f32> }
+
+priv fn DistantWoods.perimeter(woods: DistantWoods) -> f32 { 2.0 * (woods.width + woods.depth) }
+
+priv fn Surroundings.cell_index(around: Surroundings, x: f32, z: f32) -> u64 {
+    let c = std.f32.clamp(((x + around.map.margin) / around.map.cell_size + 0.5).trunc(), 0.0, (around.map.cols - 1).to_f32()).to_u64()
+    let r = std.f32.clamp(((z + around.map.margin) / around.map.cell_size + 0.5).trunc(), 0.0, (around.map.rows - 1).to_f32()).to_u64()
+    r * around.map.cols + c
+}
+
+// Before the roads go on outside, because their beds count as wide as the plan has them.
+priv fn Surroundings.woods(around: Surroundings, style: GroundStyle, ground: BuiltGround) -> DistantWoods {
+    let out = DistantWoods { width: ground.terrain.width(), depth: ground.terrain.depth(), rivers: [WideLine.new(stream.line, stream.half_width) for stream in around.streams], roads: [], edge_density: [] }
+    for line in around.road_lines {
+        let .Some(i) = find_road_from(ground.ways, line[0]) else { continue }
+        let bank = if style.roads[ground.ways[i].style].embankment is .Some(embankment) { embankment.slope_width } else { 0.0 }
+        out.roads.push(WideLine.new(line, ground.ways[i].half_width + bank))
+    }
+    out.edge_density = out.compute_edge_density(ground.trees)
+    out
+}
+
+// How thick the woods of the plan stand along its edge, from 0 to 1.
+priv fn DistantWoods.compute_edge_density(woods: DistantWoods, trees: [plants.Plant]) -> Vec<f32> {
+    let (cols, rows) = ((woods.width / TREE_CELL).to_u64() + 1, (woods.depth / TREE_CELL).to_u64() + 1)
+    let count: Vec<u32> = Vec.filled(cols * rows, 0)
+    for tree in trees { count[std.num.min((tree.z / TREE_CELL).to_u64(), rows - 1) * cols + std.num.min((tree.x / TREE_CELL).to_u64(), cols - 1)] += 1 }
+    let n = (woods.perimeter() / EDGE_SAMPLE_STEP).ceil().to_u64()
+    let half = TREE_CELL * 0.5
+    Vec.from_fn(n, { i =>
+        let (p, _) = landscape.edge_point(woods.width, woods.depth, i.to_f32() * woods.perimeter() / n.to_f32())
+        let c = (std.f32.clamp(p.x, half, woods.width - half) / TREE_CELL).to_u64()
+        let r = (std.f32.clamp(p.y, half, woods.depth - half) / TREE_CELL).to_u64()
+        std.f32.clamp(count[r * cols + c].to_f32() / (TREE_CELL * TREE_CELL) * 7.0, 0.0, 1.0)
+    })
+}
+
+priv fn DistantWoods.edge_density_at(woods: DistantWoods, s: f32) -> f32 {
+    let at = s / woods.perimeter() * woods.edge_density.len().to_f32()
+    let k = at.to_u64()
+    geometry.lerp(woods.edge_density[k % woods.edge_density.len()], woods.edge_density[(k + 1) % woods.edge_density.len()], at - k.to_f32())
+}
+
+priv fn DistantWoods.is_blocked(woods: DistantWoods, p: math.Vec2, room: f32) -> bool {
+    woods.roads.any({ road => road.is_near(p, room) }) || woods.rivers.any({ river => river.is_near(p, room + 1.2) })
+}
+
+priv fn Surroundings.mark_visible(around: Surroundings, style: SurroundingsStyle, size: math.Vec2, sunk: [f32], from: math.Vec2, mut seen: Vec<bool>) {
+    let eye = sunk[around.cell_index(from.x, from.y)] + style.eye_height
+    for a in 0..VIEW_DIRECTIONS {
+        let (sin, cos) = (std.f32.sin(a.to_f32() * 6.2831855 / VIEW_DIRECTIONS.to_f32()), std.f32.cos(a.to_f32() * 6.2831855 / VIEW_DIRECTIONS.to_f32()))
+        let top = std.f32.NEG_INFINITY
+        let t = VIEW_STEP
+        loop {
+            let (x, z) = (from.x + cos * t, from.y + sin * t)
+            if x < -style.extent || z < -style.extent || x > size.x + style.extent || z > size.y + style.extent { break }
+            let i = around.cell_index(x, z)
+            if (sunk[i] + style.tree_height - eye) / t >= top { seen[i] = true }
+            top = std.f32.max(top, (sunk[i] - eye) / t)
+            t += VIEW_STEP
+        }
+    }
+}
+
+// The cells whose trees an eye above the plan can see, and those beside them.
+priv fn Surroundings.visible_cells(around: Surroundings, style: SurroundingsStyle, size: math.Vec2) -> Vec<bool> needs { std.tasks.Tasks } {
+    let map: view landscape.BackdropSource = around.map
+    let count = map.heights.len()
+    let sunk = Vec.from_fn(count, { i =>
+        let (distance, _) = landscape.edge_distance(size.x, size.y, (i % map.cols).to_f32() * map.cell_size - map.margin, (i / map.cols).to_f32() * map.cell_size - map.margin)
+        map.heights[i] - landscape.drop_for_radius(style.curvature_radius, distance)
+    })
+    let eye_cols = (size.x / EYE_SPACING).ceil().to_u64() + 1
+    let eye_rows = (size.y / EYE_SPACING).ceil().to_u64() + 1
+    let rows: Vec<u64> = Vec.from_fn(eye_rows, { r => r })
+    let parts = std.tasks.par_map_dynamic(rows, 1, { r =>
+        let seen: Vec<bool> = Vec.filled(count, false)
+        for c in 0..eye_cols { around.mark_visible(style, size, sunk, math.Vec2.new(size.x * c.to_f32() / (eye_cols - 1).to_f32(), size.y * r.to_f32() / (eye_rows - 1).to_f32()), mut seen) }
+        seen
+    })
+    let seen: Vec<bool> = Vec.filled(count, false)
+    for part in parts { for i in 0..count { if part[i] { seen[i] = true } } }
+    let wide: Vec<bool> = Vec.filled(count, false)
+    for r in 1..map.rows - 1 { for c in 1..map.cols - 1 { for d in 0..9 { if seen[(r + d / 3 - 1) * map.cols + c + d % 3 - 1] { wide[r * map.cols + c] = true } } } }
+    wide
+}
+
+priv fn Surroundings.plant(around: Surroundings, style: SurroundingsStyle, mixed_kind: u32, woods: DistantWoods, terrain: landscape.Terrain) -> Vec<DistantTree> needs { std.tasks.Tasks } {
+    if style.tree_densities.len() < 2 { return [] }
+    let visible = around.visible_cells(style, math.Vec2.new(woods.width, woods.depth))
+    let fringe = plants.Fringe { stages: style.tree_densities.clone(), spacing: style.tree_spacing, seed: style.tree_seed, width: woods.width, depth: woods.depth }
+    let parts = std.tasks.par_map_dynamic(fringe.rows(), 16, { row =>
+        let out: Vec<DistantTree> = []
+        for slot in fringe.slots(row) {
+            let (x, z, distance) = (slot.position.x, slot.position.y, slot.distance)
+            let (px, pz) = (x.to_f64(), z.to_f64())
+            let dice = slot.rng
+            let roll = dice.next()
+            let cell = around.cell_index(x, z)
+            let (_, s) = landscape.edge_distance(woods.width, woods.depth, x, z)
+            let from_edge = geometry.smoothstep(10.0, 90.0, distance + 40.0 * (rand.value_noise_f64(px, pz, 31.25).to_f32() - 0.5))
+            let wood = geometry.lerp(woods.edge_density_at(s), if around.is_wood[cell] { 1.0 } else { 0.0 }, from_edge)
+            let clump = rand.value_noise_f64(px + 5.6875, pz - 2.3125, 5.625).to_f32() * 0.7 + rand.value_noise_f64(px - 1.0625, pz + 3.3125, 2.4375).to_f32() * 0.3
+            let share = std.f32.clamp((clump - 0.27) * 3.0, 0.0, 1.0) * 0.86 * wood * slot.density
+            if roll >= share || woods.is_blocked(slot.position, 1.5) || (distance > style.hidden_from && !visible[cell]) { continue }
+            let sort = dice.next()
+            let young = dice.next()
+            let drawing = dice.next()
+            let age = rand.value_noise_f64(px + 13.1875, pz + 1.1875, 4.5625).to_f32()
+            let size = 0.85 + 0.3 * (age * 0.65 + young * 0.35)
+            if young < 0.14 { size *= 0.6 + young * 0.6 }
+            size *= 1.0 + 0.35 * geometry.smoothstep(120.0, 500.0, distance)
+            let kind = 0.5 + (rand.value_noise_f64(px - 18.8125, pz + 4.8125, 8.75).to_f32() - 0.5) * 2.6 + (sort - 0.5) * 0.3
+            out.push(DistantTree {
+                x, y: terrain.height(x, z) + 0.02, z, scale: (size.to_f64() / style.drawing_scale).to_f32()
+                drawing: (drawing * 997.0).to_u32() % style.drawings_per_kind + (if kind < 0.4 { mixed_kind * style.drawings_per_kind } else { 0 })
+            })
+        }
+        out
+    })
+    let out: Vec<DistantTree> = []
+    for part in parts { for tree in part { out.push(tree) } }
+    out
+}
+
+fn Surroundings.add_to(around: Surroundings, style: GroundStyle, mut ground: BuiltGround) needs { std.tasks.Tasks } {
+    let woods = around.woods(style, ground)
+    around.extend(mut ground)
+    ground.distant_trees = around.plant(style.surroundings, style.woods.mixed_kind, woods, ground.terrain)
+}

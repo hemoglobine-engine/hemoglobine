@@ -1,0 +1,207 @@
+namespace ground_plan
+
+priv const JOINT_STEPS: u64 = 12
+// Two tips point at each other when both look along the gap by at least this much.
+priv const FACING: f32 = 0.6
+priv const CULVERT_REACH: f32 = 6.0
+
+@derive(Copy) priv struct Tip { before: u64, after: u64, center: math.Vec2, direction: math.Vec2 }
+
+priv fn wrap(ring: [math.Vec2], i: u64) -> math.Vec2 { ring[i % ring.len()] }
+
+fn closed(ring: [math.Vec2]) -> Vec<math.Vec2> {
+    let out = ring.to_vec()
+    out.push(ring[0])
+    out
+}
+
+priv fn sharp_corners(ring: [math.Vec2]) -> Vec<u64> {
+    let count = ring.len()
+    [i for i in 0..count if wrap(ring, i + count - 1).sub(ring[i]).normalize_or_zero().dot(wrap(ring, i + 1).sub(ring[i]).normalize_or_zero()) > FACING]
+}
+
+priv fn corners_within(ring: [math.Vec2], at: u64, back: bool, distance: f32) -> u64 {
+    let count = ring.len()
+    let gone: f32 = 0.0
+    for k in 1..count / 2 {
+        let i = if back { (at + count - k) % count } else { (at + k) % count }
+        let j = if back { (i + 1) % count } else { (i + count - 1) % count }
+        gone += ring[i].distance(ring[j])
+        if gone >= distance { return k }
+    }
+    1
+}
+
+priv fn tip_at(ring: [math.Vec2], at: u64, length: f32) -> Tip {
+    let count = ring.len()
+    let (before, after) = (corners_within(ring, at, true, length), corners_within(ring, at, false, length))
+    let center = wrap(ring, at + count - before).lerp(wrap(ring, at + after), 0.5)
+    let behind = wrap(ring, at + count - corners_within(ring, at, true, length * 2.0)).lerp(wrap(ring, at + corners_within(ring, at, false, length * 2.0)), 0.5)
+    Tip { before, after, center, direction: center.sub(behind).normalize_or_zero() }
+}
+
+priv struct CreekJoiner { style: CreekStyle, culverts: Vec<Vec<math.Vec2>>, roads: Vec<(Vec<math.Vec2>, f32)> }
+
+priv fn CreekJoiner.nearest_road(joiner: CreekJoiner, q: math.Vec2) -> (math.Vec2, f32) {
+    let best = (math.Vec2.new(1.0e8, 1.0e8), 0.0f32)
+    for (line, half) in joiner.roads {
+        let at = polygons.nearest_point(line, q)
+        if at.distance(q) - half < best.0.distance(q) - best.1 { best = (at, half) }
+    }
+    best
+}
+
+priv fn CreekJoiner.is_near_culvert(joiner: CreekJoiner, q: math.Vec2) -> bool {
+    joiner.culverts.any({ ring => polygons.contains(ring, q) || polygons.nearest_point(ring, q).distance(q) < CULVERT_REACH })
+}
+
+priv fn CreekJoiner.is_gap_free(joiner: CreekJoiner, from: math.Vec2, gap: math.Vec2) -> bool {
+    for step in 0..11 {
+        let q = from.add(gap.scale(step.to_f32() / 10.0))
+        let (at, half) = joiner.nearest_road(q)
+        if q.distance(at) < half || joiner.is_near_culvert(q) { return false }
+    }
+    true
+}
+
+// The middle of the new piece, pushed aside where it would run on a road.
+priv fn CreekJoiner.middle_line(joiner: CreekJoiner, a: Tip, b: Tip) -> Vec<math.Vec2> {
+    let length = a.center.distance(b.center)
+    let out: Vec<math.Vec2> = []
+    let shift = math.Vec2.new(0.0, 0.0)
+    for k in 0..JOINT_STEPS + 1 {
+        let t = k.to_f32() / JOINT_STEPS.to_f32()
+        let s = 1.0 - t
+        let q = a.center.scale(s * s * (1.0 + 2.0 * t)).add(b.center.scale(t * t * (3.0 - 2.0 * t))).add(a.direction.scale(length * t * s * s)).add(b.direction.scale(length * t * t * s))
+        let (at, half) = joiner.nearest_road(q)
+        let missing = half + joiner.style.width - q.distance(at)
+        if missing > shift.length() { shift = q.sub(at).normalize_or_zero().scale(missing) }
+        out.push(q)
+    }
+    for k in 0..JOINT_STEPS + 1 {
+        let t = k.to_f32() / JOINT_STEPS.to_f32()
+        out[k] = out[k].add(shift.scale(std.f32.min(6.0 * t * (1.0 - t), 1.0)))
+    }
+    out
+}
+
+priv fn CreekJoiner.find_joint(joiner: CreekJoiner, one: [math.Vec2], two: [math.Vec2]) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    let ends = sharp_corners(two)
+    for a in sharp_corners(one) {
+        for b in ends {
+            let gap = two[b].sub(one[a])
+            if gap.length() > joiner.style.longest_gap { continue }
+            let (from, to) = (tip_at(one, a, joiner.style.tip_length), tip_at(two, b, joiner.style.tip_length))
+            let way = to.center.sub(from.center).normalize_or_zero()
+            if from.direction.dot(way) < FACING || to.direction.dot(way) > -FACING || gap.dot(from.direction) < -0.375 { continue }
+            if joiner.is_gap_free(one[a], gap) { found = .Some((a, b)) }
+        }
+    }
+    found
+}
+
+// The longer first creek and the second one without its tip.
+priv fn CreekJoiner.join(joiner: CreekJoiner, one: [math.Vec2], a: u64, two: [math.Vec2], b: u64) -> (Vec<math.Vec2>, Vec<math.Vec2>) {
+    let (from, to) = (tip_at(one, a, joiner.style.tip_length), tip_at(two, b, joiner.style.tip_length))
+    let middle = joiner.middle_line(from, to)
+    let (count, other_count) = (one.len(), two.len())
+    let starts = [wrap(one, a + count - from.before), wrap(one, a + from.after)]
+    let ends = [wrap(two, b + to.after), wrap(two, b + other_count - to.before)]
+    let start_side = starts[0].sub(from.center).dot(geometry.perpendicular(from.direction))
+    let end_side = ends[0].sub(to.center).dot(math.Vec2.new(to.direction.y, -to.direction.x))
+    let crossed: u64 = if end_side * start_side > 0.0 { 0 } else { 1 }
+    let sides: [Vec<math.Vec2>; 2] = [[], []]
+    for k in 0..middle.len() {
+        let along = middle[std.num.min(k + 1, middle.len() - 1)].sub(middle[if k > 0 { k - 1 } else { 0 }]).normalize_or_zero()
+        let across = geometry.perpendicular(along).scale(joiner.style.width * 0.5)
+        if start_side < 0.0 { across = across.scale(-1.0) }
+        let t = k.to_f32() / JOINT_STEPS.to_f32()
+        let near_start = std.f32.clamp(1.0 - t * 3.0, 0.0, 1.0)
+        let near_end = std.f32.clamp(t * 3.0 - 2.0, 0.0, 1.0)
+        for s in 0..2u64 {
+            let own = across.scale(if s == 0 { 1.0 } else { -1.0 })
+            sides[s].push(middle[k].add(own.lerp(starts[s].sub(from.center), near_start).lerp(ends[if s == 0 { crossed } else { 1 - crossed }].sub(to.center), near_end)))
+        }
+    }
+    for s in 0..2u64 { let last = sides[s][middle.len() - 1]; sides[s].push(last.lerp(to.center, 0.1).sub(to.direction.scale(0.375))) }
+    let longer: Vec<math.Vec2> = [wrap(one, a + k) for k in from.after..count - from.before + 1]
+    for k in 1..middle.len() + 1 { longer.push(sides[0][k]) }
+    for k in 0..middle.len() { longer.push(sides[1][middle.len() - k]) }
+    (longer, [wrap(two, b + k) for k in to.after..other_count - to.before + 1])
+}
+
+// A tip that ends beside another creek goes into it.
+priv fn CreekJoiner.push_tips_in(joiner: CreekJoiner, mut rings: Vec<Vec<math.Vec2>>, i: u64) {
+    for at in sharp_corners(rings[i]) {
+        if joiner.is_near_culvert(rings[i][at]) { continue }
+        let line = rings[i].clone()
+        let count = line.len()
+        let tip = tip_at(line, at, joiner.style.tip_length)
+        for j in 0..rings.len() {
+            if j == i || polygons.contains(rings[j], line[at]) { continue }
+            let touches = [tip.center, wrap(line, at + count - tip.before), wrap(line, at + tip.after)].any({ q => polygons.contains(rings[j], q) })
+            if !touches { continue }
+            let near = polygons.nearest_point(closed(rings[j]), line[at])
+            if near.distance(line[at]) < joiner.style.width * 1.5 { rings[i][at] = near.add(near.sub(line[at]).normalize_or_zero().scale(0.125)) }
+            break
+        }
+    }
+}
+
+// Edges that nearly touch another creek reach into it, away from culverts and from the places where two creeks already meet end to end.
+priv fn CreekJoiner.close_seams(joiner: CreekJoiner, rings: [Vec<math.Vec2>], i: u64, joints: [math.Vec2]) -> Vec<math.Vec2> {
+    let own = closed(rings[i])
+    let all: Vec<math.Vec2> = []
+    let (moved, is_corner): (Vec<bool>, Vec<bool>) = ([], [])
+    let is_left = polygons.signed_double_area(rings[i]) > 0.0
+    for k in 0..own.len() - 1 {
+        let u = own[k + 1].sub(own[k]).normalize_or_zero()
+        let outward = if is_left { math.Vec2.new(u.y, -u.x) } else { geometry.perpendicular(u) }
+        let n = std.f32.max((own[k].distance(own[k + 1]) / joiner.style.seam).ceil(), 1.0).to_u64()
+        for s in 0..n {
+            let q = own[k].lerp(own[k + 1], s.to_f32() / n.to_f32())
+            let is_fixed = joiner.is_near_culvert(q) || joints.any({ joint => joint.distance(q) < joiner.style.joint_radius })
+            let best = if is_fixed { 0.0f32 } else { joiner.style.seam }
+            let to = q
+            for j in 0..rings.len() {
+                if j == i { continue }
+                let ring = closed(rings[j])
+                let near = polygons.nearest_point(ring, q)
+                let distance = near.distance(q)
+                if distance > 0.0 && distance < best && near.sub(q).dot(outward) > 0.8 * distance && !polygons.contains(ring, q) {
+                    best = distance
+                    to = near.add(near.sub(q).scale(0.25 / distance))
+                }
+            }
+            all.push(to)
+            moved.push(best > 0.0 && best < joiner.style.seam)
+            is_corner.push(s == 0)
+        }
+    }
+    let count = all.len()
+    [all[k] for k in 0..count if is_corner[k] || moved[k] || moved[(k + 1) % count] || moved[(k + count - 1) % count]]
+}
+
+fn GroundPlan.join_creeks(mut plan: GroundPlan, style: GroundStyle) {
+    let joiner = CreekJoiner { style: style.creeks, culverts: plan.culverts(), roads: [(road.line.clone(), style.roads[road.style].half_width.to_f32()) for road in plan.roads if road.line.len() >= 2] }
+    let widest = style.creeks.widest
+    for i in 0..plan.areas.len() {
+        if !plan.areas[i].is_creek(widest) { continue }
+        for j in i + 1..plan.areas.len() {
+            if !plan.areas[j].is_creek(widest) { continue }
+            let .Some((a, b)) = joiner.find_joint(plan.areas[i].ring, plan.areas[j].ring) else { continue }
+            let (longer, shorter) = joiner.join(plan.areas[i].ring, a, plan.areas[j].ring, b)
+            plan.areas[i].ring = longer
+            plan.areas[j].ring = shorter
+        }
+    }
+    let own: Vec<u64> = [i for i in 0..plan.areas.len() if plan.areas[i].is_creek(widest)]
+    let rings: Vec<Vec<math.Vec2>> = [plan.areas[i].ring.clone() for i in own]
+    for i in 0..rings.len() { joiner.push_tips_in(mut rings, i) }
+    let ends: Vec<(u64, math.Vec2)> = []
+    for i in 0..rings.len() { for q in end_edge_centers(rings[i]) { ends.push((i, q)) } }
+    let joints: Vec<math.Vec2> = []
+    for (i, q) in ends { for (j, other) in ends { if i < j && q.distance(other) < 0.05 { joints.push(q) } } }
+    for i in 0..rings.len() { plan.areas[own[i]].ring = joiner.close_seams(rings, i, joints) }
+}

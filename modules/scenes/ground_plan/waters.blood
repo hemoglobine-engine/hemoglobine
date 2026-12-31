@@ -1,0 +1,269 @@
+namespace ground_plan
+
+priv const WIDEST_END: f32 = 6.0
+priv const SPRING_STEPS: u64 = 16
+
+// The short edges at which a creek ends.
+priv fn end_edges(ring: [math.Vec2]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let count = ring.len()
+    if count < 4 { return out }
+    for i in 0..count {
+        let (a, b) = (ring[i], ring[(i + 1) % count])
+        if a.distance(b) > WIDEST_END { continue }
+        let u = b.sub(a).normalize_or_zero()
+        let before = a.sub(ring[(i + count - 1) % count]).normalize_or_zero()
+        let after = b.sub(ring[(i + 2) % count]).normalize_or_zero()
+        if before.dot(after) > 0.5 && u.dot(before).abs() < 0.5 { out.push(i) }
+    }
+    out
+}
+
+fn end_edge_centers(ring: [math.Vec2]) -> Vec<math.Vec2> { [ring[i].lerp(ring[(i + 1) % ring.len()], 0.5) for i in end_edges(ring)] }
+
+// How far a creek has to go on from its end to lie well in a lake or a river, and 0 without one near.
+priv fn GroundPlan.distance_into_water(plan: GroundPlan, style: CreekStyle, end: math.Vec2, away: math.Vec2) -> f64 {
+    for area in plan.areas {
+        if area.kind != .Water || area.is_creek(style.widest) || area.ring.len() < 3 { continue }
+        for step in 0..9 {
+            let distance = step.to_f64() / 8.0 * style.water_search
+            if !polygons.contains(area.ring, end.add(away.scale(distance.to_f32()))) { continue }
+            let more = style.mouth_length
+            while more > 0.5 && !polygons.contains(area.ring, end.add(away.scale((distance + more * 2.0).to_f32()))) { more -= 0.5 }
+            return distance + more
+        }
+    }
+    0.0
+}
+
+priv fn GroundPlan.is_spring_free(plan: GroundPlan, style: GroundStyle, own: u64, end: math.Vec2, away: math.Vec2, reach: f64) -> bool {
+    let clearance = style.creeks.spring_clearance
+    for step in 0..6 {
+        let q = end.add(away.scale((step.to_f64() / 5.0 * (reach + clearance)).to_f32()))
+        if q.x < 0.0 || q.y < 0.0 || q.x.to_f64() > plan.width || q.y.to_f64() > plan.depth { return false }
+        for k in 0..plan.areas.len() {
+            let area: view Area = plan.areas[k]
+            if k != own && area.kind != .Land && area.ring.len() > 2 && polygons.contains(area.ring, q) { return false }
+        }
+        for road in plan.roads {
+            for k in 1..road.line.len() { if polygons.segment_distance(q, road.line[k - 1], road.line[k]).to_f64() < style.roads[road.style].half_width + clearance { return false } }
+        }
+    }
+    true
+}
+
+// An open end of a creek goes on into the water in front of it, or runs out to the tip of a spring.
+priv fn GroundPlan.extend_creek(plan: GroundPlan, style: GroundStyle, own: u64) -> Vec<math.Vec2> {
+    let line: view Vec<math.Vec2> = plan.areas[own].ring
+    let count = line.len()
+    let is_left = polygons.signed_double_area(plan.areas[own].ring) > 0.0
+    let out: Vec<math.Vec2> = []
+    for i in 0..count {
+        let (a, b) = (line[i], line[(i + 1) % count])
+        out.push(a)
+        let edge = b.sub(a)
+        let wide = edge.length().to_f64()
+        if wide < 0.375 || wide > 5.625 { continue }
+        let u = edge.normalize_or_zero()
+        let before = a.sub(line[(i + count - 1) % count]).normalize_or_zero()
+        let after = line[(i + 2) % count].sub(b).normalize_or_zero()
+        if u.dot(before).abs() > 0.5 || u.dot(after).abs() > 0.5 || before.dot(after) > -0.5 { continue }
+        let away = if is_left { math.Vec2.new(u.y, -u.x) } else { geometry.perpendicular(u) }
+        if away.dot(before) < 0.0 { continue }
+        let middle = a.lerp(b, 0.5)
+        let into = plan.distance_into_water(style.creeks, middle, away)
+        if into > 0.0 {
+            out.push(a.add(away.scale(into.to_f32())))
+            out.push(b.add(away.scale(into.to_f32())))
+            continue
+        }
+        let long: f64 = 0.0
+        for share in [0.35f64, 0.6, 1.0] {
+            let reach = std.f64.clamp(wide * 2.6, 2.25, 6.25) * share
+            if plan.is_spring_free(style, own, middle, away, reach) { long = reach }
+        }
+        if long <= 0.0 { continue }
+        let bend = if (a.x.to_f64() * 5.92 + a.y.to_f64() * 1.76).floor().to_i64() % 2 == 0 { 0.45 } else { -0.45 }
+        for k in 1..SPRING_STEPS {
+            let is_near_side = k < SPRING_STEPS / 2
+            let s = (if is_near_side { k } else { SPRING_STEPS - k }).to_f64() / (SPRING_STEPS / 2).to_f64()
+            let half = 0.5 * std.f64.pow(1.0 - s, 0.75) * (if is_near_side { -1.0 } else { 1.0 })
+            out.push(middle.add(away.scale((s * long).to_f32())).add(u.scale(((half + bend * s * s) * wide).to_f32())))
+        }
+    }
+    out
+}
+
+// Leaves out the thin strips that a cut leaves beside a culvert.
+priv fn remove_strips(ring: [math.Vec2], culvert: [math.Vec2], side: [math.Vec2]) -> Vec<math.Vec2> {
+    let count = ring.len()
+    if culvert.len() != 4 || count < 4 { return ring.to_vec() }
+    let road = culvert[1].sub(culvert[0]).normalize_or_zero()
+    let to = culvert[2].add(culvert[3]).sub(culvert[0]).sub(culvert[1]).scale(0.5)
+    let over = to.sub(road.scale(to.dot(road)))
+    let length = over.length()
+    if length < 0.5 { return ring.to_vec() }
+    let depth: Vec<f32> = []
+    for q in ring {
+        let d = q.sub(culvert[0]).dot(over) / length
+        depth.push(std.f32.min(d, length - d))
+    }
+    let first: u64 = 0
+    while first < count && depth[first] > 0.03 { first += 1 }
+    if first == count { return ring.to_vec() }
+    let out: Vec<math.Vec2> = []
+    let k: u64 = 0
+    while k < count {
+        let end = k
+        let far: f32 = 0.0
+        while end < count && depth[(first + end) % count] > 0.03 {
+            let q = wrap(ring, first + end)
+            far = std.f32.max(far, polygons.nearest_point(side, q).distance(q))
+            end += 1
+        }
+        if end == k {
+            out.push(wrap(ring, first + k))
+            k += 1
+        } else {
+            if far >= 0.7 { for j in k..end { out.push(wrap(ring, first + j)) } }
+            k = end
+        }
+    }
+    out
+}
+
+priv fn remove_spikes(ring: [math.Vec2], culvert: [math.Vec2]) -> Vec<math.Vec2> {
+    let side = closed(culvert)
+    let out = remove_strips(ring, culvert, side)
+    let i: u64 = 0
+    while i < out.len() && out.len() > 2 {
+        let count = out.len()
+        let at = out[i]
+        let into = at.sub(out[(i + count - 1) % count]).normalize_or_zero()
+        let on = out[(i + 1) % count].sub(at).normalize_or_zero()
+        if into.dot(on) < -0.97 && polygons.nearest_point(side, at).distance(at) < 0.3 {
+            let _ = out.try_remove(i)
+            i = 0
+        } else { i += 1 }
+    }
+    out
+}
+
+priv fn cut_at_culverts(move ring: Vec<math.Vec2>, culverts: [Vec<math.Vec2>]) -> Vec<Vec<math.Vec2>> {
+    let pieces: Vec<Vec<math.Vec2>> = [move ring]
+    for culvert in culverts {
+        let (low, high) = polygons.bounds(culvert)
+        let next: Vec<Vec<math.Vec2>> = []
+        for piece in pieces {
+            let (lo, hi) = polygons.bounds(piece)
+            let is_apart = lo.x >= high.x || hi.x <= low.x || lo.y >= high.y || hi.y <= low.y
+            if is_apart || culvert.all({ corner => polygons.contains(piece, corner) }) {
+                next.push(piece.clone())
+                continue
+            }
+            for part in polygons.subtract(piece, culvert) {
+                let rest = remove_spikes(part, culvert)
+                if rest.len() > 2 && polygons.signed_double_area(rest).abs() > 3.0 { next.push(rest) }
+            }
+        }
+        pieces = next
+    }
+    pieces
+}
+
+// Two creeks that end at one edge share its corners.
+priv fn align_ends(mut pieces: Vec<Vec<math.Vec2>>) {
+    let ends: Vec<(u64, u64)> = []
+    for k in 0..pieces.len() { for i in end_edges(pieces[k]) { ends.push((k, i)) } }
+    for x in 0..ends.len() {
+        for y in x + 1..ends.len() {
+            let ((k, i), (o, j)) = (ends[x], ends[y])
+            if k == o { continue }
+            let (next, other_next) = ((i + 1) % pieces[k].len(), (j + 1) % pieces[o].len())
+            if pieces[k][i].lerp(pieces[k][next], 0.5).distance(pieces[o][j].lerp(pieces[o][other_next], 0.5)) > 0.05 { continue }
+            let runs_back = pieces[k][next].sub(pieces[k][i]).dot(pieces[o][other_next].sub(pieces[o][j])) < 0.0
+            let first = pieces[k][i].lerp(pieces[o][if runs_back { other_next } else { j }], 0.5)
+            let second = pieces[k][next].lerp(pieces[o][if runs_back { j } else { other_next }], 0.5)
+            pieces[k][i] = first
+            pieces[k][next] = second
+            pieces[o][j] = if runs_back { second } else { first }
+            pieces[o][other_next] = if runs_back { first } else { second }
+        }
+    }
+}
+
+priv fn trim_side(mut ring: Vec<math.Vec2>, at: u64, back: bool, along: math.Vec2, more: f32) -> Vec<math.Vec2> {
+    let count = ring.len()
+    let left = more
+    let from = at
+    let gone: Vec<bool> = Vec.filled(count, false)
+    for _ in 0..count / 2 {
+        let next = if back { (from + count - 1) % count } else { (from + 1) % count }
+        let run = ring[from].sub(ring[next]).dot(along)
+        if run >= left {
+            ring[from] = ring[from].lerp(ring[next], left / run)
+            break
+        }
+        gone[from] = true
+        left -= std.f32.max(run, 0.0)
+        from = next
+    }
+    [ring[k] for k in 0..count if !gone[k]]
+}
+
+priv fn side_direction(ring: [math.Vec2], at: u64, back: bool) -> math.Vec2 {
+    let count = ring.len()
+    let k = at
+    for _ in 0..count / 3 {
+        k = if back { (k + count - 1) % count } else { (k + 1) % count }
+        if ring[k].distance(ring[at]) >= 3.0 { break }
+    }
+    ring[at].sub(ring[k]).normalize_or_zero()
+}
+
+// A creek meets the mouth of a culvert square to its own course.
+priv fn square_ends(mut pieces: Vec<Vec<math.Vec2>>, culverts: [Vec<math.Vec2>]) {
+    for culvert in culverts {
+        if culvert.len() != 4 { continue }
+        let mouths = [culvert[0].lerp(culvert[1], 0.5), culvert[2].lerp(culvert[3], 0.5)]
+        let normal = geometry.perpendicular(culvert[1].sub(culvert[0]).normalize_or_zero())
+        for m in 0..2 {
+            let outward = if normal.dot(mouths[m].sub(mouths[1 - m])) >= 0.0 { normal } else { normal.neg() }
+            let .Some((k, i)) = water.find_creek_end(pieces, culverts, mouths[m], outward) else { continue }
+            let ring = pieces[k].clone()
+            let j = (i + 1) % ring.len()
+            let (first, second) = (side_direction(ring, i, true), side_direction(ring, j, false))
+            let along = if ring[j].sub(ring[i]).dot(first.add(second)) > 0.0 { first } else { second }
+            let more = ring[j].sub(ring[i]).dot(along)
+            if more.abs() < 0.3 || more.abs() > 5.0 { continue }
+            pieces[k] = if more > 0.0 { trim_side(mut ring, j, false, along, more) } else { trim_side(mut ring, i, true, along, -more) }
+        }
+    }
+}
+
+// Lakes and rivers in the order of their outlines, and behind them the creeks, which end at culverts.
+fn GroundPlan.build_waters(plan: GroundPlan, style: GroundStyle, outlines: [Outline], culverts: [Vec<math.Vec2>]) -> Vec<water.Body> needs { std.tasks.Tasks } {
+    let out: Vec<water.Body> = []
+    for outline in outlines {
+        let area: view Area = plan.areas[outline.area]
+        if area.kind != .Water { continue }
+        let shore = [outline.points[k] for k in 0..outline.points.len() if k % style.shore_step == 0]
+        let course: Vec<math.Vec2> = if area.flow_speed > 0.0 && !area.is_shallow { water.compute_course(area.ring, 1.0, area.flows_back) } else { [] }
+        let flow_speed = if course.len() >= 2 { area.flow_speed.to_f32() } else { 0.0 }
+        out.push(water.Body { shore, level: (area.level * style.level_height).to_f32(), course, flow_speed })
+    }
+    let creeks: Vec<u64> = [i for i in 0..plan.areas.len() if plan.areas[i].is_creek(style.creeks.widest)]
+    let pieces = std.tasks.par_map_dynamic(creeks, 4, { i => cut_at_culverts(plan.extend_creek(style, i), culverts) })
+    let lines: Vec<Vec<math.Vec2>> = []
+    let levels: Vec<f32> = []
+    for k in 0..creeks.len() {
+        for piece in pieces[k] {
+            lines.push(piece.clone())
+            levels.push((plan.areas[creeks[k]].level * style.level_height).to_f32())
+        }
+    }
+    align_ends(mut lines)
+    square_ends(mut lines, culverts)
+    for k in 0..lines.len() { out.push(water.Body { shore: lines[k].clone(), level: levels[k], is_creek: true }) }
+    out
+}

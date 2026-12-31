@@ -1,0 +1,118 @@
+namespace ground_plan
+
+@derive(Copy, Eq) pub enum AreaKind { Land, Water, Crossing }
+
+// What passes below a crossing.
+@derive(Copy, Eq) pub enum Passage { None, Culvert, Bridge }
+
+// A piece of the ground as a person has drawn it, in metres. Of two at one place the later one counts.
+pub struct Area {
+    pub kind: AreaKind = .Land
+    pub ring: Vec<math.Vec2>
+    // In levels of the style.
+    pub level: f64 = 0.0
+    // It hangs above the ground and does not shape it.
+    pub is_lifted: bool = false
+    pub flow_speed: f64 = 0.0
+    pub flows_back: bool = false
+    pub is_shallow: bool = false
+    pub under: Passage = .None
+    // It came with a structure that stands there.
+    pub is_structure: bool = false
+    // The way that is cut into a hill in front of a tunnel.
+    pub is_cutting: bool = false
+}
+
+struct Outline { area: u64, points: Vec<math.Vec2> }
+
+// Three waves over each other. `x` and `z` are the turns of each wave along the axes, in radians for a metre.
+@derive(Copy, std.Json) pub struct ShoreNoise {
+    pub amplitude: f64 = 2.125
+    // Nearer to the edge of deep water the shore keeps calm.
+    pub fade_distance: f64 = 2.5
+}
+
+priv const NOISE_WAVES: [(f64, f64, f64, f64); 3] = [(0.65, 0.336, 0.544, 0.4), (0.27, -0.752, 1.008, 0.0), (0.08, 2.72, 1.92, 0.0)]
+
+pub fn Area.is_creek(area: Area, widest: f64) -> bool {
+    if area.kind != .Water || !area.is_shallow || area.flow_speed <= 0.0 || area.is_structure || area.ring.len() < 3 { return false }
+    let twice: f64 = 0.0
+    let around: f64 = 0.0
+    let count = area.ring.len()
+    for i in 0..count {
+        let point = area.ring[i]
+        let next = area.ring[(i + 1) % count]
+        twice += point.x.to_f64() * next.y.to_f64() - next.x.to_f64() * point.y.to_f64()
+        around += point.distance(next).to_f64()
+    }
+    twice.abs() / around < widest
+}
+
+fn deep_waters(areas: [Area]) -> Vec<Vec<math.Vec2>> { [area.ring.clone() for area in areas if area.kind == .Water && !area.is_shallow && area.ring.len() > 2] }
+
+// How far a point lies inside of a ring, and nothing outside.
+priv fn depth_inside(ring: [math.Vec2], q: math.Vec2) -> Option<f64> {
+    let within = false
+    let nearest = std.f64.INFINITY
+    for k in 0..ring.len() {
+        let point = ring[k]
+        let next = ring[(k + 1) % ring.len()]
+        if (point.y > q.y) != (next.y > q.y) && q.x < (next.x - point.x) * (q.y - point.y) / (next.y - point.y) + point.x { within = !within }
+        nearest = std.f64.min(nearest, polygons.segment_distance(q, point, next).to_f64())
+    }
+    if within { .Some(nearest) } else { .None }
+}
+
+// The edge of a ford wanders where it lies in deep water.
+fn GroundStyle.ford_edge(style: GroundStyle, ford: [math.Vec2], deep: [Vec<math.Vec2>]) -> Vec<math.Vec2> {
+    let line = polygons.smooth_polygon(ford, style.outline_spacing, style.outline_smoothing)
+    let count = line.len()
+    let out: Vec<math.Vec2> = Vec.with_capacity(count)
+    for i in 0..count {
+        let q = line[i]
+        let room: f64 = 0.0
+        for ring in deep { if depth_inside(ring, q) is .Some(depth) { room = std.f64.max(room, depth) } }
+        let along = line[(i + 1) % count].sub(line[(i + count - 1) % count]).normalize_or_zero()
+        let (x, y) = (q.x.to_f64(), q.y.to_f64())
+        let sway = NOISE_WAVES[0].0 * std.f64.sin(x * NOISE_WAVES[0].1 + y * NOISE_WAVES[0].2 + NOISE_WAVES[0].3) + NOISE_WAVES[1].0 * std.f64.sin(y * NOISE_WAVES[1].2 + x * NOISE_WAVES[1].1)
+            + NOISE_WAVES[2].0 * std.f64.sin(x * NOISE_WAVES[2].1 + y * NOISE_WAVES[2].2)
+        out.push(q.add(geometry.perpendicular(along).scale((sway * style.shore_noise.amplitude * std.f64.min(room / style.shore_noise.fade_distance, 1.0)).to_f32())))
+    }
+    out
+}
+
+priv fn GroundStyle.surface_level(style: GroundStyle, area: Area) -> f64 {
+    let depth: f64 = if area.kind == .Land { 0.0 } else if area.kind == .Water && !area.is_shallow { style.deep_water } else { style.shallow_water }
+    area.level - depth / style.level_height
+}
+
+// The outlines that shape the ground. Creeks, culverts and the crossings of structures lie on it and shape nothing.
+fn GroundStyle.outlines(style: GroundStyle, areas: [Area]) -> Vec<Outline> needs { std.tasks.Tasks } {
+    let own: Vec<u64> = []
+    for i in 0..areas.len() {
+        let area: view Area = areas[i]
+        if area.is_lifted || area.kind == .Crossing && area.is_structure || area.under != .None || area.ring.len() < 3 || area.is_creek(style.creeks.widest) { continue }
+        own.push(i)
+    }
+    let deep = deep_waters(areas)
+    std.tasks.par_map_dynamic(own, 8, { i =>
+        let area: view Area = areas[i]
+        let points = if area.is_cutting {
+            polygons.smooth_polygon(polygons.offset_polygon(area.ring, style.cutting_margin), style.outline_spacing, style.outline_smoothing)
+        } else if area.kind == .Water && area.is_shallow { style.ford_edge(area.ring, deep) } else { polygons.smooth_polygon(area.ring, style.outline_spacing, style.outline_smoothing) }
+        Outline { area: i, points }
+    })
+}
+
+fn GroundStyle.terraces(style: GroundStyle, areas: [Area], outlines: [Outline], is_cutting: bool) -> Vec<landscape.Terrace> {
+    [landscape.Terrace { ring: outline.points.clone(), level: style.surface_level(areas[outline.area]), is_water: areas[outline.area].kind != .Land } for outline in outlines if areas[outline.area].is_cutting == is_cutting]
+}
+
+// The level of the last land that holds the place, and 0 where nobody has drawn any.
+fn level_at(areas: [Area], x: f64, y: f64) -> f64 {
+    for k in 0..areas.len() {
+        let area: view Area = areas[areas.len() - 1 - k]
+        if !area.is_lifted && area.kind == .Land && polygons.contains_f64(area.ring, x, y) { return area.level }
+    }
+    0.0
+}

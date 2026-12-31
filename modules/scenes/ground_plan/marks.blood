@@ -1,0 +1,240 @@
+namespace ground_plan
+
+// A small picture that lies on the ground, such as a stone or a footprint. The game gives its numbers for the picture and the ink.
+@derive(Copy) pub struct GroundMark { pub kind: u32, pub ink: u32 = 0, pub x: f32, pub z: f32, pub angle: f32, pub size: f32 }
+@derive(Copy) pub struct GroundStroke { pub start: math.Vec2, pub end: math.Vec2, pub width: f32, pub ink: u32 = 0 }
+
+impl asset_cache.Row for GroundMark {
+    fn word_count(mark: GroundMark) -> u64 { 6 }
+    fn write(mark: GroundMark, mut out: [u32]) {
+        out[0] = mark.kind
+        out[1] = mark.ink
+        out[2] = mark.x.to_bits()
+        out[3] = mark.z.to_bits()
+        out[4] = mark.angle.to_bits()
+        out[5] = mark.size.to_bits()
+    }
+    fn read(mark: GroundMark, from: [u32]) -> GroundMark {
+        GroundMark { kind: from[0], ink: from[1], x: std.f32.from_bits(from[2]), z: std.f32.from_bits(from[3]), angle: std.f32.from_bits(from[4]), size: std.f32.from_bits(from[5]) }
+    }
+}
+
+// A random number from `base` to `base + span`, or half of the span to each side when it is centered.
+@derive(Copy, std.Json) pub struct Spread { pub base: f64 = 0.0, pub span: f64 = 0.0, pub is_centered: bool = false }
+
+priv const FULL_TURN: Spread = Spread { base: 0.0, span: 6.283185307179586, is_centered: false }
+priv const NEVER: f64 = 2.0
+
+priv struct Brush { rng: rand.Pcg, marks: Vec<GroundMark> = [], strokes: Vec<GroundStroke> = [] }
+
+// Without a span it takes no number from the row of random numbers.
+priv fn Brush.draw(mut brush: Brush, spread: Spread, from: f64 = 0.0) -> f64 {
+    let value = from + spread.base
+    if spread.span == 0.0 { value } else { value + (brush.rng.next() - (if spread.is_centered { 0.5 } else { 0.0 })) * spread.span }
+}
+
+priv fn Brush.add_mark(mut brush: Brush, kind: u32, x: f64, z: f64, angle: f64, size: f64) {
+    brush.marks.push(GroundMark { kind, x: x.to_f32(), z: z.to_f32(), angle: angle.to_f32(), size: size.to_f32() })
+}
+
+priv fn Brush.add_stroke(mut brush: Brush, start_x: f64, start_z: f64, end_x: f64, end_z: f64, width: f64) {
+    brush.strokes.push(GroundStroke { start: math.Vec2.new(start_x.to_f32(), start_z.to_f32()), end: math.Vec2.new(end_x.to_f32(), end_z.to_f32()), width: width.to_f32() })
+}
+
+// A second mark beside the first one.
+@derive(std.Json) pub struct SecondMark {
+    // Only a roll above this gets one.
+    pub above: f64 = -1.0
+    pub mark: u32
+    pub x: Spread
+    pub z: Spread
+    // It adds to the turn of the first mark.
+    pub follows_turn: bool = false
+    pub turn: Option<Spread> = .None
+    pub size: Spread
+}
+
+// What a roll below `below` puts down, when no rule before it took the roll. Without a mark it puts down nothing.
+@derive(std.Json) pub struct MarkRule { pub below: f64 = NEVER, pub mark: Option<u32> = .None, pub turn: Option<Spread> = .None, pub size: Spread = Spread {}, pub second: Option<SecondMark> = .None }
+
+// Short strokes in every direction, and now and then a long one that lies nearly along x.
+@derive(std.Json) pub struct StrokeRule {
+    pub width: f64
+    pub width_share: Spread
+    pub pen: f64 = 1.0
+    pub length: Spread
+    pub long_chance: f64 = 0.0
+    pub long_length: Spread = Spread {}
+    pub long_drop: Spread = Spread {}
+}
+
+// What the ground of a soil is drawn with. The marks stand in rows with these gaps along x and z.
+@derive(std.Json) pub struct SoilTexture { pub soil: u8, pub gap_x: f64, pub gap_z: f64, pub marks: Vec<MarkRule> = [], pub strokes: Option<StrokeRule> = .None }
+
+priv fn Brush.put_marks(mut brush: Brush, rules: [MarkRule], x: f64, z: f64, roll: f64, weight: f64) {
+    for rule in rules {
+        if roll >= rule.below { continue }
+        let .Some(mark) = rule.mark else { return }
+        let angle = brush.draw(rule.turn ?? FULL_TURN)
+        let size = brush.draw(rule.size) * weight
+        brush.add_mark(mark, x, z, angle, size)
+        if rule.second is .Some(second) {
+            if roll <= second.above { return }
+            let (next_x, next_z) = (brush.draw(second.x, x), brush.draw(second.z, z))
+            let turn = brush.draw(second.turn ?? FULL_TURN, if second.follows_turn { angle } else { 0.0 })
+            let next_size = brush.draw(second.size) * weight
+            brush.add_mark(second.mark, next_x, next_z, turn, next_size)
+        }
+        return
+    }
+}
+
+priv fn Brush.fill_with_marks(mut brush: Brush, soils: SoilMap, patch: u64, texture: SoilTexture) {
+    let shape: view polygons.Polygon = soils.patches[patch]
+    let (gap_x, gap_z) = (texture.gap_x, texture.gap_z)
+    let row: u64 = 0
+    let z = shape.min_y - SPILL_WIDTH + gap_z / 2.0
+    while z < shape.max_y + SPILL_WIDTH {
+        let x = shape.min_x - SPILL_WIDTH + (row % 2).to_f64() * gap_x / 2.0
+        while x < shape.max_x + SPILL_WIDTH {
+            let px = x + (brush.rng.next() - 0.5) * gap_x * 0.8
+            let pz = z + (brush.rng.next() - 0.5) * gap_z * 0.8
+            let roll = brush.rng.next()
+            let keep = brush.rng.next()
+            x += gap_x
+            let weight = soils.patch_weight(patch, texture.soil, px, pz)
+            if weight > 0.0 && keep <= weight { brush.put_marks(texture.marks, px, pz, roll, 0.55 + 0.45 * weight) }
+        }
+        z += gap_z
+        row += 1
+    }
+}
+
+priv fn Brush.fill_with_strokes(mut brush: Brush, soils: SoilMap, patch: u64, texture: SoilTexture, rule: StrokeRule) {
+    let shape: view polygons.Polygon = soils.patches[patch]
+    let (gap_x, gap_z) = (texture.gap_x, texture.gap_z)
+    let z = shape.min_y - SPILL_WIDTH + gap_z / 2.0
+    while z < shape.max_y + SPILL_WIDTH {
+        let x = shape.min_x - SPILL_WIDTH + gap_x / 2.0
+        while x < shape.max_x + SPILL_WIDTH {
+            let px = x + (brush.rng.next() - 0.5) * gap_x
+            let pz = z + (brush.rng.next() - 0.5) * gap_z
+            let keep = brush.rng.next()
+            x += gap_x
+            let weight = soils.patch_weight(patch, texture.soil, px, pz)
+            if weight <= 0.0 || keep > weight * 0.9 { continue }
+            let angle = brush.rng.next() * std.f64.PI
+            let length = brush.draw(rule.length) * (0.6 + 0.4 * weight)
+            let width = rule.width * brush.draw(rule.width_share)
+            brush.add_stroke(px, pz, px + std.f64.cos(angle) * length, pz + std.f64.sin(angle) * length, width * rule.pen)
+            if rule.long_chance > 0.0 && brush.rng.next() < rule.long_chance {
+                let long = brush.draw(rule.long_length)
+                let end = brush.draw(rule.long_drop, pz)
+                brush.add_stroke(px - long / 2.0, pz, px + long / 2.0, end, rule.width * rule.pen)
+            }
+        }
+        z += gap_z
+    }
+}
+
+priv fn GroundPlan.texture_soils(plan: GroundPlan, style: SoilStyle, soils: SoilMap) -> Brush {
+    let brush = Brush { rng: rand.Pcg.new(0) }
+    for i in 0..plan.soils.len() {
+        let .Some(k) = style.textures.find_index({ texture => texture.soil == plan.soils[i].soil }) else { continue }
+        let texture: view SoilTexture = style.textures[k]
+        brush.rng = rand.Pcg.new(rand.hash_key_indexed(style.seed, "ground marks", i.to_u32()).to_u64())
+        if texture.strokes is .Some(rule) { brush.fill_with_strokes(soils, i, texture, rule) } else { brush.fill_with_marks(soils, i, texture) }
+    }
+    brush
+}
+
+// Prints that go around a place, such as a den.
+@derive(Copy, std.Json) pub struct PrintRing { pub count: u64, pub radius: Spread }
+
+// The tracks that an animal leaves on its way round, where it eats, and at its den when it has no way.
+@derive(std.Json) pub struct TrailStyle {
+    // The kind of the item, and the names of its way and of its food, which it carries.
+    pub kind: str
+    pub route: str = "Route"
+    pub food: str = "Food"
+    pub seed: u64 = 1
+    pub seed_step: u64 = 13
+    pub ink: u32 = 0
+    pub print: u32
+    pub dropping: u32
+    pub first_step: Spread
+    pub step: Spread
+    pub half_track: f64
+    pub sway: Spread
+    pub turn: Spread
+    pub print_size: Spread
+    pub dropping_chance: f64 = 0.0
+    pub dropping_side: f64 = 0.0
+    pub dropping_size: f64 = 1.0
+    pub food_droppings: u64 = 0
+    pub food_x: Spread = Spread {}
+    pub food_z: Spread = Spread {}
+    pub food_dropping_size: Spread = Spread {}
+    pub around_food: Option<PrintRing> = .None
+    pub around_home: Option<PrintRing> = .None
+}
+
+priv fn Brush.add_ring(mut brush: Brush, mark: u32, at: math.Vec2, ring: PrintRing) {
+    for _ in 0..ring.count {
+        let angle = brush.draw(FULL_TURN)
+        let radius = brush.draw(ring.radius)
+        let turn = brush.draw(FULL_TURN)
+        brush.add_mark(mark, at.x.to_f64() + std.f64.cos(angle) * radius, at.y.to_f64() + std.f64.sin(angle) * radius, turn, 1.0)
+    }
+}
+
+priv fn Brush.add_trail(mut brush: Brush, trail: Trail, style: TrailStyle) {
+    let side: f64 = 1.0
+    for s in 0..trail.route.len() {
+        let from = trail.route[s]
+        let way = wrap(trail.route, s + 1).sub(from)
+        let length = way.length()
+        if length < 0.0625 { continue }
+        let (ux, uz) = ((way.x / length).to_f64(), (way.y / length).to_f64())
+        let (ax, az) = (from.x.to_f64(), from.y.to_f64())
+        let heading = std.f64.atan2(uz, ux)
+        let t = brush.draw(style.first_step)
+        while t < length.to_f64() {
+            side = -side
+            let off = brush.draw(style.sway, side * style.half_track)
+            let turn = brush.draw(style.turn, heading)
+            brush.add_mark(style.print, ax + ux * t - uz * off, az + uz * t + ux * off, turn, brush.draw(style.print_size))
+            if brush.rng.next() < style.dropping_chance {
+                let angle = brush.draw(FULL_TURN)
+                brush.add_mark(style.dropping, ax + ux * t + uz * style.dropping_side, az + uz * t - ux * style.dropping_side, angle, style.dropping_size)
+            }
+            t = t + brush.draw(style.step)
+        }
+    }
+    if trail.food is .Some(food) {
+        for _ in 0..style.food_droppings {
+            let (x, z) = (brush.draw(style.food_x, food.x.to_f64()), brush.draw(style.food_z, food.y.to_f64()))
+            let angle = brush.draw(FULL_TURN)
+            brush.add_mark(style.dropping, x, z, angle, brush.draw(style.food_dropping_size))
+        }
+        if style.around_food is .Some(ring) { brush.add_ring(style.print, food, ring) }
+    } else if trail.route.len() == 0 { if style.around_home is .Some(ring) { brush.add_ring(style.print, trail.home, ring) } }
+}
+
+priv const TRENCH_MARGIN: f32 = 1.1
+priv const ROAD_COVERS: f32 = 0.98
+
+priv fn is_open(grid: landscape.HeightGrid, road_weights: [f32], ways: [Way], p: math.Vec2) -> bool { grid.sample(road_weights, p) < ROAD_COVERS && !is_near_trench(ways, p, TRENCH_MARGIN) }
+
+// The marks of the soils outside of roads and trenches, and behind them the tracks of the animals outside of trenches.
+fn GroundPlan.build_marks(plan: GroundPlan, style: GroundStyle, soils: SoilMap, grid: landscape.HeightGrid, road_weights: [f32], ways: [Way]) -> (Vec<GroundMark>, Vec<GroundStroke>) {
+    let brush = plan.texture_soils(style.soils, soils)
+    let marks: Vec<GroundMark> = [mark for mark in brush.marks if is_open(grid, road_weights, ways, math.Vec2.new(mark.x, mark.z))]
+    for i in 0..plan.trails.len() {
+        let trail_style: view TrailStyle = style.trails[plan.trails[i].style]
+        let tracks = Brush { rng: rand.Pcg.new(trail_style.seed + i * trail_style.seed_step) }
+        tracks.add_trail(plan.trails[i], trail_style)
+        for mark in tracks.marks { if !is_near_trench(ways, math.Vec2.new(mark.x, mark.z), TRENCH_MARGIN) { marks.push(GroundMark { ink: trail_style.ink, ..mark }) } }
+    }
+    (marks, [stroke for stroke in brush.strokes if is_open(grid, road_weights, ways, math.Vec2.new((stroke.start.x + stroke.end.x) / 2.0, (stroke.start.y + stroke.end.y) / 2.0))])
+}

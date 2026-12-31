@@ -1,0 +1,182 @@
+namespace ground_plan
+
+priv const FAR_MARGIN: f32 = 20.0
+priv const FAR_CELL: f32 = 8.0
+priv const SEAM_REACH: f32 = 0.02
+
+priv fn mirror_index(k: u64, n: u64) -> u64 { if k / n % 2 == 1 { n - k % n } else { k % n } }
+
+priv fn mirror_coordinate(value: f32, size: f32) -> f32 {
+    let k = (value / size).floor()
+    let rest = value - k * size
+    if k.to_i64() % 2 != 0 { size - rest } else { rest }
+}
+
+priv fn snap_to_edge(value: f32, size: f32) -> f32 { if value.abs() < 0.001 { 0.0 } else if (value - size).abs() < 0.001 { size } else { value } }
+
+priv fn clip_line(line: [math.Vec2], size: math.Vec2) -> Vec<Vec<math.Vec2>> {
+    [[math.Vec2.new(snap_to_edge(p.x, size.x), snap_to_edge(p.y, size.y)) for p in part] for part in polygons.clip_line_to_box(line, math.Vec2.ZERO, size)]
+}
+
+priv fn is_inside(p: math.Vec2, size: math.Vec2) -> bool { p.x >= 0.0 && p.x < size.x && p.y >= 0.0 && p.y < size.y }
+
+priv fn move_line(tile: levels.Tile, line: [math.Vec2]) -> Vec<math.Vec2> { [tile.to_world(p) for p in line] }
+
+priv fn is_on_seam(p: math.Vec2, size: math.Vec2) -> bool { (p.x - (p.x / size.x).round() * size.x).abs() < 0.01 || (p.y - (p.y / size.y).round() * size.y).abs() < 0.01 }
+
+priv fn reversed(line: [math.Vec2]) -> Vec<math.Vec2> { [line[line.len() - 1 - i] for i in 0..line.len()] }
+
+// One line of two that meet on a seam.
+priv fn join_lines(a: [math.Vec2], b: [math.Vec2], size: math.Vec2) -> Option<Vec<math.Vec2>> {
+    for (at_end, from_start) in [(true, true), (true, false), (false, true), (false, false)] {
+        let p = a[if at_end { a.len() - 1 } else { 0 }]
+        let q = b[if from_start { 0 } else { b.len() - 1 }]
+        if p.distance(q) > SEAM_REACH || !is_on_seam(p, size) { continue }
+        let out = if at_end { a.to_vec() } else { reversed(a) }
+        let more = if from_start { b.to_vec() } else { reversed(b) }
+        for n in 1..more.len() { out.push(more[n]) }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn join_ways(move ways: Vec<Way>, size: math.Vec2) -> Vec<Way> {
+    let gone: Vec<bool> = Vec.filled(ways.len(), false)
+    for i in 0..ways.len() {
+        if gone[i] || ways[i].is_trench() { continue }
+        let found = true
+        while found {
+            found = false
+            for k in i + 1..ways.len() {
+                if gone[k] || ways[k].style != ways[i].style || (ways[k].half_width - ways[i].half_width).abs() > 0.01 { continue }
+                let .Some(line) = join_lines(ways[i].path, ways[k].path, size) else { continue }
+                ways[i].path = line
+                gone[k] = true
+                found = true
+            }
+        }
+    }
+    [ways[i].clone() for i in 0..ways.len() if !gone[i]]
+}
+
+// Copies the layers of the heights and of the road beds, whose edges belong to two copies.
+priv fn BuiltGround.repeat_layers(ground: BuiltGround, own: asset_cache.CacheFile, mut cache: asset_cache.CacheFile, name: str, cols: u64, rows: u64) needs { asset_cache.Pages, std.tasks.Tasks } {
+    let (page_cols, nc, nr) = (ground.terrain.cols, ground.terrain.cols - 1, ground.terrain.rows - 1)
+    let all_cols = nc * cols + 1
+    let n = all_cols * (nr * rows + 1)
+    for (part, wide) in landscape.SAVED_LAYERS {
+        let layer = "${terrain_key(name)}.$part"
+        let from = own.load_f32(layer)
+        let to = cache.create_f32(layer, n * wide)
+        std.tasks.par_for_chunks_mut(mut to, all_cols * wide, { r, mut out =>
+            let row = mirror_index(r, nr) * page_cols
+            for c in 0..all_cols {
+                let k = (row + mirror_index(c, nc)) * wide
+                for x in 0..wide { if from[k + x] != 0.0 { out[c * wide + x] = from[k + x] } }
+            }
+        })
+        cache.finish_f32(layer, move to, n * wide)
+    }
+    let weights = cache.create_u8("$name.bed", n)
+    std.tasks.par_for_chunks_mut(mut weights, all_cols, { r, mut out =>
+        let row = mirror_index(r, nr) * page_cols
+        for c in 0..all_cols { if ground.road_weights[row + mirror_index(c, nc)] != 0 { out[c] = ground.road_weights[row + mirror_index(c, nc)] } }
+    })
+    cache.finish_u8("$name.bed", move weights, n)
+}
+
+priv fn copy_floor(tile: levels.Tile, floor: landscape.Floor) -> landscape.Floor {
+    let q = [tile.to_world(floor.corners[0]), tile.to_world(floor.corners[1]), tile.to_world(floor.corners[2]), tile.to_world(floor.corners[3])]
+    if tile.flips_winding() { q = [q[3], q[2], q[1], q[0]] }
+    let (low, high) = (tile.to_world(floor.min), tile.to_world(floor.max))
+    landscape.Floor { corners: q, fade_start: tile.to_world(floor.fade_start), fade_end: tile.to_world(floor.fade_end), min: low.min(high), max: low.max(high) }
+}
+
+priv fn BuiltGround.add_copy(ground: BuiltGround, tile: levels.Tile, mut out: BuiltGround, mut waters: Vec<water.Body>) {
+    let size = tile.size
+    for way in ground.ways { for part in clip_line(way.path, size) { out.ways.push(Way { style: way.style, half_width: way.half_width, path: move_line(tile, part), trench: way.trench }) } }
+    for body in ground.waters.bodies {
+        let ring = polygons.clip_polygon_to_box(body.shore, math.Vec2.ZERO, size)
+        if ring.len() < 3 { continue }
+        let course: Vec<math.Vec2> = []
+        if body.course.len() > 1 { for part in clip_line(body.course, size) { if part.len() > course.len() { course = part.clone() } } }
+        waters.push(water.Body { shore: move_line(tile, ring), level: body.level, course: move_line(tile, course), flow_speed: body.flow_speed, is_creek: body.is_creek })
+    }
+    for hole in ground.holes { if hole.any({ p => is_inside(p, size) }) { out.holes.push(move_line(tile, hole)) } }
+    for culvert in ground.culverts { if culvert.any({ p => is_inside(p, size) }) { out.culverts.push(move_line(tile, culvert)) } }
+    for tree in ground.trees {
+        if !is_inside(tree.position(), size) { continue }
+        let p = tile.to_world(tree.position())
+        out.trees.push(plants.Plant { x: p.x, z: p.y, ..tree })
+    }
+    for mark in ground.marks {
+        if !is_inside(math.Vec2.new(mark.x, mark.z), size) { continue }
+        let p = tile.to_world(math.Vec2.new(mark.x, mark.z))
+        let angle = if tile.mirrored_x { std.f32.PI - mark.angle } else { mark.angle }
+        out.marks.push(GroundMark { x: p.x, z: p.y, angle: if tile.mirrored_z { -angle } else { angle }, ..mark })
+    }
+    for stroke in ground.strokes { if is_inside(stroke.start, size) || is_inside(stroke.end, size) { out.strokes.push(GroundStroke { start: tile.to_world(stroke.start), end: tile.to_world(stroke.end), ..stroke }) } }
+}
+
+priv fn density_at(stages: [plants.FringeStage], distance: f32) -> f32 {
+    for i in 1..stages.len() {
+        let (a, b) = (stages[i - 1], stages[i])
+        if distance < b.start_distance { return a.density + (b.density - a.density) * (distance - a.start_distance) / (b.start_distance - a.start_distance) }
+    }
+    0.0
+}
+
+// Around the repeated ground the trees of two more copies stand thinner and thinner.
+priv fn BuiltGround.repeat_trees(ground: BuiltGround, style: GroundStyle, size: math.Vec2, cols: u64, rows: u64, terrain: landscape.Terrain) -> Vec<DistantTree> {
+    let around: view SurroundingsStyle = style.surroundings
+    let out: Vec<DistantTree> = []
+    for row in 0..rows + 4 {
+        for column in 0..cols + 4 {
+            if column >= 2 && column < cols + 2 && row >= 2 && row < rows + 2 { continue }
+            let tile = levels.Tile.new(column, row, size)
+            for k in 0..ground.trees.len() {
+                let tree = ground.trees[k]
+                let p = tile.to_world(tree.position()).sub(math.Vec2.new(2.0 * size.x, 2.0 * size.y))
+                let distance = terrain.outside_distance(p.x, p.y)
+                if distance <= 0.7 || distance >= around.extent - 10.0 { continue }
+                let dice = rand.Pcg.new(k + (row * 64 + column) * 1_000_003)
+                if dice.next().to_f32() > density_at(around.repeated_densities, distance) { continue }
+                let growth = std.f32.clamp((distance - 120.0) / 380.0, 0.0, 1.0) * 0.35 + 1.0
+                out.push(DistantTree {
+                    x: p.x, y: terrain.height(p.x, p.y) + 0.02, z: p.y, scale: tree.size / around.drawing_scale.to_f32() * growth
+                    drawing: std.num.min(tree.kind, style.woods.mixed_kind) * around.drawings_per_kind + tree.seed % around.drawings_per_kind
+                })
+            }
+        }
+    }
+    out
+}
+
+// Saves this ground `cols` times along x and `rows` times along z, as `levels.repeat_level` lays the items. `own` is the file that holds this ground under the same name.
+pub fn BuiltGround.save_repeated(ground: BuiltGround, own: asset_cache.CacheFile, mut cache: asset_cache.CacheFile, name: str, style: GroundStyle, cols: u64, rows: u64) needs { asset_cache.Pages, std.tasks.Tasks } {
+    ground.repeat_layers(own, mut cache, name, cols, rows)
+    let page: view landscape.Terrain = ground.terrain
+    let size = math.Vec2.new(page.width(), page.depth())
+    let tiles: Vec<levels.Tile> = [levels.Tile.new(k % cols, k / cols, size) for k in 0..cols * rows]
+    let floors: Vec<landscape.Floor> = []
+    for tile in tiles { for floor in page.floors { floors.push(copy_floor(tile, floor)) } }
+    let key = terrain_key(name)
+    let grid = landscape.HeightGrid { cols: (page.cols - 1) * cols + 1, rows: (page.rows - 1) * rows + 1, spacing: page.spacing.to_f64() }
+    let terrain = landscape.Terrain.new(grid, cache.load_f32("$key.h"), cache.load_f32("$key.floor_h"), cache.load_f32("$key.cliff"), move floors)
+    let out = BuiltGround { terrain: move terrain, ways: [], waters: water.WaterBodies.new([]), trees: [], distant_trees: [], holes: [], culverts: [], marks: [], strokes: [], road_weights: [] }
+    let waters: Vec<water.Body> = []
+    for tile in tiles { ground.add_copy(tile, mut out, mut waters) }
+    out.ways = join_ways(out.ways.clone(), size)
+    out.waters = water.WaterBodies.new(move waters)
+    let margin = style.surroundings.extent + FAR_MARGIN
+    let far_cols = ((size.x * cols.to_f32() + 2.0 * margin) / FAR_CELL).to_u64() + 1
+    let far_rows = ((size.y * rows.to_f32() + 2.0 * margin) / FAR_CELL).to_u64() + 1
+    let heights: Vec<f32> = Vec.filled(far_cols * far_rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut heights, far_cols, { r, mut line =>
+        for c in 0..far_cols { line[c] = page.height(mirror_coordinate(c.to_f32() * FAR_CELL - margin, size.x), mirror_coordinate(r.to_f32() * FAR_CELL - margin, size.y)) }
+    })
+    out.terrain.build_backdrop(style.surroundings.backdrop(far_cols, far_rows, FAR_CELL, margin, move heights), [], [])
+    out.distant_trees = ground.repeat_trees(style, size, cols, rows, out.terrain)
+    out.terrain.save_metadata(mut cache, key)
+    out.save_lists(mut cache, name)
+}

@@ -1,0 +1,98 @@
+namespace ground_plan
+
+priv const DEEP_WATER_FLAG: u8 = 16
+priv const SHALLOW_WATER_FLAG: u8 = 32
+priv const WATER_MASK: u8 = 48
+priv const SOIL_MASK: u8 = 15
+priv const RING_BAND: f64 = 1.0
+// A patch thins out over this width inside of its edge, and spills this far over it.
+priv const FADE_WIDTH: f64 = 4.5
+const SPILL_WIDTH: f64 = 2.5
+priv const INNER_PROBES: [f64; 4] = [0.75, 1.75, 3.0, 4.5]
+priv const OUTER_PROBES: [f64; 3] = [0.625, 1.375, 2.125]
+priv const PROBE_DIRECTIONS: [(f64, f64); 6] = [(0.97, 0.26), (0.45, 0.9), (-0.52, 0.85), (-0.97, -0.26), (-0.45, -0.9), (0.52, -0.85)]
+
+// The numbers of the soils go from 1 to 15.
+@derive(std.Json) pub struct SoilStyle {
+    pub cell_size: f64 = 0.5
+    // The soil below a wood.
+    pub wood: u8 = 0
+    // The marks of a patch spill over its edge, but not on these soils.
+    pub hard: Vec<u8> = []
+    pub textures: Vec<SoilTexture> = []
+    pub seed: u32 = 0
+}
+
+// The soil and the water at each place.
+pub struct SoilMap { grid: landscape.KindGrid, crossings: Vec<polygons.Polygon>, is_water: Vec<bool>, patches: Vec<polygons.Polygon>, hard: Vec<u8> }
+
+pub fn GroundPlan.build_soils(plan: GroundPlan, style: GroundStyle, tunnels: [landscape.Tunnel]) -> SoilMap needs { std.tasks.Tasks } {
+    let crossings: Vec<polygons.Polygon> = []
+    let is_water: Vec<bool> = []
+    let flags: Vec<u8> = []
+    let deep = deep_waters(plan.areas)
+    for area in plan.areas {
+        if area.kind == .Land || area.ring.len() < 3 { continue }
+        let is_ford = area.kind == .Water && area.is_shallow && !area.is_creek(style.creeks.widest)
+        crossings.push(polygons.Polygon.new(if is_ford { style.ford_edge(area.ring, deep) } else { area.ring.clone() }, RING_BAND))
+        is_water.push(area.kind == .Water)
+        flags.push(if area.kind != .Water { 0 } else if area.is_shallow { SHALLOW_WATER_FLAG } else { DEEP_WATER_FLAG })
+    }
+    let woods: Vec<polygons.Polygon> = [polygons.Polygon.new(wood.ring.clone(), RING_BAND) for wood in plan.woods]
+    let patches: Vec<polygons.Polygon> = [polygons.Polygon.new(patch.ring.clone(), RING_BAND) for patch in plan.soils]
+    let grid = landscape.KindGrid.new(plan.width, plan.depth, style.soils.cell_size)
+    grid.fill_rings(crossings, 0) { i => flags[i] }
+    if style.soils.wood > 0 { grid.fill_rings(woods, WATER_MASK) { _ => style.soils.wood } }
+    grid.fill_rings(patches, WATER_MASK) { i => plan.soils[i].soil }
+    for road in plan.roads {
+        let .Some(soil) = style.roads[road.style].soil else { continue }
+        grid.fill_line(road.line, style.roads[road.style].half_width, WATER_MASK, soil, DEEP_WATER_FLAG) { x, y => tunnels.any({ tunnel => tunnel.is_under(x, y, 0.0) }) }
+    }
+    SoilMap { grid, crossings, is_water, patches, hard: style.soils.hard.clone() }
+}
+
+pub fn SoilMap.soil_at(map: SoilMap, x: f64, z: f64) -> u8 { map.grid.at(x, z) & SOIL_MASK }
+
+pub fn SoilMap.is_dry(map: SoilMap, x: f64, z: f64) -> bool {
+    let cell = map.grid.cell_size
+    if (map.grid.at(x, z) | map.grid.at(x + cell, z) | map.grid.at(x - cell, z) | map.grid.at(x, z + cell) | map.grid.at(x, z - cell)) & WATER_MASK == 0 { return true }
+    for i in 0..map.crossings.len() {
+        let k = map.crossings.len() - 1 - i
+        if map.crossings[k].contains(x, z) { return !map.is_water[k] }
+    }
+    true
+}
+
+// From 0 to 1 for a place this far inside of an edge, which wanders a little.
+priv fn edge_weight(distance: f64, x: f64, z: f64) -> f64 {
+    let noise = rand.value_noise_f64(x, z, 2.75) * 0.65 + rand.value_noise_f64(x + 61.0625, z - 20.6875, 1.0625) * 0.35
+    let inside = distance + (noise - 0.5) * FADE_WIDTH * 1.1
+    if inside < 0.0 { return std.f64.max(0.0, 0.15 * (1.0 + inside / SPILL_WIDTH)) }
+    let t = std.f64.min(1.0, inside / FADE_WIDTH)
+    0.15 + 0.85 * t * t * (3.0 - 2.0 * t)
+}
+
+// How thick the marks of a patch lie at a place.
+fn SoilMap.patch_weight(map: SoilMap, patch: u64, soil: u8, x: f64, z: f64) -> f64 {
+    if !map.is_dry(x, z) { return 0.0 }
+    let here = map.soil_at(x, z)
+    let shape: view polygons.Polygon = map.patches[patch]
+    if here == soil {
+        if !shape.contains(x, z) { return 0.0 }
+        for r in 0..INNER_PROBES.len() {
+            for (dx, dz) in PROBE_DIRECTIONS {
+                if map.soil_at(x + dx * INNER_PROBES[r], z + dz * INNER_PROBES[r]) == soil { continue }
+                return edge_weight(if r == 0 { INNER_PROBES[0] * 0.5 } else { (INNER_PROBES[r - 1] + INNER_PROBES[r]) * 0.5 }, x, z)
+            }
+        }
+        return edge_weight(FADE_WIDTH, x, z)
+    }
+    if map.hard.any({ hard => hard == here }) { return 0.0 }
+    for reach in OUTER_PROBES {
+        for (dx, dz) in PROBE_DIRECTIONS {
+            let (px, pz) = (x + dx * reach, z + dz * reach)
+            if map.soil_at(px, pz) == soil && shape.contains(px, pz) { return edge_weight(-reach, x, z) }
+        }
+    }
+    0.0
+}
