@@ -71,7 +71,9 @@ def a_motion_from_nothing(bench):
     name = bench.add("m3")
     start = bench.bytes(name)
     begun = bench.settle()["undo_steps"]
-    for joint, handle, action, text in (("hand_r", "move", "animation_move", "xyz=0,0.12,-0.15"), ("lowerarm_r", "turn", "animation_turn", "flex=15"), ("spine", "turn", "animation_turn", "twist=10"), ("foot_l", "move", "animation_move", "y=0.04")):
+    # Both feet stay where they stand. A foot in the air needs the weight on the other one first, and then the motion would be about balance. Both arms
+    # move, because a limb that stands still in a body that moves is a fault (row C10).
+    for joint, handle, action, text in (("hand_r", "move", "animation_move", "xyz=0.05,0.12,-0.15"), ("lowerarm_r", "turn", "animation_turn", "flex=15"), ("spine", "turn", "animation_turn", "twist=10"), ("upperarm_l", "turn", "animation_turn", "side=25")):
         bench.select(name, joint, handle, "world" if handle == "move" else "local")
         bench.do(action, name, text)
         bench.settle()

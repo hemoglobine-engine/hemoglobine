@@ -8,7 +8,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -119,7 +118,7 @@ def four(source):
 
 def judged(studio, paths):
     """What `run.sh gates` says about many files: the faults of each clip, as kind, what, with, the time from and to, and the whole line."""
-    done = subprocess.run([studio, "gates", *(path.resolve() for path in paths)], cwd=ROOT / "samples/studio", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, STUDIO=str(studio.parent.parent)))
+    done = subprocess.run([studio, "gates", *(path.resolve() for path in paths)], cwd=ROOT / "samples/studio", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     found, own = {}, None
     for line in done.stdout.splitlines():
         head = re.match(r"(\S+): (\d+) faults, ", line)
@@ -140,7 +139,7 @@ def plant_clip(source, skeleton, out, capsules, studio):
     from animation_editor import plant, shapes
     from animation_editor.rig import Clip, Skeleton
     rig = Skeleton(skeleton)
-    shapes.load(rig, ROOT / "out/plan-28/cache", capsules)
+    shapes.load(rig, capsules or shapes.table_of(skeleton, ROOT / "out/plan-28/cache", studio or ROOT / "samples/studio/out/studio"))
     clean = Clip(source)
     if clean.width != len(rig.dofs):
         raise ValueError(f"{source} has {clean.width} joint angles and {skeleton} has {len(rig.dofs)}")

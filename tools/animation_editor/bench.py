@@ -11,7 +11,7 @@ import traceback
 from . import plant, shapes
 from .replay import Replay
 from .rig import Clip, Skeleton
-from .session import Broken, FIXTURE, Refused, Stage, is_drawn
+from .session import ROOT, Broken, FIXTURE, Refused, Stage, is_drawn
 
 HUMAN = "humanoid"
 INDEPENDENT, GATE, MIXED, EDITOR = "independent", "engine gate", "independent and engine gate", "state and files"
@@ -37,7 +37,7 @@ class Bench:
         self.is_dwar = options.project == "dwar"
         self.assets = self.root / "assets" if self.is_dwar else self.root / "samples" / options.project / "assets"
         self.stage = None if self.is_dwar else Stage(self.root, options.project)
-        self.cache = Path(__file__).resolve().parents[2] / "out/plan-28/cache"
+        self.cache = ROOT / "out/plan-28/cache"
         self.names, self.made = [], []
         self.notes = []
         self._rigs = {}
@@ -76,11 +76,8 @@ class Bench:
         if body not in self._rigs:
             rig = Skeleton(self.assets / "skeletons" / f"{body}.json")
             if body == HUMAN:
-                table = self.options.capsules
-                if self.is_dwar and not table:
-                    rig.capsules, rig.soles = [], {}
-                else:
-                    shapes.load(rig, self.cache, table)
+                table = self.options.capsules or (None if self.is_dwar else shapes.table_of(rig.path, self.cache, self.options.studio or ROOT / "samples/studio/out/studio"))
+                shapes.load(rig, table)
             self._rigs[body] = rig
         return self._rigs[body]
 
@@ -179,12 +176,16 @@ class Bench:
         """The clip as the game gets it, from the file that the editor writes for it."""
         state = self.settle()
         path = self.built(name, body)
+        # The file of an earlier version stays in the folder, so only a clip that is solved as it stands now has a file that counts.
+        if state["kind"] != "joints" and state["status"] not in ("Solved", "Approved") or state["faults"]:
+            raise Broken(f"no solved clip of {name}: status {state['status']}, {(state['issues'] or [f['text'] for f in state['faults']] or [state['error']])[:3]}")
         if state["waits_for_game"] or not path.exists():
             if not state["can_publish"]:
-                raise Broken(f"no solved clip of {name}: status {state['status']}, {(state['issues'] or [f['text'] for f in state.get('faults', [])] or [state['error']])[:3]}")
+                raise Broken(f"{name} is {state['status']} and cannot be given to the game: {state['message'] or state['problem'] or 'without a word'}")
             self.do("animation_publish", name)
-        if not path.exists():
-            raise Broken(f"no clip of {name}: status {state['status']}, {state['issues'] or state['error']}")
+            state = self.settle()
+        if state["waits_for_game"] or not path.exists():
+            raise Broken(f"{name} has no file for the game after animation_publish: {state['message']}")
         return Clip(path)
 
     def replay(self, name, body=HUMAN):

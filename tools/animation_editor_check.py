@@ -137,7 +137,7 @@ def run_all(options, rows):
     last = [job for job in jobs if job[0] == "dwar_after"]
     waiting, running, results, lock = [job for job in jobs if job not in last], [], [], threading.Lock()
     base = [sys.executable, __file__]
-    for name in ("project", "root", "editor", "shaders", "out", "capsules", "baseline_from", "old_skeleton", "turn", "start", "app", "ready"):
+    for name in ("project", "root", "editor", "shaders", "out", "capsules", "studio", "baseline_from", "old_skeleton", "old_capsules", "turn", "start", "app", "ready"):
         value = getattr(options, name)
         if value not in (None, ""):
             base += [f"--{name.replace('_', '-')}", str(value)]
@@ -296,8 +296,10 @@ def main():
     parser.add_argument("--part", default="1/1")
     parser.add_argument("--group", default="", help="one group in this process, as --rows starts it")
     parser.add_argument("--ready", type=float, default=180.0, help="seconds until the library is there. DWAR builds its preview program first")
-    parser.add_argument("--capsules", default="", help="a file with the shapes of a body that only its own program can measure, see animation_editor/shapes.py")
+    parser.add_argument("--capsules", default="", help="a file with the shapes of the body, see animation_editor/shapes.py. DWAR needs one, and for the engine the studio writes it")
+    parser.add_argument("--studio", default="", help="the built studio, which measures the shapes and checks the clips. Without it samples/studio/out/studio measures, and rows R6 build it anew")
     parser.add_argument("--old-skeleton", default="", help="the skeleton file of the baseline, for row C1")
+    parser.add_argument("--old-capsules", default="", help="the shapes of the baseline, for row C1")
     parser.add_argument("--baseline-from", default="/Users/alex/projects/hemoglobine-wt/plan-28/out/plan-28/base")
     parser.add_argument("--start", default="80438a32", help="the revision that rows R7 compare with")
     parser.add_argument("--turn", default="/Users/alex/projects/hemoglobine-wt/plan-28/out/plan-28/turn.sh", help="the turnstile for the compiler")

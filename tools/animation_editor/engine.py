@@ -82,14 +82,21 @@ def modules_verdict(root, log):
     return [f"exit {code}", *text.strip().splitlines()]
 
 
-def studio_check(options, root, log):
-    """The verdict of every built clip of the engine. The program is built through the turnstile and then started by itself, so a compiler never waits for the clips."""
-    studio = Path(root) / "samples/studio"
-    (studio / "out").mkdir(exist_ok=True)
-    code, text = run(turnstile(options, BLOOD, "build", "studio.main", "-o", "samples/studio/out/studio"), f"{log}.build", cwd=root)
+def studio_of(options, root):
+    """The program that --studio names, or a new build of the work tree. The turnstile holds only the compiler, so nobody waits for the clips."""
+    if options.studio:
+        return Path(options.studio).resolve()
+    program = Path(root) / "samples/studio/out/studio"
+    program.parent.mkdir(exist_ok=True)
+    code, text = run(turnstile(options, BLOOD, "build", "studio.main", "-o", program), f"{program}.log", cwd=root)
     if code:
         raise Broken("the studio does not build: " + text.strip()[-300:])
-    code, text = run([studio / "out/studio", "check"], log, cwd=studio)
+    return program
+
+
+def studio_check(options, root, log):
+    """The verdict of every built clip of the engine."""
+    code, text = run([studio_of(options, root), "check"], log, cwd=Path(root) / "samples/studio")
     return [f"exit {code}", *text.strip().splitlines()]
 
 
@@ -106,7 +113,6 @@ def clips_of_the_engine(bench):
         if bad:
             raise Wrong(f"{len(bad)} lines differ. " + " | ".join(bad[:8]))
         return f"{len(before['studio'])} lines of the studio and {len(before['modules'])} of tools/modules.py", "equal to the baseline"
-    studio_check(bench.options, ROOT, bench.out / "studio-for-build.txt") if not (ROOT / "samples/studio/out/studio").exists() else None
     fresh = bench.out.resolve() / "rebuild"
     if fresh.exists():
         remove_tree(fresh)
@@ -116,7 +122,7 @@ def clips_of_the_engine(bench):
         for path in source.iterdir():
             if path.name not in ("animation", "built"):
                 (target / path.name).symlink_to(path)
-    code, text = run([ROOT / "samples/studio/out/studio", "build"], bench.out / "rebuild.txt", cwd=ROOT / "samples/studio", STUDIO=str(fresh / "samples/studio"))
+    code, text = run([studio_of(bench.options, ROOT), "build"], bench.out / "rebuild.txt", cwd=ROOT / "samples/studio", STUDIO=str(fresh / "samples/studio"))
     made = sorted((fresh / "assets/animation/built").glob("*.clip"))
     other = [path.stem for path in made if path.read_bytes() != (ROOT / "assets/animation/built" / path.name).read_bytes()]
     missing = sorted({path.stem for path in (ROOT / "assets/animation/built").glob("*.clip")} - {path.stem for path in made})

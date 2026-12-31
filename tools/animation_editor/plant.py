@@ -178,18 +178,23 @@ def cross_pose(rig, frame, pair, deep=DEEP, seed=1, tries=6):
     It turns the joints of both layers one after the other by smaller and smaller steps, and starts again from other angles when that ends too early."""
     a = [c for c in rig.capsules if c.layer == pair[0]]
     b = [c for c in rig.capsules if c.layer == pair[1]]
+    # The search looks at one finger of the four, which is enough to bring a hand to a place. The depth at the end is that of all shapes.
+    few = lambda own: [c for c in own if c.bone.startswith("middle")] if len(own) > 6 and any(c.bone.startswith("middle") for c in own) else own
+    all_a, all_b, a, b = a, b, few(a), few(b)
     dofs = list(dict.fromkeys(limb_dofs(rig, pair[0]) + limb_dofs(rig, pair[1])))
     spine = [d for bone in rig.bones if bone.group == "spine" for d in bone.dofs[:1] if d >= 0]
     if any("calf" in name or "foot" in name or "thigh" in name for name in pair):
         dofs += spine
+    if not dofs:  # the trunk against a thing of the world: only the spine moves
+        dofs = [d for bone in rig.bones if bone.group == "spine" for d in bone.dofs if d >= 0]
     choice = random.Random(f"{seed}{pair}")
-    carriers = rig.above({c.bone for c in a + b})
+    carriers = rig.above({c.bone for c in all_a + all_b})
     joints = [bone for bone in rig.bones if any(d in dofs for d in bone.dofs)]
 
     def depth_of(angles):
         pose = rig.part_pose(angles, carriers)
         ends_b = [(c, shapes.ends(rig, c, pose)) for c in b]
-        return max(shapes.depth(c, own, other, ends) for c in a for own in [shapes.ends(rig, c, pose)] for other, ends in ends_b)
+        return max(shapes.axis_depth(c, own, other, ends) for c in a for own in [shapes.ends(rig, c, pose)] for other, ends in ends_b)
 
     def legal(angles):
         out = list(angles)
@@ -227,12 +232,13 @@ def cross_pose(rig, frame, pair, deep=DEEP, seed=1, tries=6):
             best, best_depth = angles, depth
         if best_depth >= deep:
             break
-    return best, best_depth
+    pose = rig.part_pose(best, carriers)
+    return best, max(shapes.depth(p, shapes.ends(rig, p, pose), q, shapes.ends(rig, q, pose)) for p in all_a for q in all_b)
 
 
-def crossing(rig, clip, pair, deep=DEEP):
-    """The two layers in each other from a third to two thirds of the clip, with a straight way there and back."""
-    pose, depth = cross_pose(rig, clip.frames[middle(clip)], pair, deep)
+def crossing(rig, clip, pair, deep=DEEP, known=None):
+    """The two layers in each other from a third to two thirds of the clip, with a straight way there and back. `known` is a pose with its depth from an earlier search."""
+    pose, depth = known or cross_pose(rig, clip.frames[middle(clip)], pair, deep)
     first, last = clip.count // 3, clip.count - 1 - clip.count // 3
     for f in range(clip.count):
         share = 1.0 if first <= f <= last else f / first if f < first else (clip.count - 1 - f) / max(clip.count - 1 - last, 1)

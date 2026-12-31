@@ -75,81 +75,82 @@ class Replay:
         """The largest share of a cone in the replay, and its joint. 1 is the edge."""
         return max(((self.rig.swing_share(bone, angles), bone.name) for angles, _ in self.angles for bone in self.rig.bones), default=(0.0, ""))
 
-    def crossings(self, pairs, above=SOLVED, extra=None):
+    def crossings(self, pairs, above=SOLVED):
         """Every pair of layers that lie deeper than `above` in each other, at a replay pose or between two of them.
 
-        Between two poses each pair is looked at again in halves, for as long as the two shapes could still meet: a shape
-        cannot go farther than its two ends go. `extra` gives more shapes for a pose: a list of (layer, capsule, ends)."""
-        rig, out = self.rig, []
+        Between two poses each pair that could have met there is looked at again in halves: a shape cannot go farther than its two ends go."""
+        rig, out, sets = self.rig, [], []
         wanted = {}
         for a, b in pairs:
             wanted.setdefault(a, set()).add(b)
             wanted.setdefault(b, set()).add(a)
-        sets = []
         solid = [c for c in rig.capsules if c.layer in wanted]
 
         def at(k):
-            own = [(c.layer, c, shapes.ends(rig, c, self.poses[k])) for c in solid]
-            return own + (extra(self.poses[k], self.times[k]) if extra else [])
+            return [(c.layer, c, shapes.ends(rig, c, self.poses[k])) for c in solid]
 
         def between(time):
             own = self.clip.at(time)
             pose = rig.pose(*own)
-            return [(c.layer, c, shapes.ends(rig, c, pose)) for c in solid] + (extra(pose, time) if extra else [])
+            return [(c.layer, c, shapes.ends(rig, c, pose)) for c in solid]
 
-        before = None
+        # A pair is measured again only when its two shapes can have closed the gap that it had: what the ends of both have gone since then is less
+        # than the gap. So every pair counts at every pose, and most of them cost nothing.
+        room, old, old_time = {}, None, 0.0
         for k, time in enumerate(self.times):
             now = at(k)
-            if not sets:
+            if old is None or len(old) != len(now):
                 sets = [(i, j) for i in range(len(now)) for j in range(i) if now[j][0] in wanted.get(now[i][0], ())]
-            depths = {}
-            for i, j in sets:
+                room = {pair: 0.0 for pair in sets}
+                went = [0.0] * len(now)
+            else:
+                went = [max(length(sub(a[2][e], b[2][e])) for e in (0, 1)) for a, b in zip(now, old)]
+            near = []
+            for pair in sets:
+                i, j = pair
+                way = went[i] + went[j]
+                left = room[pair] - way
+                if left > 0.0 and old is not None:
+                    room[pair] = left
+                    continue
                 a, b = now[i], now[j]
-                # Two balls around the capsules answer for most of the pairs.
-                far = length(sub(lerp(*a[2], 0.5), lerp(*b[2], 0.5))) - (length(sub(*a[2])) + length(sub(*b[2]))) * 0.5 - max(a[1].ra, a[1].rb) - max(b[1].ra, b[1].rb)
-                deep = -far if far > 0.25 else shapes.depth(a[1], a[2], b[1], b[2])
-                depths[i, j] = deep
+                deep = shapes.depth(a[1], a[2], b[1], b[2])
                 if deep > above:
                     note(out, "crossing", a[0], time, deep, above, self.step, b[0])
-            if before:
-                old, old_depths, old_time = before
-                near = []
-                for i, j in sets:
-                    way = max(length(sub(now[i][2][e], old[i][2][e])) for e in (0, 1)) + max(length(sub(now[j][2][e], old[j][2][e])) for e in (0, 1))
-                    if max(depths[i, j], old_depths[i, j]) <= above and depths[i, j] + old_depths[i, j] + way > 0:
-                        near.append((i, j))
-                self._between(between, old_time, time, near, above, out)
-            before = (now, depths, time)
+                elif old is not None and self._can_meet(way, room[pair], -deep, above):
+                    near.append((pair, room[pair], -deep))
+                room[pair] = -deep
+            if old is not None and near:
+                self._between(between, (old_time, old), (time, now), near, above, out)
+            old, old_time = now, time
         return out
 
-    def _between(self, between, start, end, near, above, out):
-        if not near or end - start < FINEST:
-            return
-        middle = (start + end) / 2
-        now = between(middle)
-        left = []
-        for i, j in near:
-            deep = shapes.depth(now[i][1], now[i][2], now[j][1], now[j][2])
-            if deep > above:
-                note(out, "crossing", now[i][0], middle, deep, above, self.step, now[j][0])
-            else:
-                left.append((i, j))
-        if end - start > 2 * FINEST:
-            self._between(between, start, middle, left, above, out)
-            self._between(between, middle, end, left, above, out)
+    @staticmethod
+    def _can_meet(way, before, after, above):
+        """Between two moments two shapes lie deepest when they first close the gap from before and then open the one after it."""
+        return (way - before - after) / 2 > above
 
-    def deepest(self, pairs, extra=None):
-        """The deepest touch in metres of the pairs, also where it is a gap, and its two layers."""
-        worst = (-math.inf, "", "", 0.0)
-        for time, pose in zip(self.times, self.poses):
-            own = [(c.layer, c, shapes.ends(self.rig, c, pose)) for c in self.rig.capsules] + (extra(pose, time) if extra else [])
-            for i, a in enumerate(own):
-                for b in own[:i]:
-                    if (a[0], b[0]) in pairs or (b[0], a[0]) in pairs:
-                        deep = shapes.depth(a[1], a[2], b[1], b[2])
-                        if deep > worst[0]:
-                            worst = (deep, a[0], b[0], time)
-        return worst
+    def _between(self, between, start, end, near, above, out):
+        (start_time, first), (end_time, last) = start, end
+        if end_time - start_time < 2 * FINEST:
+            return
+        middle_time = (start_time + end_time) / 2
+        middle = between(middle_time)
+        gone = lambda i, a, b: max(length(sub(a[i][2][e], b[i][2][e])) for e in (0, 1))
+        left, right = [], []
+        for (i, j), before, after in near:
+            deep = shapes.depth(middle[i][1], middle[i][2], middle[j][1], middle[j][2])
+            if deep > above:
+                note(out, "crossing", middle[i][0], middle_time, deep, above, self.step, middle[j][0])
+                continue
+            if self._can_meet(gone(i, first, middle) + gone(j, first, middle), before, -deep, above):
+                left.append(((i, j), before, -deep))
+            if self._can_meet(gone(i, middle, last) + gone(j, middle, last), -deep, after, above):
+                right.append(((i, j), -deep, after))
+        if left:
+            self._between(between, start, (middle_time, middle), left, above, out)
+        if right:
+            self._between(between, (middle_time, middle), end, right, above, out)
 
     def slides(self):
         """The widest way of each sole point over each whole declared contact, peak to peak, and how far the foot turns in it."""
@@ -163,7 +164,7 @@ class Replay:
             for name in points[contact["foot"]]:
                 if name not in rig.soles:
                     continue
-                bone, _, local = rig.soles[name]
+                bone, local = rig.soles[name]
                 way = [add(self.poses[k][0][bone], turned(self.poses[k][1][bone], local)) for k in inside]
                 low = max(min((p[1] for p in way), default=0.0), 0.0)
                 # As `check.py` counts a contact: a point still comes down or already lifts off while it is more than 1 mm above its lowest place.
@@ -295,17 +296,3 @@ def box_sticks(shape):
     offsets = [0.0] if count == 0 else [(wide - deep) * (2.0 * i / count - 1.0) for i in range(count + 1)]
     return [(add(a, scale(way, x)), add(b, scale(way, x)), deep) for x in offsets]
 
-
-def held_props(rig, clip, props):
-    """Gives the shapes of the held props for a pose and a time, as `Clip.props_at` places them."""
-    hands = [hand["bone"] if side == "l" else hand["bone"][:-1] + "r" for side in "lr" for hand in rig.data.get("hands", [])]
-
-    def at(pose, time):
-        out = []
-        for held in clip.head.get("held", []):
-            if held["prop"] in props and held["from"] - 1e-4 <= time <= held["to"] + 1e-4:
-                i = rig.index[hands[held["hand"]]]
-                turn = tuple(held["turn"]) if len(held["turn"]) == 4 else (0.0, 0.0, 0.0, 1.0)
-                out += props[held["prop"]].placed(add(pose[0][i], turned(pose[1][i], tuple(held["at"]))), times(pose[1][i], turn), held["prop"])
-        return out
-    return at
