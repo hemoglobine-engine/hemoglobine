@@ -1,0 +1,132 @@
+namespace application
+
+// A game that plays by itself with random orders and looks for what breaks, in a run without a window: `AppConfig.script` gives the size of the picture.
+// `frames` gives each frame its length, so the same seed always plays the same.
+pub struct SelfPlayConfig {
+    pub name: str
+    pub seed: u64 = 0
+    pub frames: replay.FramePattern = replay.FramePattern {}
+    pub first_time: u64 = 16_666_667
+    pub picture_interval: u64 = 30
+    pub log_folder: str = "out"
+    pub slow_frame_milliseconds: f32 = 100.0
+    pub stall_seconds: u64 = 45
+    pub stall_exit_code: i32 = 3
+    pub trail_length: u64 = 14
+    pub memory_interval: u64 = 60
+}
+
+pub struct SelfPlay {
+    pub config: SelfPlayConfig
+    pub log: game_log.Log
+    pub round: goals.OwnRound = goals.OwnRound.new()
+    pub gpu_error: str = ""
+    priv display_time: u64
+    priv frame_length: u64
+    priv cpu_start: u64 = 0
+    priv work_milliseconds: f64 = 0.0
+    priv real_seconds: f64 = 0.0
+    priv slow_frames: Vec<replay.SlowFrame> = []
+    priv memory_samples: Vec<platform.ResourceUsage> = []
+    priv requested_picture: Option<str> = .None
+    priv picture_count: u64 = 0
+}
+
+pub fn SelfPlay.open(move config: SelfPlayConfig) -> SelfPlay needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let log = game_log.Log.open(config.log_folder, "${config.seed}", false)?
+    let (first_time, frame_length) = (config.first_time, config.frames.length_at(0))
+    SelfPlay { config: move config, log: move log, display_time: first_time, frame_length }
+}
+
+pub fn SelfPlay.time(run: SelfPlay) -> f64 { run.round.seconds }
+pub fn SelfPlay.frame_count(run: SelfPlay) -> u64 { run.round.step_count }
+pub fn SelfPlay.frame_seconds(run: SelfPlay) -> f32 { run.frame_length.to_f32() * 1.0e-9 }
+pub fn SelfPlay.display_time(run: SelfPlay) -> u64 { run.display_time }
+pub fn SelfPlay.takes_picture(run: SelfPlay) -> bool { run.round.step_count % run.config.picture_interval == 0 || run.requested_picture.is_some() }
+
+// Plays `seconds` of the game. `turn` makes one frame: the orders of the bot, `begin_frame`, the game, `end_frame` and the checks.
+pub fn SelfPlay.play(mut run: SelfPlay, mut app: App, mut runner: Runner, seconds: f64, turn: |mut SelfPlay, mut App, mut Runner, mut platform.FrameQueue|)
+        needs { platform.Rt, platform.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let advice = "The orders are in ${run.config.log_folder}/${run.config.seed}.log"
+    let (stall_seconds, stall_exit_code) = (run.config.stall_seconds, run.config.stall_exit_code)
+    let watchdog = replay.Watchdog.new()
+    let frames = platform.FrameQueue.new()
+    scope {
+        let watch = fork { watchdog.stop_after_stall(stall_seconds, advice, stall_exit_code) }
+        while run.round.goes_on(seconds) {
+            turn(mut run, mut app, mut runner, mut frames)
+            if run.time().to_u64() / run.config.memory_interval >= run.memory_samples.len() { run.memory_samples.push(app.renderer.gpu.resource_usage()) }
+            run.display_time += run.frame_length
+            run.round.advance(run.frame_seconds().to_f64())
+            run.frame_length = run.config.frames.length_at(run.frame_count())
+            watchdog.heartbeat(run.frame_count() + 1)
+        }
+        watchdog.stop()
+        let _ = std.tasks.Task.join(move watch)
+    }
+    let _ = platform.FrameQueue.finish(move frames)
+    run.log.close()
+    run.memory_samples.push(app.renderer.gpu.resource_usage())
+    run.real_seconds = (std.sys.Clock.now() - started).to_f64() * 1.0e-9
+}
+
+pub fn SelfPlay.begin_frame<D: std.Storable>(
+    mut run: SelfPlay, mut app: App, mut runner: Runner, mut frames: platform.FrameQueue, mut bot: replay.InputBot<D>, mut events: replay.EventLog
+) -> Option<FrameContext> needs { platform.Rt, platform.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.mem.take(mut bot.window_size) is .Some(size) { runner.resize_script(app.renderer.gpu, size.0, size.1) }
+    for line in std.mem.take(mut events.new_lines) { run.log.write(.Info, line) }
+    run.gpu_error = ""
+    if frames.wait_for_space() is .Some(result) { if result.error is .Some(message) { run.gpu_error = message.clone() } }
+    run.cpu_start = platform.thread_cpu_time()
+    app.begin_driven_frame(mut runner, run.display_time, run.frame_seconds(), run.time())
+}
+
+pub fn SelfPlay.end_frame(mut run: SelfPlay, mut app: App, mut runner: Runner, mut frames: platform.FrameQueue, move context: FrameContext, events: replay.EventLog)
+        needs { platform.Rt, platform.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let milliseconds = (platform.thread_cpu_time() - run.cpu_start).to_f32() * 1.0e-6
+    if app.end_driven_frame(mut runner, mut frames, move context, std.mem.take(mut run.requested_picture)) is .Some(problem) { std.sys.Stdio.eprintln(problem) }
+    run.work_milliseconds += milliseconds.to_f64()
+    if milliseconds <= run.config.slow_frame_milliseconds || run.frame_count() <= 2 { return }
+    let last = events.last_lines(1)
+    run.slow_frames.push(replay.SlowFrame { time: run.time(), milliseconds, last_event: if last.len() > 0 { last[0].clone() } else { "" } })
+}
+
+pub fn SelfPlay.report_new_fault(mut run: SelfPlay, faults: replay.FaultLog, events: replay.EventLog) needs { std.sys.Stdio } {
+    let fault: view replay.Fault = faults.list[faults.list.len() - 1]
+    std.sys.Stdio.eprintln("FAULT seed ${run.config.seed}, ${format.decimal(run.time().to_f32(), 2)} s, frame ${run.frame_count()}: ${fault.kind}: ${fault.message}")
+    for line in events.last_lines(run.config.trail_length) { std.sys.Stdio.eprintln("    $line") }
+    run.requested_picture = .Some("${run.config.name}_${run.config.seed}_${run.picture_count}")
+    run.picture_count += 1
+}
+
+pub fn SelfPlay.judge(mut run: SelfPlay, faults: replay.FaultLog, kinds: [str]) -> Vec<goals.Measured> {
+    let known: Vec<str> = [kind.clone() for kind in kinds]
+    for kind in kinds { run.round.set("faults", 0.0, kind) }
+    for fault in faults.list {
+        if !known.contains(fault.kind) { known.push(fault.kind.clone()) }
+        run.round.set("faults", fault.count.to_f64(), fault.kind)
+    }
+    let wanted = [goals.Goal { sentence: "never: $kind", measure: "faults", of: kind.clone(), at_most: .Some(0.0) } for kind in known]
+    run.round.measure_all(wanted)
+}
+
+pub fn SelfPlay.print_summary(run: SelfPlay, orders: str, activities: str, faults: replay.FaultLog, judged: [goals.Measured]) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.text.join([
+        "${format.decimal(run.time().to_f32() / 60.0, 1)} minutes of play in ${format.decimal(run.real_seconds.to_f32(), 0)} s",
+        "${run.frame_count()} frames of ${format.decimal((run.work_milliseconds / run.frame_count().to_f64()).to_f32(), 2)} ms", orders.clone()
+    ], ", "))
+    for minute in 0..run.memory_samples.len() { if minute % 5 == 0 || minute + 1 == run.memory_samples.len() {
+        let usage = run.memory_samples[minute]
+        std.sys.Stdio.eprintln(std.text.join([
+            "  minute $minute: memory ${usage.resident / 1_000_000} MB, held ${usage.heap / 1_000_000} MB",
+            "card ${usage.gpu / 1_000_000} MB, ${usage.open_files} files, ${usage.thread_count} threads"
+        ], ", "))
+    } }
+    std.sys.Stdio.eprintln("  $activities")
+    for slow in run.slow_frames { std.sys.Stdio.eprintln("  slow: ${format.decimal(slow.milliseconds, 0)} ms at ${format.decimal(slow.time.to_f32(), 2)} s, after: ${slow.last_event}") }
+    for fault in faults.list { std.sys.Stdio.eprintln("  fault: ${fault.kind}, ${fault.count} times, first at ${format.decimal(fault.first_time.to_f32(), 1)} s: ${fault.message}") }
+    let broken: u64 = 0
+    for measured in judged { if !measured.holds { broken += 1 } }
+    std.sys.Stdio.eprintln("${run.config.name} ${run.config.seed}: ${if broken == 0 { "clean" } else { "$broken kinds of faults" }}")
+}
