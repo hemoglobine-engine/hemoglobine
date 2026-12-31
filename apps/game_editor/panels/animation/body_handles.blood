@@ -1,0 +1,395 @@
+namespace game_editor
+
+// The arrows and rings of the chosen joint. Their math and their strokes are those of the level stage, in `stage/gizmo.blood`.
+
+// A grip of the handles that a person holds, with the camera and the axes of the moment when they took it. The body moves the camera, and a
+// drag that followed it would run away. `follows` is false after a key has picked an axis, until the mouse takes it or a number is typed.
+@derive(Copy) struct HeldGrip {
+    grip: Grip
+    handle: Handle
+    space: clip_editor.HandleSpace
+    place: HandlePlace
+    cam: camera.Camera
+    width: u64
+    height: u64
+    x: f32
+    y: f32
+    from: math.Vec3
+    raw_degrees: f32 = 0.0
+    follows: bool = true
+    has_moved: bool = false
+    starts_clip: bool = false
+}
+
+// A click that trembles moves nothing. No source.
+const CLICK_POINTS: f32 = 3.0
+// The write resolution of an angle: a joint this near to its end stands at its limit.
+const AT_LIMIT: f32 = 0.1
+
+priv fn HeldGrip.view(held: HeldGrip) -> camera.View { view_through(held.cam, held.width, held.height) }
+
+fn handle_of(mode: clip_editor.HandleMode) -> Handle { match mode { .Select => .Select, .Move => .Move, .Turn => .Turn } }
+
+fn AnimationPanel.is_dragging(panel: AnimationPanel) -> bool { panel.held is .Some(held) && held.has_moved || panel.pointer.control.is_some() || panel.slider.is_some() }
+
+// Where the arrows or rings stand in the picture. None while the body plays, while a dot is held and for a joint without them.
+priv fn AnimationPanel.gizmo_place(panel: AnimationPanel) -> Option<HandlePlace> {
+    if panel.hides_controls || !panel.has_body() || panel.pointer.control.is_some() || panel.chosen_joint() == "" { return .None }
+    let .Some(drawn) = panel.drawn else { return .None }
+    let .Some(frame) = drawn.marks.frame else { return .None }
+    if panel.held is .Some(held) { return .Some(HandlePlace { center: frame.p, axes: if panel.shows_joint_rings() { math.Quat.IDENTITY } else { held.place.axes }, is_item: true }) }
+    if panel.choice().mode == .Select || panel.is_playing() { return .None }
+    .Some(HandlePlace { center: frame.p, axes: if panel.shows_joint_rings() { math.Quat.IDENTITY } else { frame.q }, is_item: true })
+}
+
+// The place of a ring about an axis of the joint in the picture.
+priv fn AnimationPanel.ring_place(panel: AnimationPanel, ring: u64) -> Option<HandlePlace> {
+    let .Some(place) = panel.gizmo_place() else { return .None }
+    let .Some(drawn) = panel.drawn else { return .None }
+    for own in drawn.marks.rings { if ring_of(own.axis) == ring { return .Some(HandlePlace { axes: own.turn, ..place }) } }
+    .None
+}
+
+fn AnimationPanel.is_playing(panel: AnimationPanel) -> bool { if !panel.rigs.is_empty() { panel.rigs[0].playing } else if panel.clips.is_empty() { false } else { panel.clips[0].is_playing && !panel.clips[0].shows_start() } }
+
+// A joint has one ring for each axis that it can turn about, and three along the axes of the world.
+priv fn AnimationPanel.gizmo_axes(panel: AnimationPanel) -> [bool; 3] {
+    if !panel.shows_joint_rings() { return [true, true, true] }
+    let axes = [false, false, false]
+    for own in panel.chosen_values() { axes[ring_of(own.axis)] = true }
+    axes
+}
+
+fn AnimationPanel.grip_under(panel: AnimationPanel, x: f32, y: f32) -> Option<Grip> {
+    let .Some(place) = panel.gizmo_place() else { return .None }
+    let .Some(drawn) = panel.drawn else { return .None }
+    let view = drawn.view()
+    if !panel.shows_joint_rings() { return grip_at(view, handle_of(panel.choice().mode), place, x, y) }
+    let nearest = GRAB_POINTS
+    let best: Option<Grip> = .None
+    for own in drawn.marks.rings {
+        let ring = ring_of(own.axis)
+        let distance = ring_distance(view, HandlePlace { axes: own.turn, ..place }, ring, math.Vec2.new(x, y))
+        if distance >= nearest { continue }
+        nearest = distance
+        best = .Some(.Axis(ring))
+    }
+    best
+}
+
+// Takes a grip with the mouse, or picks it with a key.
+fn AnimationPanel.hold_grip(mut panel: AnimationPanel, grip: Grip, follows: bool) {
+    panel.leave_drag()
+    let .Some(place) = panel.gizmo_place() else { return }
+    let .Some(drawn) = panel.drawn else { return }
+    let view = drawn.view()
+    let starts_clip = panel.rigs.is_empty() && panel.clips[0].shows_start()
+    if !starts_clip && !panel.begin_joint_drag() { return }
+    // The picture can be older than the pose. The rings of the joint stay as they are now for the whole drag.
+    let axes = if panel.handle_frame() is .Some(frame) && !starts_clip { frame.q } else { place.axes }
+    panel.held_rings = drawn.marks.rings.clone()
+    let held = HeldGrip {
+        grip, handle: handle_of(panel.choice().mode), space: panel.choice().space, place: HandlePlace { axes, ..place }, cam: view.cam, width: view.w.to_u64(), height: view.h.to_u64()
+        x: panel.pointer.x, y: panel.pointer.y, from: place.center, follows, starts_clip
+    }
+    panel.typed = ""
+    panel.turn_to_ring(mut held)
+    panel.take_place(mut held)
+    panel.held = .Some(held)
+}
+
+priv fn AnimationPanel.turn_to_ring(panel: AnimationPanel, mut held: HeldGrip) {
+    if held.handle != .Turn || held.space != .Local { return }
+    if held.grip is .Axis(ring) { for own in panel.held_rings { if ring_of(own.axis) == ring { held.place = HandlePlace { axes: own.turn, ..held.place } } } }
+}
+
+// The point that the pointer has hold of now.
+priv fn AnimationPanel.take_place(panel: AnimationPanel, mut held: HeldGrip) {
+    held.x = panel.pointer.x
+    held.y = panel.pointer.y
+    held.from = held.point_under(held.x, held.y) ?? held.place.center
+    held.raw_degrees = 0.0
+}
+
+priv fn HeldGrip.point_under(held: HeldGrip, x: f32, y: f32) -> Option<math.Vec3> {
+    let view = held.view()
+    grip_point(view, view.screen_to_ray(x, y), held.handle, held.grip, held.place, view.cam.to_eye(held.place.center))
+}
+
+// The mouse goes on with the axis that a key has picked.
+fn AnimationPanel.take_picked_grip(mut panel: AnimationPanel) {
+    let .Some(held) = panel.held else { return }
+    let next = HeldGrip { follows: true, has_moved: false, ..held }
+    panel.take_place(mut next)
+    panel.typed = ""
+    panel.held = .Some(next)
+}
+
+// X, Y or Z. During a drag the same drag goes on along the other axis.
+fn AnimationPanel.pick_axis(mut panel: AnimationPanel, ring: u64) needs { std.sys.Fs } {
+    if !panel.has_body() || panel.pointer.control.is_some() { return }
+    let axes = panel.gizmo_axes()
+    if panel.chosen_joint() == "" || panel.choice().mode == .Select { return }
+    if !axes[ring] { return panel.tell("${joint_title(panel.chosen_joint())} has no axis ${joint_axis_title(ring_axis(ring))}. Press L for the axes of the world.") }
+    let .Some(old) = panel.held else { return panel.hold_grip(.Axis(ring), false) }
+    let next = HeldGrip { grip: .Axis(ring), ..old }
+    panel.turn_to_ring(mut next)
+    let (x, y) = (old.x, old.y)
+    next.from = next.point_under(x, y) ?? next.place.center
+    next.raw_degrees = 0.0
+    panel.held = .Some(next)
+    if old.has_moved { panel.move_held() }
+}
+
+fn AnimationPanel.move_held(mut panel: AnimationPanel) needs { std.sys.Fs } {
+    let .Some(held) = panel.held else { return }
+    let typed = typed_numbers(panel.typed)
+    let (x, y) = (panel.pointer.x, panel.pointer.y)
+    if typed.is_empty() && !held.has_moved && (!held.follows || std.f32.hypot(x - held.x, y - held.y) < CLICK_POINTS) { return }
+    if held.starts_clip {
+        // A key can leave the starting pose while the button is down.
+        if !panel.clips[0].shows_start() || !panel.start_clip(.None) {
+            panel.held = .None
+            return
+        }
+        held.starts_clip = false
+    }
+    held.has_moved = true
+    if held.handle == .Turn {
+        let .Axis(ring) = held.grip else { return }
+        let degrees: f32 = 0.0
+        let is_joint = held.space == .Local
+        if typed.len() > 0 { degrees = typed[0] } else if held.follows {
+            let .Some(now) = held.point_under(x, y) else { return }
+            held.raw_degrees = ring_degrees(held.view(), held.place, ring, held.from, now, held.raw_degrees)
+            degrees = held.raw_degrees
+        }
+        panel.held = .Some(held)
+        panel.turn_joint(if is_joint { .Joint(ring_axis(ring)) } else { .World(ring) }, degrees)
+        return
+    }
+    let offset = math.Vec3.ZERO
+    if typed.len() > 0 { offset = typed_offset(free_axes(held.grip), typed) } else if held.follows {
+        if held.grip == .Middle { offset = held.place.axes.conjugate().mul_vec3(plane_offset(held.view(), held.place.center, x - held.x, y - held.y)) } else {
+            let .Some(now) = held.point_under(x, y) else { return }
+            offset = held.place.axes.conjugate().mul_vec3(now.sub(held.from)).mul(free_axes(held.grip))
+        }
+    }
+    panel.held = .Some(held)
+    panel.move_joint(held.place.axes.mul_vec3(offset))
+}
+
+// Brings the body to where the mouse, a number or a slider is now. The body needs up to some tenths of a second for a pull on a foot or on the
+// hips, so all steps that came in the meantime count as one: this runs once for each frame, and before the drag ends.
+fn AnimationPanel.follow_pull(mut panel: AnimationPanel) needs { std.sys.Fs } {
+    if !panel.is_pulled { return }
+    panel.is_pulled = false
+    panel.still_frames = 0
+    if panel.slider is .Some(slider) { panel.turn_joint(.Joint(slider.axis), slider.wanted - slider.value) } else if panel.held.is_some() { panel.move_held() } else if panel.pointer.control.is_some() { panel.pull_control() }
+}
+
+// The way of the pointer in the plane that faces the eye, at the depth of a point.
+fn plane_offset(view: camera.View, from: math.Vec3, dx: f32, dy: f32) -> math.Vec3 {
+    let step = 1.0 / std.f32.max(view.pixels_per_meter(view.world_to_screen(from).z), 0.0001)
+    view.cam.right.scale(dx * step).sub(view.cam.up.scale(dy * step))
+}
+
+// Puts everything back to where it stood when the drag began.
+fn AnimationPanel.drop_held(mut panel: AnimationPanel) {
+    panel.is_pulled = false
+    if panel.held.is_none() && panel.pointer.control.is_none() { return }
+    panel.held = .None
+    panel.typed = ""
+    if panel.rigs.is_empty() { panel.clips[0].cancel_drag() } else { panel.rigs[0].cancel_drag() }
+    panel.let_go()
+}
+
+// A number for the drag, X, Y or Z for its axis, Enter to keep it, and Escape to take it back.
+fn AnimationPanel.type_into_held(mut panel: AnimationPanel, kind: ui.InputKind) needs { std.sys.Fs } {
+    if panel.held.is_none() {
+        if kind is .Key { key: .Escape, .. } { panel.drop_held() }
+        return
+    }
+    if typed_text(panel.typed, kind) is .Some(text) {
+        panel.typed = text.clone()
+        panel.is_pulled = true
+        return
+    }
+    match kind {
+        .Key { key: .Enter, .. } => {
+            panel.follow_pull()
+            panel.leave_drag()
+        }
+        .Key { key: .Escape, .. } => panel.drop_held()
+        .Text { text } => for ring in 0..3u64 { if std.text.upper(text) == AXIS_NAMES[ring] { panel.pick_axis(ring) } }
+        _ => ()
+    }
+}
+
+// The tools of the level stage without the sizes, because a bone has none.
+fn AnimationPanel.draw_tools(panel: AnimationPanel, mut v: ui.View<Msg>) {
+    let selection: view clip_editor.Selection = panel.choice()
+    for (key, sign, label, keys, mode) in [
+        ("select", "cursorarrow", "Select", "Q", clip_editor.HandleMode.Select), ("move", "arrow.up.and.down.and.arrow.left.and.right", "Move", "G", .Move), ("turn", "arrow.clockwise", "Rotate", "E", .Turn)
+    ] { symbol_button(mut v, key, sign, label, selection.mode == mode, true, .Animation(.Handle(mode)), keys) }
+    tool_line(mut v)
+    axes_select(mut v, selection.space == .World, .Animation(.SwitchSpace))
+}
+
+// What the chip over the picture says: the way of a drag and what has stopped it, or the joint under the mouse, or the chosen one.
+fn AnimationPanel.chip_text(panel: AnimationPanel) -> str {
+    if panel.held is .Some(held) { return panel.held_text(held) }
+    if panel.pointer.control is .Some(control) { return panel.control_label(control) }
+    if panel.hovered != "" { return panel.dot_label(panel.hovered) }
+    let name = panel.chosen_joint()
+    if name == "" || panel.hides_controls { return "" }
+    let refusal = if panel.drawn is .Some(drawn) { drawn.marks.refusal.clone() } else { "" }
+    if refusal == "" { panel.dot_label(name) } else { refusal }
+}
+
+priv fn AnimationPanel.control_label(panel: AnimationPanel, control: clip_editor.BodyControl) -> str {
+    let reason = if panel.rigs.is_empty() { panel.clips[0].selection.last.reason.clone() } else { "" }
+    let label = control.label(panel.clips[0].kit)
+    if reason == "" || !panel.clips[0].drag.has_moved { label } else { "$label     $reason" }
+}
+
+priv fn AnimationPanel.dot_label(panel: AnimationPanel, name: str) -> str {
+    if panel.rigs.is_empty() && panel.drawn is .Some(drawn) { for dot in drawn.marks.dots { if dot.name == name && dot.control is .Some(control) { return control.label(panel.clips[0].kit) } } }
+    joint_title(name)
+}
+
+priv fn AnimationPanel.held_text(panel: AnimationPanel, held: HeldGrip) -> str {
+    let last: view clip_editor.HandleResult = panel.choice().last
+    let applied = if held.has_moved { last.applied } else { math.Vec3.ZERO }
+    let text = ""
+    if held.handle == .Turn {
+        let .Axis(ring) = held.grip else { return "" }
+        if held.space == .Local { text = "${joint_axis_title(ring_axis(ring))}  ${format.decimal(applied.dot(unit(ring)), 1)}°" } else {
+            text = AXIS_NAMES[ring].clone()
+            for own in panel.chosen_values() { text.push("  ${joint_axis_title(own.axis)} ${format.decimal(applied.dot(unit(ring_of(own.axis))), 1)}°") }
+        }
+    } else {
+        let way = held.place.axes.conjugate().mul_vec3(applied)
+        // Goals of a key are written in millimetres.
+        text = if held.grip is .Axis(ring) { "${AXIS_NAMES[ring]}  ${format.decimal(way.dot(unit(ring)), 3)} m" } else { "${format.decimal(way.x, 3)}  ${format.decimal(way.y, 3)}  ${format.decimal(way.z, 3)} m" }
+    }
+    if panel.typed != "" { text.push("     ${panel.typed}_") }
+    if held.has_moved && last.reason != "" { text.push("     ${last.reason}") }
+    text
+}
+
+priv fn AnimationPanel.gizmo_look(panel: AnimationPanel) -> GizmoLook {
+    let axes = panel.gizmo_axes()
+    let .Some(held) = panel.held else { return GizmoLook { axes, hot: panel.hovered_grip } }
+    let is_blocked = held.has_moved && panel.choice().last.blocked != .None
+    GizmoLook { axes, hot: .Some(held.grip), hot_tint: if is_blocked { RED } else { HOT }, is_alone: true }
+}
+
+// How far each ring of a joint can turn, as an arc from one end to the other, with a mark where the joint stands now.
+fn AnimationPanel.draw_ranges(panel: AnimationPanel, mut canvas: ui.canvas.Ctx) {
+    let .Some(place) = panel.gizmo_place() else { return }
+    let .Some(drawn) = panel.drawn else { return }
+    if !panel.shows_joint_rings() { return }
+    let view = drawn.view()
+    let look = panel.gizmo_look()
+    let length = handle_length(view, place.center)
+    for own in panel.chosen_values() {
+        let ring = ring_of(own.axis)
+        if look.is_alone && look.hot != .Some(.Axis(ring)) { continue }
+        let .Some(ring_place) = panel.ring_place(ring) else { continue }
+        // A ring that can go round has no end.
+        if own.max - own.min >= 360.0 { continue }
+        let is_at_end = own.value - own.min < AT_LIMIT || own.max - own.value < AT_LIMIT
+        let rgb = if is_at_end { RED } else if look.hot == .Some(.Axis(ring)) { look.hot_tint } else { AXIS_COLORS[ring] }
+        let (from, to) = ((own.min - own.value) / DEGREES, (own.max - own.value) / DEGREES)
+        let arc = RangeArc { center: place.center, first: ring_place.axes.mul_vec3(unit((ring + 1) % 3)), second: ring_place.axes.mul_vec3(unit((ring + 2) % 3)), radius: length * RING_SIZE }
+        arc.draw(mut canvas, view, from, to, stroke(rgb, 3.0))
+        for (angle, tint) in [(from, rgb), (to, rgb), (0.0f32, if is_at_end { RED } else { AMBER })] { arc.mark(mut canvas, view, angle, stroke(tint, 2.0)) }
+    }
+}
+
+fn AnimationPanel.shows_joint_rings(panel: AnimationPanel) -> bool { if panel.held is .Some(held) { held.handle == .Turn && held.space == .Local } else { panel.choice().mode == .Turn && panel.choice().space == .Local } }
+
+@derive(Copy) priv struct RangeArc { center: math.Vec3, first: math.Vec3, second: math.Vec3, radius: f32 }
+
+// The marks go this far to both sides of the ring, in its radius. No source.
+priv const MARK_REACH: f32 = 0.08
+
+priv fn RangeArc.point(arc: RangeArc, angle: f32, share: f32 = 1.0) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    arc.center.add(arc.first.scale(c * arc.radius * share)).add(arc.second.scale(s * arc.radius * share))
+}
+
+priv fn RangeArc.draw(arc: RangeArc, mut canvas: ui.canvas.Ctx, view: camera.View, from: f32, to: f32, ink: ui.canvas.StrokeStyle) {
+    // As fine as the ring.
+    let count = std.num.max(((to - from).abs() / std.f32.TAU * level_editor.RING_PARTS.to_f32()).ceil().to_u64(), 1)
+    for i in 0..count {
+        let (a, b) = (arc.point(from + (to - from) * i.to_f32() / count.to_f32()), arc.point(from + (to - from) * (i + 1).to_f32() / count.to_f32()))
+        if project_point(view, a) is .Some(start) && project_point(view, b) is .Some(end) { canvas.line(point(start), point(end), ink) }
+    }
+}
+
+priv fn RangeArc.mark(arc: RangeArc, mut canvas: ui.canvas.Ctx, view: camera.View, angle: f32, ink: ui.canvas.StrokeStyle) {
+    if project_point(view, arc.point(angle, 1.0 - MARK_REACH)) is .Some(start) && project_point(view, arc.point(angle, 1.0 + MARK_REACH)) is .Some(end) { canvas.line(point(start), point(end), ink) }
+}
+
+fn AnimationPanel.draw_joint_handles(panel: AnimationPanel, mut canvas: ui.canvas.Ctx) {
+    let .Some(place) = panel.gizmo_place() else { return }
+    let .Some(drawn) = panel.drawn else { return }
+    let view = drawn.view()
+    let handle = if panel.held is .Some(held) { held.handle } else { handle_of(panel.choice().mode) }
+    let look = panel.gizmo_look()
+    if panel.shows_joint_rings() {
+        for own in drawn.marks.rings {
+            let axes = [false, false, false]
+            axes[ring_of(own.axis)] = true
+            draw_gizmo(mut canvas, view, handle, HandlePlace { axes: own.turn, ..place }, GizmoLook { axes, has_ranges: true, ..look })
+        }
+    } else { draw_gizmo(mut canvas, view, handle, place, look) }
+    let .Some(held) = panel.held else { return }
+    if !held.has_moved || !held.follows || panel.typed != "" { return }
+    // From the place where the body holds the grip to the mouse that pulls it.
+    let turned = if held.handle == .Turn { place.center.add(held.from.sub(held.place.center)) } else { held.from.add(place.center.sub(held.place.center)) }
+    let .Some(end) = project_point(view, turned) else { return }
+    if panel.choice().last.blocked != .None && std.f32.hypot(end.0 - panel.pointer.x, end.1 - panel.pointer.y) > CLICK_POINTS { canvas.line(point(end), point((panel.pointer.x, panel.pointer.y)), stroke(AMBER, 1.5, 0.8)) }
+}
+
+// The names beside the rings of a joint, at the point of each ring that is farthest from the middle on the picture and in front.
+fn AnimationPanel.ring_names(panel: AnimationPanel) -> Vec<(str, u32, f32, f32)> {
+    let names: Vec<(str, u32, f32, f32)> = []
+    let .Some(place) = panel.gizmo_place() else { return names }
+    let .Some(drawn) = panel.drawn else { return names }
+    if !panel.shows_joint_rings() { return names }
+    let view = drawn.view()
+    let look = panel.gizmo_look()
+    let length = handle_length(view, place.center)
+    let .Some(middle) = project_point(view, place.center) else { return names }
+    for own in panel.chosen_values() {
+        let ring = ring_of(own.axis)
+        if look.is_alone && look.hot != .Some(.Axis(ring)) { continue }
+        let best: Option<(f32, f32)> = .None
+        let reach: f32 = 0.0
+        let .Some(ring_place) = panel.ring_place(ring) else { continue }
+        let walk = handle_ring(view, ring_place, ring, length)
+        while walk.next_segment({ p => if project_point(view, p) is .Some((x, y)) { .Some(math.Vec2.new(x, y)) } else { .None } }) is .Some(segment) {
+            if !segment.is_front { continue }
+            let distance = std.f32.hypot(segment.start.x - middle.0, segment.start.y - middle.1)
+            // A name that would lie on another one goes on to the next place.
+            if distance <= reach || names.any({ other => std.f32.hypot(other.2 - segment.start.x, other.3 - segment.start.y) < NAME_ROOM }) { continue }
+            reach = distance
+            best = .Some((segment.start.x, segment.start.y))
+        }
+        let .Some((x, y)) = best else { continue }
+        // Outside of the ring, away from its middle.
+        let name = joint_axis_title(own.axis)
+        let (across, down) = ((x - middle.0) / std.f32.max(reach, 1.0), (y - middle.1) / std.f32.max(reach, 1.0))
+        let width = name.len().to_f32() * SIGN_WIDTH
+        names.push((name, if look.hot == .Some(.Axis(ring)) { look.hot_tint } else { AXIS_COLORS[ring] }, x + across * (NAME_GAP + width * 0.5) - width * 0.5, y + down * (NAME_GAP + SMALL_SIZE * 0.5) - SMALL_SIZE * 0.5))
+    }
+    names
+}
+
+// The room that a name takes, its way from the ring and the width of one sign, in points. No source.
+priv const NAME_ROOM: f32 = 40.0
+priv const NAME_GAP: f32 = 10.0
+priv const SIGN_WIDTH: f32 = 6.5
