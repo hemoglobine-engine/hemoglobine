@@ -22,29 +22,203 @@ pub struct HandleResult { pub applied: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z
 // `look` stands for the look target, which is no joint.
 pub struct Selection { pub joint: Option<u64> = .None, pub look: bool = false, pub mode: HandleMode = .Move, pub space: HandleSpace = .World, pub last: HandleResult = HandleResult {} }
 
+pub const LOOK_NAME: str = "look"
+
+pub fn Selection.name(selection: Selection, joints: [armature.JointHandle]) -> str {
+    if selection.look { return LOOK_NAME.clone() }
+    if selection.joint is .Some(i) { if i < joints.len() { return joints[i].name.clone() } }
+    ""
+}
+
+pub fn joint_values(rig: armature.Skeleton, handle: armature.JointHandle, pose: armature.Pose) -> Vec<JointValue> {
+    let angles = rig.angles_of(pose)
+    let degrees = 180.0 / std.f32.PI
+    [JointValue { axis, value: handle.value(rig, angles, axis) * degrees, min: handle.range(rig, angles, axis).lo * degrees, max: handle.range(rig, angles, axis).hi * degrees } for axis in handle.axes(rig)]
+}
+
+// The joints of another skeleton have other numbers, so the choice goes by its name.
+fn ClipEditor.find_joints(mut editor: ClipEditor) {
+    let name = editor.selected_name()
+    editor.joints = editor.kit.rig.joint_handles()
+    if name != LOOK_NAME { editor.selection.joint = armature.find_handle(editor.joints, editor.kit.rig, name) }
+}
+
 // Takes the joint, or `look`, with this name. False when the body has none.
-pub fn ClipEditor.select_joint(mut editor: ClipEditor, name: str) -> bool { false }
+pub fn ClipEditor.select_joint(mut editor: ClipEditor, name: str) -> bool {
+    let joint = if name == LOOK_NAME { Option<u64>.None } else { armature.find_handle(editor.joints, editor.kit.rig, name) }
+    if joint.is_none() && name != LOOK_NAME { return false }
+    if joint != editor.selection.joint || editor.selection.look != (name == LOOK_NAME) { editor.selection.last = HandleResult {} }
+    editor.selection.joint = joint
+    editor.selection.look = name == LOOK_NAME
+    true
+}
 
 pub fn ClipEditor.clear_joint(mut editor: ClipEditor) {
     editor.selection.joint = .None
     editor.selection.look = false
+    editor.selection.last = HandleResult {}
 }
 
-pub fn ClipEditor.selected_name(editor: ClipEditor) -> str { "" }
+pub fn ClipEditor.selected_name(editor: ClipEditor) -> str { editor.selection.name(editor.joints) }
 
-pub fn ClipEditor.joint_values(editor: ClipEditor) -> Vec<JointValue> { [] }
+pub fn ClipEditor.joint_values(editor: ClipEditor) -> Vec<JointValue> { if editor.selection.joint is .Some(i) { joint_values(editor.kit.rig, editor.joints[i], editor.pose) } else { [] } }
+
+// The handle on the body that the chosen joint moves.
+pub fn ClipEditor.selected_control(editor: ClipEditor) -> Option<BodyControl> {
+    if editor.selection.look { return .Some(.Look) }
+    let .Some(i) = editor.selection.joint else { return .None }
+    let rig: view armature.Skeleton = editor.kit.rig
+    let bone = editor.joints[i].bone
+    if bone == 0 { return .Some(.Hips) }
+    for hand in 0..rig.hands.len() {
+        if rig.hands[hand].bone == bone { return .Some(.Hand(hand)) }
+        for limb in rig.limbs { if limb.end == rig.hands[hand].bone && limb.joint == bone { return .Some(.Elbow(hand)) } }
+    }
+    for foot in 0..rig.feet.len() { if rig.feet[foot].bone == bone { return .Some(.Foot(foot)) } }
+    .None
+}
+
+priv fn ClipEditor.control_bone(editor: ClipEditor, control: BodyControl) -> u32 {
+    let rig: view armature.Skeleton = editor.kit.rig
+    match control {
+        .Hand(hand) => rig.hands[hand].bone
+        .Elbow(hand) => {
+            for limb in rig.limbs { if limb.end == rig.hands[hand].bone { return limb.joint } }
+            rig.hands[hand].bone
+        }
+        .Foot(foot) => rig.feet[foot].bone
+        .Hips => 0
+        .Look => rig.sites[rig.eye.to_u64()].bone
+    }
+}
+
+// The clip and the key that a drag at this time would change.
+priv fn ClipEditor.key_to_change(editor: ClipEditor) -> (authoring.ClipSource, u64) fails { data_tables.DataError } {
+    let .Some(source) = editor.entry().source.clone() else { fail data_tables.make_error("This clip has no keyframes to change") }
+    let time = editor.visible_time()
+    if source.nearest_key(time, KEY_SNAP_SECONDS) is .Some(key) { return (move source, key) }
+    let key = source.add_key(editor.kit, time, editor.pose)?
+    (move source, key)
+}
 
 // Why the chosen joint has no arrows or no rings, in one sentence, or nothing.
-pub fn ClipEditor.handle_refusal(editor: ClipEditor, mode: HandleMode) -> str { "" }
+pub fn ClipEditor.handle_refusal(editor: ClipEditor, mode: HandleMode) -> str {
+    if editor.selected_name() == "" { return "Choose a joint first" }
+    if mode == .Move && editor.selected_control().is_none() { return only_turns(editor.selected_name()) }
+    if mode == .Turn && editor.selection.look { return "The look target only moves. Use the arrows." }
+    if editor.shows_start() { return "" }
+    if editor.entry().source.is_none() { return "This clip has no keyframes to change" }
+    if editor.entry().plan.is_none() { return "This clip has no pose yet" }
+    let (.Turn, .Some(i)) = (mode, editor.selection.joint) else { return "" }
+    try {
+        let (source, key) = editor.key_to_change()?
+        source.turn_refusal(editor.kit, key, editor.joints[i])
+    } catch { data_tables.DataError { message } => message.clone() }
+}
 
 // Where the handles stand and along which axes: those of the world, those of the bone for a move, or those of the joint for a turn.
-pub fn ClipEditor.handle_frame(editor: ClipEditor) -> Option<armature.Transform> { .None }
+pub fn ClipEditor.handle_frame(editor: ClipEditor) -> Option<armature.Transform> {
+    let is_local = editor.selection.space == .Local
+    if editor.selection.mode == .Move || editor.selection.look { if editor.selected_control() is .Some(control) {
+        for (own, place) in body_control_positions(editor.kit.rig, editor.pose) { if own == control {
+            return .Some(armature.Transform { p: place, q: if is_local { editor.pose.global[editor.control_bone(control).to_u64()].q } else { math.Quat.IDENTITY } })
+        } }
+    } }
+    let .Some(i) = editor.selection.joint else { return .None }
+    let frame = editor.joints[i].frame(editor.kit.rig, editor.pose)
+    .Some(if is_local { frame } else { armature.Transform { p: frame.p, q: math.Quat.IDENTITY } })
+}
 
 // Begins one step of undo. A drag that changes nothing leaves none.
-pub fn ClipEditor.begin_joint_drag(mut editor: ClipEditor) -> bool { false }
+pub fn ClipEditor.begin_joint_drag(mut editor: ClipEditor) -> bool {
+    editor.end_drag()
+    editor.selection.last = HandleResult {}
+    let refusal = if editor.shows_start() { "Begin an animation first. The body stands in its starting pose." } else { editor.handle_refusal(.Select) }
+    if refusal == "" {
+        let (moves, turns) = (editor.handle_refusal(.Move), editor.handle_refusal(.Turn))
+        if moves != "" && turns != "" { refusal = if editor.selection.mode == .Turn { move turns } else { move moves } }
+    }
+    if refusal != "" {
+        editor.refuse_drag(refusal)
+        return false
+    }
+    editor.shows_game = false
+    editor.show_newest_keys() catch { data_tables.DataError { message } => {
+        editor.refuse_drag(message)
+        return false
+    } }
+    editor.go_to_time(editor.visible_time())
+    // The handles change a key, so the body stands in the pose of that key and not in one beside it.
+    if editor.entry().source.clone() is .Some(source) { if source.nearest_key(editor.time, KEY_SNAP_SECONDS) is .Some(key) {
+        // At the end of a loop the first key is near, and its copy stands there.
+        for own in [source.keys[key].clone(), source.keys[source.keys.len() - 1].clone()] {
+            let near = std.f32.clamp(editor.time, own.time, own.time + own.hold)
+            if std.f32.abs(near - editor.time) > KEY_SNAP_SECONDS { continue }
+            editor.go_to_time(near)
+            break
+        }
+    } }
+    let _ = editor.update_pose()
+    editor.start_drag(editor.selected_control())
+    editor.drag.joint = editor.selection.joint
+    true
+}
+
+priv fn ClipEditor.refuse_drag(mut editor: ClipEditor, why: str) {
+    editor.message = why.clone()
+    editor.selection.last = HandleResult { reason: why.clone() }
+}
 
 // `offset` is the way in the world since the drag began, in metres. It stops at a limit and at a contact.
-pub fn ClipEditor.move_joint(mut editor: ClipEditor, offset: math.Vec3) {}
+pub fn ClipEditor.move_joint(mut editor: ClipEditor, offset: math.Vec3) {
+    if editor.drag.start_source.is_none() { return }
+    let .Some(control) = editor.drag.control else { return editor.refuse_drag(editor.handle_refusal(.Move)) }
+    editor.pull(.Move { control, offset, follows: true })
+}
 
 // `degrees` count from the beginning of the drag. The turn stops at a limit and at a contact.
-pub fn ClipEditor.turn_joint(mut editor: ClipEditor, axis: TurnAxis, degrees: f32) {}
+pub fn ClipEditor.turn_joint(mut editor: ClipEditor, axis: TurnAxis, degrees: f32) {
+    if editor.drag.start_source.is_none() { return }
+    let refusal = editor.turn_refusal_now()
+    if refusal != "" { return editor.refuse_drag(refusal) }
+    if editor.drag.joint is .Some(handle) { editor.pull(.Turn { handle, axis, degrees }) }
+}
+
+priv fn ClipEditor.turn_refusal_now(editor: ClipEditor) -> str { if editor.drag.has_moved { "" } else { editor.handle_refusal(.Turn) } }
+
+// A turn that a joint can make, in degrees, and what keeps it from more.
+pub struct TurnWish { pub turn: authoring.JointTurn, pub blocked: Block = .None, pub reason: str = "" }
+
+// Less than the last digit that a key keeps, in degrees.
+priv const NO_TURN: f32 = 0.05
+
+// `share` takes a part of the turn that the ranges leave.
+pub fn wish_turn(rig: armature.Skeleton, handle: armature.JointHandle, pose: armature.Pose, axis: TurnAxis, degrees: f32, share: f32) -> TurnWish {
+    let angles = rig.angles_of(pose)
+    let turn = std.f32.PI / 180.0
+    match axis {
+        .Joint(own) => {
+            if !handle.axes(rig).contains(own) { return TurnWish { turn: authoring.JointTurn {}, blocked: .Axis, reason: axis_text(handle) } }
+            let (now, range) = (handle.value(rig, angles, own), handle.range(rig, angles, own))
+            let goal = now + degrees * turn
+            let end = std.f32.clamp(goal, range.lo, range.hi)
+            let by = (end - now) / turn * share
+            let made = match own { .Side => authoring.JointTurn { side: by }, .Twist => authoring.JointTurn { twist: by }, _ => authoring.JointTurn { flex: by } }
+            if std.f32.abs(goal - end) / turn < NO_TURN { TurnWish { turn: made } } else { TurnWish { turn: made, blocked: .Limit, reason: limit_text(handle.name, end / turn) } }
+        }
+        .World(i) => {
+            let line = if i == 0 { math.Vec3.X } else if i == 1 { math.Vec3.Y } else { math.Vec3.Z }
+            let split = handle.split_turn(rig, pose, line, degrees * turn * share)
+            let made = authoring.JointTurn { flex: split.flex / turn, side: split.side / turn, twist: split.twist / turn }
+            if std.f32.abs(split.rest) / turn < NO_TURN { return TurnWish { turn: made } }
+            handle.turn_split(rig, mut angles, split)
+            for own in handle.axes(rig) {
+                let (now, range) = (handle.value(rig, angles, own), handle.range(rig, angles, own))
+                if range.hi <= range.lo { continue }
+                if now >= range.hi - NO_TURN * turn { return TurnWish { turn: made, blocked: .Limit, reason: limit_text(handle.name, range.hi / turn) } }
+                if now <= range.lo + NO_TURN * turn { return TurnWish { turn: made, blocked: .Limit, reason: limit_text(handle.name, range.lo / turn) } }
+            }
+            TurnWish { turn: made, blocked: .Axis, reason: axis_text(handle) }
+        }
+    }
+}

@@ -1,0 +1,274 @@
+namespace animation_check
+
+// The bend of a knee while its foot is on the ground, in degrees, to be read beside the row of the book's gait table.
+pub struct StanceBend { pub foot: str, pub from: f32, pub to: f32, pub least: f32, pub most: f32 }
+
+// GATE-05, as `check.py` of the book measures it: a point of the sole touches while it is this near to the ground, and has settled this near to its lowest height.
+priv const TOUCH: f32 = 0.005
+priv const SETTLED: f32 = 0.001
+// FEET-1: the farthest way of a point that touches, the share of the stride in which the toe peels off, and the way that it may go there: 30 mm, or this share of the stride.
+priv const SLIP: f32 = 0.005
+priv const PEEL_TIME: f32 = 0.05
+priv const PEEL: f32 = 0.030
+priv const PEEL_SHARE: f32 = 0.03
+// Without two contacts of one foot, `check.py` takes one second as the time of a stride.
+priv const LONE_STRIDE: f32 = 1.0
+// MOVE-4 lets a standing foot turn by nothing. That is what the solver holds: `ik.SOLVED` at `TURN_ARM` from the ankle.
+priv const TURN_ARM: f32 = 0.1
+// Ways round the half circle in which the way of a point is measured. Sixteen miss less than half a percent of it.
+priv const WAYS: u64 = 16
+
+pub fn stance_bends(rig: armature.Skeleton, clip: animation.Clip) -> Vec<StanceBend> {
+    if clip.count == 0 { return [] }
+    let replay = Replay.new(rig, clip)
+    let out: Vec<StanceBend> = []
+    for own in clip.contacts {
+        if own.foot.to_u64() >= rig.feet.len() { continue }
+        let bone = rig.feet[own.foot.to_u64()].bone
+        let (first, last) = replay.span(own.from, own.to)
+        for limb in rig.limbs {
+            if limb.end != bone || first > last { continue }
+            let (least, most) = (std.f32.INFINITY, 0.0f32)
+            for m in first..=last {
+                let knee = replay.at(m, limb.joint).p
+                let bend = angle_between(knee.sub(replay.at(m, limb.root).p), replay.at(m, limb.end).p.sub(knee))
+                least = std.f32.min(least, bend)
+                most = std.f32.max(most, bend)
+            }
+            out.push(StanceBend { foot: rig.bones[bone.to_u64()].name.clone(), from: own.from, to: own.to, least, most })
+        }
+    }
+    out
+}
+
+// One stand of a foot. A stand that goes on over the end of a loop counts its moments on: the moment after the last one is the second of the next turn.
+@derive(Copy) priv struct Stand { first: u64, last: u64 }
+
+// Where a point of a bone is at a moment that may lie in the next turn of a loop.
+priv fn Replay.point_at(replay: Replay, moment: u64, bone: u32, local: math.Vec3) -> math.Vec3 {
+    if moment < replay.count { return replay.at(moment, bone).point(local) }
+    replay.cycle.point(replay.at(moment - (replay.count - 1), bone).point(local))
+}
+
+priv fn Replay.time_at(replay: Replay, moment: u64) -> f32 { if moment < replay.count { replay.times[moment] } else { replay.times[moment - (replay.count - 1)] } }
+
+// Which way the front of a foot points, as an angle about the vertical.
+priv fn Replay.heading(replay: Replay, moment: u64, bone: u32) -> f32 {
+    let in_next = moment >= replay.count
+    let front = replay.at(if in_next { moment - (replay.count - 1) } else { moment }, bone).turn(math.Vec3.NEG_Z)
+    std.f32.atan2(-front.x, -front.z) + if in_next { replay.cycle.yaw } else { 0.0 }
+}
+
+// Where a point of a sole is. The skin in front of the heel lies over the joint of the toes and goes with both bones, so the lower one has the ground.
+// A foot that rolls over that joint would seem to slide by 7 mm if the point went with the foot alone: the joint is 2 cm above the sole.
+priv fn Replay.sole_at(replay: Replay, rig: armature.Skeleton, foot: armature.Foot, p: u64, moment: u64) -> math.Vec3 {
+    let site: view armature.Site = rig.sites[foot.points[p].to_u64()]
+    let own = replay.point_at(moment, site.bone, site.local.p)
+    if p == 0 || foot.toe == armature.NONE || site.bone != foot.bone { return own }
+    let on_toes = site.local.p.add(rig.bones[foot.bone.to_u64()].rest).sub(rig.bones[foot.toe.to_u64()].rest)
+    let other = replay.point_at(moment, foot.toe, on_toes)
+    if other.y < own.y { other } else { own }
+}
+
+// The lowest place of a sole from one moment to another.
+priv fn Replay.lowest_sole(replay: Replay, rig: armature.Skeleton, foot: armature.Foot, first: u64, last: u64) -> f32 {
+    let low = std.f32.INFINITY
+    for m in first..=last { for p in 0..foot.points.len() { low = std.f32.min(low, replay.sole_at(rig, foot, p, m).y) } }
+    low
+}
+
+// The stands of a foot. Two contacts are one stand when the foot stays within touch of the ground between them, so a short lift does not hide a slide.
+priv fn stands_of(rig: armature.Skeleton, clip: animation.Clip, replay: Replay, foot: u64, floor: Option<f32>) -> Vec<Stand> {
+    let spans: Vec<Stand> = []
+    for own in clip.contacts {
+        if own.foot.to_u64() != foot { continue }
+        let (first, last) = replay.span(own.from, own.to)
+        if first <= last { spans.push(Stand { first, last }) }
+    }
+    spans.sort_by { a, b => std.Ord.cmp(a.first, b.first) }
+    let out: Vec<Stand> = []
+    for own in spans {
+        if out.len() > 0 {
+            let k = out.len() - 1
+            let ground = std.f32.max(replay.lowest_sole(rig, rig.feet[foot], out[k].first, out[k].last), floor ?? std.f32.NEG_INFINITY)
+            let stays = true
+            for m in out[k].last..own.first { if replay.lowest_sole(rig, rig.feet[foot], m, m) - ground > TOUCH { stays = false } }
+            if stays {
+                out[k].last = std.num.max(out[k].last, own.last)
+                continue
+            }
+        }
+        out.push(own)
+    }
+    let end = replay.count - 1
+    if clip.loops && out.len() > 1 && out[0].first == 0 && out[out.len() - 1].last == end {
+        let onward = out[0].last
+        out[out.len() - 1].last = end + onward
+        let _ = (try { out.remove(0)? }).ok()
+    }
+    out
+}
+
+// The time from one landing of a foot to its next, over all feet.
+priv fn stride_time(clip: animation.Clip, replay: Replay, stands: Vec<Vec<Stand>>) -> f32 {
+    let (sum, count) = (0.0f32, 0.0f32)
+    for own in stands {
+        if own.len() == 0 || own[0].first == 0 && own[0].last >= replay.count - 1 { continue }
+        for i in 1..own.len() {
+            sum += replay.times[own[i].first] - replay.times[own[i - 1].first]
+            count += 1.0
+        }
+        if clip.loops {
+            sum += clip.duration() - replay.times[own[own.len() - 1].first] + replay.times[own[0].first]
+            count += 1.0
+        }
+    }
+    if count > 0.0 { sum / count } else { LONE_STRIDE }
+}
+
+@derive(Copy) priv struct Mark { at: math.Vec3, moment: u64 }
+
+// The farthest way between two marks on the ground, and the moment of the later one.
+priv fn farthest_way(marks: [Mark]) -> (f32, u64) {
+    let (most, moment) = (0.0f32, 0u64)
+    if marks.len() == 0 { return (most, moment) }
+    for k in 0..WAYS {
+        let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.PI / WAYS.to_f32())
+        let (low, high) = (0u64, 0u64)
+        let (least, greatest) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+        for i in 0..marks.len() {
+            let x = marks[i].at.x * c + marks[i].at.z * s
+            if x < least {
+                least = x
+                low = i
+            }
+            if x > greatest {
+                greatest = x
+                high = i
+            }
+        }
+        let way = std.f32.hypot(marks[high].at.x - marks[low].at.x, marks[high].at.z - marks[low].at.z)
+        if way > most {
+            most = way
+            moment = marks[std.num.max(low, high)].moment
+        }
+    }
+    (most, moment)
+}
+
+// What the points of one sole do in one stand: where each of them is, and when it touches. One row of all points for each moment.
+priv struct Sole { stand: Stand, points: u64, at: Vec<math.Vec3>, down: Vec<bool> }
+
+priv fn Sole.new(rig: armature.Skeleton, replay: Replay, foot: armature.Foot, stand: Stand, floor: Option<f32>) -> Sole {
+    let points = foot.points.len()
+    let long = stand.last - stand.first + 1
+    let sole = Sole { stand, points, at: Vec.with_capacity(long * points), down: Vec.filled(long * points, false) }
+    let low = std.f32.INFINITY
+    for m in stand.first..=stand.last { for p in 0..points {
+        let at = replay.sole_at(rig, foot, p, m)
+        low = std.f32.min(low, at.y)
+        sole.at.push(at)
+    } }
+    // A foot can stand on a thing that is higher than the floor. It cannot stand below it.
+    let ground = std.f32.max(low, floor ?? low)
+    for p in 0..points { sole.find_touches(p, ground, long) }
+    sole
+}
+
+// As `contacts` of `check.py`: the moments in which a point still comes down or already lifts off do not count.
+priv fn Sole.find_touches(mut sole: Sole, p: u64, ground: f32, long: u64) {
+    let n = sole.points
+    let i: u64 = 0
+    while i < long {
+        if sole.at[i * n + p].y - ground > TOUCH {
+            i += 1
+            continue
+        }
+        let end = i
+        let low = std.f32.INFINITY
+        while end < long && sole.at[end * n + p].y - ground <= TOUCH {
+            low = std.f32.min(low, sole.at[end * n + p].y - ground)
+            end += 1
+        }
+        let settled = std.f32.max(low, 0.0) + SETTLED
+        let (a, b) = (i, end - 1)
+        while a < b && sole.at[a * n + p].y - ground > settled { a += 1 }
+        while b > a && sole.at[b * n + p].y - ground > settled { b -= 1 }
+        for k in a..=b { sole.down[k * n + p] = true }
+        i = end
+    }
+}
+
+// The marks of one point while it touches, from the first moment to the one before `end`.
+priv fn Sole.marks(sole: Sole, p: u64, end: u64) -> Vec<Mark> { [Mark { at: sole.at[k * sole.points + p], moment: sole.stand.first + k } for k in 0..end if sole.down[k * sole.points + p]] }
+
+// FEET-1 and MOVE-4 over whole stands, from the farthest place to the farthest, so a foot that slides out and back, or goes from one side of its mark to the other, is caught too.
+fn note_slides(rig: armature.Skeleton, clip: animation.Clip, replay: Replay, around: Around, options: GateOptions, mut found: Vec<Found>) {
+    let stands = [stands_of(rig, clip, replay, foot, around.floor) for foot in 0..rig.feet.len()]
+    let stride = stride_time(clip, replay, stands)
+    let (start, end) = (replay.at(0, 0).p, replay.at(replay.count - 1, 0).p)
+    let speed = std.f32.hypot(end.x - start.x, end.z - start.z) / clip.duration()
+    let peel = std.f32.max(PEEL, PEEL_SHARE * speed * stride)
+    let peel_moments = std.f32.ceil(PEEL_TIME * stride / clip.step * replay.parts.to_f32()).to_u64()
+    let has_way = clip.roots.any({ root => root.x != clip.roots[0].x || root.z != clip.roots[0].z || root.yaw != clip.roots[0].yaw })
+    for f in 0..rig.feet.len() { for stand in stands[f] {
+        let foot: view armature.Foot = rig.feet[f]
+        let sole = Sole.new(rig, replay, foot, stand, around.floor)
+        if !options.in_place || has_way {
+            let lifts = stand.last + 1 != replay.count || clip.loops && stand.first > 0
+            sole.note_slip(rig, replay, foot, if lifts { peel_moments } else { 0 }, peel, mut found)
+        }
+        sole.note_turn(rig, replay, foot, mut found)
+    } }
+}
+
+priv fn Sole.fault(sole: Sole, replay: Replay, what: str, with: str, moment: u64, value: f32, limit: f32, unit: str) -> Found {
+    let from = replay.times[sole.stand.first]
+    // A stand that goes on after the end of a loop is told up to that end.
+    let to = if sole.stand.last < replay.count { replay.times[sole.stand.last] } else { replay.times[replay.count - 1] }
+    Found { fault: ClipFault { kind: .Slide, what: what.clone(), with: with.clone(), from, to, time: replay.time_at(moment), value, limit, unit: unit.clone() }, over: value / limit }
+}
+
+// The last point of a foot is the tip of its toes. `lifting` moments before it leaves the ground it peels off, and may go farther.
+priv fn Sole.note_slip(sole: Sole, rig: armature.Skeleton, replay: Replay, foot: armature.Foot, lifting: u64, peel: f32, mut found: Vec<Found>) {
+    let long = sole.stand.last - sole.stand.first + 1
+    let worst: Option<Found> = .None
+    for p in 0..sole.points {
+        let end = long
+        if p + 1 == sole.points && lifting > 0 {
+            while end > 0 && !sole.down[(end - 1) * sole.points + p] { end -= 1 }
+            end = if end > lifting { end - lifting } else { std.num.min(end, 1) }
+        }
+        for (upto, limit) in [(end, SLIP), (long, peel)] {
+            if limit == peel && end == long { continue }
+            let (way, moment) = farthest_way(sole.marks(p, upto))
+            if way <= limit { continue }
+            if worst is .Some(known) && known.over >= way / limit { continue }
+            worst = .Some(sole.fault(replay, rig.bones[foot.bone.to_u64()].name, rig.sites[foot.points[p].to_u64()].name, moment, way * 1000.0, limit * 1000.0, "mm"))
+        }
+    }
+    if worst is .Some(own) { found.push(Found { fault: own.fault.clone(), over: own.over }) }
+}
+
+// A foot has a heading while it lies flat: its heel, the first point of the sole, and one more touch the ground.
+priv fn Sole.note_turn(sole: Sole, rig: armature.Skeleton, replay: Replay, foot: armature.Foot, mut found: Vec<Found>) {
+    let start: Option<f32> = .None
+    let (least, most, moment) = (0.0f32, 0.0f32, 0u64)
+    for m in sole.stand.first..=sole.stand.last {
+        let row = (m - sole.stand.first) * sole.points
+        let is_flat = false
+        for p in 1..sole.points { if sole.down[row] && sole.down[row + p] { is_flat = true } }
+        if !is_flat { continue }
+        let heading = replay.heading(m, foot.bone)
+        let .Some(first) = start else {
+            start = .Some(heading)
+            continue
+        }
+        let turn = animation.wrap(heading - first)
+        if turn < least || turn > most { moment = m }
+        least = std.f32.min(least, turn)
+        most = std.f32.max(most, turn)
+    }
+    let drift = (most - least) * TURN_ARM
+    if drift > ik.SOLVED { found.push(sole.fault(replay, rig.bones[foot.bone.to_u64()].name, "", moment, drift * 1000.0, ik.SOLVED * 1000.0, "mm at 10 cm")) }
+}

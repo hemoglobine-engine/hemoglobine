@@ -1,0 +1,335 @@
+namespace animation_check
+
+// Two shapes of one pose that touch. `depth` is in metres, and the normal points from the second to the first.
+pub struct PoseTouch { pub what: str, pub with: str, pub depth: f32, pub normal: math.Vec3, pub at: math.Vec3, pub shapes: Option<(u64, u64)> = .None }
+
+// GATE-14 lets a part of the body lie this share of the height inside another one, and FEET-4 lets it lie as deep in the ground.
+priv const BODY_DEPTH: f32 = 0.01
+// GATE-34, HAND-5 and HAND-7: a finger in a thing.
+priv const FINGER_DEPTH: f32 = 0.002
+// The search between two poses goes on by at least a tenth of what the solver holds, so it ends, and misses at most that much.
+priv const LEAST_STRIDE: f32 = ik.SOLVED * 0.1
+// Looks at the rest of the way between two poses once a crossing is found there. No source: it only sets how finely the worst moment is told, an eighth of a millisecond.
+priv const LOOKS: u64 = 32
+
+@derive(Copy, Eq) priv enum Against { Part, Solid, Floor }
+
+// A rounded shape on a bone: of the body, of a prop in a hand, or a point of a sole. `owner` is the number of its name.
+@derive(Copy) priv struct Part { capsule: armature.Capsule, owner: u32, prop: u32 = armature.NONE }
+
+@derive(Copy) priv struct Pair { a: u32, b: u32, with: u32, against: Against, limit: f32 }
+
+// Everything that may not go through each other. The first parts are the capsules of the skeleton, with their numbers.
+priv struct Cast { parts: Vec<Part>, pairs: Vec<Pair> = [], names: Vec<str>, floor: f32 = 0.0 }
+
+priv fn is_finger(rig: armature.Skeleton, bone: u32) -> bool { rig.hands.any({ hand => bone != hand.bone && rig.under(bone, hand.bone) }) }
+
+priv fn Cast.new(rig: armature.Skeleton, around: Around, is_solved: bool) -> Cast {
+    let cast = Cast { parts: [Part { capsule: c, owner: c.layer } for c in rig.capsules], names: rig.layers.clone() }
+    let shapes = rig.capsules.len()
+    let props = cast.names.len()
+    for prop in around.props { cast.names.push(prop.name.clone()) }
+    let things = cast.names.len()
+    for thing in around.things { cast.names.push(thing.clone()) }
+    let ground = cast.names.len().to_u32()
+    cast.names.push("floor")
+    cast.names.push("thing")
+    let body = if is_solved { ik.SOLVED } else { BODY_DEPTH * rig.height }
+    let finger = if is_solved { ik.SOLVED } else { FINGER_DEPTH }
+    // The solver does not hold a prop off the floor to its own precision, so the limit there is the same for every clip.
+    let prop_in_ground = MotionLimits {}.prop_ground
+    let prop_in_thing = if is_solved { ik.SOLVED } else { prop_in_ground }
+    for (first, second) in rig.collide { for i in 0..shapes {
+        if rig.capsules[i].layer != first { continue }
+        for k in 0..shapes { if rig.capsules[k].layer == second && (first != second || i < k) { cast.pairs.push(Pair { a: i.to_u32(), b: k.to_u32(), with: second, against: .Part, limit: body }) } }
+    } }
+    // The same pairs as in `ik.Solver.gather`: a prop does not push the hands that hold it, nor what lies beyond them.
+    for p in 0..around.props.len() { for held in around.props[p].shapes {
+        let own = cast.parts.len().to_u32()
+        cast.parts.push(Part { capsule: held.capsule, owner: (props + p).to_u32(), prop: p.to_u32() })
+        for k in 0..shapes {
+            let c = rig.capsules[k]
+            if held.gripped_by != armature.NONE && rig.under(c.bone, held.gripped_by) { continue }
+            if c.layer == held.ignore || rig.under(c.bone, held.capsule.bone) || c.bone == rig.bones[held.capsule.bone.to_u64()].parent { continue }
+            cast.pairs.push(Pair { a: own, b: k.to_u32(), with: c.layer, against: .Part, limit: if is_finger(rig, c.bone) { finger } else { body } })
+        }
+    } }
+    for i in 0..cast.parts.len() { for s in 0..around.solids.len() {
+        let thing = around.solids[s].thing.to_u64()
+        let limit = if cast.parts[i].prop != armature.NONE { prop_in_thing } else if is_finger(rig, cast.parts[i].capsule.bone) { finger } else { body }
+        cast.pairs.push(Pair { a: i.to_u32(), b: s.to_u32(), with: if thing < around.things.len() { (things + thing).to_u32() } else { ground + 1 }, against: .Solid, limit })
+    } }
+    let .Some(floor) = around.floor else { return cast }
+    cast.floor = floor
+    for foot in rig.feet { for p in foot.points {
+        let site: view armature.Site = rig.sites[p.to_u64()]
+        let owner = rig.capsules.find_index({ c => c.bone == site.bone || c.bone == foot.bone })
+        let own = if owner is .Some(k) { rig.capsules[k].layer } else {
+            cast.names.push(rig.bones[foot.bone.to_u64()].name.clone())
+            (cast.names.len() - 1).to_u32()
+        }
+        cast.parts.push(Part { capsule: armature.Capsule { bone: site.bone, layer: own, a: site.local.p, b: site.local.p, ra: 0.0, rb: 0.0 }, owner: own })
+    } }
+    for i in 0..cast.parts.len() { cast.pairs.push(Pair { a: i.to_u32(), b: armature.NONE, with: ground, against: .Floor, limit: if cast.parts[i].prop != armature.NONE { prop_in_ground } else { body } }) }
+    cast
+}
+
+// Where the line inside of a shape is: its middle, and the way from there to its second end.
+@derive(Copy) priv struct Line { middle: math.Vec3, half: math.Vec3 }
+
+priv fn line_of(capsule: armature.Capsule, place: armature.Transform) -> Line {
+    let (a, b) = (place.point(capsule.a), place.point(capsule.b))
+    Line { middle: a.add(b).scale(0.5), half: b.sub(a).scale(0.5) }
+}
+
+// The angle between two ways of the same length.
+priv fn angle_of(a: math.Vec3, b: math.Vec3) -> f32 {
+    let long = a.length()
+    if long < 1.0e-6 { 0.0 } else { 2.0 * std.f32.asin(std.f32.min(a.distance(b) / (2.0 * long), 1.0)) }
+}
+
+// Between two poses the middle goes straight and the line turns evenly, so no point of it is faster than the two together.
+priv fn Line.lerp(a: Line, b: Line, share: f32) -> Line {
+    let angle = angle_of(a.half, b.half)
+    let s = std.f32.sin(angle)
+    let half = if s < 1.0e-3 { a.half.lerp(b.half, share) } else { a.half.scale(std.f32.sin((1.0 - share) * angle) / s).add(b.half.scale(std.f32.sin(share * angle) / s)) }
+    Line { middle: a.middle.lerp(b.middle, share), half }
+}
+
+// Two bones of a pose that hold nothing but the shapes that are measured, so that each moment between two poses goes through the same functions of `ik` as the solver.
+priv fn two_places() -> armature.Pose { armature.Pose { root: math.Vec3.ZERO, local: [], global: [armature.Transform.IDENTITY, armature.Transform.IDENTITY] } }
+
+priv fn placed(part: Part, line: Line, bone: u32, mut pose: armature.Pose) -> armature.Capsule {
+    pose.global[bone.to_u64()].p = line.middle
+    armature.Capsule { bone, a: line.half.neg(), b: line.half, ..part.capsule }
+}
+
+priv fn touch_floor(own: armature.Capsule, floor: f32, line: Line) -> ik.Touch {
+    let (a, b) = (line.middle.sub(line.half), line.middle.add(line.half))
+    let (deep_a, deep_b) = (floor + own.ra - a.y, floor + own.rb - b.y)
+    let (depth, at) = if deep_a > deep_b { (deep_a, a) } else { (deep_b, b) }
+    ik.Touch { depth, normal: math.Vec3.Y, at_a: at, at_b: math.Vec3.new(at.x, floor, at.z) }
+}
+
+priv fn Cast.touch(cast: Cast, around: Around, pair: Pair, a: Line, b: Line, mut pose: armature.Pose) -> ik.Touch {
+    let own = placed(cast.parts[pair.a.to_u64()], a, 0, mut pose)
+    match pair.against {
+        .Part => {
+            let other = placed(cast.parts[pair.b.to_u64()], b, 1, mut pose)
+            ik.touch(own, other, pose)
+        }
+        .Solid => ik.touch_solid(own, around.solids[pair.b.to_u64()], pose)
+        .Floor => touch_floor(own, cast.floor, a)
+    }
+}
+
+// The lines of all parts in all poses, one part after the other, and the farthest that each of them goes from one pose to the next.
+priv struct Paths { lines: Vec<Line>, most: Vec<f32>, moments: u64 }
+
+priv fn Paths.new(cast: Cast, replay: Replay) -> Paths {
+    let moments = replay.times.len()
+    let out = Paths { lines: Vec.with_capacity(cast.parts.len() * moments), most: [], moments }
+    for part in cast.parts {
+        let most: f32 = 0.0
+        for m in 0..moments {
+            let line = line_of(part.capsule, replay.at(m, part.capsule.bone))
+            if m > 0 {
+                let before = out.lines[out.lines.len() - 1]
+                most = std.f32.max(most, line.middle.distance(before.middle) + angle_of(before.half, line.half) * line.half.length())
+            }
+            out.lines.push(line)
+        }
+        out.most.push(most)
+    }
+    out
+}
+
+@inline priv fn Paths.line(paths: Paths, part: u32, moment: u64) -> Line { if part == armature.NONE { NOWHERE } else { paths.lines[part.to_u64() * paths.moments + moment] } }
+
+priv const NOWHERE: Line = Line { middle: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, half: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+// The time in which two parts lie deeper in each other than they may.
+@derive(Copy) priv struct Overlap { pair: Pair, from: f32, to: f32, time: f32, depth: f32 }
+
+priv struct Search { cast: Cast, paths: Paths, pose: armature.Pose, exact: armature.Pose, out: Vec<Overlap> = [] }
+
+priv fn Search.depth(mut search: Search, around: Around, pair: Pair, moment: u64) -> f32 {
+    let b = if pair.against == .Part { pair.b } else { armature.NONE }
+    search.cast.touch(around, pair, search.paths.line(pair.a, moment), search.paths.line(b, moment), mut search.pose).depth
+}
+
+priv fn Search.depth_between(mut search: Search, around: Around, pair: Pair, moment: u64, share: f32) -> f32 {
+    let a = search.paths.line(pair.a, moment).lerp(search.paths.line(pair.a, moment + 1), share)
+    let b = if pair.against == .Part { search.paths.line(pair.b, moment).lerp(search.paths.line(pair.b, moment + 1), share) } else { NOWHERE }
+    search.cast.touch(around, pair, a, b, mut search.pose).depth
+}
+
+// The most that the distance of two parts can change from one pose to the next.
+priv fn Search.way(search: Search, pair: Pair, moment: u64) -> f32 {
+    let (a, a_next) = (search.paths.line(pair.a, moment), search.paths.line(pair.a, moment + 1))
+    let turn = angle_of(a.half, a_next.half) * a.half.length()
+    if pair.against != .Part { return a.middle.distance(a_next.middle) + turn }
+    let (b, b_next) = (search.paths.line(pair.b, moment), search.paths.line(pair.b, moment + 1))
+    a_next.middle.sub(a.middle).sub(b_next.middle.sub(b.middle)).length() + turn + angle_of(b.half, b_next.half) * b.half.length()
+}
+
+// Conservative advancement: the step is never longer than the parts need to meet, so no crossing between two clean poses is missed.
+priv fn Search.look_between(mut search: Search, rig: armature.Skeleton, replay: Replay, around: Around, pair: Pair, moment: u64, depth: f32, next: f32) {
+    let way = search.way(pair, moment)
+    let own = depth
+    let share: f32 = 0.0
+    while own <= pair.limit {
+        // To meet and to be apart again at the next pose, the parts need at least both distances.
+        if pair.limit - own + pair.limit - next >= way * (1.0 - share) { return }
+        share += std.f32.max(pair.limit - own, LEAST_STRIDE) / way
+        if share >= 1.0 { return }
+        own = search.depth_between(around, pair, moment, share)
+    }
+    let long = replay.times[moment + 1] - replay.times[moment]
+    let start = replay.times[moment]
+    let found = Overlap { pair, from: start + long * share, to: start + long * share, time: start + long * share, depth: own }
+    for i in 1..LOOKS {
+        let later = std.f32.lerp(share, 1.0, i.to_f32() / LOOKS.to_f32())
+        let deep = search.depth_between(around, pair, moment, later)
+        if deep <= pair.limit { continue }
+        found.to = start + long * later
+        if deep > found.depth {
+            found.depth = deep
+            found.time = found.to
+        }
+    }
+    // The game turns the joints between two frames and does not draw the parts straight on. Its own pose has the last word. From the end of a loop to its start it has none.
+    if moment + 1 < replay.count {
+        replay.played.stored_pose(rig, found.time, mut search.exact)
+        let a = search.cast.parts[pair.a.to_u64()].capsule
+        let b = if pair.against == .Part { search.cast.parts[pair.b.to_u64()].capsule } else { a }
+        found.depth = search.cast.touch(around, pair, line_of(a, search.exact.global[a.bone.to_u64()]), line_of(b, search.exact.global[b.bone.to_u64()]), mut search.pose).depth
+        if found.depth <= pair.limit { return }
+    }
+    search.out.push(found)
+}
+
+// Follows one pair from its first moment to its last one. Parts that are far from each other skip all poses in which they cannot meet.
+priv fn Search.follow(mut search: Search, rig: armature.Skeleton, replay: Replay, around: Around, pair: Pair, first: u64, last: u64) {
+    let fastest = search.paths.most[pair.a.to_u64()] + if pair.against == .Part { search.paths.most[pair.b.to_u64()] } else { 0.0 }
+    let k = first
+    let depth = search.depth(around, pair, k)
+    let open: Option<Overlap> = .None
+    while true {
+        if depth > pair.limit {
+            let time = replay.times[k]
+            let now = open ?? Overlap { pair, from: time, to: time, time, depth }
+            now.to = time
+            if depth > now.depth {
+                now.depth = depth
+                now.time = time
+            }
+            open = .Some(now)
+        } else if open is .Some(own) {
+            search.out.push(own)
+            open = .None
+        }
+        if k >= last { break }
+        let room = pair.limit - depth
+        if room >= fastest * (last - k).to_f32() { break }
+        if room >= fastest {
+            k += std.num.max(std.f32.floor(room / fastest).to_u64(), 1)
+            k = std.num.min(k, last)
+            depth = search.depth(around, pair, k)
+            continue
+        }
+        let next = search.depth(around, pair, k + 1)
+        if room >= 0.0 && next <= pair.limit { search.look_between(rig, replay, around, pair, k, depth, next) }
+        k += 1
+        depth = next
+    }
+    if open is .Some(own) { search.out.push(own) }
+}
+
+fn note_overlaps(rig: armature.Skeleton, replay: Replay, around: Around, options: GateOptions, mut found: Vec<Found>) {
+    let cast = Cast.new(rig, around, options.is_solved)
+    let paths = Paths.new(cast, replay)
+    let pairs = cast.pairs.clone()
+    let search = Search { cast: move cast, paths: move paths, pose: two_places(), exact: rig.rest_pose() }
+    let end = replay.count - 1
+    for pair in pairs {
+        let (first, last) = (0u64, end)
+        let prop = search.cast.parts[pair.a.to_u64()].prop
+        if prop != armature.NONE {
+            let (from, to) = replay.span(around.props[prop.to_u64()].from, around.props[prop.to_u64()].to)
+            if from > to { continue }
+            first = from
+            last = to
+        }
+        // A thing and the floor stay where they are while a loop starts again, so only the body and its props go on over the end.
+        let goes_on = replay.has_seam && pair.against == .Part && first == 0 && last == end && search.depth(around, pair, end + 1) <= pair.limit
+        search.follow(rig, replay, around, pair, first, if goes_on { end + 1 } else { last })
+    }
+    search.gather(replay, rig.capsules.len(), mut found)
+}
+
+// The number of two names.
+priv fn Search.key(search: Search, own: Overlap) -> u64 { search.cast.parts[own.pair.a.to_u64()].owner.to_u64() * search.cast.names.len() + own.pair.with.to_u64() }
+
+// One fault for two names that touch, however many shapes they have, with the deepest two. A pause that is no longer than one frame does not end it.
+priv fn Search.gather(search: Search, replay: Replay, shapes: u64, mut found: Vec<Found>) {
+    let list = search.out.clone()
+    list.sort_by { a, b => if search.key(a) != search.key(b) { std.Ord.cmp(search.key(a), search.key(b)) } else if a.from < b.from { .Less } else if a.from > b.from { .Greater } else { .Equal } }
+    let whole: Vec<Overlap> = []
+    for own in list {
+        let n = whole.len()
+        if n == 0 || search.key(whole[n - 1]) != search.key(own) || own.from > whole[n - 1].to + replay.played.step {
+            whole.push(own)
+            continue
+        }
+        let known = whole[n - 1]
+        let deepest = if own.depth > known.depth { own } else { known }
+        whole[n - 1] = Overlap { from: known.from, to: std.f32.max(known.to, own.to), ..deepest }
+    }
+    for own in whole {
+        let (a, b) = (own.pair.a.to_u64(), own.pair.b.to_u64())
+        found.push(Found { over: own.depth / own.pair.limit, fault: ClipFault {
+            kind: .Crossing, what: search.cast.names[search.cast.parts[a].owner.to_u64()].clone(), with: search.cast.names[own.pair.with.to_u64()].clone(), from: own.from, to: own.to, time: own.time,
+            value: own.depth * 1000.0, limit: own.pair.limit * 1000.0, unit: "mm", shapes: if own.pair.against == .Part && a < shapes && b < shapes { .Some((a, b)) } else { .None }
+        } })
+    }
+}
+
+// What touches deeper than `above` metres in one pose at one time, with the deepest one first. Each two names stand there once, with their deepest shapes.
+pub fn pose_touches(rig: armature.Skeleton, pose: armature.Pose, around: Around, time: f32, above: f32) -> Vec<PoseTouch> {
+    let cast = Cast.new(rig, around, false)
+    let lines = [line_of(part.capsule, pose.global[part.capsule.bone.to_u64()]) for part in cast.parts]
+    let reach = [lines[i].half.length() + std.f32.max(cast.parts[i].capsule.ra, cast.parts[i].capsule.rb) for i in 0..lines.len()]
+    let places = two_places()
+    let out: Vec<PoseTouch> = []
+    let found: Vec<Pair> = []
+    for pair in cast.pairs {
+        let (a, b) = (pair.a.to_u64(), if pair.against == .Part { pair.b.to_u64() } else { pair.a.to_u64() })
+        if pair.against == .Part {
+            let near = reach[a] + reach[b] - above
+            if near <= 0.0 || lines[a].middle.distance_sq(lines[b].middle) >= near * near { continue }
+        }
+        let own = cast.parts[a]
+        if own.prop != armature.NONE && (time < around.props[own.prop.to_u64()].from - SAME_TIME || time > around.props[own.prop.to_u64()].to + SAME_TIME) { continue }
+        let touch = cast.touch(around, pair, lines[a], lines[b], mut places)
+        if touch.depth <= above { continue }
+        let known = found.find_index({ other => other.with == pair.with && cast.parts[other.a.to_u64()].owner == own.owner })
+        if known is .Some(k) && out[k].depth >= touch.depth { continue }
+        // The middle of the depth that both share.
+        let share = if lines[a].half.length_sq() > 1.0e-12 { touch.at_a.distance(lines[a].middle.sub(lines[a].half)) / (2.0 * lines[a].half.length()) } else { 0.0 }
+        let radius = std.f32.lerp(own.capsule.ra, own.capsule.rb, std.f32.clamp(share, 0.0, 1.0))
+        let now = PoseTouch {
+            what: cast.names[own.owner.to_u64()].clone(), with: cast.names[pair.with.to_u64()].clone(), depth: touch.depth, normal: touch.normal, at: touch.at_a.sub(touch.normal.scale(radius - touch.depth * 0.5)),
+            shapes: if pair.against == .Part && a < rig.capsules.len() && b < rig.capsules.len() { .Some((a, b)) } else { .None }
+        }
+        if known is .Some(k) {
+            out[k] = move now
+            found[k] = pair
+        } else {
+            out.push(move now)
+            found.push(pair)
+        }
+    }
+    out.sort_by { a, b => if a.depth > b.depth { .Less } else if a.depth < b.depth { .Greater } else { .Equal } }
+    out
+}
