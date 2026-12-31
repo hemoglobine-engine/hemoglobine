@@ -14,6 +14,8 @@ pub struct Job {
     pub is_chosen: bool = false
     root_scale: f32 = 1.0
     goals: Vec<MotionGoal> = []
+    // The part of a draft that differs from the clip that the gates have seen, in seconds. Without it the whole clip is new.
+    span: Option<(f32, f32)> = .None
     priv motion: Option<MotionSource>
     priv kit: authoring.Kit
     priv assets: str
@@ -26,6 +28,11 @@ pub struct JobResult {
     revision: u64
     batch: u64
     is_draft: bool
+    // The clip comes from its file, so nothing was solved here.
+    is_loaded: bool = false
+    // `Job.run_with_balance` has solved a changed copy of the source.
+    is_balanced: bool = false
+    span: Option<(f32, f32)> = .None
     plan: Option<authoring.Plan> = .None
     clip: Option<animation.Clip> = .None
     // The bytes for the folder of the built clips. Only a solved clip has them.
@@ -33,11 +40,14 @@ pub struct JobResult {
     preview_text: str = ""
     preview_record: str = ""
     issues: Vec<Issue> = []
+    faults: Vec<animation_check.ClipFault> = []
+    limb_ranges: Vec<animation_check.LimbRange> = []
+    drift: f32 = 0.0
     error: str = ""
 }
 
 pub fn Job.run(job: Job) -> JobResult needs { std.sys.Fs } {
-    let result = JobResult { name: job.name.clone(), revision: job.revision, batch: job.batch, is_draft: job.kind is JobKind.Draft }
+    let result = JobResult { name: job.name.clone(), revision: job.revision, batch: job.batch, is_draft: job.kind is JobKind.Draft, span: job.span }
     job.fill_result(mut result) catch { data_tables.DataError { message } => { result.error = message.clone() } }
     result
 }
@@ -64,9 +74,14 @@ priv fn Job.fill_result(job: Job, mut result: JobResult) needs { std.sys.Fs } fa
         if is_solved || job.motion.is_none() {
             let clip = load_built_clip(path)?
             if clip.skeleton != job.kit.rig.name || clip.name != job.name || clip.width != job.kit.rig.dofs.len() { fail data_tables.make_error("Incompatible playback file $path") }
+            result.is_loaded = true
+            let plan: Option<authoring.Plan> = .None
+            if job.motion is .Some(.Keyframes(source)) { plan = .Some(authoring.Plan.new(job.kit, source)?) }
+            job.judge(clip, plan, is_solved && job.motion.is_some(), mut result)
             result.clip = .Some(move clip)
-            if job.is_chosen { if job.motion is .Some(.Keyframes(source)) { result.plan = .Some(authoring.Plan.new(job.kit, source)?) } }
+            if job.is_chosen { result.plan = move plan }
             if !is_solved { result.issues.push(Issue { time: 0.0, text: NO_SOLVED_RECORD }) }
+            job.name_wide_angles(mut result)
             return
         }
     }
@@ -79,9 +94,19 @@ priv fn Job.fill_result(job: Job, mut result: JobResult) needs { std.sys.Fs } fa
         if motion is .Keyframes(source) {
             let plan = authoring.Plan.new(job.kit, source)?
             let clip = create_draft_clip(job.kit, source, plan)
+            // The person still pulls, so only what two shapes do to each other counts yet. Each frame of a draft lies inside of the ranges.
+            result.plan = .Some(move plan)
+            let around = around(job.kit, .Some(source.clone()), result.plan, clip)
+            result.faults = match job.span {
+                .Some((from, to)) => crossings_between(job.kit.rig, clip, around, from, to)
+                .None => animation_check.collision_faults(job.kit.rig, clip, around, animation_check.GateOptions {})
+            }
+            // Between two keys a draft turns the legs without a solver, and the soles leave the ground or go into it. The solve brings them back.
+            let rig: view armature.Skeleton = job.kit.rig
+            result.faults.retain({ fault => fault.with != FLOOR_NAME || !rig.feet.any({ foot => rig.capsules.any({ own => rig.layers[own.layer.to_u64()] == fault.what && rig.under(own.bone, limb_start(rig, foot.bone)) }) }) })
+            result.limb_ranges = animation_check.limb_ranges(job.kit.rig, clip)
             scale_root(mut clip, 1.0 / job.root_scale)
             result.clip = .Some(move clip)
-            result.plan = .Some(move plan)
         }
         return
     }
@@ -94,9 +119,93 @@ priv fn Job.fill_result(job: Job, mut result: JobResult) needs { std.sys.Fs } fa
     let report = animation_check.check(job.kit.rig, written, problems, open, motion is .Gait(_))
     scale_root(mut written, 1.0 / job.root_scale)
     result.issues = [Issue { time: hold.time, text: hold.text.clone() } for hold in report.open]
-    if report.verdict == .Solved { result.solved_file = move file } else if result.issues.len() == 0 { result.issues.push(Issue { time: 0.0, text: report.verdict.name() }) }
+    for hold in report.lost { result.issues.push(Issue { time: hold.time, text: hold.text.clone() }) }
+    result.drift = report.drift
     result.plan = .Some(move plan)
+    job.name_wide_angles(mut result)
+    job.judge(written, result.plan, report.verdict == .Solved, mut result)
+    let is_clean = result.issues.is_empty() && !result.faults.any({ fault => motion is .Keyframes(_) || stops_publishing(fault) })
+    if report.verdict == .Solved && is_clean { result.solved_file = move file } else if report.verdict != .Solved && result.issues.is_empty() { result.issues.push(Issue { time: 0.0, text: report.verdict.name() }) }
     result.clip = .Some(move written)
+}
+
+// Another program can write an angle past the end of a joint. The body shows the nearest legal pose, and the clip is not solved until somebody corrects it.
+priv fn Job.name_wide_angles(job: Job, mut result: JobResult) { if job.motion is .Some(.Keyframes(source)) { for text in source.range_faults(job.kit) { result.issues.push(Issue { time: 0.0, text: text.clone() }) } } }
+
+// The crossings in a part of a clip. A clip can last a minute, and a pull changes two seconds of it.
+priv fn crossings_between(rig: armature.Skeleton, clip: animation.Clip, move around: animation_check.Around, from: f32, to: f32) -> Vec<animation_check.ClipFault> {
+    if to <= from { return [] }
+    let first = std.num.min(std.f32.floor(from / clip.step).to_u64(), clip.count - 1)
+    let last = std.num.min(std.f32.ceil(to / clip.step).to_u64(), clip.count - 1)
+    let start = first.to_f32() * clip.step
+    let part = animation.Clip {
+        name: clip.name.clone(), skeleton: clip.skeleton.clone(), loops: false, step: clip.step, width: clip.width, count: last - first + 1
+        angles: clip.angles.slice(first * clip.width, (last + 1) * clip.width), roots: clip.roots.slice(first, last + 1), events: [], contacts: [], held: []
+    }
+    for prop in mut around.props {
+        prop.from -= start
+        prop.to -= start
+    }
+    let faults = animation_check.collision_faults(rig, part, around, animation_check.GateOptions {})
+    for fault in mut faults {
+        fault.from += start
+        fault.to += start
+        fault.time += start
+    }
+    faults
+}
+
+// From the key before the first change to the key after the last one. `.None` when more than the keys differs. Nothing differs when both ends are the same.
+fn changed_span(old: authoring.ClipSource, now: authoring.ClipSource) -> Option<(f32, f32)> {
+    if std.json.encode(authoring.ClipSource { keys: [], ..old.clone() }) != std.json.encode(authoring.ClipSource { keys: [], ..now.clone() }) { return .None }
+    let count = std.num.min(old.keys.len(), now.keys.len())
+    let first: u64 = 0
+    while first < count && same_key(old.keys[first], now.keys[first]) { first += 1 }
+    if first == old.keys.len() && first == now.keys.len() { return .Some((0.0, 0.0)) }
+    let after: u64 = 0
+    while after < count - first && same_key(old.keys[old.keys.len() - 1 - after], now.keys[now.keys.len() - 1 - after]) { after += 1 }
+    // The end of a loop is its first key.
+    if first == 0 && now.loops { return .None }
+    let end: view authoring.Key = now.keys[now.keys.len() - 1]
+    .Some((if first == 0 { 0.0 } else { now.keys[first - 1].time }, if after == 0 { end.time + end.hold } else { now.keys[now.keys.len() - after].time + now.keys[now.keys.len() - after].hold }))
+}
+
+priv fn same_key(a: authoring.Key, b: authoring.Key) -> bool { std.json.encode(a) == std.json.encode(b) }
+
+// Runs the gates over a clip as its file holds it. A clip that this solver made is held to the precision of the solver, and any other to the limits of the book.
+fn Job.judge(job: Job, clip: animation.Clip, plan: Option<authoring.Plan>, is_solved: bool, mut result: JobResult) {
+    let kit: view authoring.Kit = job.kit
+    let source: Option<authoring.ClipSource> = if job.motion is .Some(.Keyframes(own)) { .Some(own.clone()) } else { .None }
+    let played = clip.clone()
+    scale_root(mut played, job.root_scale)
+    let options = animation_check.GateOptions { is_solved, in_place: if job.motion is .Some(.Gait(_)) { true } else { false }, held_limbs: if source is .Some(own) { own.held_limbs(kit) } else { [] } }
+    result.faults = animation_check.clip_faults(kit.rig, played, around(kit, source, plan, played), options)
+    result.limb_ranges = animation_check.limb_ranges(kit.rig, played)
+}
+
+fn held_props(plan: authoring.Plan, kit: authoring.Kit) -> Vec<animation_check.HeldShapes> { [animation_check.HeldShapes { name: own.0.clone(), shapes: own.1.clone(), from: own.2, to: own.3 } for own in plan.held_shapes(kit)] }
+
+// What the body meets in this clip: the ground, the solids of its scene and the props in its hands. A clip without a plan tells its props itself.
+priv fn around(kit: authoring.Kit, source: Option<authoring.ClipSource>, plan: Option<authoring.Plan>, clip: animation.Clip) -> animation_check.Around {
+    let around = animation_check.Around {}
+    if source is .Some(own) {
+        let (solids, things) = own.solids()
+        // The gates know no solid that moves. The solver holds those at each frame.
+        let moving = [thing.speed.any({ x => x != 0.0 }) for thing in own.scene if !thing.shapes.is_empty()]
+        around.solids = [solid for solid in solids if !moving[solid.thing.to_u64()]]
+        around.things = move things
+    }
+    if plan is .Some(own) {
+        around.props = held_props(own, kit)
+        return around
+    }
+    for own in clip.held {
+        let .Some(prop) = kit.props.find_index({ prop => prop.name == own.prop }) else { continue }
+        let at = armature.Transform { p: math.Vec3.new(own.at[0], own.at[1], own.at[2]), q: math.Quat { x: own.turn[0], y: own.turn[1], z: own.turn[2], w: own.turn[3] } }
+        let shapes = [ik.Held { capsule } for capsule in kit.props[prop].capsules(kit.rig.hands[own.hand.to_u64()].bone, at, 0)]
+        around.props.push(animation_check.HeldShapes { name: own.prop.clone(), shapes, from: own.from, to: own.to })
+    }
+    around
 }
 
 pub fn load_built_clip(path: str) -> animation.Clip needs { std.sys.Fs } fails { data_tables.DataError } { animation.Clip.load(path) catch { _ => fail data_tables.make_error("cannot read $path") } }
