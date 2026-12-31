@@ -253,10 +253,13 @@ def compiler(bench):
 
 @row("R8", "app", EDITOR)
 def the_packed_app(bench):
+    """The app takes the engine and the shader compiler out of itself, whatever the driver sets (apps/game_editor/bundle.blood)."""
     app = bench.options.app
     if not app:
         raise Broken("give the program inside of the app with --app 'out/Hemoglobine Editor.app/Contents/MacOS/…'")
-    command = [sys.executable, ROOT / "tools/animation_editor_check.py", "--project", bench.options.project, "--root", bench.root, "--editor", app, "--rows", "A1,A6,L3,C2", "--first-pairs", "4", "--out", bench.out / "app"]
+    command = [sys.executable, ROOT / "tools/animation_editor_check.py", "--project", bench.options.project, "--root", bench.root, "--editor", app, "--rows", "A1,A6,L3,C2", "--first-pairs", "4", "--jobs", str(max(bench.options.jobs, 1)), "--out", bench.out / "app"]
+    if bench.options.studio:
+        command += ["--studio", bench.options.studio]
     if bench.options.capsules:
         command += ["--capsules", bench.options.capsules]
     code, text = run(command, bench.out / "app.txt")
