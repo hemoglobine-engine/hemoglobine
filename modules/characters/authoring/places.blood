@@ -20,6 +20,10 @@ pub struct BarWay { pub hand: u64, pub to: str, pub way: f32 }
 
 pub struct BarGrip { pub hand: u64, pub radius: f32, pub pose: grip.HandPose }
 
+// A palm on the surface of a thing with shapes, with fingers that give way to the surface.
+// The palm point of a skeleton lies under the skin, so the hand stands `lift` off the surface, and its skin lies there.
+pub struct LaidPalm { pub hand: u64, pub gesture: str, pub lift: f32, pub pose: grip.HandPose }
+
 const WIDEST_OFFSET: f32 = 0.0301
 priv const LEVEL: f32 = 0.8
 priv const OBLIQUE: f32 = 0.35
@@ -153,6 +157,71 @@ fn Plan.fit_bars(mut plan: Plan, kit: Kit) fails { data_tables.DataError } {
         if radius <= 0.0 || plan.bars.any({ bar => bar.hand == hand && bar.radius == radius }) { continue }
         plan.bars.push(BarGrip { hand, radius, pose: fit_bar(kit, hand, radius)? })
     } } }
+}
+
+// The surface on which a palm of this key lies, when its thing has shapes. The normal is in the frame of the place.
+priv fn Plan.surface_of(plan: Plan, kit: Kit, key: HandKey) -> Option<math.Vec3> {
+    if key.point != "palm" || !key.touches() || plan.thing_of(kit, key) == ik.NONE { return .None }
+    match plan.scene[plan.scene_point(key.to) ?? return .None].shape { .Surface(normal) => .Some(normal), _ => .None }
+}
+
+fn Plan.laid_palm(plan: Plan, kit: Kit, hand: u64, key: HandKey) -> Option<u64> {
+    if plan.palms.is_empty() || plan.surface_of(kit, key).is_none() { return .None }
+    let gesture = key.own_gesture(kit, plan.scene) catch { data_tables.DataError { .. } => .None }
+    plan.palms.find_index({ palm => palm.hand == hand && gesture == .Some(palm.gesture.clone()) })
+}
+
+// The way from the authored point to the place of the palm point, in the frame of the place.
+fn Plan.lift_of(plan: Plan, kit: Kit, hand: u64, key: HandKey) -> math.Vec3 {
+    let i = plan.laid_palm(kit, hand, key) ?? return math.Vec3.ZERO
+    (plan.surface_of(kit, key) ?? return math.Vec3.ZERO).scale(plan.palms[i].lift)
+}
+
+fn Plan.fit_palms(mut plan: Plan, kit: Kit) fails { data_tables.DataError } {
+    if plan.solids.is_empty() { return }
+    for k in 0..plan.keys.len() { for hand in 0..plan.keys[k].hands.len() { if plan.keys[k].hands[hand].clone() is .Some(goal) {
+        if plan.surface_of(kit, goal.data).is_none() || plan.laid_palm(kit, hand, goal.data).is_some() { continue }
+        if goal.data.own_gesture(kit, plan.scene)? is .Some(gesture) { plan.palms.push(lay_palm(kit, hand, gesture)?) }
+    } } }
+}
+
+// How far a shape reaches from a point in a direction.
+priv fn armature.Capsule.farthest(own: armature.Capsule, pose: armature.Pose, from: math.Vec3, out: math.Vec3) -> f32 {
+    let place = pose.global[own.bone.to_u64()]
+    std.f32.max(place.point(own.a).sub(from).dot(out) + own.ra, place.point(own.b).sub(from).dot(out) + own.rb)
+}
+
+// HAND-5: a finger bends until it touches, and there its joints stop. The skin of the palm may stand as far off the surface as a finger may lie in it, because both still
+// count as a touch (GATE-34, GATE-36). What the fingers cannot give way, such as the ball of the thumb, lifts the hand.
+priv fn lay_palm(kit: Kit, hand: u64, gesture: str) -> LaidPalm fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let own = rig.hands[hand].bone
+    let angles = rig.rest_angles()
+    let shape = grip.gesture_pose(rig, hand, kit.gestures.all[kit.gestures.find(gesture)?])
+    for k in 0..shape.dofs.len() { angles[shape.dofs[k].to_u64()] = shape.angles[k] }
+    for finger in rig.hands[hand].fingers { for bone in finger.bones { rig.clamp_bone(mut angles, bone.to_u64()) } }
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    let palm = rig.site_at(pose, rig.hands[hand].palm)
+    let out = palm.q.mul_vec3(math.Vec3.NEG_Z)
+    let skin: f32 = 0.0
+    for c in rig.capsules { if c.bone == own { skin = std.f32.max(skin, c.farthest(pose, palm.p, out)) } }
+    let solver = ik.Solver.new(rig, [dof.bone != own && rig.under(dof.bone, own) for dof in rig.dofs])
+    solver.pairs.clear()
+    for i in 0..rig.capsules.len() { solver.on_floor[i] = rig.capsules[i].bone != own && rig.under(rig.capsules[i].bone, own) }
+    // The thing as a block that is larger than the body, with one side on the surface.
+    let block = armature.Transform { p: palm.p.add(out.scale(skin + ik.THING_PLAY * 2.0 - ik.SOLVED + rig.height)), q: palm.q }
+    let problem = ik.Problem { reference: angles.clone(), solids: [ik.Solid { at: block, shape: .Box(math.Vec3.splat(rig.height)) }], true_shapes: true, floor: .None, shoulders: 0.0, ease: 0.0, exact: true }
+    // The gesture pulls the fingers back, so each pass goes on from where the last one ended.
+    for _ in 0..REACH_PASSES {
+        if solver.solve(rig, problem, mut angles, mut pose).gap < ik.SOLVED { break }
+        problem.reference = angles.clone()
+    }
+    let deepest: f32 = 0.0
+    for c in rig.capsules { if c.bone != own && rig.under(c.bone, own) { deepest = std.f32.max(deepest, c.farthest(pose, palm.p, out)) } }
+    // The hand comes with the fingers as they lie, so nothing opens or closes at the touch.
+    let lies = [angles[dof.to_u64()] for dof in shape.dofs]
+    LaidPalm { hand, gesture: gesture.clone(), lift: std.f32.max(skin, deepest - ik.THING_PLAY), pose: grip.HandPose { hand: hand.to_u32(), held: armature.Transform.IDENTITY, dofs: shape.dofs.clone(), open: lies.clone(), angles: move lies } }
 }
 
 fn Plan.way_of_bar(plan: Plan, hand: u64, to: str) -> f32 {
