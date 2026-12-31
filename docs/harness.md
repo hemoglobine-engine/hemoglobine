@@ -106,6 +106,8 @@ A right click on an object, in the picture or in the outline, chooses it and ope
 
 An agent shows a page or a menu with the action `show`. `name` is the name of a page, `find` for the search with its words in `text`, `export` for the sheet that packs the game, or `menu_project`, `menu_run`, `menu_undo`, `menu_new`, `menu_insert`, `menu_object`, `menu_snap` or `menu_view` for a menu. `menu_close` closes the open menu. In the answer of `state`, `menu` names the open menu without `menu_`, and is empty while none is open. `question` names the file whose edits the window asks about before it closes. A menu that has no such name stands there as `choices`, `layer` or `color`. Only a person chooses in a menu. The names of pages that share a place still work: `speed` and `memory` open Profiler, `saves` and `status_effects` open Values, and `requests` opens the page Requests of the agent chat.
 
+The action `export` presses **Export** in the sheet that `show` with the name `export` has opened, and with the name `stop` it presses **Stop**. While the sheet is open, `export` in the answer of `state` gives the platform, the title, the file that is made, `is_running`, `failed`, the shown step with its seconds, and the output.
+
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
 ⌘K finds the objects of the level, the files, and everything that a button does or an agent can order. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
