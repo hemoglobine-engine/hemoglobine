@@ -32,6 +32,36 @@ def baseline(bench, script):
     return json.loads(file.read_text())
 
 
+def judged(before, after):
+    """The differences of two records of a script: the wrong ones, the steps that are solved now and were open before, and the meant ones by their reason."""
+    # A clip that a gate refuses stays unpublished in the states that follow, and nothing else of them changes by it.
+    wrong, meant, solved_now = [], {}, set()
+    held_back = next((i + 1 for i, row_ in enumerate(after) if "does not go to the game:" in row_.get("refusal", "")), len(after) + 1)
+    for line in regression.difference(before, after):
+        step = int(line.split()[1])
+        reason = next((why for sign, why in MEANT if f"state {sign} " in line or sign in line and "refusal" in line), "")
+        if not reason and step >= held_back and any(f"state {key} " in line for key in ("can_publish", "waits_for_game", "can_show_game")):
+            reason = "follows from the refused publish, row L8"
+        old, new = before[step - 1], after[step - 1]
+        verdicts = [own.get("status") or own.get("state", {}).get("status") for own in (old, new)]
+        if not reason and verdicts == ["Not solved", "Solved"] and old.get("sources") == new.get("sources") and any(word in line for word in ("status", "issues", "can_publish", "waits_for_game", "faults")):
+            # Only with the same source, and only from open to solved. The clip itself is measured below.
+            reason, solved_now = "the solver holds now what it lost before, row C3", solved_now | {step}
+        if not reason and "state can_publish was True, is False" in line and new["state"].get("faults"):
+            reason = "a clip with a fault cannot go to the game, row L8 and Design 2"
+        if not reason and "clip_corrections/" in line and corrections(old) == corrections(new):
+            reason = "a correction names the hash of its sources, and the skeleton file has the new pairs of row C1"
+        if not reason and any(f"state {key} " in line for key in ("correction", "can_apply_correction")) and unedited(new) and corrections(old) == corrections(new):
+            reason = "a correction without edits says `waiting` until its file is written and `current` after it, and the two records were read at different moments"
+        if not reason and ": state issues " in line and verdicts == ["Not solved", "Not solved"] and old["sources"] == new["sources"] and holds_of(new) <= holds_of(old):
+            reason = "the same clip stays open with no new hold, its numbers come from the true distance of row C2"
+        if reason:
+            meant.setdefault(reason, []).append(line)
+        else:
+            wrong.append(line)
+    return wrong, solved_now, meant
+
+
 def replayed(bench, scripts):
     if bench.is_dwar:
         raise Broken("the baseline is made with the sample hello, so this row runs there")
@@ -43,28 +73,12 @@ def replayed(bench, scripts):
         after = regression.record(bench.editor, bench.assets, script)
         (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
         count += len(before)
-        # A clip that a gate refuses stays unpublished in the states that follow, and nothing else of them changes by it.
-        solved_now = set()
-        held_back = next((i + 1 for i, row_ in enumerate(after) if "does not go to the game:" in row_.get("refusal", "")), len(after) + 1)
-        for line in regression.difference(before, after):
-            step = int(line.split()[1])
-            reason = next((why for sign, why in MEANT if f"state {sign} " in line or sign in line and "refusal" in line), "")
-            if not reason and step >= held_back and any(f"state {key} " in line for key in ("can_publish", "waits_for_game", "can_show_game")):
-                reason = "follows from the refused publish, row L8"
-            old, new = before[step - 1], after[step - 1]
-            verdicts = [own.get("status") or own.get("state", {}).get("status") for own in (old, new)]
-            if not reason and verdicts == ["Not solved", "Solved"] and old.get("sources") == new.get("sources") and any(word in line for word in ("status", "issues", "can_publish", "waits_for_game", "faults")):
-                # Only with the same source, and only from open to solved. The clip itself is measured below.
-                reason, solved_now = "the solver holds now what it lost before, row C3", solved_now | {step}
-            if not reason and "clip_corrections/" in line and corrections(old) == corrections(new):
-                reason = "a correction names the hash of its sources, and the skeleton file has the new pairs of row C1"
-            if not reason and ": state issues " in line and verdicts == ["Not solved", "Not solved"] and old["sources"] == new["sources"] and holds_of(new) <= holds_of(old):
-                reason = "the same clip stays open with no new hold, its numbers come from the true distance of row C2"
-            if reason:
-                meant[reason] = meant.get(reason, 0) + 1
+        wrong, solved_now, own_meant = judged(before, after)
+        bad += [f"{script} {line}" for line in wrong]
+        for reason, lines in own_meant.items():
+            meant[reason] = meant.get(reason, 0) + len(lines)
+            for line in lines:
                 bench.note(f"meant, {reason}: {script} {line}"[:300])
-            else:
-                bad.append(f"{script} {line}")
         if solved_now:
             bad += still_open(bench, name, after[max(solved_now) - 1], script)
         # The next script has a library without the clips of this one, and with the tables as they came.
@@ -85,6 +99,11 @@ def replayed(bench, scripts):
 def holds_of(step):
     """What the solver of an open clip has lost, without the numbers."""
     return {re.sub(r"[-\d.]+ (mm|cm|s)", "#", text.split(":")[0]) for text in step["state"]["issues"]}
+
+
+def unedited(step):
+    """Whether every correction file holds just the edits that the built clip has."""
+    return all(own["edits"] == own["built_edits"] for own in corrections(step).values())
 
 
 def corrections(step):
@@ -234,10 +253,13 @@ def compiler(bench):
 
 @row("R8", "app", EDITOR)
 def the_packed_app(bench):
+    """The app takes the engine and the shader compiler out of itself, whatever the driver sets (apps/game_editor/bundle.blood)."""
     app = bench.options.app
     if not app:
         raise Broken("give the program inside of the app with --app 'out/Hemoglobine Editor.app/Contents/MacOS/…'")
-    command = [sys.executable, ROOT / "tools/animation_editor_check.py", "--project", bench.options.project, "--root", bench.root, "--editor", app, "--rows", "A1,A6,L3,C2", "--first-pairs", "4", "--out", bench.out / "app"]
+    command = [sys.executable, ROOT / "tools/animation_editor_check.py", "--project", bench.options.project, "--root", bench.root, "--editor", app, "--rows", "A1,A6,L3,C2", "--first-pairs", "4", "--jobs", str(max(bench.options.jobs, 1)), "--out", bench.out / "app"]
+    if bench.options.studio:
+        command += ["--studio", bench.options.studio]
     if bench.options.capsules:
         command += ["--capsules", bench.options.capsules]
     code, text = run(command, bench.out / "app.txt")

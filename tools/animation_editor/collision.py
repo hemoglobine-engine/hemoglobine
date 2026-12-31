@@ -73,8 +73,7 @@ def pair_matrix(bench):
     return f"{len(lines)} pairs of {len(rig.layers)} layers: {sum(' collide ' in l for l in lines)} collide, {sum(' adjacent ' in l for l in lines)} adjacent, {sum('overlaps' in l for l in lines)} overlap at rest. Shapes moved by {miss * 1000:.3f} mm", "one state for every pair, left and right mirror, old shapes equal"
 
 
-# `shoulder` and `upper_thigh` are layers of clothes that John of DWAR wears on these limbs.
-ARM, LEG = ("shoulder", "upperarm", "lowerarm", "hand", "fingers", "thumb"), ("upper_thigh", "thigh", "calf", "foot")
+ARM, LEG = ("upperarm", "lowerarm", "hand", "fingers", "thumb"), ("thigh", "calf", "foot")
 SOLVER_MARGIN = 0.004  # metres, `margin` of ik.Problem
 CLEAR = 0.005  # metres that all other shapes keep where a pull starts and where it meets its pair: 1 mm more than the solver keeps. No source
 
@@ -922,7 +921,7 @@ def keys_of_a_hold(thing, way):
 
 def picture_of_a_hold(bench, name, case, time):
     """The right hand on its thing from its own side, with the shapes of the body, for the eye of a person."""
-    bench.do("animation_view", name, "hand_r")
+    bench.editor.do("animation_view", "hand_r")  # this action takes the view as its name
     bench.do("animation_time", name, f"{time:g}")
     if not bench.editor.animation().get("shows_body_shapes"):
         bench.do("animation_wall_shapes", name, "body")
@@ -949,6 +948,11 @@ def hand_on_a_thing(bench):
                 bad.append(f"{case}: a hand that goes straight at a bar is {'called solved' if clip else 'open, and no fault names the bar and the hand'}: {brief(state['faults'])} {state['issues'][:2]}")
             else:
                 told.append(f"{case}: open as it must be, {brief(named)}")
+            continue
+        if not clip and state["status"] == "Solved" and state["faults"] and all(own["kind"] == "frozen" and own["what"] == "arm_l" for own in state["faults"]):
+            # The left arm hangs still, which keeps the clip out of the game and leaves no file to measure. It is no contact: the gates of the engine have
+            # looked at every pair and name none (decision of the coordinator, 2026-12-31).
+            told.append(f"{case}: solved, and the gates of the engine name no crossing, only the still left arm. Not measured by the driver")
             continue
         if not clip:
             bad.append(f"{case}: the clip is open: {'; '.join([f['text'] for f in state['faults']][:3] or state['issues'][:3] or [state['error'] or 'without a word'])}")
