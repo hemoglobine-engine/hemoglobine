@@ -1258,7 +1258,7 @@ In the editor, open **Perspective** above a running game and pick the preset in 
 
 For a game, call `app.renderer.set_graphics_quality(flat_renderer.GraphicsQuality { preset: .High, fog: .Extreme, depth: .Highest })` before setting the view. Read it with `graphics_quality()`. The existing `set_quality` API resets overrides and `quality()` reports Extreme as Highest to older menus. A game that reapplies its menu at startup may replace the launch profile.
 
-Set `HEMOGLOBINE_GRAPHICS_QUALITY` to a JSON object such as `{"preset":"High","fog":"Extreme","depth":"Highest"}` to supply the entire profile after the startup preset. Omitted fields take `Scene`. On an individual setting that means follow the preset. On the preset it means use the game defaults.
+Set `HEMOGLOBINE_GRAPHICS_QUALITY` to a JSON object such as `{"preset":"High","fog":"Extreme","depth":"Highest"}` to supply the entire profile after the startup preset. Omitted fields take `Scene`. `shadows` sets the side of the sun shadow maps alone and follows `lighting` while it is `Scene`. `antialiasing` is `Scene`, `Off`, `Edges` or `Temporal`. `Scene` keeps `app.renderer.antialiasing.is_enabled` and `render_settings.fxaa` of the game. On an individual setting that means follow the preset. On the preset it means use the game defaults.
 
 - **Lighting** controls sun maps, shadow filtering, sky updates and diffuse probes. **Clouds** controls the sky volume independently.
 - **Scene** sizes the material and depth buffers together so their pixels line up. Extreme adds up to 1.25× per axis below 3840 × 2160. The full-display lock keeps native size. Dynamic resolution can still lower the scale.
@@ -1285,6 +1285,37 @@ Low and Medium use a fixed sun shadow edge and four comparisons for zero-radius 
 Without real materials in the frame, each preset takes a light shader that leaves them out. The picture stays the same, and the renderer chooses it by itself.
 
 These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Graphics options for the player
+
+`settings` has a ready set of graphics options beside the accessibility options. A game names the options that its picture really follows, and only those get a key, a row and a value. `first_id` is the first free id in the settings of the game, so one file keeps both.
+
+```blood
+let graphics = settings.GraphicsOptions { first_id: own.len(), offered: [.FullScreen, .FullScreenHeight, .WindowHeight, .RenderScale, .Quality, .Shadows, .Antialiasing] }
+for definition in graphics.definitions(settings.Graphics { full_screen: true }) { own.push(definition) }
+let player = settings.Settings.new(move own)
+```
+
+Call `app.apply_graphics(mut runner, player.graphics(graphics), runner.display(width, height))` in each frame before the view is set. It changes only what has changed: the mode and the size of the window, the frame rate limit, the render scale and `GraphicsQuality`. It replaces a profile from `HEMOGLOBINE_QUALITY` or `HEMOGLOBINE_GRAPHICS_QUALITY`.
+
+| Option | Key | Effect |
+|---|---|---|
+| `FullScreen` | `full_screen` | Window or full screen |
+| `FullScreenHeight`, `WindowHeight` | `full_screen_height`, `window_height` | Height in pixels from `DisplayMode.available_sizes`. Full screen keeps the mode of the display and lowers the render scale |
+| `RenderScale` | `resolution_scale` | 1 to 100 percent of the pixels on each axis |
+| `TargetRate` | `target_rate` | Lowers the render scale while the GPU needs longer than 1/30, 1/60, 1/90 or 1/120 s, and raises it again up to the chosen scale |
+| `FrameLimit` | `frame_limit` | At most 30, 60, 90 or 120 frames per second. A limit at or above the rate of the display does nothing |
+| `VariableRefresh` | `variable_refresh` | Stays 3 frames per second below the display, for a display that changes its rate |
+| `Quality` | `graphics_quality` | The preset. The options below follow it while they are automatic |
+| `Textures`, `Lighting`, `SceneDetail`, `Fog`, `Clouds`, `Effects` | `texture_quality`, `lighting_quality`, `scene_detail`, `fog_quality`, `cloud_quality`, `effect_quality` | The channels `textures`, `lighting`, `depth`, `fog`, `clouds` and `effects` |
+| `Shadows` | `shadow_quality` | The side of the sun shadow maps. Automatic follows `Lighting` |
+| `Antialiasing` | `antialiasing` | Off, smooth edges (`fxaa`) or temporal |
+
+The render scale is the smaller one of the player's scale and the scale in the budget of `SceneDetail`. On the simple path only the window, the frame rate and `Textures` have an effect. The rates and the 3 frames have no source.
+
+`menus.graphics_rows` makes the rows for an `OptionsMenu`. The game draws them and names them. Give a `.Stepped` event to `menus.step_graphics`, and show `menus.graphics_words` in a stepper.
+
+A game with a renderer of its own calls `app.apply_graphics` too, and reads the values: `app.render_scale()` for its view, and from `let quality = app.renderer.graphics_quality()` the step of a channel with `quality.resolve(quality.fog)` and `quality.shadow_step()`, its numbers with `.budget()`, and `quality.texture_bias()`. `FocusedSun.resize` and `LampAtlas.resize` take the new side of the shadow maps.
 
 ### Stored lamp light
 
