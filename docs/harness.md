@@ -75,7 +75,7 @@ ID is a number, a name such as `"Crate 12"`, or `new` for what the last `add` or
 
 If a running game stops answering after an edit was sent, the JSON refusal reports `changes_file` as `null`. Inspect the file and the game before retrying. A game can use `level_commands.run_validating` to check the proposed level in both modes before a batch edit is saved. Flooded Ruin uses this to keep its required starting point.
 
-`tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check.
+`tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check. `tools/check_thoughts.sh [FOLDER or FILE]` does the same for files of `thoughts`.
 
 ## What the harness promises
 
@@ -97,9 +97,9 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Place | What it holds |
 |---|---|
 | Bar on top | The project and its menu, Run with its options, Stop, Pause, One step, the speed, the state of the game with its frame rate, Search (⌘K), and the choice between the inspector and the agent |
-| Left | One filter for both lists. Above, the files of the project by kind: levels, dialogues and the cutscene first, then models, characters, textures, materials, particles, sounds, prefabs, animations and code. Below, what the file in front consists of: the world, the layers and the objects of a level, the talks of a dialogue, or the clips of a body |
-| Middle | The files that are open, each with a tab. An amber dot marks unsaved work, also on a material or a particle file in the list **Files**. ⌘S writes the file in front together with a changed material and changed particles, and a number that is still being typed counts. A level shows the game: **Edit** turns the camera, chooses, moves, turns and sizes objects with handles, and **Play** sends keys and mouse to the game. A dialogue shows its script, and Play plays it. An animation shows the body above its lanes, and the cutscene the game above its tracks. A GLB file shows its model, and a source file its text |
-| Right | The inspector with what is chosen, and nothing else: an object, a layer, sun and sky, fog, weather, water, puddles, terrain, a material, particles, a file of the assets, a line of a dialogue or a keyframe. The chat with an agent, what agents do in the game and what they ask for take its place while Agent is on |
+| Left | One filter for both lists. Above, the files of the project by kind: levels, dialogues, thoughts and the cutscene first, then models, characters, textures, materials, particles, sounds, prefabs, animations and code. Below, what the file in front consists of: the world, the layers and the objects of a level, the talks of a dialogue, the thoughts of a file, or the clips of a body |
+| Middle | The files that are open, each with a tab. An amber dot marks unsaved work, also on a material or a particle file in the list **Files**. ⌘S writes the file in front together with a changed material and changed particles, and a number that is still being typed counts. A level shows the game: **Edit** turns the camera, chooses, moves, turns and sizes objects with handles, and **Play** sends keys and mouse to the game. A dialogue shows its script, and Play plays it. Thoughts stand in a table with what brings them, and Play sets the world in which they come. An animation shows the body above its lanes, and the cutscene the game above its tracks. A GLB file shows its model, and a source file its text |
+| Right | The inspector with what is chosen, and nothing else: an object, a layer, sun and sky, fog, weather, water, puddles, terrain, a material, particles, a file of the assets, a line of a dialogue, a thought or a keyframe. The chat with an agent, what agents do in the game and what they ask for take its place while Agent is on |
 | Drawer below | What the running game says: Log, Problems, Goals, Profiler with the times and the memory, Values with the saves and effects of the player, and Terminal. The arrow at the right closes it, and its bar stays |
 
 A right click on an object, in the picture or in the outline, chooses it and opens the menu of what one can do with it. **Open as text** in the menu of a file shows its source, also for a level or a dialogue. The plus beside **Level** (⇧⌘L) inserts prefabs, lamps, areas and models, and the plus beside **Files** imports files and makes new files and layers. A press on the undo button that lasts half a second opens the list of the steps.
@@ -163,7 +163,7 @@ tools/editor.sh --glb-picture /path/to/Pilot.glb --clip SignalLeft --clip-time 0
 
 `--picture-size 1280x720`, `--picture-heading 30` in degrees and `--picture-tint red` are optional. The output is one line of JSON with the clips, the size of the model and what the picture shows. The exit code is 0 with a picture, 1 when the file cannot be read or written, with the reason on the error output, and 2 for a wrong call.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected and which menu is open, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. `repair` presses Repair all for the level that `name` gives, or Repair for the object in `name`, and refuses while a change from outside waits for a person. None of them drags or clicks at a place. Dialogues and animations accept edits to project files: `dialogue` does what a control of the open dialogue does, and its `text` is what a person types there. Approval stays with the person at the window. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected and which menu is open, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. `repair` presses Repair all for the level that `name` gives, or Repair for the object in `name`, and refuses while a change from outside waits for a person. None of them drags or clicks at a place. Dialogues, thoughts and animations accept edits to project files: `dialogue` and `thoughts` do what a control of the open file does, and its `text` is what a person types there. Approval stays with the person at the window. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
 While a character from the list **Files** is in the inspector, `state` holds `character`: the clips with their length and `steps`, the time, and `pose`, the place and the turn of every joint in the last picture. `steps` names each bone that switches without a blend, `position` or `rotation`, and the times of its keys. `materials` lists the names of the materials with the number of parts and the four values of the file. `ready` says that the picture and the pose belong to `seconds`. The action `character` takes `open`, `clip`, `play`, `pause`, `time`, `front` or `side` in `name`. With `material` in `name` and the name of a material in `text` a second copy of the character appears beside the first and wears an override. `base`, `glow`, `metal` and `roughness` change its four values, `override` in the state gives them back with the number of changed `parts`, and `material` without a text takes it off. An unknown name changes 0 parts.
 
@@ -189,6 +189,26 @@ Unsaved dialogue work in the current project stays in `state.drafts` even when a
 | `preview` | A line id, or nothing for the start |
 | `choose` | The number of an offer. `fail` after it lets a check fail |
 | `value` | `NAME=NUMBER` for the preview |
+
+The action `thoughts` does the same for a file of thoughts, and `state` then holds `thoughts`: the file, the ids of all and of the shown thoughts, the chosen one with its trigger and its fields, the problems, the names that the preview takes and what it has said.
+
+| `name` | `text` |
+|---|---|
+| `open` | A path from the folder of the project on |
+| `reload`, `save`, `undo`, `redo` | Nothing |
+| `filter` | The words to look for |
+| `thought` | An id. Nothing chooses the file itself |
+| `set` | `FIELD=TEXT` for a field that `state` names. `when` takes call, ground, hour, event, notice or condition. An empty text takes the field away |
+| `new`, `duplicate` | Nothing |
+| `delete` | Nothing. The thought goes with the second call |
+| `problem` | The number of a problem, from 1 |
+| `preview`, `edit` | Nothing. The first starts the preview again, the second goes back to the table |
+| `hour`, `wait` | The hour from 0 to 24, or the hours that pass |
+| `ground`, `sight` | A name from `grounds` or `sights`, or nothing |
+| `event` | A name from `events` |
+| `call` | The id of a thought |
+| `quiet` | `on` or `off` |
+| `value` | `NAME=NUMBER` for the preview: the rank of a skill or a value of a condition |
 
 ### Animation through the editor
 
