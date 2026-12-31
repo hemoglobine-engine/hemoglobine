@@ -16,7 +16,7 @@ def git(folder, *words):
 
 def needs_dwar(bench):
     if not bench.is_dwar:
-        raise Broken("this row belongs to DWAR: --project dwar --root /Users/alex/projects/dwar-wt/plan-28")
+        raise Broken("this row belongs to DWAR: --project dwar --root with the folder of DWAR")
 
 
 @row("D1", "dwar", EDITOR)
