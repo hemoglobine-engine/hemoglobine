@@ -75,7 +75,7 @@ ID is a number, a name such as `"Crate 12"`, or `new` for what the last `add` or
 
 If a running game stops answering after an edit was sent, the JSON refusal reports `changes_file` as `null`. Inspect the file and the game before retrying. A game can use `level_commands.run_validating` to check the proposed level in both modes before a batch edit is saved. Flooded Ruin uses this to keep its required starting point.
 
-`tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check. `tools/check_thoughts.sh [FOLDER or FILE]` does the same for files of `thoughts`.
+`tools/check_dialogue.sh [FOLDER or FILE]` checks dialogue files in the same way, with the parser of `dialogue`. It also refuses an item, a person, a thought, a skill or a trait that is not in the lists of the object `names`. Its exit code is 0 without an error, 1 with one and 2 when it cannot check. `tools/check_thoughts.sh [FOLDER or FILE]` does the same for files of `thoughts`.
 
 ## What the harness promises
 
@@ -182,7 +182,7 @@ Unsaved dialogue work in the current project stays in `state.drafts` even when a
 | `filter` | The words to look for |
 | `talk`, `aside`, `line` | An id |
 | `answer` | The number of an answer of the chosen line, from 1. 0 chooses the line again |
-| `set` | `FIELD=TEXT` for a field of the choice, as `state` names it |
+| `set` | `FIELD=TEXT` for a field of the choice, as `state` names it. The objects of the file, `actions`, `speakers`, `facts` and `names`, are fields of each talk |
 | `new_talk`, `new_aside`, `new_line`, `new_answer` | Nothing |
 | `delete` | Nothing. A talk or an aside goes with the second call |
 | `problem` | The number of a problem, from 1 |
