@@ -1,0 +1,123 @@
+namespace earthworks
+
+@derive(Copy, Eq, std.Json) pub enum Work { Culvert, Bridge, Trench, BarbedWire, Climb, Tunnel }
+
+// A value that the data of an item must have. An item without the key has 0 there.
+@derive(std.Json) pub struct Condition { pub key: str, pub value: i64 }
+
+// Which items of a level a work is made from, and under which keys their data has its numbers. A length without a key, or whose key an item lacks, has the default.
+@derive(std.Json) pub struct ItemRule {
+    pub kind: str
+    pub make: Work
+    pub when: Vec<Condition> = []
+    pub width: str = ""
+    pub default_width: f32 = 0.0
+    // How far the cutting before a tunnel reaches.
+    pub cutting: str = ""
+    pub default_cutting: f32 = 0.0
+    // The number of the storey at which a bridge lies.
+    pub storey: str = ""
+    // Which use of a trench or which climb of the styles it is.
+    pub number: str = ""
+    // The ends of a trench with a ramp: 1 is the first end, 2 the last one, 3 both.
+    pub ramps: str = ""
+    // The name of the item below a climb that marks its top.
+    pub top: str = ""
+}
+
+// The styles of a game. It leaves out what its levels do not have.
+@derive(std.Json) pub struct Styles {
+    pub items: Vec<ItemRule>
+    // The length in metres of one unit of the lengths in the data of an item, and the height of a storey.
+    pub unit: f32 = 1.0
+    pub storey_height: f32 = 1.0
+    pub culvert: Option<CulvertStyle> = .None
+    pub bridge: Option<BridgeStyle> = .None
+    pub trench: Option<TrenchStyle> = .None
+    pub barbed_wire: Option<BarbedWireStyle> = .None
+    pub climbs: Vec<ClimbStyle> = []
+    pub tunnel: Option<TunnelStyle> = .None
+}
+
+/// Makes the works of a level from its items. It knows all trenches and culverts from the start, because each looks at its neighbours.
+pub struct Works { styles: Styles, trenches: Vec<TrenchLine>, culverts: Vec<Vec<math.Vec2>>, creeks: Vec<Vec<math.Vec2>> }
+
+/// `creeks` are the shores of the creeks, for example from `WaterBodies.creek_shores`.
+pub fn Works.new(move styles: Styles, items: [levels.Item], move creeks: Vec<Vec<math.Vec2>>) -> Works fails { data_tables.DataError } {
+    let works = Works { styles, trenches: [], culverts: [], creeks }
+    for item in items {
+        let .Some(at) = works.styles.rule_of(item)? else { continue }
+        let rule: view ItemRule = works.styles.items[at]
+        match rule.make {
+            .Trench => {
+                let half_width = works.styles.length_of(item, rule.width, rule.default_width)? * 0.5
+                works.trenches.push(TrenchLine { line: item.outline(), half_width })
+            }
+            .Culvert => works.culverts.push(item.outline())
+            _ => {}
+        }
+    }
+    works
+}
+
+priv fn Styles.rule_of(styles: Styles, item: levels.Item) -> Option<u64> fails { data_tables.DataError } {
+    for i in 0..styles.items.len() {
+        if styles.items[i].kind != item.kind { continue }
+        let fits = true
+        for condition in styles.items[i].when { if item.integer(condition.key, 0)? != condition.value { fits = false } }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Styles.length_of(styles: Styles, item: levels.Item, key: str, fallback: f32) -> f32 fails { data_tables.DataError } {
+    (if key == "" { fallback } else { item.number(key, fallback.to_f64())?.to_f32() }) * styles.unit
+}
+
+priv fn number_of(item: levels.Item, key: str) -> u64 fails { data_tables.DataError } { if key == "" { 0 } else { std.num.max(item.integer(key, 0)?, 0).to_u64() } }
+
+priv fn missing(item: levels.Item, name: str) -> data_tables.DataError { data_tables.make_error("${item.name}: the styles of the earthworks have no $name") }
+
+/// Builds what an item stands for, and says whether it was one of the works.
+pub fn Works.add_item<L: interfaces.Terrain>(works: Works, mut builder: world_builder.Builder, items: [levels.Item], item: levels.Item, ground: L) -> bool fails { data_tables.DataError } {
+    let styles: view Styles = works.styles
+    let .Some(at) = styles.rule_of(item)? else { return false }
+    let rule: view ItemRule = styles.items[at]
+    match rule.make {
+        .Culvert => {
+            let .Some(style) = styles.culvert else { fail missing(item, "culvert") }
+            add_culvert(mut builder, item.name, item.outline(), style, ground) { mouth, out => water.creek_end(works.creeks, works.culverts, mouth, out) }
+        }
+        .Bridge => {
+            let .Some(style) = styles.bridge else { fail missing(item, "bridge") }
+            let storey = if rule.storey == "" { 0.0 } else { item.number(rule.storey, 0.0)?.to_f32() }
+            add_bridge(mut builder, item.name, item.outline(), storey * styles.storey_height, style, ground)
+        }
+        .Trench => {
+            let .Some(style) = styles.trench else { fail missing(item, "trench") }
+            let ramps = number_of(item, rule.ramps)?
+            let plan = TrenchPlan { line: item.outline(), half_width: styles.length_of(item, rule.width, rule.default_width)? * 0.5, has_ramps: [ramps & 1 != 0, ramps & 2 != 0], use_index: number_of(item, rule.number)? }
+            if plan.use_index >= style.uses.len() { fail missing(item, "trench.uses[${plan.use_index}]") }
+            add_trench(mut builder, item.name, plan, style, works.trenches, ground)
+        }
+        .BarbedWire => {
+            let .Some(style) = styles.barbed_wire else { fail missing(item, "barbed_wire") }
+            add_barbed_wire(mut builder, item.name, item.outline(), style, ground)
+        }
+        .Climb => {
+            let number = number_of(item, rule.number)?
+            if number >= styles.climbs.len() { fail missing(item, "climbs[$number]") }
+            let foot = geometry.xz(item.position)
+            let top = foot
+            let home = "${item.owner}/${item.name}"
+            for other in items { if other.name == rule.top && other.owner == home { top = geometry.xz(other.position) } }
+            add_climbing_route(mut builder, item.name, foot, top, styles.climbs[number], ground)
+        }
+        .Tunnel => {
+            let .Some(style) = styles.tunnel else { fail missing(item, "tunnel") }
+            let plan = TunnelPlan { line: item.outline(), half_width: styles.length_of(item, rule.width, rule.default_width)? * 0.5, cutting_length: styles.length_of(item, rule.cutting, rule.default_cutting)? }
+            add_tunnel(mut builder, item.name, plan, style, ground)
+        }
+    }
+    true
+}
