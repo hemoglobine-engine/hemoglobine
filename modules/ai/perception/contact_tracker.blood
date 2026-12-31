@@ -2,6 +2,10 @@ namespace perception
 
 @derive(Copy, Eq) pub enum Sense { None, Sight, Motion, Sound, Smell, Reported }
 
+pub trait ContactSource { fn unknown_source() -> Self }
+
+impl ContactSource for Sense { fn unknown_source() -> Sense { .None } }
+
 @derive(Copy) pub struct Watcher {
     pub id: u64
     pub position: math.Vec3
@@ -15,19 +19,33 @@ namespace perception
     pub error_fraction: f32 = 0.2
 }
 
-@derive(Copy) pub struct ContactEntry { pub observer_id: u64, pub target_id: u64, pub contact: Contact<Sense> }
+@derive(Copy) pub struct Cue<C> { pub source: C, pub position_error: f32 }
+@derive(Copy) pub struct SoundSample<C> { pub is_loud: bool, pub heard: Option<Cue<C>> = .None }
+
+@derive(Copy) pub struct Perceived<C> {
+    pub sight: SightSample
+    pub seen_source: C
+    pub noticed: Cue<C>
+    pub sound: Option<SoundSample<C>> = .None
+    pub smelled: Option<Cue<C>> = .None
+    pub is_memory_held: bool = false
+}
+
+@derive(Copy) pub struct ContactEntry<C> { pub observer_id: u64, pub target_id: u64, pub contact: Contact<C> }
 
 @derive(Copy) pub enum Event { Suspected { who: u64, of: u64, by: Sense }, Seen { who: u64, of: u64 }, Lost { who: u64, of: u64 }, Forgotten { who: u64, of: u64 } }
 
-pub struct ContactTracker { pub config: Config = Config {}, pub smell: SmellConfig = SmellConfig {}, pub wind: Option<math.Vec2> = .None, pub contacts: Vec<ContactEntry> = [] }
+pub struct ContactTracker<C> { pub config: Config = Config {}, pub smell: SmellConfig = SmellConfig {}, pub wind: Option<math.Vec2> = .None, pub contacts: Vec<ContactEntry<C>> = [] }
 
-pub fn ContactTracker.contact(tracker: ContactTracker, who: u64, of: u64) -> Contact<Sense> {
+pub fn ContactTracker.contact<C: Copy + std.Storable + ContactSource>(tracker: ContactTracker<C>, who: u64, of: u64) -> Contact<C> {
     let i = tracker.search_index(who, of)
-    if tracker.has_entry_at(i, who, of) { tracker.contacts[i].contact } else { Contact { source: .None } }
+    if tracker.has_entry_at(i, who, of) { tracker.contacts[i].contact } else { Contact { source: ContactSource.unknown_source<C>() } }
 }
 
+pub fn ContactTracker.contacts_of<C: Copy + std.Storable>(tracker: ContactTracker<C>, who: u64) -> [ContactEntry<C>] { tracker.contacts.view_of()[tracker.search_index(who, 0)..tracker.search_index(who + 1, 0)] }
+
 // `known` stays in order of `who` and then `of`, because this search halves it.
-priv fn ContactTracker.search_index(tracker: ContactTracker, who: u64, of: u64) -> u64 {
+priv fn ContactTracker.search_index<C: Copy + std.Storable>(tracker: ContactTracker<C>, who: u64, of: u64) -> u64 {
     let from: u64 = 0
     let to = tracker.contacts.len()
     while from < to {
@@ -37,29 +55,61 @@ priv fn ContactTracker.search_index(tracker: ContactTracker, who: u64, of: u64) 
     from
 }
 
-priv fn ContactTracker.has_entry_at(tracker: ContactTracker, i: u64, who: u64, of: u64) -> bool {
+priv fn ContactTracker.has_entry_at<C: Copy + std.Storable>(tracker: ContactTracker<C>, i: u64, who: u64, of: u64) -> bool {
     i < tracker.contacts.len() && tracker.contacts[i].observer_id == who && tracker.contacts[i].target_id == of
 }
 
-priv fn ContactTracker.store_contact(mut tracker: ContactTracker, who: u64, of: u64, contact: Contact<Sense>) {
+pub fn ContactTracker.set_contact<C: Copy + std.Storable>(mut tracker: ContactTracker<C>, who: u64, of: u64, contact: Contact<C>) {
     let i = tracker.search_index(who, of)
-    if tracker.has_entry_at(i, who, of) {
-        tracker.contacts[i].contact = contact
-    } else if contact.state != .Unaware || contact.notice > 0.0 {
+    if tracker.has_entry_at(i, who, of) { tracker.contacts[i].contact = contact } else {
         let _ = (try { tracker.contacts.insert(i, ContactEntry { observer_id: who, target_id: of, contact })? }).ok()
     }
 }
 
-pub fn ContactTracker.remove(mut tracker: ContactTracker, who: u64) { tracker.contacts.retain({ known => known.observer_id != who && known.target_id != who }) }
+priv fn ContactTracker.store_contact<C: Copy + std.Storable>(mut tracker: ContactTracker<C>, who: u64, of: u64, contact: Contact<C>) {
+    if contact.state != .Unaware || contact.notice > 0.0 || contact.sound_timer > 0.0 || tracker.has_entry_at(tracker.search_index(who, of), who, of) { tracker.set_contact(who, of, contact) }
+}
+
+pub fn ContactTracker.remove<C: Copy + std.Storable>(mut tracker: ContactTracker<C>, who: u64) { tracker.contacts.retain({ known => known.observer_id != who && known.target_id != who }) }
+
+pub fn ContactTracker.perceive<C: Copy + std.Storable + ContactSource, R: rand.Generator>(mut tracker: ContactTracker<C>, who: u64, of: u64, perceived: Perceived<C>, mut dice: R, dt: f32) -> Option<Awareness> {
+    let contact = tracker.contact(who, of)
+    let was = contact.state
+    contact.apply_senses(tracker.config, perceived, mut dice, dt)
+    tracker.store_contact(who, of, contact)
+    if contact.state == was { .None } else { .Some(contact.state) }
+}
+
+pub fn ContactTracker.report<C: Copy + std.Storable + ContactSource, R: rand.Generator>(mut tracker: ContactTracker<C>, who: u64, of: u64, at: math.Vec3, position_error: f32, by: C, mut dice: R) -> bool {
+    let contact = tracker.contact(who, of)
+    let new = contact.mark_suspected(at, position_error, by, mut dice)
+    tracker.set_contact(who, of, contact)
+    new
+}
+
+pub fn ContactTracker.fade<C: Copy + std.Storable + ContactSource>(mut tracker: ContactTracker<C>, who: u64, of: u64, rules: Config, dt: f32) -> ContactChange {
+    let i = tracker.search_index(who, of)
+    if !tracker.has_entry_at(i, who, of) || tracker.contacts[i].contact.state == .Seen { return .Unchanged }
+    let change = tracker.contacts[i].contact.update_memory(rules, dt)
+    if change == .Forgotten { tracker.contacts[i].contact.source = ContactSource.unknown_source<C>() }
+    change
+}
+
+pub fn ContactTracker.hold_memory<C: Copy + std.Storable>(mut tracker: ContactTracker<C>, who: u64, of: u64, dt: f32) {
+    let i = tracker.search_index(who, of)
+    if tracker.has_entry_at(i, who, of) { tracker.contacts[i].contact.time_since_mark += dt }
+}
 
 pub fn ContactTracker.step<S: interfaces.StimulusSource<u64>, R: rand.Generator>(
-    mut tracker: ContactTracker, watcher: Watcher, signs: S, others: [u64], free: (math.Vec3, math.Vec3) -> bool, mut dice: R, dt: f32, mut told: Vec<Event>
+    mut tracker: ContactTracker<Sense>, watcher: Watcher, signs: S, others: [u64], free: (math.Vec3, math.Vec3) -> bool, mut dice: R, dt: f32, mut told: Vec<Event>
 ) {
     for of in others {
         if of == watcher.id { continue }
         let contact = tracker.contact(watcher.id, of)
         let was = contact.state
-        if signs.find_stimulus(of) is .Some(sign) { tracker.update_contact(watcher, sign, free, mut contact, mut dice, dt) } else {
+        if signs.find_stimulus(of) is .Some(sign) {
+            contact.apply_senses(tracker.config, watcher.perceive(sign, tracker.config, tracker.smell, tracker.wind, was == .Seen, free), mut dice, dt)
+        } else {
             let _ = contact.update_memory(tracker.config, dt)
         }
         tracker.store_contact(watcher.id, of, contact)
@@ -73,31 +123,37 @@ pub fn ContactTracker.step<S: interfaces.StimulusSource<u64>, R: rand.Generator>
     }
 }
 
-priv fn ContactTracker.update_contact<R: rand.Generator>(
-    tracker: ContactTracker, watcher: Watcher, stimulus: interfaces.Stimulus, free: (math.Vec3, math.Vec3) -> bool, mut contact: Contact<Sense>, mut dice: R, dt: f32
-) {
+pub fn Watcher.perceive(watcher: Watcher, stimulus: interfaces.Stimulus, rules: Config, smell: SmellConfig, wind: Option<math.Vec2>, was_seen: bool, free: (math.Vec3, math.Vec3) -> bool) -> Perceived<Sense> {
     let to = math.Vec2.new(stimulus.position.x - watcher.position.x, stimulus.position.z - watcher.position.z)
     let distance = watcher.position.distance(stimulus.position)
     let reach = watcher.sight_range * stimulus.visibility
     let before = to.dot(watcher.facing) >= to.length() * watcher.facing.length() * std.f32.cos(watcher.half_fov)
     let in_view = (distance <= watcher.close_range || before) && distance <= reach
-    let in_line = (in_view || contact.state == .Seen && distance <= watcher.sight_range) && free(watcher.position, stimulus.position)
+    let in_line = (in_view || was_seen && distance <= watcher.sight_range) && free(watcher.position, stimulus.position)
     let open = in_view && in_line
-    let seen = open && (contact.state == .Seen || distance <= std.f32.max(reach * watcher.identify_fraction, watcher.close_range))
-    let cue = if open { tracker.config.min_cue + (1.0 - tracker.config.min_cue) * (1.0 - distance / reach) } else { 0.0 }
+    let seen = open && (was_seen || distance <= std.f32.max(reach * watcher.identify_fraction, watcher.close_range))
+    let cue = if open { rules.min_cue + (1.0 - rules.min_cue) * (1.0 - distance / reach) } else { 0.0 }
+    let position_error = distance * watcher.error_fraction
+    let smells = watcher.smell > 0.0 && stimulus.smell_range > 0.0 && smell.can_smell(stimulus.smell_range * watcher.smell, to.scale(-1.0), wind)
     // A target that leaves the view or steps into the dark stays seen for `lost_sight_grace`, but not behind a wall.
-    let by: Sense = match contact.update_sight(tracker.config, SightSample { position: stimulus.position, identified: seen, in_line_of_sight: in_line, cue_strength: cue }, .Sight, dt) {
-        .Spotted | .StillSeen => return
-        .Noticed => .Motion
-        .None => if contact.update_sound_timer(tracker.config, stimulus.sound_range > 0.0, dt) && distance <= stimulus.sound_range * watcher.hearing {
-            .Sound
-        } else if watcher.smell > 0.0 && stimulus.smell_range > 0.0 && tracker.smell.can_smell(stimulus.smell_range * watcher.smell, to.scale(-1.0), tracker.wind) {
-            .Smell
-        } else { .None }
+    Perceived {
+        sight: SightSample { position: stimulus.position, identified: seen, in_line_of_sight: in_line, cue_strength: cue }
+        seen_source: .Sight
+        noticed: Cue { source: .Motion, position_error }
+        sound: .Some(SoundSample { is_loud: stimulus.sound_range > 0.0, heard: if distance <= stimulus.sound_range * watcher.hearing { .Some(Cue { source: .Sound, position_error }) } else { .None } })
+        smelled: if smells { .Some(Cue { source: .Smell, position_error }) } else { .None }
     }
-    if by == .None || contact.is_repeat(tracker.config, stimulus.position, distance * watcher.error_fraction) {
-        let _ = contact.update_memory(tracker.config, dt)
+}
+
+priv fn Contact.apply_senses<C: Copy + std.Storable, R: rand.Generator>(mut contact: Contact<C>, rules: Config, perceived: Perceived<C>, mut dice: R, dt: f32) {
+    let sight = contact.update_sight(rules, perceived.sight, perceived.seen_source, dt)
+    if sight == .Spotted || sight == .StillSeen { return }
+    let cue: Option<Cue<C>> = if perceived.smelled is .Some(smell) { .Some(smell) } else { .None }
+    if perceived.sound is .Some(sound) { if contact.update_sound_timer(rules, sound.is_loud, dt) { if sound.heard is .Some(heard) { cue = .Some(heard) } } }
+    if sight == .Noticed { cue = .Some(perceived.noticed) }
+    if cue is .Some(found) { if !contact.is_repeat(rules, perceived.sight.position, found.position_error) {
+        let _ = contact.mark_suspected(perceived.sight.position, found.position_error, found.source, mut dice)
         return
-    }
-    let _ = contact.mark_suspected(stimulus.position, distance * watcher.error_fraction, by, mut dice)
+    } }
+    if perceived.is_memory_held && contact.state != .Seen { contact.time_since_mark += dt } else { let _ = contact.update_memory(rules, dt) }
 }
