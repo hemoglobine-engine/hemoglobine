@@ -123,10 +123,10 @@ def pair_depth(rig, frame, pair, measure=shapes.depth):
     return max(measure(p, pe, q, qe) for p, pe in own[0] for q, qe in own[1])
 
 
-def light_touches(rig, pair, frame, apart, groups, seed, target=None):
-    """Poses in which this pair just touches and every other pair keeps its distance: the limbs go to a random pose and from there the shortest way to a
-    touch of the pair, and the poses in which something else came near are left out. Each try takes some milliseconds, so there can be many."""
-    choice, bones = random.Random(f"{seed}{pair}"), rig.above({c.bone for c in rig.capsules})
+def touches(rig, pair, frame, groups, seed, target=None):
+    """Poses in which this pair just touches, whatever else meets there: the limbs go to a random pose and from there the shortest way to a touch of the
+    pair. Each try takes some milliseconds, so there can be many."""
+    choice = random.Random(f"{seed}{pair}")
     for number in range(TRIES):
         # Every second try begins on the way to the deepest pose, a little beside it. A foot and an upper arm meet in few poses, and chance alone finds none.
         near, share = target is not None and number % 2 == 1, choice.uniform(0.3, 1.0)
@@ -150,13 +150,20 @@ def light_touches(rig, pair, frame, apart, groups, seed, target=None):
             touching = [x + (y - x) * high for x, y in zip(own, touching)]
         elif depth > 0.01:
             continue
+        yield touching
+
+
+def light_touches(rig, pair, frame, apart, groups, seed, target=None):
+    """The touches in which every other pair keeps its distance."""
+    bones = rig.above({c.bone for c in rig.capsules})
+    for touching in touches(rig, pair, frame, groups, seed, target):
         if all(deep < -apart[other] for deep, other in nearest_pairs(rig, touching, bones, -CLEAR - 0.001, 8) if other != pair):
             yield touching
 
 
-def way_in(rig, pair, frame, apart):
+def way_in(rig, pair, frame, apart, through=()):
     """The turn of one joint that leads into the pair the fastest, and how far back it has to start so that nothing touches there. None when each of them
-    meets something else on its way."""
+    meets something else on its way. The pairs of `through` may be met on the way, but not where it starts."""
     joints = {}
     for d in range(6, len(rig.dofs)):
         bone, axis = rig.dof_names[d].split(".")
@@ -173,18 +180,77 @@ def way_in(rig, pair, frame, apart):
             if gain > 0.0005:
                 ways.append((gain, handle, axis, dofs, sign))
     for gain, handle, axis, dofs, sign in sorted(ways, key=lambda own: -own[0])[:8]:
-        for tenth in range(1, 25):
+        for tenth in range(1, 46 if through else 25):
             by = sign * math.radians(2.0) * tenth
             start = turned_frame(rig, frame, dofs, -by)
             depths = nearest_pairs(rig, start, far=-CLEAR - 0.001)
-            if any(deep > -apart[other] + 0.0005 for deep, other in depths if other != pair):
+            if any(deep > -apart[other] + 0.0005 for deep, other in depths if other != pair and other not in through):
                 break
-            if next(deep for deep, other in depths if other == pair) < -BACK:
+            if all(deep < -BACK for deep, other in depths if other == pair or other in through):
                 # The joint must be free to go on well into the other shape, or it ends at its limit just before the touch.
                 if pair_depth(rig, turned_frame(rig, start, dofs, by + sign * math.radians(8.0)), pair) < 0.005:
                     break
                 return {"start": start, "handle": handle, "axis": axis, "degrees": math.degrees(by) + sign * ON}
     return None
+
+
+ENCLOSED = 0.9  # of the axis of an inner shape lies in the outer one. No source: the collar and the upper thigh of John hold all of it
+COVER_POSES = 400  # touches that are looked at before a pair counts as covered. No source
+
+
+def outer_layers(rig, a, b):
+    """The layers around `b` that the matrix pairs with `a`: clothes that hold the whole inner shape at rest, such as a collar around a neck."""
+    pose = rig.pose(rig.rest_angles())
+    ends = [(c, shapes.ends(rig, c, pose)) for c in rig.capsules]
+    points = [lerp(*own, k / 20) for c, own in ends if c.layer == b for k in range(21)]
+    found = []
+    for layer in dict.fromkeys(other for own in rig.collide if a in own for other in own if other not in (a, b)):
+        cover = [(c, own) for c, own in ends if c.layer == layer]
+        inside = sum(any(shapes.depth(shapes.Capsule("", "", at, at), (at, at), c, own) > 0.0 for c, own in cover) for at in points)
+        if points and inside >= ENCLOSED * len(points):
+            found.append(layer)
+    return found
+
+
+def row_of(rig, a, b):
+    return next(pair for pair in rig.collide if set(pair) == {a, b})
+
+
+def cover_of(rig, pair, cache, frame=None):
+    """Whether an outer layer covers a pair, so that no pull can end at it: in every touch of the search the one layer already lies more than 0.5 mm deep in
+    an outer layer of the other. Then also the start of a pull that leads through that outer layer to the inner shape. Kept on the disk beside the starts."""
+    own = starts_before(rig, pair, cache, frame)
+    text = json.dumps([rig.data["bones"], [c.row() for c in rig.capsules], rig.collide, COVER_POSES, ENCLOSED], sort_keys=True)
+    file = Path(cache) / f"covers-{hashlib.sha256(text.encode()).hexdigest()[:16]}" / f"{pair[0]}-{pair[1]}.json"
+    if file.exists():
+        return json.loads(file.read_text())
+    first, groups, out = frame or open_pose(rig), coordinates(rig, pair), {"covered": False, "why": "no layer of clothes lies around either of the two"}
+    apart = {other: min(CLEAR, -deep) for deep, other in nearest_pairs(rig, first)}
+    for a, b in (pair, pair[::-1]):
+        outer = outer_layers(rig, a, b)
+        if not outer:
+            continue
+        count, by, way, bare = 0, {}, None, None
+        for seed in (1, 2, 3):
+            for touching in touches(rig, pair, first, groups, seed, own["target"]):
+                deep = {layer: pair_depth(rig, touching, row_of(rig, a, layer)) for layer in outer}
+                met = [layer for layer, depth in deep.items() if depth > SOLVED]
+                if not met:
+                    bare = {layer: round(depth * 1000, 2) for layer, depth in deep.items()}
+                    break
+                count += 1
+                for layer in met:
+                    by[layer] = by.get(layer, 0) + 1
+                way = way or way_in(rig, pair, touching, apart, [row_of(rig, a, layer) for layer in outer])
+                if count >= COVER_POSES and way:
+                    break
+            if bare or count >= COVER_POSES and way:
+                break
+        why = f"{a} touches {b} in a pose where its depth in the outer layer is only {bare} mm" if bare else "the search finds no touch of the two" if not count else "" if way else f"no turn of one joint leads through {', '.join(outer)} to {b}"
+        out = {"covered": not why, "why": why, "mover": a, "inner": b, "by": by, "poses": count, "way": way}
+        if out["covered"]:
+            break
+    return keep_starts(file, out)
 
 
 def starts_before(rig, pair, cache=None, frame=None, pulls=True):
@@ -335,6 +401,35 @@ def drag_pair(bench, name, pair, rig=None, frame=None, holding="", moves_first=F
     return None, "; ".join(tried), own["reach"]
 
 
+def covered_pair(bench, name, pair):
+    """A pair that lies under clothes: what is wrong, and what covers it. A pull toward the inner shape has to stop at the outer layer and to name it."""
+    rig = bench.rig()
+    cover = cover_of(rig, pair, bench.cache)
+    if not cover["covered"]:
+        return f"and it is not covered either: {cover['why']}", ""
+    way, mover = cover["way"], cover["mover"]
+    text = f"{way['axis']}={way['degrees']:.1f}"
+    said = f"{mover} lies in {' or '.join(f'{layer} ({often})' for layer, often in cover['by'].items())} in all {cover['poses']} touches of {cover['inner']}"
+    bench.do("animation", name)
+    bench.rewrite(name, lambda data: write_pose(rig, way["start"], data, ""))
+    problem = show_start(bench, name, rig, way["start"], way["handle"], "turn")
+    if problem:
+        return problem, said
+    reply = bench.do("animation_turn", name, text)
+    named = [layer for layer in cover["by"] if reply["blocked_by"] == "contact" and names_layer(reply["blocked_reason"], mover) and names_layer(reply["blocked_reason"], layer)]
+    said += f". {way['handle']} {text} toward it: {reply['blocked_by'] or 'free'} '{reply['blocked_reason']}'"
+    if not named:
+        return f"the pull does not end at {' or '.join(cover['by'])}", said
+    clip = pose_clip(bench, name)
+    if not clip:
+        state = bench.editor.animation()
+        return f"depth not measured, the clip is open: {(state['issues'] or [own['text'] for own in state['faults']] or ['without a word'])[0]}", said
+    deep = Replay(rig, clip).crossings(rig.collide, SOLVED)
+    near, true = both_depths(rig, clip, row_of(rig, mover, named[0]))
+    said += f", {near:.2f} mm deep by ik.touch and {true:.2f} mm truly"
+    return f"the clip crosses: {'; '.join(told_depths(rig, clip, deep)[:3])}" if deep else "", said
+
+
 def start_miss(rig, clip, frame, handle, slack=1.5):
     """The joint that differs most between the pulled key and the pose that the driver wrote for it, apart from the limb that was pulled. A larger
     difference means that all that the driver knows about the start is about another pose. The spine of the solver differs by up to a degree from even shares."""
@@ -482,7 +577,7 @@ def every_pair(bench):
         raise Broken("no capsules for this body. Give the table of the preview program with --capsules")
     wanted = [pair for pair in rig.collide if not (bench.options.without_legs and any(kind_of(layer) in LEG for layer in pair))]
     pairs, limit = bench.mine(wanted), BOOK_BODY * rig.height
-    name, bad, apart, planted, lines = bench.add("c2"), {}, [], {}, []
+    name, bad, apart, covered, planted, lines = bench.add("c2"), {}, [], [], {}, []
     clean, folder = bench.solved(name), bench.out / f"c2-{bench.part[0]}"
     folder.mkdir(exist_ok=True)
 
@@ -492,10 +587,14 @@ def every_pair(bench):
         (folder / "pairs.txt").write_text("\n".join(lines) + "\n")
 
     for number, pair in enumerate(pairs):
-        label, problem, begin = " with ".join(pair), "", time.monotonic()
+        label, problem, begin, is_covered = " with ".join(pair), "", time.monotonic(), False
         found, how, reach = drag_pair(bench, name, pair, moves_first=number % 2 == 1)
         if reach <= SOLVED:
             apart.append(f"{label} ({-reach * 1000:.0f} mm)")
+        elif not found and starts_before(rig, pair, bench.cache)["way"] is None:
+            problem, how = covered_pair(bench, name, pair)
+            is_covered = not problem
+            problem = problem and f"no pull ended at this pair, {problem}. {how}"
         elif not found:
             problem = f"no pull ended at this pair. {how}"
         else:
@@ -527,20 +626,27 @@ def every_pair(bench):
         if depth > limit:
             planted[plant.write(copy, folder, f"c2_{pair[0]}_{pair[1]}")] = (label, pair, at, depth)
         else:
+            if is_covered:
+                problem, is_covered = f"covered, but no crossing of it can be planted, so nobody has shown that the gate sees it. {how}", False
             tell(f"      {label}: not planted. The deepest legal pose that the driver finds is {depth * 1000:.1f} mm, and the gate of a clip without a source starts at {limit * 1000:.1f} (GATE-14)")
         if problem:
             bad[label] = problem
-        tell(f"{'FAIL' if problem else 'APART' if reach <= SOLVED else 'PASS'} {label}, {time.monotonic() - begin:.0f} s: {problem or how}")
+        if is_covered:
+            covered.append(label)
+        tell(f"{'FAIL' if problem else 'APART' if reach <= SOLVED else 'COVERED' if is_covered else 'PASS'} {label}, {time.monotonic() - begin:.0f} s: {problem or how}")
     # The same gate as in the editor, on all copies at once. Row P3 lets the editor itself judge one pair of every class.
     said = gates_say(bench, list(planted))
     for path, (label, pair, at, depth) in planted.items():
         if not any(own["kind"] == "crossing" and {own["what"], own["with"]} == set(pair) and own["from"] - 0.02 <= at <= own["to"] + 0.02 for own in said[path.stem]):
             bad[label] = bad.get(label, "") + f" Planted {depth * 1000:.0f} mm at {at:.2f} s, and the gate says {brief(said[path.stem])}"
-    good = len(pairs) - len(bad)
+    covered = [label for label in covered if label not in bad]
+    good = len(pairs) - len(bad) - len(covered)
     tell(f"{len(planted)} planted copies judged by `gates`")
     for text in lines:
         bench.note(text)
     ends = f"{len(pairs)} pairs of this part, {len(rig.collide)} in all, " + (f"{len(rig.collide) - len(wanted)} WITH A LEG LEFT OUT by --without-legs" if len(wanted) < len(rig.collide) else "none skipped") + (f", {len(apart)} that no legal pose brings together: {', '.join(apart)}" if apart else "")
+    if covered:
+        ends += f", {len(covered)} COVERED, neither held nor failed: {', '.join(covered)}. In every touch of such a pair the clothes around it are met first, a pull stops at them, and the planted crossing of the inner pair is a FAIL"
     if bad:
         raise Wrong(f"{good} hold of {ends}. " + " | ".join(f"{label}: {text}" for label, text in list(bad.items())[:8]))
     return f"{ends}. No replay of a pulled clip crosses by more than 0.5 mm", "the pull stops with the pair named, at most 0.5 mm at every pose and between them, and the planted crossing is a FAIL"
@@ -915,7 +1021,9 @@ def keys_of_a_hold(thing, way):
     keys = []
     for moment, point in way:
         right = {"hand": "r", "to": f"{thing}.{point}", "elbow": [0.6, -0.8, 0.2]} if point else {"hand": "r", "free": True}
-        keys.append({"time": moment, "hands": [right, {"hand": "l", "free": True}], **({"pass": True} if point not in ("", "hold") else {})})
+        # The left elbow bends a little while the right hand holds, or the gate of the frozen limbs keeps the clip out of the game for its still arm.
+        bent = {"joints": [{"dof": "lowerarm_l.flex", "degrees": 35}]} if point == "hold" else {}
+        keys.append({"time": moment, "hands": [right, {"hand": "l", "free": True}], **bent, **({"pass": True} if point not in ("", "hold") else {})})
     held = [moment for moment, point in way if point == "hold"]
     return keys, held[0], held[-1]
 
