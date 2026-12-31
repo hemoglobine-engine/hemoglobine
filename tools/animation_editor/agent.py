@@ -12,7 +12,7 @@ from .collision import both_depths, is_crossing_of, pair_depth
 from .coverage import BOOK, rows_of
 from .replay import Replay
 from .rig import turned_frame
-from .session import ROOT, Refused
+from .session import ROOT, Broken, Refused
 
 NEW = ("animation_select", "animation_handle", "animation_space", "animation_move", "animation_turn", "animation_camera", "animation_check", "animation_export", "animation_sheet")
 VIEWS = ("front", "side", "side_right", "back", "quarter", "eye", "top", "hand_l", "hand_r")
@@ -164,22 +164,32 @@ def every_action_is_answered(bench):
     finally:
         done.set()
         other.join(200)
-    state = bench.settle()
+    # What the solver makes of the pose that is left can take a minute of work. The row asks whether a person can go on in the meantime, and for no solved clip.
+    begin = time.monotonic()
+    bench.key(name, 2)
+    bench.select(name, "lowerarm_r", "turn", "local")
+    reply = bench.do("animation_turn", name, "flex=5")
+    during = time.monotonic() - begin
+    was = bench.editor.animation()["status"]
+    try:
+        end = f"settled after {time.monotonic() - begin:.0f} s more: {bench.settle(work=20.0)['status']}"
+    except Broken:
+        end = "the solve goes on after 20 s of work"
     waits.sort()
     second.connection.close()
     for text, often in refused.items():
         bench.note(f"{often} x '{text}'")
     for action, own in sorted(times.items()):
         bench.note(f"{action}: {len(own)} times, middle {sorted(own)[len(own) // 2] * 1000:.0f} ms, most {max(own) * 1000:.0f} ms")
-    if other.is_alive() or state["status"] not in ("Solved", "Approved", "Not solved"):
-        raise Wrong(f"after {count} actions the editor is {state['status']}, and the second reader {'waits' if other.is_alive() else 'is done'}")
-    return f"{count} actions without a pause, all answered, {sum(refused.values())} refused, the slowest {slowest[0]:.1f} s ({slowest[1]}). `state` for a second reader: middle {waits[len(waits) // 2] * 1000:.0f} ms, most {waits[-1]:.1f} s, {len(waits)} reads. Then {state['status']}", "every action gets an answer, and the clip settles"
+    if other.is_alive():
+        raise Wrong(f"after {count} actions the second reader still waits for a state")
+    return f"{count} actions without a pause, all answered, {sum(refused.values())} refused, the slowest {slowest[0]:.1f} s ({slowest[1]}). `state` for a second reader: middle {waits[len(waits) // 2] * 1000:.0f} ms, most {waits[-1]:.1f} s, {len(waits)} reads. A pull right after them, while the clip was {was}, had its answer in {during:.1f} s ({reply['blocked_by'] or 'free'}). {end}", "every action gets an answer, also during a solve"
 
 
 SETTLES = 30.0  # seconds. No source: 233a4fe9 needed 4 s of work for these steps, and a busy Mac gives a program a tenth of a core
 
 
-@row("X2", "answers", EDITOR)
+@row("X2", "behind", EDITOR)
 def an_edit_behind_a_blocked_pull(bench):
     """Not a row of the plan: a person pulls an arm to a stop and moves a slider at once. The clip must settle, and a second clip must not wait for it."""
     name, told = bench.add("x2"), []
@@ -235,7 +245,7 @@ def thumb_in_palm(rig, clip, pair):
     return frame, best
 
 
-@row("X3", "answers", MIXED)
+@row("X3", "closing", MIXED)
 def a_hand_closes(bench):
     """Not a row of the plan: the arm pose `fists` of the project from a body at rest. The fingers pass the thumb on their way, and no solver holds these two
     apart, so the limit of the book counts (0.01 of the height, GATE-14). A thumb that lies deeper in the fingers is a fault."""

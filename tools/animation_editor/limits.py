@@ -223,9 +223,10 @@ def preview_is_the_game(bench):
 
 @row("L8", "gates", EDITOR)
 def no_fault_for_the_game(bench):
-    """The neck leans 30 degrees to the side in the file, where 18 is the limit. No foot moves by that and nothing touches, so this is the only fault."""
+    """The neck leans 30 degrees to the side in the file, where 18 is the limit. No foot moves by that and nothing touches. Both arms swing a little, or
+    the gate of the frozen limbs would name them first."""
     name = bench.add("l8")
-    bench.rewrite(name, lambda data: data["keys"][-1].update(joints=[{"dof": "neck_01.side", "degrees": 30}]))
+    bench.rewrite(name, lambda data: data["keys"][-1].update(joints=[{"dof": dof, "degrees": degrees} for dof, degrees in (("neck_01.side", 30), ("upperarm_l.flex", 12), ("upperarm_r.flex", 12))]))
     state = bench.settle()
     refused = bench.editor.refusal("animation_publish", name)
     given = bench.built(name).exists()

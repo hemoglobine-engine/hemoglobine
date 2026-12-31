@@ -12,8 +12,8 @@ import time
 
 from . import plant, shapes
 from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
-from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
-from .rig import Clip, Skeleton, add, back, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
+from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay
+from .rig import Clip, Skeleton, add, back, cross, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
 from .session import ROOT, Broken, Refused
 
 THROUGH = 0.10  # metres, plan 28 row C2
@@ -118,7 +118,7 @@ def coordinates(rig, pair):
 
 def pair_depth(rig, frame, pair, measure=shapes.depth):
     sides = [[c for c in rig.capsules if c.layer == layer] for layer in pair]
-    pose = rig.part_pose(frame, rig.above({c.bone for side in sides for c in side}))
+    pose = rig.part_pose(frame, rig.above({c.bone for side in sides for c in side if c.bone != shapes.WORLD}))
     own = [[(c, shapes.ends(rig, c, pose)) for c in side] for side in sides]
     return max(measure(p, pe, q, qe) for p, pe in own[0] for q, qe in own[1])
 
@@ -182,11 +182,14 @@ def way_in(rig, pair, frame, apart):
     return None
 
 
-def starts_before(rig, pair, cache=None, frame=None):
+def starts_before(rig, pair, cache=None, frame=None, pulls=True):
     """The start of a pull that meets this pair before any other, a pose in which the two layers lie deep in each other, and how deep a legal pose brings
     them. The depth is below zero when no pose of the search brings them together.
 
-    A search takes from seconds to minutes, so its answer stays on the disk for this rig and these shapes."""
+    A search takes from seconds to minutes, so its answer stays on the disk for this rig and these shapes. Without `pulls` it ends with the deepest pose,
+    which is enough to plant a crossing, and that is not kept."""
+    if tuple(pair) not in {tuple(own) for own in rig.collide}:
+        raise Broken(f"{pair} is no row of the matrix, or its two layers stand in the other order")  # the search would then find itself in the way
     text = json.dumps([rig.data["bones"], [c.row() for c in rig.capsules], rig.collide, "chain", TRIES, CLEAR, BACK, ON, plant.DEEP, *([frame] if frame else [])], sort_keys=True)
     file = cache and Path(cache) / f"starts-{hashlib.sha256(text.encode()).hexdigest()[:16]}" / f"{pair[0]}-{pair[1]}.json"
     if file and file.exists():
@@ -216,6 +219,8 @@ def starts_before(rig, pair, cache=None, frame=None):
             out["reach"], out["target"] = depth, target if depth > SOLVED else None
         if out["target"]:
             break
+    if not pulls:
+        return out
     if out["target"]:
         for seed in (1, 2, 3):  # other random poses when the first ones give no way
             for touching in light_touches(rig, pair, first, apart, groups, seed):
@@ -278,7 +283,7 @@ def write_pose(rig, frame, data, holding=""):
 
 def plant_pair(bench, clip, pair):
     """The crossing of a pair in a copy of a clip, from the pose that the search for the pulls has found."""
-    own = starts_before(bench.rig(), pair, bench.cache)
+    own = starts_before(bench.rig(), pair, bench.cache, pulls=False)
     return plant.crossing(bench.rig(), clip, pair, known=(own["target"], own["reach"]) if own["target"] else (clip.frames[0], own["reach"]))
 
 
@@ -699,6 +704,20 @@ def fixed(rig, layer, a, b, radius):
     return shapes.Capsule(rig.bones[0].name, layer, sub(a, rest), sub(b, rest), radius, radius)
 
 
+def scene_shapes(rig, thing, shape, at, hangs=True):
+    """The shape of a thing of a scene. It hangs with the hanging body, and beside a standing one it stands in the world."""
+    a, b = add(at, tuple(shape["from"])), add(at, tuple(shape["to"]))
+    if not hangs:
+        moved, bone = (lambda p: p), shapes.WORLD
+    else:
+        moved, bone = (lambda p: sub(p, rig.bones[0].rest)), rig.bones[0].name
+    if not shape.get("flat"):
+        return shapes.Capsule(bone, thing, moved(a), moved(b), shape["radius"], shape["radius"])
+    along, flat = sub(b, a), tuple(shape["flat"])
+    across = scale(unit(cross(flat, along)), shape["radius"])
+    return shapes.box(bone, thing, moved(lerp(a, b, 0.5)), [abs(x) / 2 + abs(y) + abs(z) for x, y, z in zip(along, flat, across)])
+
+
 def ground(rig):
     """The flat ground as a ball of a kilometre, which is 0.5 mm lower a metre away from the body. It lies `HANGS` under the soles."""
     level = -HANGS
@@ -717,10 +736,18 @@ def prop_on_hand(bench, prop, frame):
         data["held"] = [{"prop": prop, "hand": "r", "grip": grip}]
     bench.rewrite(name, change)
     clip = bench.solved(name)
-    held = clip.head["held"][0]
-    turn = tuple(held["turn"]) if len(held["turn"]) == 4 else (0.0, 0.0, 0.0, 1.0)
-    parts = Prop(bench.assets / "props" / f"{prop}.json").parts
-    return name, clip, [shapes.Capsule("hand_r", prop, add(tuple(held["at"]), turned(turn, a)), add(tuple(held["at"]), turned(turn, b)), r, r) for a, b, r in parts]
+    # A rifle brings its magazine along as a prop of its own.
+    out = []
+    for held in clip.head["held"]:
+        turn, at = tuple(held["turn"]) if len(held["turn"]) == 4 else (0.0, 0.0, 0.0, 1.0), tuple(held["at"])
+        out += [shapes.Capsule("hand_r", held["prop"], add(at, turned(turn, a)), add(at, turned(turn, b)), r, r) for a, b, r in Prop(bench.assets / "props" / f"{held['prop']}.json").parts]
+    return name, clip, out
+
+
+def closed_hand(rig, frame, clip):
+    """The pose with the fingers of the right hand as the grip has closed them."""
+    solved = clip.at(clip.duration)[0]
+    return [solved[d] if rig.bones[bone].group == "fingers" and rig.bones[bone].name.endswith("_r") else frame[d] for d, (bone, *_) in enumerate(rig.dofs)]
 
 
 def clear_hold(rig, frame):
@@ -778,8 +805,9 @@ def held_things(bench):
     name, clip, capsules = prop_on_hand(bench, prop, frame)
     # Only the hand that holds it is left out.
     layers = [layer for layer in body.layers if layer not in ("hand_r", "fingers_r", "thumb_r")] + ["floor"]
-    rig = with_shapes(body, [*capsules, ground(body)], [*body.collide, *((prop, layer) for layer in layers)], [prop, "floor"])
-    frame = clear_hold(rig, frame)
+    parts = list(dict.fromkeys(own.layer for own in capsules))
+    rig = with_shapes(body, [*capsules, ground(body)], [*body.collide, *((part, layer) for part in parts for layer in layers)], [*parts, "floor"])
+    frame = clear_hold(rig, closed_hand(body, frame, clip))
     near = [(round(deep * 1000, 1), pair) for deep, pair in nearest_pairs(rig, frame) if deep > -SOLVER_MARGIN]
     if near:
         raise Broken(f"no pose of the right arm keeps the {prop} away from the body: {near[:4]}")
@@ -806,15 +834,16 @@ def plant_prop(rig, clip):
     return "in the chest"
 
 
-@row("C6", "scene", MIXED, parts=2)
+@row("C6", "scene", MIXED, parts=3)
 def things_of_the_scene(bench):
     """A box or a bar in front of the body. A box of a scene has the form of a flat part of a prop."""
+    if bench.part[0] == 3:
+        return hand_on_a_thing(bench)
     thing = ("box", "bar")[bench.part[0] - 1]
     shape = {"box": {"from": [0.0, 0.0, 0.1], "to": [0.0, 0.0, -0.1], "radius": 0.15, "flat": [0.0, 0.1, 0.0]}, "bar": {"from": [-0.3, 0.0, 0.0], "to": [0.3, 0.0, 0.0], "radius": 0.02}}[thing]
-    at = (0.0, 1.15, -0.5)  # in front of the chest, where a bent trunk and both hands come. No source
+    at = (0.0, 1.3, -0.35)  # in front of the chest, where a bent trunk and both hands come. No source
     body = bench.rig()
-    sticks = box_sticks(shape) if shape.get("flat") else [(tuple(shape["from"]), tuple(shape["to"]), shape["radius"])]
-    capsules = [fixed(body, thing, add(at, a), add(at, b), r) for a, b, r in sticks]
+    capsules = [scene_shapes(body, thing, shape, at)]
     frame, bad, told = open_pose(body), [], []
     name = bench.add(f"c6{thing}")
 
@@ -822,14 +851,15 @@ def things_of_the_scene(bench):
         data["scene"] = [{"name": thing, "at": [at[0], round(at[1] + HANGS, 4), at[2]], "points": [], "shapes": [shape]}]
     bench.rewrite(name, scene)
     rig = with_shapes(body, capsules, [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
-    wrong, right = pull_things(bench, name, rig, [("fingers_r", thing), ("lowerarm_l", thing), ("torso", thing), ("head", thing), ("foot_l", thing)], frame, "")
+    wrong, right = pull_things(bench, name, rig, [(thing, layer) for layer in ("fingers_r", "lowerarm_l", "torso", "head", "foot_l")], frame, "")
     bad, told = bad + wrong, told + right
     # A prop in the hand against the same thing.
     for text, degrees in (("upperarm_r.flex", 45), ("upperarm_r.side", 45), ("lowerarm_r.flex", 40)):
         frame[body.dof[text]] = math.radians(degrees)
     held, clip, prop = prop_on_hand(bench, "shovel", frame)
+    frame = closed_hand(body, frame, clip)
     bench.rewrite(held, scene)
-    rig = with_shapes(body, [*prop, *capsules], [*body.collide, ("shovel", thing)], ["shovel", thing])
+    rig = with_shapes(body, [*prop, *capsules], [*body.collide, *((thing, layer) for layer in body.layers), ("shovel", thing)], ["shovel", thing])
     if max(deep for deep, _ in nearest_pairs(rig, frame)) > 0:
         raise Broken(f"the shovel touches the {thing} where the pull starts")
     wrong, right = pull_things(bench, held, rig, [("shovel", thing)], frame, "r")
@@ -837,6 +867,48 @@ def things_of_the_scene(bench):
     if bad:
         raise Wrong(f"{thing}: {len(told)} hold ({', '.join(told)}). " + " | ".join(bad))
     return f"{thing}: " + ", ".join(told) + " (by ik.touch / truly)", "as C2, against a box and a bar, with a hand, the trunk and a prop"
+
+
+# What the right hand of a standing body holds: a bar that it closes around, and the face of a box that it lies flat on. `at` is the point of the thing.
+HOLDS = {"bar": ({"from": [-0.15, 0.0, 0.0], "to": [0.15, 0.0, 0.0], "radius": 0.016}, {"name": "hold", "at": [0.0, 0.0, 0.0], "along": [1.0, 0.0, 0.0], "thickness": 0.032}, (0.25, 1.1, -0.42)),
+         "box": ({"from": [0.0, 0.0, 0.05], "to": [0.0, 0.0, -0.05], "radius": 0.1, "flat": [0.0, 0.1, 0.0]}, {"name": "hold", "at": [0.0, 0.0, 0.1], "out": [0.0, 0.0, 1.0]}, (0.25, 1.2, -0.55))}  # places in front of the right shoulder, no source
+
+
+FINGER_IN_THING = 0.002  # metres, GATE-34
+
+
+def hand_on_a_thing(bench):
+    """A hand goes from the side of a standing body to a thing, stays on it and lets it go. While it holds the thing it may touch it, before and after that
+    not, and nothing else of the body may ever."""
+    body, bad, told = bench.rig(), [], []
+    for thing, (shape, point, at) in HOLDS.items():
+        name = bench.add(f"c6hold{thing}")
+        hold = [{"hand": "r", "to": f"{thing}.hold"}]
+        bench.rewrite(name, lambda data: data.update(scene=[{"name": thing, "at": list(at), "points": [point], "shapes": [shape]}],
+                                                     keys=[{"time": 0.0}, {"time": 0.8, "hands": hold}, {"time": 1.4, "hands": hold}, {"time": 2.2, "hands": [{"hand": "r", "free": True}]}]))
+        clip = pose_clip(bench, name)
+        if not clip:
+            state = bench.settle()
+            bad.append(f"{thing}: the clip is open: {'; '.join((state['issues'] or [f['text'] for f in state['faults']] or [state['error'] or 'without a word'])[:3])}")
+            continue
+        rig = with_shapes(body, [scene_shapes(body, thing, shape, at, hangs=False)], [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
+        found = Replay(rig, clip).crossings(rig.collide, SOLVED)
+        own_hand = {"hand_r", "fingers_r", "thumb_r"}
+        touch = [own for own in found if thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]
+        # A finger lies at most 2 mm in a thing in any frame (GATE-34). For the palm the book has no number, so its depth is told.
+        fingers = [own for own in touch if "hand_r" not in (own["what"], own["with"]) and own["value"] > FINGER_IN_THING]
+        others = [own for own in found if own not in touch or own["to"] < 0.8 or own["from"] > 1.4] + fingers
+        off = max(min(-pair_depth(rig, clip.at(time)[0], (thing, layer)) for layer in own_hand) for time in (0.8, 1.1, 1.4))
+        said = f"{thing}: the hand is {max(off, 0) * 1000:.1f} mm from it while it holds it" + "".join(f", {own['what']} with {own['with']} {own['value'] * 1000:.1f} mm from {own['from']:.2f} s to {own['to']:.2f} s" for own in touch)
+        if others:
+            bad.append(f"{said}, and wrong: {brief(others)}")
+        elif off > SOLVER_MARGIN + 0.001:
+            bad.append(f"{said}, so it holds nothing")
+        else:
+            told.append(said)
+    if bad:
+        raise Wrong(f"{len(told)} hold ({'; '.join(told)}). " + " | ".join(bad))
+    return "; ".join(told), "the hand reaches the thing, and nothing else goes into it at any moment"
 
 
 @row("C7", "repeat", MIXED)
