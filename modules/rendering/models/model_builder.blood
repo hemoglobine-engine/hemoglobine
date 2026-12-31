@@ -1,0 +1,91 @@
+namespace models
+
+// A model with one level of detail and flat sides. Each three points are a triangle that turns clockwise, seen from outside.
+// `share` is that of `Model.decode`: the model ends at its longest side divided by it.
+pub fn Model.from_triangles(name: str, triangles: [math.Vec3], share: f32 = 1.0) -> Model {
+    let (low, high) = compute_bounds(triangles)
+    let center = low.add(high).scale(0.5)
+    let span = high.sub(low)
+    let lod_end = std.f32.max(span.x, std.f32.max(span.y, span.z)) / share
+    let vertices: Vec<u32> = Vec.with_capacity(triangles.len() * VERTEX_STRIDE)
+    let indices: Vec<u32> = Vec.with_capacity(triangles.len())
+    for t in 0..triangles.len() / 3 {
+        let (a, b, c) = (triangles[t * 3], triangles[t * 3 + 1], triangles[t * 3 + 2])
+        let normal = pack_vertex_normal(c.sub(a).cross(b.sub(a)).normalize_or_zero())
+        for point in [a, b, c] {
+            indices.push((vertices.len() / VERTEX_STRIDE).to_u32())
+            let local = point.sub(center)
+            for word in [local.x.to_bits(), local.y.to_bits(), local.z.to_bits(), normal, 0, 0, 0, pack_half2x16(-center.x, -center.y), pack_half2x16(-center.z, lod_end)] { vertices.push(word) }
+        }
+    }
+    let index_count = indices.len()
+    Model {
+        name: name.clone(), bounds_min: low, bounds_max: high, center, lod_end, vertices: move vertices, indices: move indices, lods: [Lod { start: 0.0, first_index: 0, index_count }], shadow_lod: .None
+        lines: [], panes: [], pieces: [], tints: [], part_names: []
+    }
+}
+
+// A model of lines alone. Each two points are the ends of a line.
+pub fn Model.from_lines(name: str, ends: [math.Vec3], width: f32, lod_end: f32) -> Model {
+    let (low, high) = compute_bounds(ends)
+    let center = low.add(high).scale(0.5)
+    Model {
+        name: name.clone(), bounds_min: low, bounds_max: high, center, lod_end, vertices: [], indices: [], lods: [Lod { start: 0.0, first_index: 0, index_count: 0 }], shadow_lod: .None
+        lines: [LodLine { start: ends[k * 2].sub(center), end: ends[k * 2 + 1].sub(center), width, lod_start: 0.0, lod_end } for k in 0..ends.len() / 2], panes: [], pieces: [], tints: [], part_names: []
+    }
+}
+
+priv fn pack_vertex_normal(normal: math.Vec3) -> u32 { pack_signed(normal.x, 127.0) & 255 | (pack_signed(normal.y, 127.0) & 255) << 8 | (pack_signed(normal.z, 127.0) & 255) << 16 }
+
+priv fn unpack_signed8(word: u32) -> f32 {
+    let value = (word & 255).to_i32()
+    (if value > 127 { value - 256 } else { value }).to_f32() / 127.0
+}
+
+// As it is stored, so its length differs a little from 1.
+pub fn vertex_normal(vertices: [u32], i: u32) -> math.Vec3 {
+    let word = vertices[i.to_u64() * VERTEX_STRIDE + 3]
+    math.Vec3.new(unpack_signed8(word), unpack_signed8(word >> 8), unpack_signed8(word >> 16))
+}
+
+// Cuts each triangle into four until no edge is longer than `longest`, so that a shader can bend the model. A new vertex lies in the middle of an edge and takes the rest from the first end.
+pub fn Model.split_edges(mut model: Model, longest: f32) {
+    let side: f32 = 0.0
+    for k in 0..model.indices.len() {
+        let next = if k % 3 == 2 { k - 2 } else { k + 1 }
+        side = std.f32.max(side, vertex_position(model.vertices, model.indices[k]).sub(vertex_position(model.vertices, model.indices[next])).length())
+    }
+    while side > longest {
+        side = side / 2.0
+        let indices: Vec<u32> = Vec.with_capacity(model.indices.len() * 4)
+        for k in 0..model.indices.len() / 3 {
+            let (a, b, c) = (model.indices[k * 3], model.indices[k * 3 + 1], model.indices[k * 3 + 2])
+            let ab = model.add_midpoint(a, b)
+            let bc = model.add_midpoint(b, c)
+            let ca = model.add_midpoint(c, a)
+            for i in [a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca] { indices.push(i) }
+        }
+        model.indices = move indices
+        for lod in mut model.lods { lod = lod.quadrupled() }
+        if model.shadow_lod is .Some(cast) { model.shadow_lod = .Some(cast.quadrupled()) }
+        for range in mut model.texture_ranges { range = TextureRange { texture: range.texture, first_index: range.first_index * 4, index_count: range.index_count * 4 } }
+        for range in mut model.material_ranges { range = MaterialRange { material: range.material, first_index: range.first_index * 4, index_count: range.index_count * 4 } }
+    }
+}
+
+priv fn Lod.quadrupled(lod: Lod) -> Lod { Lod { start: lod.start, first_index: lod.first_index * 4, index_count: lod.index_count * 4 } }
+
+priv fn Model.add_midpoint(mut model: Model, a: u32, b: u32) -> u32 {
+    let middle = vertex_position(model.vertices, a).add(vertex_position(model.vertices, b)).scale(0.5)
+    let (first, second) = (a.to_u64(), b.to_u64())
+    let added = model.vertex_count().to_u32()
+    for x in [middle.x, middle.y, middle.z] { model.vertices.push(x.to_bits()) }
+    for w in 3..VERTEX_STRIDE { model.vertices.push(model.vertices[first * VERTEX_STRIDE + w]) }
+    if model.tints.len() > 0 { model.tints.push(model.tints[first]) }
+    for w in 0..2 {
+        if model.tangent_frames.len() > 0 { model.tangent_frames.push(model.tangent_frames[first * 2 + w]) }
+        if model.texture_coordinates.len() > 0 { model.texture_coordinates.push((model.texture_coordinates[first * 2 + w] + model.texture_coordinates[second * 2 + w]) * 0.5) }
+        if model.second_texture_coordinates.len() > 0 { model.second_texture_coordinates.push((model.second_texture_coordinates[first * 2 + w] + model.second_texture_coordinates[second * 2 + w]) * 0.5) }
+    }
+    added
+}

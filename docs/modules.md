@@ -40,7 +40,7 @@ A group holds modules of one subject. It says nothing about which module may use
 | `modules/battle/` | `combat`, `waves`, `traps`, `turns`, `command_queue`, `fog_of_war`, `fog_of_war_view`, `scope`, `scope_view` |
 | `modules/survival/` | `health`, `needs`, `stats`, `rest`, `status_effects` |
 | `modules/items/` | `inventory`, `item_condition`, `dropped_items`, `loot`, `crafting`, `gathering`, `interaction` |
-| `modules/story/` | `dialogue`, `dialogue_editor`, `quests`, `barks`, `journal`, `thoughts`, `map`, `cutscenes` |
+| `modules/story/` | `dialogue`, `dialogue_editor`, `talks`, `quests`, `barks`, `journal`, `thoughts`, `map`, `cutscenes` |
 
 ## Tables
 
