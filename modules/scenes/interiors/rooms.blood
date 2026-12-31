@@ -1,0 +1,250 @@
+namespace interiors
+
+// What a solid of a room is, so that the game can give it an owner, a material and hit points.
+// A wall names the building and its face or its number among the inner walls, and furniture its number in `Interiors.furniture`.
+@derive(Copy, Eq) pub enum RoomPart { OuterWall(u64, u32), InnerWall(u64, u32), Furniture(u64), StairRail, StairBlock, StairFoot, DeckRail, TunnelWall }
+
+pub struct RoomSolid { pub solid: collision.Collider, pub part: RoomPart }
+
+pub struct RoomStyle {
+    // An outer wall breaks in pieces of about this length.
+    pub wall_piece_length: f32 = 1.5
+    pub outer_wall_thickness: f32 = 0.2
+    pub inner_wall_half_thickness: f32 = 0.0625
+    // How far the walls reach into the ground, so that no gap opens on a slope.
+    pub foundation_depth: f32 = 1.5
+    pub least_furniture_height: f32 = 0.35
+}
+
+// Three flights of stairs around a square tower, up to a deck with a rail. Lengths count from the middle of the tower.
+@derive(Copy) pub struct StairTower {
+    pub deck_height: f32
+    pub deck_half_width: f32
+    pub stair_outer_edge: f32
+    pub stair_start: f32
+    pub rail_half_thickness: f32 = 0.05
+}
+
+// No source: walls that differ by less than this have the same number of pieces.
+priv const PIECE_ROUNDING: f32 = 160.0
+priv const SHORTEST_PIECE: f32 = 0.03
+priv const JOINT_REACH: f32 = 1.0e-3
+priv const BUILDING_MARGIN: f32 = 4.0
+priv const TOWER_RADIUS: f32 = 8.6
+priv const TUNNEL_WALL_HALF: f32 = 0.15
+priv const FLIGHT_PIECES: u64 = 10
+priv const NOWHERE: f32 = 1.0e9
+
+priv fn vec2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+priv fn flat(p: math.Vec3) -> math.Vec2 { vec2(p.x, p.z) }
+
+priv fn join_with_last(mut out: Vec<RoomSolid>, mut solid: collision.Collider) {
+    solid.joint_flags = collision.JOINED_PREVIOUS
+    let i = out.len() - 1
+    out[i].solid.joint_flags = out[i].solid.joint_flags | collision.JOINED_NEXT
+}
+
+// The point of a wall of the plan: 0 is at -z, 1 at +x, 2 at +z and 3 at -x.
+priv fn wall_point(wall: u64, half: math.Vec2, along: f32) -> math.Vec2 { match wall { 0 => vec2(along, -half.y), 2 => vec2(along, half.y), 1 => vec2(half.x, along), _ => vec2(-half.x, along) } }
+priv fn wall_normal(wall: u64) -> math.Vec2 { match wall { 0 => vec2(0.0, -1.0), 2 => vec2(0.0, 1.0), 1 => vec2(1.0, 0.0), _ => vec2(-1.0, 0.0) } }
+
+// The room of one building with its floors, openings and door, and the solids of its walls and furniture.
+pub fn Interiors.build_room(interiors: Interiors, buildings: [world_builder.Building], n: u64, style: RoomStyle, mut out: Vec<RoomSolid>) -> collision.Structure {
+    let building: view world_builder.Building = buildings[n]
+    let plan: view house_generator.Plan = interiors.houses[n].plan
+    let half = vec2(building.length, building.width).scale(0.5)
+    let room = collision.Structure.new(building.id, building.center, building.x_axis, half.length() + BUILDING_MARGIN)
+    room.is_walled = true
+    room.half_size = half
+    room.floor_height = interiors.houses[n].floor_height
+    for floor in building.floors {
+        let plate = collision.FloorPlate { min: vec2(floor[0], floor[1]), max: vec2(floor[2], floor[3]), height: building.ground_height + floor[4], slope: math.Vec2.ZERO }
+        room.radius = std.f32.max(room.radius, std.f32.max(plate.min.length(), plate.max.length()) + 1.0)
+        room.floor_plates.push(plate)
+    }
+    room.min = vec2(plan.interior.x0.to_f32(), plan.interior.y0.to_f32())
+    room.max = vec2(plan.interior.x1.to_f32(), plan.interior.y1.to_f32())
+    let foot = building.ground_height - style.foundation_depth
+    let height = building.height + style.foundation_depth
+    add_outer_walls(mut room, mut out, plan, n, style, foot, height)
+    add_openings(mut room, plan, building.ground_height)
+    interiors.add_inner_walls(mut room, mut out, n, style, foot, height)
+    interiors.add_furniture(room, mut out, building, n, style)
+    room
+}
+
+priv fn add_outer_walls(mut room: collision.Structure, mut out: Vec<RoomSolid>, plan: house_generator.Plan, n: u64, style: RoomStyle, foot: f32, height: f32) {
+    let half = room.half_size
+    let thickness = style.outer_wall_thickness
+    let corners = [half.neg(), vec2(half.x, -half.y), half, vec2(-half.x, half.y)]
+    for wall in 0..4 {
+        let from = corners[wall]
+        let whole = corners[(wall + 1) % 4].sub(from)
+        let length = whole.length()
+        let along = whole.scale(1.0 / length)
+        let normal = vec2(along.y, -along.x)
+        let gap: (f32, f32) = (NOWHERE, NOWHERE)
+        if plan.door is .Some(door) { if door.wall == wall {
+            let a = wall_point(wall, half, door.start.to_f32()).sub(from).dot(along)
+            let b = wall_point(wall, half, door.end.to_f32()).sub(from).dot(along)
+            gap = (std.f32.min(a, b) - thickness * 0.5, std.f32.max(a, b) + thickness * 0.5)
+        } }
+        let count = std.f32.max(std.f32.ceil((length * PIECE_ROUNDING).round() / PIECE_ROUNDING / style.wall_piece_length - 1.0e-4), 1.0)
+        let last: f32 = -1.0
+        for piece in 0..count.to_u64() {
+            let start = length * piece.to_f32() / count
+            let end = length * (piece + 1).to_f32() / count
+            let face = room.wall_faces.len().to_u32()
+            room.wall_faces.push(collision.WallFace { start: from.add(along.scale(start)), end: from.add(along.scale(end)), normal })
+            for (a, b) in [(start, std.f32.min(end, gap.0)), (std.f32.max(start, gap.1), end)] {
+                if b - a < SHORTEST_PIECE { continue }
+                let middle = from.sub(normal.scale(thickness * 0.5))
+                let solid = collision.Collider.wall(room.to_world(middle.add(along.scale(a))), room.to_world(middle.add(along.scale(b))), thickness * 0.5, foot, height)
+                solid.has_openings = true
+                if (a - last).abs() < JOINT_REACH { join_with_last(mut out, mut solid) }
+                last = b
+                out.push(RoomSolid { solid, part: .OuterWall(n, face) })
+            }
+        }
+    }
+}
+
+priv fn add_openings(mut room: collision.Structure, plan: house_generator.Plan, ground: f32) {
+    for opening in plan.openings {
+        let (a, b) = (opening.start.to_f32(), opening.end.to_f32())
+        let (start, end) = (wall_point(opening.wall, room.half_size, a), wall_point(opening.wall, room.half_size, b))
+        let is_entrance = opening.is_door && room.door is .None
+        room.openings.push(collision.WallOpening { start, end, bottom: ground + opening.bottom.to_f32(), top: ground + opening.top.to_f32(), is_door: is_entrance })
+        if !is_entrance { continue }
+        let middle = start.add(end).scale(0.5)
+        let outward = wall_normal(opening.wall)
+        let center = room.to_world(middle)
+        room.door = .Some(collision.Doorway { start: room.to_world(start), end: room.to_world(end), center, outward: room.to_world(middle.add(outward)).sub(center), half_width: (b - a) * 0.5, wall_index: opening.wall })
+        room.passages.push(collision.Passage { inside: room.to_world(middle.sub(outward.scale(0.75))), outside: room.to_world(middle.add(outward.scale(collision.DOORSTEP_LENGTH))) })
+    }
+}
+
+priv fn Interiors.add_inner_walls(interiors: Interiors, mut room: collision.Structure, mut out: Vec<RoomSolid>, n: u64, style: RoomStyle, foot: f32, height: f32) {
+    let last = vec2(NOWHERE, 0.0)
+    for panel in interiors.partitions {
+        if panel.building.to_u64() != n { continue }
+        let (start, end) = (panel.start, panel.end)
+        let solid = collision.Collider.wall(room.to_world(start), room.to_world(end), style.inner_wall_half_thickness, foot, height)
+        if start.distance(last) < JOINT_REACH { join_with_last(mut out, mut solid) }
+        last = end
+        out.push(RoomSolid { solid, part: .InnerWall(n, room.walls.len().to_u32()) })
+        room.walls.push((start, end))
+    }
+}
+
+priv fn Interiors.add_furniture(interiors: Interiors, room: collision.Structure, mut out: Vec<RoomSolid>, building: world_builder.Building, n: u64, style: RoomStyle) {
+    let first: u64 = 0
+    for k in 0..n { first += interiors.houses[k].plan.furniture.len() }
+    let plan: view house_generator.Plan = interiors.houses[n].plan
+    for i in 0..plan.furniture.len() {
+        let piece = plan.furniture[i]
+        if !piece.solid { continue }
+        let (length, depth) = (piece.length.to_f32(), piece.depth.to_f32())
+        let radius = std.f32.min(length, depth) * 0.5
+        let (sin, cos) = std.f32.sin_cos(building.angle() + piece.angle.to_f32())
+        let solid = collision.Collider {
+            center: room.to_world(vec2(piece.x.to_f32(), piece.y.to_f32())), axis: vec2(cos, sin), half_size: vec2(length * 0.5 - radius, depth * 0.5 - radius), radius
+            bottom: room.floor_height - 0.2, top: room.floor_height + std.f32.max(piece.height.to_f32(), style.least_furniture_height)
+        }
+        out.push(RoomSolid { solid, part: .Furniture(first + i) })
+    }
+}
+
+priv fn turn_flight(flight: u64, p: math.Vec2) -> math.Vec2 { match flight { 0 => p, 1 => vec2(p.y, -p.x), _ => p.neg() } }
+
+// The stairs, the landings and the deck of a tower. `StairFoot` fills the space below the first flight for the search of ways.
+pub fn build_tower_room(cover: world_builder.RoofCover, tower: StairTower, mut out: Vec<RoomSolid>) -> collision.Structure {
+    let (sin, cos) = std.f32.sin_cos(cover.angle)
+    let axis = vec2(cos, sin)
+    let deck = cover.height
+    let room = collision.Structure.new(cover.id, cover.center, axis, TOWER_RADIUS)
+    let (half_width, edge, begin) = (tower.deck_half_width, tower.stair_outer_edge, tower.stair_start)
+    let foot = deck - tower.deck_height
+    let step = tower.deck_height / 3.0
+    let length = half_width - begin
+    let rail = edge - 0.0625
+    let thickness = tower.rail_half_thickness
+    for flight in 0..3 {
+        let y = foot + step * flight.to_f32()
+        let a = turn_flight(flight, vec2(begin, half_width))
+        let b = turn_flight(flight, vec2(half_width, edge))
+        room.floor_plates.push(collision.FloorPlate { min: a.min(b), max: a.max(b), height: y + step * 0.5, slope: turn_flight(flight, vec2(step / length, 0.0)) })
+        let a = turn_flight(flight, vec2(half_width, -begin))
+        let b = turn_flight(flight, vec2(edge, edge))
+        room.floor_plates.push(collision.FloorPlate { min: a.min(b), max: a.max(b), height: y + step, slope: math.Vec2.ZERO })
+        let from = if flight == 0 { begin } else { -rail }
+        for i in 0..FLIGHT_PIECES {
+            let x0 = from + (rail - from) * i.to_f32() / FLIGHT_PIECES.to_f32()
+            let x1 = from + (rail - from) * (i + 1).to_f32() / FLIGHT_PIECES.to_f32()
+            let level = y + step * std.f32.clamp((x0 - begin) / length, 0.0, 1.0)
+            out.push(RoomSolid { solid: collision.Collider.wall(room.to_world(turn_flight(flight, vec2(x0, rail))), room.to_world(turn_flight(flight, vec2(x1, rail))), thickness, level - 0.2, 1.8), part: .StairRail })
+            if flight != 0 { continue }
+            let block = collision.Collider.box(room.to_world(vec2((x0 + x1) * 0.5, (half_width + edge) * 0.5 - 0.5)), geometry.angle_from_direction(axis), x1 - x0, edge - half_width + 1.0, foot - 1.0, level - foot + 0.8)
+            out.push(RoomSolid { solid: block, part: .StairBlock })
+        }
+    }
+    out.push(RoomSolid { solid: collision.Collider.wall(room.to_world(turn_flight(2, vec2(rail, rail))), room.to_world(turn_flight(2, vec2(rail, -begin))), thickness, deck - 0.2, 1.2), part: .DeckRail })
+    out.push(RoomSolid { solid: collision.Collider.wall(room.to_world(turn_flight(2, vec2(rail, -begin))), room.to_world(turn_flight(2, vec2(half_width, -begin))), thickness, deck - 0.2, 1.2), part: .DeckRail })
+    room.floor_plates.push(collision.FloorPlate { min: vec2(-half_width, -half_width), max: vec2(half_width, half_width), height: deck, slope: math.Vec2.ZERO })
+    out.push(RoomSolid {
+        solid: collision.Collider.box(room.to_world(vec2((begin + half_width) * 0.5, (half_width + edge) * 0.5)), geometry.angle_from_direction(axis), length, edge - half_width, foot - 1.0, 3.0), part: .StairFoot
+    })
+    let middle = (half_width + edge) * 0.5
+    room.apron = .Some(collision.FloorPlate { min: vec2(begin - 1.0, half_width), max: vec2(begin, edge), height: room.floor_plates[0].height_at(vec2(begin, half_width)), slope: math.Vec2.ZERO })
+    room.passages.push(collision.Passage { inside: room.to_world(vec2(begin + 0.4, middle)), outside: room.to_world(vec2(begin - 0.9, middle)) })
+    room.floor_height = deck
+    room
+}
+
+// A roof without walls, such as that of a dugout.
+pub fn build_shelter_room(cover: world_builder.RoofCover) -> collision.Structure {
+    let (sin, cos) = std.f32.sin_cos(cover.angle)
+    let room = collision.Structure.new(cover.id, cover.center, vec2(cos, sin), cover.half_extents.length())
+    room.half_size = cover.half_extents
+    room.floor_height = cover.height
+    room
+}
+
+// The tube of a tunnel with a way out at both ends, and its two walls.
+pub fn build_tunnel_room(tunnel: world_builder.Tunnel, profile: collision.TunnelProfile, mut out: Vec<RoomSolid>) -> collision.Structure {
+    let count = tunnel.path.len()
+    let middle = flat(tunnel.path[0]).add(flat(tunnel.path[count - 1])).scale(0.5)
+    let room = collision.Structure.new(tunnel.id, middle, math.Vec2.X, 0.0)
+    let points: Vec<math.Vec3> = []
+    for e in 0..2 {
+        let mouth = if e == 0 { tunnel.path[0] } else { tunnel.path[count - 1] }
+        let next = if e == 0 { tunnel.path[1] } else { tunnel.path[count - 2] }
+        let outward = flat(mouth).sub(flat(next)).normalize_or_zero()
+        let end = mouth.add(math.Vec3.new(outward.x, 0.0, outward.y).scale(profile.mouth_length))
+        if e == 0 {
+            points.push(end)
+            for p in tunnel.path { points.push(p) }
+        } else { points.push(end) }
+        room.passages.push(collision.Passage { inside: flat(mouth), outside: flat(end) })
+    }
+    for p in points { room.radius = std.f32.max(room.radius, flat(p).distance(middle) + tunnel.half_width + 1.0) }
+    for i in 0..count - 1 {
+        let (a, b) = (flat(tunnel.path[i]), flat(tunnel.path[i + 1]))
+        let side = geometry.perpendicular(b.sub(a).normalize_or_zero()).scale(tunnel.half_width + TUNNEL_WALL_HALF)
+        let low = std.f32.min(tunnel.path[i].y, tunnel.path[i + 1].y)
+        for q in [side, side.neg()] { out.push(RoomSolid { solid: collision.Collider.wall(a.add(q), b.add(q), TUNNEL_WALL_HALF, low - 1.0, 4.0), part: .TunnelWall }) }
+    }
+    room.center_line = .Some(collision.CenterLine { points: move points, half_width: tunnel.half_width, profile })
+    room
+}
+
+pub struct RoomStyles { pub walls: RoomStyle = RoomStyle {}, pub tower: StairTower, pub tunnel: collision.TunnelProfile }
+
+// All rooms of a world in the order of its buildings, roofs and tunnels, and their solids.
+pub fn Interiors.build_rooms(interiors: Interiors, buildings: [world_builder.Building], roof_covers: [world_builder.RoofCover], tunnels: [world_builder.Tunnel], styles: RoomStyles, mut out: Vec<RoomSolid>) -> Vec<collision.Structure> {
+    let rooms: Vec<collision.Structure> = []
+    for n in 0..buildings.len() { rooms.push(interiors.build_room(buildings, n, styles.walls, mut out)) }
+    for cover in roof_covers { rooms.push(if cover.is_tower { build_tower_room(cover, styles.tower, mut out) } else { build_shelter_room(cover) }) }
+    for tunnel in tunnels { rooms.push(build_tunnel_room(tunnel, styles.tunnel, mut out)) }
+    rooms
+}
