@@ -202,6 +202,28 @@ for event in quest_log.take_events() {
 - The program stops when it asks for a quest that is not in the file.
 - `save_state` and `restore` hold the progress. `restore` gives no events.
 
+## Thoughts
+
+`thoughts` brings short thoughts of the player's character from a file: by the ground, the hour, an event, a thing in sight or a condition. [The module page](../modules.md#thoughts) describes the file, and the editor has a page for it. The game loads it with its own names, so that a wrong name stops the start:
+
+```blood
+let mind = thoughts.Thoughts.load("assets/thoughts.json", thoughts.Names { surfaces: ["grass", "snow"], events: ["catch"], skills: ["keen"] })?
+let offers: journal.Offers<u64> = journal.Offers.new()
+let _ = mind.place_things("valley", names, places)
+```
+
+One step of the game:
+
+```blood
+let now = barks.Context { time: hours, position: .Some(hero), kind: .Some(ground), hour: .Some(hour), can_show: is_quiet }
+mind.update(mut offers, now, ranks, { name => value_of(name) })
+for event in events { mind.send_event(mut offers, event, now, ranks, { name => value_of(name) }) }
+```
+
+- `offers` holds the thoughts that wait for the player. `thoughts.keep` writes one into the journal, and `offers.refuse` crosses it out.
+- `thoughts.last_open` gives the newest one for `hud.Banner`, whose `draw_styled` takes the look from the game.
+- Save `mind.save_state()` and `thoughts.open_ids(mind.list, offers)`.
+
 ## Cutscenes
 
 ```blood

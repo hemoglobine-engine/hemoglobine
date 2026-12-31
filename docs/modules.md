@@ -511,14 +511,14 @@ A thought is a short text that comes to the character of the player: a tag, a te
 }
 ```
 
-| `when` | Fields | It comes |
+| It comes | `when` | Fields |
 |---|---|---|
-| `ground` | `what`, `count`, `again` | when the person steps on this ground |
-| `hour` | `from`, `to`, `count`, `again` | when this part of the day begins. It can go over midnight |
-| `event` | `what`, `count`, `again` | when the game sends this event, or at the `count`th time |
-| `notice` | `page`, and `prop` or `at` | once, within `noticeMeters` of a thing, or of a place `[x, z]` in metres |
-| `condition` | `again` | when `if` and the skill turn true |
-| none | `again` | when the game or a talk calls it |
+| When the person steps on this ground | `ground` | `what`, `count`, `again` |
+| When this part of the day begins. It can go over midnight | `hour` | `from`, `to`, `count`, `again` |
+| When the game sends this event, or at the `count`th time | `event` | `what`, `count`, `again` |
+| Once, within `noticeMeters` of a thing, or of a place `[x, z]` in metres | `notice` | `page`, and `prop` or `at` |
+| When `if` and the skill turn true | `condition` | `again` |
+| When the game or a talk calls it | none | `again` |
 
 Each thought can have `if` with conditions as in a talk, a `skill` with a `rank` or a `difficulty`, and a `talk` that starts with it. `again` is the time until it may come once more, in the unit of `barks.Context.time`. Without it a thought comes once.
 
