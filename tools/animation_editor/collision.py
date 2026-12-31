@@ -123,17 +123,19 @@ def pair_depth(rig, frame, pair, measure=shapes.depth):
     return max(measure(p, pe, q, qe) for p, pe in own[0] for q, qe in own[1])
 
 
-def light_touches(rig, pair, frame, apart, groups, seed):
+def light_touches(rig, pair, frame, apart, groups, seed, target=None):
     """Poses in which this pair just touches and every other pair keeps its distance: the limbs go to a random pose and from there the shortest way to a
     touch of the pair, and the poses in which something else came near are left out. Each try takes some milliseconds, so there can be many."""
     choice, bones = random.Random(f"{seed}{pair}"), rig.above({c.bone for c in rig.capsules})
-    for _ in range(TRIES):
-        own = list(frame)
+    for number in range(TRIES):
+        # Every second try begins on the way to the deepest pose, a little beside it. A foot and an upper arm meet in few poses, and chance alone finds none.
+        near, share = target is not None and number % 2 == 1, choice.uniform(0.3, 1.0)
+        own = [x + (y - x) * share for x, y in zip(frame, target)] if near else list(frame)
         for group in groups:
             chain = isinstance(group[0], tuple)
             low, high = (sum(rig.dofs[d][k] for d, _ in group) for k in (2, 3)) if chain else rig.dofs[group[0]][2:]
             now = sum(own[d] for d, _ in group) if chain else own[group[0]]
-            own = turned_frame(rig, own, group, low + (high - low) * choice.random() - now)
+            own = turned_frame(rig, own, group, (high - low) * choice.gauss(0.0, 0.08) if near else low + (high - low) * choice.random() - now)
         # The search turns the limbs and leaves the spine as it is, which has only one way to share a turn among its bones.
         touching, depth = plant.cross_pose(rig, own, pair, 0.002, seed, tries=1, spine_turns=False)
         if depth < 0.0:
@@ -223,7 +225,7 @@ def starts_before(rig, pair, cache=None, frame=None, pulls=True):
         return out
     if out["target"]:
         for seed in (1, 2, 3):  # other random poses when the first ones give no way
-            for touching in light_touches(rig, pair, first, apart, groups, seed):
+            for touching in light_touches(rig, pair, first, apart, groups, seed, out["target"]):
                 out["way"] = way_in(rig, pair, touching, apart)
                 if out["way"]:
                     return keep_starts(file, out) if file else out
@@ -698,6 +700,21 @@ def with_shapes(rig, capsules, pairs, layers):
     return out
 
 
+def in_world(rig):
+    """The same rig with everything that stands around the body in the world itself, for a finished clip. The search ties it to the hips, but the file holds
+    the place of the hips to 1 mm, so the solved ones stand up to half of that beside the place that the search means."""
+    rest, out = add(rig.bones[0].rest, (0.0, HANGS, 0.0)), []
+    for own in rig.capsules:
+        if own.layer in rig.others and own.bone == rig.bones[0].name:
+            moved = shapes.Capsule(shapes.WORLD, own.layer, add(own.a, rest), add(own.b, rest), own.ra, own.rb)
+            moved.box = own.box
+            own = moved
+        out.append(own)
+    found = with_shapes(rig, [], rig.collide, rig.others)
+    found.capsules = out
+    return found
+
+
 def fixed(rig, layer, a, b, radius):
     """A stick of the world. Its place is given as if the body stood, since the whole scene hangs with it."""
     rest = rig.bones[0].rest
@@ -770,7 +787,7 @@ def clear_hold(rig, frame):
 
 def pull_things(bench, name, rig, pairs, frame, holding, limit=None):
     """Every pair with a thing as in C2: the pull must stop with both named, and the clip must keep them apart."""
-    bad, told = [], []
+    bad, told, world = [], [], in_world(rig)
     for pair in pairs:
         label = " with ".join(pair)
         found, how, reach = drag_pair(bench, name, pair, rig, frame, holding)
@@ -785,11 +802,11 @@ def pull_things(bench, name, rig, pairs, frame, holding, limit=None):
             state = bench.settle()
             bad.append(f"{label}: depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}")
             continue
-        near, true = both_depths(rig, clip, pair)
+        near, true = both_depths(world, clip, pair)
         # A prop may go 5 mm into the ground, and nothing else more than the precision of the solver.
-        deep = [own for own in Replay(rig, clip).crossings(rig.collide, SOLVED) if not ("floor" in (own["what"], own["with"]) and own["value"] <= PROP_GROUND)]
+        deep = [own for own in Replay(world, clip).crossings(rig.collide, SOLVED) if not ("floor" in (own["what"], own["with"]) and own["value"] <= PROP_GROUND)]
         if deep:
-            bad.append(f"{label}: {'; '.join(told_depths(rig, clip, deep)[:3])}")
+            bad.append(f"{label}: {'; '.join(told_depths(world, clip, deep)[:3])}")
         else:
             told.append(f"{label} {near:.2f}/{true:.2f} mm")
     return bad, told
@@ -869,35 +886,62 @@ def things_of_the_scene(bench):
     return f"{thing}: " + ", ".join(told) + " (by ik.touch / truly)", "as C2, against a box and a bar, with a hand, the trunk and a prop"
 
 
-# What the right hand of a standing body holds: a bar that it closes around, and the face of a box that it lies flat on. `at` is the point of the thing.
-HOLDS = {"bar": ({"from": [-0.15, 0.0, 0.0], "to": [0.15, 0.0, 0.0], "radius": 0.016}, {"name": "hold", "at": [0.0, 0.0, 0.0], "along": [1.0, 0.0, 0.0], "thickness": 0.032}, (0.25, 1.1, -0.42)),
-         "box": ({"from": [0.0, 0.0, 0.05], "to": [0.0, 0.0, -0.05], "radius": 0.1, "flat": [0.0, 0.1, 0.0]}, {"name": "hold", "at": [0.0, 0.0, 0.1], "out": [0.0, 0.0, 1.0]}, (0.25, 1.2, -0.55))}  # places in front of the right shoulder, no source
+# What the right hand of a standing body holds. Its places lie in front of the right shoulder, no source. `at` and `out` of a point are those of the thing.
+BAR = {"from": [-0.15, 0.0, 0.0], "to": [0.15, 0.0, 0.0], "radius": 0.016}
+BOX = {"from": [0.0, 0.0, 0.05], "to": [0.0, 0.0, -0.05], "radius": 0.1, "flat": [0.0, 0.1, 0.0]}  # 0.2 m wide and high, 0.1 m deep
+ROUND = {"name": "hold", "at": [0.0, 0.0, 0.0], "along": [1.0, 0.0, 0.0], "thickness": 0.032}
+STOPS = [{"name": "over", "at": [0.0, 0.10, 0.12]}, {"name": "back", "at": [0.05, -0.05, 0.25]}]
+HOLDS = {
+    "bar": ("bar", BAR, [ROUND], (0.25, 1.1, -0.42)),
+    "bar_stops": ("bar", BAR, [ROUND, *STOPS], (0.25, 1.1, -0.42)),
+    "box_side": ("box", BOX, [{"name": "hold", "at": [0.0, 0.0, 0.05], "out": [0.0, 0.0, 1.0]}], (0.25, 1.2, -0.55)),
+    "box_top": ("box", BOX, [{"name": "hold", "at": [0.0, 0.1, 0.0], "out": [0.0, 1.0, 0.0]}], (0.25, 1.0, -0.45)),
+}
 
 
 FINGER_IN_THING = 0.002  # metres, GATE-34
 
 
+def keys_of_a_hold(case, thing):
+    """The keys of the clip, and from when to when the hand holds the thing."""
+    free = [{"hand": "r", "free": True}, {"hand": "l", "free": True}]
+    to = lambda point: [{"hand": "r", "to": f"{thing}.{point}", "elbow": [0.6, -0.8, 0.2]}, {"hand": "l", "free": True}]
+    if case != "bar_stops":
+        hold = [{"hand": "r", "to": f"{thing}.hold"}]
+        return [{"time": 0.0}, {"time": 0.8, "hands": hold}, {"time": 1.4, "hands": hold}, {"time": 2.2, "hands": free[:1]}], 0.8, 1.4
+    # Two stops lead the fingers around the bar on the way there and on the way back.
+    stops = [(0.8, "back", True), (1.3, "over", True), (1.9, "hold", False), (2.5, "hold", False), (3.1, "over", True), (3.6, "back", True)]
+    return [{"time": 0.0, "hands": free}, *({"time": time, "hands": to(point), **({"pass": True} if passes else {})} for time, point, passes in stops), {"time": 4.4, "hands": free}], 1.9, 2.5
+
+
 def hand_on_a_thing(bench):
     """A hand goes from the side of a standing body to a thing, stays on it and lets it go. The hand that holds the thing and its fingers lie at most 2 mm in
-    it, in any frame, so also on the way there and back (GATE-34 and the decision of the coordinator, 2026-12-31). For the rest of the body it is 0.5 mm."""
+    it, in any frame, so also on the way there and back (GATE-34 and the decision of the coordinator, 2026-12-31). For the rest of the body it is 0.5 mm.
+    A hand that goes straight at a bar goes through it, so that clip has to stay open, with a fault that names both."""
     body, bad, told = bench.rig(), [], []
-    for thing, (shape, point, at) in HOLDS.items():
-        name = bench.add(f"c6hold{thing}")
-        hold = [{"hand": "r", "to": f"{thing}.hold"}]
-        bench.rewrite(name, lambda data: data.update(scene=[{"name": thing, "at": list(at), "points": [point], "shapes": [shape]}],
-                                                     keys=[{"time": 0.0}, {"time": 0.8, "hands": hold}, {"time": 1.4, "hands": hold}, {"time": 2.2, "hands": [{"hand": "r", "free": True}]}]))
-        clip = pose_clip(bench, name)
+    own_hand = {"hand_r", "fingers_r", "thumb_r"}
+    for case, (thing, shape, points, at) in HOLDS.items():
+        name = bench.add(f"c6hold{case}")
+        keys, begin, end = keys_of_a_hold(case, thing)
+        bench.rewrite(name, lambda data: data.update(scene=[{"name": thing, "at": list(at), "points": points, "shapes": [shape]}], keys=keys))
+        state, clip = bench.settle(), pose_clip(bench, name)
+        named = [own for own in state["faults"] if own["kind"] == "crossing" and thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]
+        if case == "bar":
+            if clip or not named:
+                bad.append(f"{case}: a hand that goes straight at a bar is {'called solved' if clip else 'open, and no fault names the bar and the hand'}: {brief(state['faults'])} {state['issues'][:2]}")
+            else:
+                told.append(f"{case}: open as it must be, {brief(named)}")
+            continue
         if not clip:
-            state = bench.settle()
-            bad.append(f"{thing}: the clip is open: {'; '.join((state['issues'] or [f['text'] for f in state['faults']] or [state['error'] or 'without a word'])[:3])}")
+            bad.append(f"{case}: the clip is open: {'; '.join([f['text'] for f in state['faults']][:3] or state['issues'][:3] or [state['error'] or 'without a word'])}")
             continue
         rig = with_shapes(body, [scene_shapes(body, thing, shape, at, hangs=False)], [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
         found = Replay(rig, clip).crossings(rig.collide, SOLVED)
-        own_hand = {"hand_r", "fingers_r", "thumb_r"}
         touch = [own for own in found if thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]
         wrong = [own for own in found if own not in touch or own["value"] > FINGER_IN_THING]
-        off = max(min(-pair_depth(rig, clip.at(time)[0], (thing, layer)) for layer in own_hand) for time in (0.8, 1.1, 1.4))
-        said = f"{thing}: the hand is {max(off, 0) * 1000:.1f} mm from it while it holds it" + "".join(f", {own['what']} with {own['with']} {own['value'] * 1000:.1f} mm from {own['from']:.2f} s to {own['to']:.2f} s" for own in touch if own["value"] > FINGER_IN_THING / 2)
+        off = max(min(-pair_depth(rig, clip.at(time)[0], (thing, layer)) for layer in own_hand) for time in (begin, (begin + end) / 2, end))
+        deep = max((own["value"] for own in touch), default=0.0)
+        said = f"{case}: the hand is {max(off, 0) * 1000:.1f} mm from the {thing} while it holds it, and at most {deep * 1000:.1f} mm in it at any moment"
         if wrong:
             bad.append(f"{said}, and wrong: {brief(wrong)}")
         elif off > SOLVER_MARGIN + 0.001:
@@ -906,7 +950,7 @@ def hand_on_a_thing(bench):
             told.append(said)
     if bad:
         raise Wrong(f"{len(told)} hold ({'; '.join(told)}). " + " | ".join(bad))
-    return "; ".join(told), "the hand reaches the thing, and nothing else goes into it at any moment"
+    return "; ".join(told), "the hand reaches the thing by its stops, nothing goes into it at any moment, and the straight way through a bar stays open"
 
 
 @row("C7", "repeat", MIXED)
