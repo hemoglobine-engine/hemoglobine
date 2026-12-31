@@ -5,7 +5,6 @@ MOUSE = {
     "M4": "The same move and the same turn once with the mouse and once with the action. Compare the bytes of both sources.",
 }
 PICTURE = {
-    "A9": "Crops of the stage: idle, hover, selected, drag on one axis, at a limit, blocked by a contact. Selected is amber, the hovered grip is white, only the active axis shows with its number, the allowed arc is drawn, a block is red with both shapes named.",
     "C11": "Front and side of John with the shape overlay. The shapes come from the drawn body, and no outline lies inside of it.",
     "R1": "`--baseline FOLDER` with the new editor, then `--compare OLD FOLDER`: every page is identical outside of the Animation tab.",
     "R2": "The same for the Animation tab with hidden handles: identical outside of the rectangle of the new buttons.",

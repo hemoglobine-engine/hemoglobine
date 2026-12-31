@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from . import plant
+from . import pictures, plant
 from .bench import GATE, INDEPENDENT, Wrong, brief, fault_named, near, python, row
 from .collision import is_crossing_of, plant_pair
 from .rig import length, sub
@@ -119,6 +119,36 @@ def sheets(bench):
         count = json.loads(file.with_suffix(".json").read_text())
         files.append(f"{file} {count.get('columns', '?')}x{count.get('rows', '?')}")
     return "answer the six questions of WORK-7 on " + ", ".join(files), "yes and no answers for each sheet, and the questions of chapter 15 for the hands"
+
+
+@row("A9", "crops", "PICTURE")
+def looks_of_the_handles(bench):
+    """The window in the four looks that an action can reach. The hovered grip, which is white, and a drag, which shows only its axis with the number, need the
+    mouse of a person."""
+    name, files = bench.add("a9"), []
+
+    def shoot(look, wanted=None):
+        bench.do("animation_time", name, "0.5")
+        state = pictures.ready(bench.editor)
+        if wanted and not wanted(state):
+            raise Wrong(f"{look}: selected '{state['selected']}', blocked by '{state['blocked_by']}' {state['blocked_reason']}")
+        file = (bench.out / f"a9-{look}.png").resolve()
+        bench.editor.look(file)
+        files.append(str(file))
+
+    bench.do("animation_select", name, "")
+    shoot("idle", lambda s: not s["selected"])
+    bench.select(name, "hand_l", "move", "world")
+    shoot("selected", lambda s: s["selected"] == "hand_l")
+    bench.do("animation_move", name, "x=0.4")
+    bench.settle()
+    shoot("blocked", lambda s: s["blocked_by"] == "contact")
+    bench.do("animation_undo", name)
+    bench.select(name, "lowerarm_l", "turn", "local")
+    bench.do("animation_turn", name, "flex=170")
+    bench.settle()
+    shoot("limit", lambda s: s["blocked_by"] in ("limit", "contact"))
+    return "look at " + ", ".join(files) + ", and take the hovered grip and a drag on one axis with the mouse", "selected is amber, the hovered grip white, a drag shows its axis and number, the allowed arc is drawn, a block is red with both shapes named"
 
 
 @row("P5", "coverage", INDEPENDENT)
