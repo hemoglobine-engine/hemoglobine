@@ -1,0 +1,127 @@
+namespace collision
+
+// What the walls of houses do to a sound. No source for the thickness.
+@derive(Copy) pub struct SoundWallConfig { pub wall: acoustics.Wall = acoustics.Wall.BRICK, pub thickness: f32 = 0.1 }
+
+@derive(Copy) priv enum SoundWallPart { Face(u64), Opening(u64) }
+
+@derive(Copy) priv struct SoundWallPiece { part: SoundWallPart, shape: StillShape, id: Option<u64> = .None, gate: Option<u64> = .None }
+
+@derive(Copy) priv struct SoundHouse { structure_index: u64, first_piece: u64, end_piece: u64, was_door_open: bool = false, was_damaged: bool = false }
+
+// The walled structures as walls and rooms for `acoustics`. All of it stands on the height 0, so a sound and its listener must be there too.
+// A window and a shut door count as wall until they are open or broken.
+pub struct SoundWalls {
+    pub shapes: StillShapes = StillShapes.new()
+    pub walls: acoustics.Walls = acoustics.Walls {}
+    pub zones: acoustics.Zones = acoustics.Zones {}
+    pub map: acoustics.ZoneMap = acoustics.ZoneMap.new(acoustics.Zones {})
+    priv thickness: f32 = 0.1
+    priv houses: Vec<SoundHouse> = []
+    priv pieces: Vec<SoundWallPiece> = []
+}
+
+priv const SOUND_OPENING_TOLERANCE: f32 = 0.05
+
+priv fn on_floor(at: math.Vec2) -> math.Vec3 { math.Vec3.new(at.x, 0.0, at.y) }
+priv fn heading_of(x: f32, y: f32) -> f32 { std.f32.atan2(x, y) * 180.0 / std.f32.PI }
+
+priv fn Structure.uncut_parts(structure: Structure, face: WallFace) -> Vec<(f32, f32)> {
+    let way = face.end.sub(face.start)
+    let direction = way.normalize_or_zero()
+    let parts: Vec<(f32, f32)> = [(0.0, way.length())]
+    for opening in structure.openings {
+        let (start, end) = (opening.start.sub(face.start), opening.end.sub(face.start))
+        if start.dot(face.normal).abs() > SOUND_OPENING_TOLERANCE || end.dot(face.normal).abs() > SOUND_OPENING_TOLERANCE { continue }
+        let low = std.f32.min(start.dot(direction), end.dot(direction))
+        let high = std.f32.max(start.dot(direction), end.dot(direction))
+        let rest: Vec<(f32, f32)> = []
+        for (from, to) in parts {
+            if std.f32.min(to, low) - from > SOUND_OPENING_TOLERANCE { rest.push((from, std.f32.min(to, low))) }
+            if to - std.f32.max(from, high) > SOUND_OPENING_TOLERANCE { rest.push((std.f32.max(from, high), to)) }
+        }
+        parts = rest
+    }
+    parts
+}
+
+priv fn Structure.opening_normal(structure: Structure, opening: WallOpening) -> math.Vec2 {
+    let middle = opening.start.add(opening.end).scale(0.5)
+    for face in structure.wall_faces { if middle.sub(face.start).dot(face.normal).abs() <= SOUND_OPENING_TOLERANCE { return face.normal } }
+    math.Vec2.ZERO
+}
+
+priv fn SoundWalls.add_piece(mut sound: SoundWalls, structure: Structure, part: SoundWallPart, start: math.Vec2, end: math.Vec2, normal: math.Vec2, gate: Option<u64>) {
+    let from = structure.to_world(start.sub(normal.scale(sound.thickness)))
+    let to = structure.to_world(end.sub(normal.scale(sound.thickness)))
+    let way = to.sub(from)
+    let form = sound.shapes.add_hull(ConvexHull.box(math.Vec3.new(way.length(), structure.height, sound.thickness)))
+    let shape = StillShape { form, position: on_floor(from.add(to).scale(0.5)), rotation: math.Quat.from_rotation_y(std.f32.atan2(-way.y, way.x)) }
+    sound.pieces.push(SoundWallPiece { part, shape, id: .Some(sound.shapes.place(shape)), gate })
+}
+
+pub fn SoundWalls.new(structures: Structures, config: SoundWallConfig = SoundWallConfig {}) -> SoundWalls {
+    let sound = SoundWalls { walls: acoustics.Walls { other: config.wall }, thickness: config.thickness }
+    let zones = acoustics.Zones {}
+    for k in 0..structures.list.len() {
+        let structure: view Structure = structures.list[k]
+        if !structure.is_walled || structure.wall_faces.len() == 0 { continue }
+        let floor = math.Vec3.Y.scale(-0.5 * structure.height)
+        zones.zones.push(acoustics.Zone {
+            position: on_floor(structure.center).add(floor), heading: heading_of(-structure.x_axis.y, structure.x_axis.x)
+            size: .Some(math.Vec3.new(2.0 * structure.half_size.x, structure.height, 2.0 * structure.half_size.y))
+        })
+        let first_piece = sound.pieces.len()
+        for i in 0..structure.wall_faces.len() {
+            let face = structure.wall_faces[i]
+            let direction = face.end.sub(face.start).normalize_or_zero()
+            for (from, to) in structure.uncut_parts(face) { sound.add_piece(structure, .Face(i), face.start.add(direction.scale(from)), face.start.add(direction.scale(to)), face.normal, .None) }
+        }
+        for i in 0..structure.openings.len() {
+            let opening = structure.openings[i]
+            let normal = structure.opening_normal(opening)
+            let middle = opening.start.add(opening.end).scale(0.5)
+            let outward = structure.to_world(middle.add(normal)).sub(structure.to_world(middle))
+            sound.add_piece(structure, .Opening(i), opening.start, opening.end, normal, .Some(zones.openings.len()))
+            zones.openings.push(acoustics.Opening {
+                position: on_floor(structure.to_world(middle)).add(floor), heading: heading_of(outward.x, outward.y)
+                width: opening.start.distance(opening.end), height: structure.height, is_open: false
+            })
+        }
+        sound.houses.push(SoundHouse { structure_index: k, first_piece, end_piece: sound.pieces.len() })
+    }
+    sound.map = acoustics.ZoneMap.new(zones)
+    sound.zones = move zones
+    sound
+}
+
+// Takes over open doors, broken windows and breached walls. It answers each opening of `zones` that has changed and if it is open now.
+pub fn SoundWalls.follow(mut sound: SoundWalls, structures: Structures, doors: Doors) -> Vec<(u64, bool)> {
+    let changes: Vec<(u64, bool)> = []
+    for n in 0..sound.houses.len() {
+        let house = sound.houses[n]
+        let structure: view Structure = structures.list[house.structure_index]
+        let is_door_open = structure.is_door_gone() || doors.open_progress(house.structure_index) > 0.0
+        let is_damaged = structure.is_damaged()
+        if is_door_open == house.was_door_open && !is_damaged && !house.was_damaged { continue }
+        sound.houses[n].was_door_open = is_door_open
+        sound.houses[n].was_damaged = is_damaged
+        for i in house.first_piece..house.end_piece {
+            let piece = sound.pieces[i]
+            let is_gone = match piece.part {
+                .Face(face) => structure.is_face_breached(face)
+                .Opening(opening) => if structure.openings[opening].is_door { is_door_open } else { structure.is_window_broken(opening) }
+            }
+            if is_gone == piece.id.is_none() { continue }
+            if piece.id is .Some(id) {
+                sound.shapes.remove(id)
+                sound.pieces[i].id = .None
+            } else { sound.pieces[i].id = .Some(sound.shapes.place(piece.shape)) }
+            if piece.gate is .Some(gate) {
+                sound.map.set_open(gate, is_gone)
+                changes.push((gate, is_gone))
+            }
+        }
+    }
+    changes
+}
