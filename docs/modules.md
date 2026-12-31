@@ -237,7 +237,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil. `Scope.skyline_pitch` gives the pitch that shows the skyline | `camera`, `camera_rig`, `geometry` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
-| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `game_ui`, `interfaces`, `platform` |
+| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen. With a `Style` it draws a whole talk: rows for each kind of entry, voices with a colour and an effect on the panel, the dice line, a mark, a card for each check, a header with a ruler, fades and an edge. A game can paint the edge and a picture for each voice itself through `Artwork`. `DialoguePanel` is the panel without a look | `dialogue`, `easing`, `game_ui`, `geometry`, `interfaces`, `platform` |
 | `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. `Screen` is a ready bag screen for one or more containers of `inventory`. `Board` is for a game with its own items and its own look | `game_ui`, `geometry`, `inventory` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `game_ui`, `stats` |
 | `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `Screen` is a ready screen, and says when the pointer is over it | `game_ui`, `hud`, `platform`, `turns` |
@@ -443,7 +443,8 @@ impl interfaces.ValueSource<str> for Bag {
 - `StoryEvent.ValueChanged` reports each changed value with its old and its new number. For a value of the game, the game must set it before it calls `next_event` again. `dialogue_screen.Event.ValueChanged` is the same for the ready screen.
 - `Story.player` is the `who` of each question.
 - A game without own values passes `dialogue.NoGameValues {}`.
-- `dialogue_screen.Screen` takes its whole layout from the area of each `update`.
+- `dialogue_screen.Screen` takes its whole layout from the area of each `update`. Without a `Style` it is a plain panel in the colours of the theme. `Style` holds the fonts, the sizes, the colours of each kind of row, the colour and the effect of each voice, the ruler and the edge.
+- A game that runs its talks with `talks.Talks` calls `open_panel`, then `show` with the entries of the record and the offers of `Cast.offers` after each step, and reads the answers with `handle_panel`. A game may add the reasons of a rank to `OfferedCheck.modifiers`, and the card of the check lists them.
 
 ### What a talk causes
 

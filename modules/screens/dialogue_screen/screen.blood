@@ -1,44 +1,85 @@
 namespace dialogue_screen
 
-priv struct LineContent { speaker: str, lines: Vec<str>, indent: f32, choice_index: Option<u64> }
-priv struct HistoryEntry { speaker: str, text: str, is_new: bool }
+priv struct HistoryEntry { entry: dialogue.Entry, is_new: bool }
 
 pub enum Event { Nothing, CheckRolled(dialogue.CheckResult), ValueChanged(dialogue.ValueChange), Closed }
 
+// A ready screen. Without a `Style` it draws a plain panel in the colours of the theme.
+// `open` and `handle_input` run a story. A game that runs its talks itself, for example with `talks.Talks`, calls `open_panel`, `show` and `handle_panel`.
 pub struct Screen {
-    pub panel: DialoguePanel<LineContent>
+    pub panel: DialoguePanel<RowContent>
+    pub style: Option<Style> = .None
+    pub cast: dialogue.Cast = dialogue.Cast {}
+    // The line above the rows of a screen with a style, and the name of the key that goes on.
+    pub header: str = ""
+    pub continue_key: str = ""
     font_size: f32 = 16.0
     speaker_names: bool = true
     area: game_ui.Rect = game_ui.EMPTY_RECT
+    // Pixels in a unit of the panel. It stays 0 without a style.
+    scale: f32 = 0.0
     history: Vec<HistoryEntry> = []
-    choices: Vec<dialogue.ChoiceOption> = []
+    choices: Vec<dialogue.Offer> = []
+    footer: Footer = .Nothing
     is_advancing: bool = false
-    has_ended: bool = false
     has_new_lines: bool = false
+    edge_width: f32 = 0.0
+    voice: Option<u64> = .None
+    voice_name: str = ""
+    voice_start: f64 = 0.0
+    voice_fade: game_ui.Tween = game_ui.Tween.new(0.0)
+    distortion: Distortion = Distortion {}
+    check_card: game_ui.Popover<game_ui.Card>
 }
 
 priv const MARGIN: f32 = 24.0
 priv const LINE_HEIGHT: f32 = 24.0
 priv const CURRENT_LINES_SHARE: f32 = 0.5
+priv const CHECK_CARD_LEFT: f32 = 10.0
 
-pub fn Screen.new(layout: Layout = Layout {}) -> Screen { Screen { panel: DialoguePanel.new(layout) } }
+pub fn Screen.new(layout: Layout = Layout {}, move style: Option<Style> = .None, move cast: dialogue.Cast = dialogue.Cast {}) -> Screen { Screen { panel: DialoguePanel.new(layout), style: move style, cast: move cast, check_card: game_ui.Popover.new() } }
 
 pub fn Screen.open<V: interfaces.ValueSource<str>>(mut screen: Screen, mut story: dialogue.Story, conversation: str, game_values: V, now: f64) -> bool {
     if !story.start(conversation, game_values) { return false }
     screen.history.clear()
-    screen.has_ended = false
-    let _ = screen.panel.open(now)
+    let _ = screen.open_panel(now)
     screen.begin_advance()
     true
 }
 
-pub fn Screen.close(mut screen: Screen, now: f64) { let _ = screen.panel.close(now) }
+// False when the panel is open already.
+pub fn Screen.open_panel(mut screen: Screen, now: f64) -> bool {
+    if !screen.panel.open(now) { return false }
+    screen.voice = .None
+    screen.voice_fade.snap(0.0)
+    screen.footer = .Nothing
+    true
+}
+
+pub fn Screen.close(mut screen: Screen, now: f64) { if screen.panel.close(now) { screen.check_card.hide(now) } }
+
+// Takes the panel away without its slide.
+pub fn Screen.hide(mut screen: Screen, now: f64) {
+    screen.panel.hide()
+    screen.check_card.hide(now)
+}
+
 pub fn Screen.is_open(screen: Screen) -> bool { screen.panel.is_open }
 pub fn Screen.is_visible(screen: Screen, now: f64) -> bool { screen.panel.is_visible(now) }
+
+// Shows the talk as far as it has come. The answers below it are `choices`.
+pub fn Screen.show(mut screen: Screen, entries: [dialogue.Entry], move choices: Vec<dialogue.Offer>, footer: Footer) {
+    let first = first_current(entries)
+    screen.history = [HistoryEntry { entry: entries[i].clone(), is_new: i >= first } for i in 0..entries.len()]
+    screen.choices = move choices
+    screen.footer = footer
+    screen.has_new_lines = true
+}
 
 priv fn Screen.begin_advance(mut screen: Screen) {
     for kept in mut screen.history { kept.is_new = false }
     screen.choices.clear()
+    screen.footer = .Nothing
     screen.is_advancing = true
 }
 
@@ -48,15 +89,16 @@ priv fn Screen.advance<V: interfaces.ValueSource<str>>(mut screen: Screen, mut s
         match move story_event {
             .ValueChanged(change) => return .ValueChanged(move change)
             .Line(said) => {
-                let dialogue.SpokenLine { speaker: who, text } = move said
-                screen.history.push(HistoryEntry { speaker: move who, text: move text, is_new: true })
+                let entry = screen.cast.line_entry(story, said)
+                screen.history.push(HistoryEntry { entry: move entry, is_new: true })
             }
             .Choices(offers) => {
-                screen.choices = move offers
+                screen.choices = screen.cast.offers(offers, story, game_values)
+                if screen.choices.is_empty() { screen.footer = if story.is_last_line() { .End } else { .More } }
                 break
             }
             .Ended => {
-                screen.has_ended = true
+                screen.footer = .End
                 break
             }
         }
@@ -68,52 +110,152 @@ priv fn Screen.advance<V: interfaces.ValueSource<str>>(mut screen: Screen, mut s
 
 priv fn Screen.update_rows(mut screen: Screen, mut canvas: game_ui.Canvas) {
     let room = screen.panel.layout.width - 2.0 * MARGIN
-    let rows: Vec<Row<LineContent>> = []
+    let rows: Vec<Row<RowContent>> = []
     for kept in screen.history {
-        let from = if !screen.speaker_names || kept.speaker == "" { 0.0 } else { canvas.text_width("${kept.speaker}  ", game_ui.bold(screen.font_size)) }
-        let lines = canvas.wrap_text_after(kept.text, game_ui.regular(screen.font_size), from, room)
+        let from = if !screen.speaker_names || kept.entry.speaker == "" { 0.0 } else { canvas.text_width("${kept.entry.speaker}  ", game_ui.bold(screen.font_size)) }
+        let lines = canvas.wrap_text_after(kept.entry.text, game_ui.regular(screen.font_size), from, room)
         let height = lines.len().to_f32() * LINE_HEIGHT
-        rows.push(Row { content: LineContent { speaker: if screen.speaker_names { kept.speaker.clone() } else { "" }, lines: move lines, indent: from, choice_index: .None }, state: if kept.is_new { .Current } else { .Past }, gap: 12.0, height: height })
+        rows.push(Row { content: RowContent { name: if screen.speaker_names { kept.entry.speaker.clone() } else { "" }, lines: move lines, first_line_indent: from }, state: if kept.is_new { .Current } else { .Past }, gap: 12.0, height: height })
     }
     for i in 0..screen.choices.len() {
-        let offer: view dialogue.ChoiceOption = screen.choices[i]
+        let offer: view dialogue.Offer = screen.choices[i]
         let who = "${i + 1}."
         let from = canvas.text_width("$who  ", game_ui.bold(screen.font_size))
-        let lines = canvas.wrap_text_after(if offer.difficulty > 0 { "[${offer.skill} ${offer.difficulty}] ${offer.text}" } else { offer.text.clone() }, game_ui.regular(screen.font_size), from, room)
+        let lines = canvas.wrap_text_after(if offer.check is .Some(check) { "[${check.skill} ${check.difficulty}] ${offer.text}" } else { offer.text.clone() }, game_ui.regular(screen.font_size), from, room)
         let height = lines.len().to_f32() * LINE_HEIGHT
-        rows.push(Row { content: LineContent { speaker: who, lines: move lines, indent: from, choice_index: .Some(i) }, state: .Choice, choice_index: .Some(i), gap: if i == 0 { 18.0 } else { 4.0 }, height: height })
+        rows.push(Row { content: RowContent { name: who, lines: move lines, first_line_indent: from }, state: .Choice, choice_index: .Some(i), gap: if i == 0 { 18.0 } else { 4.0 }, height: height })
     }
-    screen.panel.set_rows(move rows, if screen.has_ended { .End } else { .Nothing }, !screen.has_new_lines)
-    screen.has_new_lines = false
+    screen.panel.set_rows(move rows, screen.footer, !screen.has_new_lines)
+}
+
+priv fn Screen.update_talk_rows(mut screen: Screen, style: Style, mut canvas: game_ui.Canvas, now: f64) {
+    let transform = canvas.draw_list.transform
+    let k = screen.scale
+    canvas.draw_list.transform = game_ui.Transform.from_scale(0.0, 0.0, k)
+    let rows: Vec<Row<RowContent>> = []
+    let speaks: Option<u64> = .None
+    let speaker = ""
+    for kept in screen.history {
+        let is_voice = kept.is_new && kept.entry.kind == .Voice
+        if is_voice {
+            speaks = kept.entry.voice
+            speaker = style.shown_name(kept.entry.speaker)
+        }
+        let row = make_entry_row(mut canvas, style, k, kept.entry, kept.is_new)
+        let height = row.height
+        rows.push(Row { content: move row, state: if kept.is_new { .Current } else { .Past }, gap: if is_voice { 16.0 } else { 12.0 }, height: height })
+    }
+    for i in 0..screen.choices.len() {
+        let row = make_choice_row(mut canvas, style, k, screen.choices[i], i)
+        let height = row.height
+        rows.push(Row { content: move row, state: .Choice, choice_index: .Some(i), gap: if i == 0 { 18.0 } else { 4.0 }, height: height })
+    }
+    canvas.draw_list.transform = transform
+    screen.panel.set_rows(move rows, screen.footer, !screen.has_new_lines)
+    if speaks.is_none() { return screen.voice_fade.animate_to(now, 0.0, style.voice_fade, .Linear, 0.0) }
+    if screen.voice == speaks && screen.voice_fade.to > 0.0 { return }
+    screen.voice = speaks
+    screen.voice_name = move speaker
+    screen.voice_start = now
+    screen.voice_fade.snap(0.0)
+    screen.voice_fade.animate_to(now, 1.0, style.voice_fade, .Linear, 0.0)
 }
 
 pub fn Screen.update(mut screen: Screen, mut canvas: game_ui.Canvas, area: game_ui.Rect, now: f64) {
     if !screen.is_visible(now) { return }
     let is_resized = area.w != screen.area.w || area.h != screen.area.h
     screen.area = area
+    if screen.style.take() is .Some(style) {
+        screen.update_talk(style, mut canvas, now)
+        screen.style = .Some(move style)
+        return
+    }
     if !is_resized && !screen.has_new_lines && screen.speaker_names == canvas.accessibility.speaker_names { return }
     screen.speaker_names = canvas.accessibility.speaker_names
     screen.panel.layout.width = area.w
     screen.panel.layout.height = area.h
     screen.panel.layout.log_height = area.h * CURRENT_LINES_SHARE
     screen.update_rows(mut canvas)
+    screen.has_new_lines = false
 }
 
-priv fn Screen.left_edge(screen: Screen, scale: f32, now: f64) -> f32 { screen.panel.x((screen.area.x + screen.area.w) * scale, scale, now) }
+priv fn Screen.update_talk(mut screen: Screen, style: Style, mut canvas: game_ui.Canvas, now: f64) {
+    let width = screen.panel.layout.width
+    let (area_width, area_height) = (screen.area.w * canvas.scale, screen.area.h * canvas.scale)
+    let k = std.f32.min(area_height / style.height, area_width * style.max_width_share / width)
+    let height = area_height / k
+    if screen.has_new_lines || (k - screen.scale).abs() > 1.0e-4 || (height - screen.panel.layout.height).abs() > 0.01 {
+        screen.scale = k
+        screen.panel.layout.height = height
+        screen.update_talk_rows(style, mut canvas, now)
+        screen.has_new_lines = false
+    }
+    if style.edge is .Some(edge) { screen.edge_width = std.f32.clamp((screen.area.w - edge.view_width) * canvas.scale / k - width, edge.min_width, edge.max_width) }
+    let fade = screen.voice_fade.value(now)
+    if fade <= 0.0 && screen.voice_fade.to <= 0.0 { screen.voice = .None }
+    let look = if screen.voice is .Some(voice) && voice < style.voices.len() { Distortion.of(style.voices[voice].effect, style.colors, (now - screen.voice_start).to_f32(), fade) } else { Distortion {} }
+    screen.distortion = look
+    screen.panel.sway = Sway { x: look.offset_x, y: look.offset_y, log_x: look.log_offset_x, log_y: look.log_offset_y, log_scale: look.log_scale }
+    screen.update_check_card(style, mut canvas, now)
+}
+
+priv fn Screen.update_check_card(mut screen: Screen, style: Style, mut canvas: game_ui.Canvas, now: f64) {
+    let id: Option<u64> = .None
+    let at = game_ui.EMPTY_RECT
+    let card = game_ui.Card { title: "" }
+    if screen.panel.selected is .Some(over) && over < screen.choices.len() && screen.choices[over].check is .Some(check) {
+        id = screen.panel.hover_id()
+        if screen.panel.rows.find_index({ row => row.choice_index == .Some(over) }) is .Some(i) {
+            let k = screen.scale / canvas.scale
+            at = game_ui.Rect { x: screen.left_edge(canvas.scale, now) / canvas.scale + CHECK_CARD_LEFT * k, y: screen.area.y + screen.panel.row_y(i) * k, w: (screen.panel.layout.width - 2.0 * CHECK_CARD_LEFT) * k, h: screen.panel.rows[i].height * k }
+            card = make_check_card(style, screen.cast, check)
+        }
+    }
+    screen.check_card.hover(mut canvas, now, id, at, .Left, || card.clone())
+}
+
+// The place of the edge beside the panel, for artwork that needs its size in units of the panel. It is 0 wide without an `EdgeStyle`.
+pub fn Screen.edge_size(screen: Screen) -> (f32, f32) { (screen.edge_width, screen.panel.layout.height) }
+
+fn Screen.left_edge(screen: Screen, scale: f32, now: f64) -> f32 { screen.panel.x((screen.area.x + screen.area.w) * scale, if screen.scale > 0.0 { screen.scale } else { scale }, now) }
+
+priv fn Screen.panel_event(mut screen: Screen, context: game_ui.ScreenContext) -> PanelEvent {
+    let left = screen.left_edge(context.scale, context.now)
+    if screen.scale <= 0.0 { return screen.panel.handle_input(context.with_pointer(math.Vec2.new(context.pointer.x - left / context.scale, context.pointer.y - screen.area.y))) }
+    let k = screen.scale
+    let pointer = math.Vec2.new((context.pointer.x * context.scale - left) / k, (context.pointer.y - screen.area.y) * context.scale / k)
+    screen.panel.handle_input(game_ui.ScreenContext { input: context.input, actions: context.actions, pointer, scale: k, is_pointer_free: context.is_pointer_free, now: context.now })
+}
+
+// `Choose` holds the `choice_index` of the answer.
+pub fn Screen.handle_panel(mut screen: Screen, context: game_ui.ScreenContext) -> PanelEvent {
+    let event = screen.panel_event(context)
+    if event is .Choose(i) { .Choose(screen.choices[i].choice_index) } else { event }
+}
 
 pub fn Screen.handle_input<V: interfaces.ValueSource<str>>(mut screen: Screen, context: game_ui.ScreenContext, mut story: dialogue.Story, game_values: V) -> Event {
     if !screen.panel.is_open { return .Nothing }
     if screen.is_advancing { return screen.advance(mut story, game_values) }
-    let pointer = math.Vec2.new(context.pointer.x - screen.left_edge(context.scale, context.now) / context.scale, context.pointer.y - screen.area.y)
-    match screen.panel.handle_input(context.with_pointer(pointer)) {
+    match screen.panel_event(context) {
         .Nothing => .Nothing
         .Continue => {
+            if screen.footer == .More {
+                story.skip_choices(game_values)
+                screen.begin_advance()
+                return screen.advance(mut story, game_values)
+            }
             screen.close(context.now)
             .Closed
         }
         .Choose(choice) => {
-            screen.history.push(HistoryEntry { speaker: "", text: screen.choices[choice].text.clone(), is_new: false })
+            let answer = screen.cast.answer_entry(screen.choices[choice].text)
+            screen.history.push(HistoryEntry { entry: move answer, is_new: false })
             let result = story.choose(screen.choices[choice].choice_index, game_values)
+            if screen.style.is_some() && result is .Some(check) {
+                let skill = if screen.choices[choice].check is .Some(offered) { offered.skill.clone() } else { "" }
+                let rolled = screen.cast.check_entry(skill, check)
+                screen.history.push(HistoryEntry { entry: move rolled, is_new: false })
+            }
             screen.begin_advance()
             if result is .Some(check) { .CheckRolled(check) } else { screen.advance(mut story, game_values) }
         }
@@ -121,6 +263,13 @@ pub fn Screen.handle_input<V: interfaces.ValueSource<str>>(mut screen: Screen, c
 }
 
 pub fn Screen.draw(screen: Screen, mut canvas: game_ui.Canvas, now: f64) {
+    let artwork = NoArtwork {}
+    screen.draw_with(mut canvas, mut artwork, now)
+}
+
+// `artwork` paints the edge and the pictures of the voices of a screen with a style.
+pub fn Screen.draw_with<A: Artwork>(screen: Screen, mut canvas: game_ui.Canvas, mut artwork: A, now: f64) {
+    if screen.style is .Some(style) { return screen.draw_talk(style, mut canvas, mut artwork, now) }
     let shown = screen.panel.opacity(now)
     if shown <= 0.0 { return }
     let theme = canvas.draw_list.theme
@@ -135,14 +284,14 @@ pub fn Screen.draw(screen: Screen, mut canvas: game_ui.Canvas, now: f64) {
     canvas.draw_list.transform = screen.panel.log_transform(x, k, top)
     for i in 0..screen.panel.rows.len() {
         let .Some(spot) = screen.panel.row_placement(i) else { continue }
-        let row: view Row<LineContent> = screen.panel.rows[i]
+        let row: view Row<RowContent> = screen.panel.rows[i]
         canvas.draw_list.alpha = shown * spot.opacity
         if spot.highlighted { canvas.draw_list.draw_rect(shape.padding, spot.y - 2.0, shape.width - 2.0 * shape.padding, row.height + 4.0, theme.raised_surface) }
         let ink = if row.state == .Past { theme.muted_text } else { theme.text }
         let y = spot.y + 17.0
-        let _ = canvas.draw_text(MARGIN, y, row.content.speaker, game_ui.bold(screen.font_size), ink, .Left)
+        let _ = canvas.draw_text(MARGIN, y, row.content.name, game_ui.bold(screen.font_size), ink, .Left)
         for n in 0..row.content.lines.len() {
-            let _ = canvas.draw_text(MARGIN + (if n == 0 { row.content.indent } else { 0.0 }), y + n.to_f32() * LINE_HEIGHT, row.content.lines[n], game_ui.regular(screen.font_size), ink, .Left)
+            let _ = canvas.draw_text(MARGIN + (if n == 0 { row.content.first_line_indent } else { 0.0 }), y + n.to_f32() * LINE_HEIGHT, row.content.lines[n], game_ui.regular(screen.font_size), ink, .Left)
         }
     }
     canvas.draw_list.transform = screen.panel.panel_transform(x, k, top)
