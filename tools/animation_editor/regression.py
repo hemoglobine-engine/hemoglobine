@@ -78,6 +78,16 @@ def sources(assets):
     return found
 
 
+def written(assets, seconds=1.0):
+    """Waits until no file of a clip has changed for a while. The old editor does not say when it has saved, and it saves 0.3 s after a change."""
+    before, since = sources(assets), time.monotonic()
+    while time.monotonic() - since < seconds:  # no source, three times the delay of the save
+        time.sleep(0.1)
+        now = sources(assets)
+        if now != before:
+            before, since = now, time.monotonic()
+
+
 def play(editor, assets, steps, name, told=lambda row: None):
     """Does the steps and keeps after each one the refusal, the state and the bytes of the sources of this script."""
     rows, state = [], editor.animation()
@@ -101,6 +111,7 @@ def play(editor, assets, steps, name, told=lambda row: None):
             if action in ("animation_value", "animation_joint") and "=" in text:
                 time.sleep(UNDO_SECONDS)
         state = settled(editor)
+        written(assets)
         row["state"] = state
         # The deer has its own walk, and the script with the hooves changes it.
         own = {key: value for key, value in sources(assets).items() if name in key or Path(key).stem == wanted and ("/deer/" in key) == name.endswith("hooves")}
@@ -128,6 +139,7 @@ def drags(editor, assets, name, controls, told=lambda row: None):
                 rows.append(row)
                 continue
             state = settled(editor)
+            written(assets)
             row["status"], row["issues"] = state["status"], state["issues"]
             row["sources"] = {key: value for key, value in sources(assets).items() if name in key}
             rows.append(row)

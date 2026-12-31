@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SESSIONS = Path.home() / "Library/Caches/hemoglobine/editors"  # harness/session.blood
 FIXTURE = "plan28_"
 START_SECONDS = 60.0  # no source, the Mac is shared with compilers
-ANSWER_SECONDS = 60.0  # no source
+ANSWER_SECONDS = 180.0  # no source, a busy Mac has let an editor wait longer than a minute
 POLL_SECONDS = 0.05  # no source
 # What the staged library takes from the engine as it is. The editor writes only below `animation` and `clip_corrections`.
 SHARED = ("bodies", "clothes", "gestures.json", "props", "skeletons")
