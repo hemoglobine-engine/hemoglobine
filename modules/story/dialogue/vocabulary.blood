@@ -1,0 +1,230 @@
+namespace dialogue
+
+// What one word of an action or a fact stands for. `Listed` is an id from a list of the game, for example "item". An empty person is the one who is spoken to.
+pub enum WordKind { Any, Text, Number, Count, Talk, Listed(str), OneOf(Vec<str>) }
+
+pub struct NameList { pub kind: str, pub ids: Vec<str> }
+// The ids of the game by kind. A kind without a list is not checked.
+pub struct Names { pub lists: Vec<NameList> = [] }
+
+pub struct NameFault { pub entry: str, pub is_interjection: bool, pub at: str, pub message: str }
+
+pub const PERSON: str = "person"
+pub const MAX_COUNT: u64 = 999
+priv const MEMORY_GROUPS: [str; 2] = ["party", "opinion"]
+
+pub fn standard_action(name: str) -> Option<Vec<WordKind>> {
+    match name {
+        "give" | "take" => .Some([.Listed("item"), .Count])
+        "join" | "leave" => .Some([.Listed(PERSON)])
+        "opinion" => .Some([.Listed(PERSON), .Number])
+        "message" => .Some([.Text])
+        "think" => .Some([.Listed("thought")])
+        "talk" => .Some([.Talk])
+        _ => .None
+    }
+}
+
+pub fn standard_group(name: str) -> Option<WordKind> {
+    match name {
+        "item" => .Some(.Listed("item"))
+        "skill" | "passive" => .Some(.Listed("skill"))
+        "trait" => .Some(.Listed("trait"))
+        "party" | "opinion" => .Some(.Listed(PERSON))
+        _ => .None
+    }
+}
+
+// The group and the id of a fact such as `item.rope`. The memory keeps `party_ID` and `opinion_ID`, so these two also read with an underscore.
+pub fn split_fact(name: str) -> Option<(str, str)> {
+    if (try { name.find(".")? }).ok() is .Some(i) { return .Some(("${name[..i]}", "${name[i + 1..]}")) }
+    for group in MEMORY_GROUPS { if (try { std.text.strip_prefix(name, "${group}_")? }).ok() is .Some(id) { return .Some((group.clone(), id)) } }
+    .None
+}
+
+pub fn Names.ids(names: Names, kind: str) -> Option<view Vec<str>> {
+    for list in names.lists { if list.kind == kind { return .Some(list.ids) } }
+    .None
+}
+
+pub fn Names.set(mut names: Names, kind: str, move ids: Vec<str>) {
+    names.lists.retain({ list => list.kind != kind })
+    names.lists.push(NameList { kind: kind.clone(), ids: move ids })
+}
+
+priv fn parse_word_kind(value: std.json.Value, at: str) -> WordKind fails { data_tables.DataError } {
+    if value.is_array() { return .OneOf(data_tables.parse_text_list(value, at)?) }
+    let .Some(name) = value.as_str() else { fail data_tables.make_error("$at: a kind is a name or a list of words") }
+    match name {
+        "any" => .Any
+        "text" => .Text
+        "number" => .Number
+        "count" => .Count
+        "talk" => .Talk
+        "" => fail data_tables.make_error("$at: a kind has no name")
+        _ => .Listed(name)
+    }
+}
+
+fn parse_action_kinds(value: std.json.Value, at: str) -> Vec<WordKind> fails { data_tables.DataError } {
+    if value.as_u64() is .Some(count) { return [WordKind.Any for _ in 0..count] }
+    if !value.is_array() { fail data_tables.make_error("$at needs a whole argument count or a list of kinds") }
+    let kinds: Vec<WordKind> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(kind) { kinds.push(parse_word_kind(kind, at)?) } }
+    kinds
+}
+
+fn parse_fact_groups(file: std.json.Value) -> Vec<(str, WordKind)> fails { data_tables.DataError } {
+    let groups: Vec<(str, WordKind)> = []
+    let .Some(all) = file.get_view("facts") else { return groups }
+    if !all.is_object() { fail data_tables.make_error("facts must be an object") }
+    for name in data_tables.object_keys(all) { if all.get_view(name) is .Some(kind) { groups.push((name.clone(), parse_word_kind(kind, "fact $name")?)) } }
+    groups
+}
+
+priv fn collect_ids(value: std.json.Value, path: [str], at: str, mut ids: Vec<str>) fails { data_tables.DataError } {
+    if path.len() > 0 {
+        let rest = path[1..]
+        if path[0] != "*" {
+            let .Some(next) = value.get_view(path[0]) else { fail data_tables.make_error("$at: ${path[0]} is not there") }
+            return collect_ids(next, rest, at, mut ids)?
+        }
+        for key in data_tables.object_keys(value) { if value.get_view(key) is .Some(next) { collect_ids(next, rest, at, mut ids)? } }
+        if value.is_array() { for i in 0..value.len() { if value.at_view(i) is .Some(next) { collect_ids(next, rest, at, mut ids)? } } }
+        return
+    }
+    if value.is_object() {
+        for key in data_tables.object_keys(value) { ids.push(key.clone()) }
+        return
+    }
+    if !value.is_array() { fail data_tables.make_error("$at: ids are an object or a list") }
+    for i in 0..value.len() { if value.at_view(i) is .Some(entry) { if entry.as_str() is .Some(id) { ids.push(id.clone()) } else { ids.push(data_tables.require_text(entry, "id", at)?) } } }
+}
+
+priv fn read_source(source: std.json.Value, folder: str, at: str, mut ids: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if source.as_str() is .Some(id) {
+        ids.push(id.clone())
+        return
+    }
+    data_tables.check_known_keys(source, ["file", "at", "with"], at)?
+    let file = data_tables.require_text(source, "file", at)?
+    let path = "$folder/$file"
+    if source.get_view("with").is_some() {
+        let key = data_tables.require_text(source, "with", at)?
+        let scene = scene_files.load(path) catch { scene_files.ParseError { file: place, line, message } => fail data_tables.make_error("$place:$line: $message"), _ => ? }
+        for node in scene.nodes { if node.has_property(key) { ids.push(node.name.clone()) } }
+        return
+    }
+    let steps: Vec<str> = if source.get_view("at").is_some() { data_tables.require_text(source, "at", at)?.split(".") } else { [] }
+    collect_ids(data_tables.read_json(path)?, steps, "$at: $file", mut ids)?
+}
+
+// Reads the object `names` of a dialogue file. A list holds ids, and sources that say where ids of the game stand:
+// `{"file": "items.json", "at": "weapons"}` takes the keys of an object or the `id` of each entry of a list, `*` in `at` means each member,
+// and `{"file": "town.tscn", "with": "Talk"}` takes the nodes of a scene that have this property. Files count from `folder`.
+pub fn read_names(all: std.json.Value, folder: str) -> Names needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let names = Names {}
+    if !all.is_object() { fail data_tables.make_error("names must be an object") }
+    for kind in data_tables.object_keys(all) {
+        let .Some(list) = all.get_view(kind) else { continue }
+        if !list.is_array() { fail data_tables.make_error("names: $kind must be a list") }
+        let ids: Vec<str> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(source) { read_source(source, folder, "names: $kind", mut ids)? } }
+        names.set(kind, move ids)
+    }
+    names
+}
+
+priv fn article(kind: str) -> str { if "aeiou".contains("${kind[..1]}") { "an $kind" } else { "a $kind" } }
+
+priv fn WordKind.fault(kind: WordKind, word: str, story: Story, names: Names) -> Option<str> {
+    match kind {
+        .Any => .None
+        .Text => if word == "" { .Some("needs a text") } else { .None }
+        .Number => if (try { std.num.parse_f64(word)? }).ok().is_some() { .None } else { .Some("needs a number, not \"$word\"") }
+        .Count => {
+            let count = std.num.parse_u64(word) ?? 0
+            if count >= 1 && count <= MAX_COUNT { .None } else { .Some("needs a count from 1 to $MAX_COUNT, not \"$word\"") }
+        }
+        .Talk => if story.conversations.any({ talk => talk.id == word }) { .None } else { .Some("no talk $word") }
+        .Listed(list) => {
+            if word == "" { return if list == PERSON { .None } else { .Some("needs ${article(list)}") } }
+            if names.ids(list) is .Some(ids) { if !ids.contains(word) { return .Some("no $list $word") } }
+            .None
+        }
+        .OneOf(words) => if words.contains(word) { .None } else { .Some("no word \"$word\". It knows ${std.text.join(words.clone(), ", ")}") }
+    }
+}
+
+pub fn Story.fact_fault(story: Story, fact: str, names: Names) -> Option<str> {
+    let (group, id) = split_fact(fact)?
+    for (name, kind) in story.facts { if name == group { return kind.fault(id, story, names) } }
+    let kind = standard_group(group)?
+    if id == "" { return .Some("\"$fact\" names nothing") }
+    kind.fault(id, story, names)
+}
+
+pub fn Story.action_fault(story: Story, action: Action, names: Names) -> Option<str> {
+    let own = story.actions.find_index { pair => pair.0 == action.name }
+    let kinds: Vec<WordKind> = if own is .Some(i) { story.actions[i].1.clone() } else { standard_action(action.name)? }
+    for i in 0..std.num.min(kinds.len(), action.args.len()) { if kinds[i].fault(action.args[i], story, names) is .Some(reason) { return .Some("${action.name}: $reason") } }
+    .None
+}
+
+priv struct FaultList { entry: str, is_interjection: bool, faults: Vec<NameFault> }
+
+priv fn FaultList.add(mut list: FaultList, at: str, message: Option<str>) {
+    if message is .Some(words) { list.faults.push(NameFault { entry: list.entry.clone(), is_interjection: list.is_interjection, at: at.clone(), message: words.clone() }) }
+}
+
+priv fn FaultList.check_conditions(mut list: FaultList, story: Story, names: Names, conditions: [Condition<str>], at: str) {
+    for condition in conditions { list.add(at, story.fact_fault(condition.fact, names)) }
+}
+
+priv fn FaultList.check_path(mut list: FaultList, story: Story, names: Names, path: Transition<str>, at: str) {
+    for branch in path.branches { list.check_conditions(story, names, branch.conditions, at) }
+}
+
+priv fn FaultList.check_actions(mut list: FaultList, story: Story, names: Names, changes: [FlagChange], at: str) {
+    for i in 0..changes.len() {
+        let fault = match changes[i] { .Call(action) => story.action_fault(action, names), .Set(name, _) => story.fact_fault(name, names), .Add(name, _) => story.fact_fault(name, names) }
+        list.add(if at == "" { "do ${i + 1}" } else { "$at: do ${i + 1}" }, fault)
+    }
+}
+
+// Each word of the talks and the asides that names nothing in the game, in the order of the file. `at` holds the steps that the parser names.
+pub fn Story.name_faults(story: Story, names: Names) -> Vec<NameFault> {
+    let out: Vec<NameFault> = []
+    for talk in story.conversations {
+        let list = FaultList { entry: talk.id.clone(), is_interjection: false, faults: [] }
+        list.check_path(story, names, talk.start, "")
+        for node in talk.nodes {
+            let at = "node ${node.id}"
+            list.check_conditions(story, names, node.conditions, at)
+            list.check_actions(story, names, node.actions, at)
+            list.check_path(story, names, node.next, at)
+            for i in 0..node.choices.len() {
+                let choice: view Choice<str, FlagChange, ChoiceText> = node.choices[i]
+                let here = "$at: choice ${i + 1}"
+                if choice.content.skill != "" { list.add(here, WordKind.Listed("skill").fault(choice.content.skill, story, names)) }
+                list.check_conditions(story, names, choice.conditions, here)
+                list.check_actions(story, names, choice.actions, here)
+                list.check_path(story, names, choice.next, here)
+                if choice.on_fail is .Some(loss) {
+                    list.check_actions(story, names, loss.actions, "$here: fail")
+                    list.check_path(story, names, loss.next, "$here: fail")
+                }
+            }
+        }
+        for fault in move list.faults { out.push(move fault) }
+    }
+    for aside in story.interjections {
+        let list = FaultList { entry: aside.id.clone(), is_interjection: true, faults: [] }
+        list.check_conditions(story, names, aside.conditions, "")
+        list.check_actions(story, names, aside.actions, "")
+        for fault in move list.faults { out.push(move fault) }
+    }
+    out
+}
+
+pub fn NameFault.line(fault: NameFault) -> str { if fault.at == "" { "${fault.entry}: ${fault.message}" } else { "${fault.entry}: ${fault.at}: ${fault.message}" } }

@@ -1,0 +1,160 @@
+namespace dialogue
+
+@derive(Copy, Eq) pub enum EntryKind { Line, MarkedLine, Voice, Answer, CheckPassed, CheckFailed, Narrator, Thought, PlayerLine }
+
+pub struct Entry { pub kind: EntryKind, pub speaker: str = "", pub text: str, pub label: str = "", pub voice: Option<u64> = .None }
+
+pub struct CheckWords {
+    pub success: str = "SUCCESS"
+    pub failure: str = "FAILURE"
+    pub dice: str = "DICE"
+    pub dice_range: str = "2 TO 12"
+    pub rank: str = "RANK"
+    pub needs: str = "NEEDS"
+    pub chance: str = "CHANCE"
+}
+
+// Who speaks in the talks of a game. A speaker who is no voice, narrator, thought or player is a person.
+pub struct Cast {
+    // The skills that speak and roll: the name in the file and the shown name.
+    pub voices: Vec<(str, str)> = []
+    pub narrator: str = ""
+    pub thought: str = ""
+    pub player: str = ""
+    pub player_name: str = ""
+    pub answer_name: str = ""
+    // A line of a person with this tag becomes a `MarkedLine` while `shows_marks` holds.
+    pub mark_tag: str = ""
+    pub shows_marks: bool = false
+    // The names of the difficulties, for example (9, "Medium").
+    pub difficulties: Vec<(u64, str)> = []
+    // Words in the texts that the game replaces.
+    pub replacements: Vec<(str, str)> = []
+    pub words: CheckWords = CheckWords {}
+}
+
+// `modifiers` change the rank: `rank` is the sum, and `base_rank` is the rank without them.
+pub struct OfferedCheck { pub voice: Option<u64>, pub skill: str, pub name: str, pub rank: i64, pub base_rank: i64, pub difficulty: u64, pub chance: u64, pub modifiers: Vec<(str, i64)> = [] }
+pub struct Offer { pub choice_index: u64, pub text: str, pub check: Option<OfferedCheck> = .None }
+
+// What one step of a talk did: values that changed, and actions to carry out before the next step.
+pub struct Turn { pub changes: Vec<ValueChange> = [], pub actions: Vec<Action> = [] }
+
+// The talk as the player reads it.
+pub struct Record { pub entries: Vec<Entry> = [], pub choices: Vec<ChoiceOption> = [], pub is_over: bool = false, node: str = "" }
+
+// Two six-sided dice, as in `Story.choose`. Half of the 36 outcomes rounds the percentage to nearest.
+pub fn check_chance(bonus: i64, difficulty: u64) -> u64 {
+    let wins: u64 = 0
+    for a in 1..=6 { for b in 1..=6 { if (a + b).to_i64() + bonus >= difficulty.to_i64() { wins += 1 } } }
+    (wins * 100 + 18) / 36
+}
+
+pub fn Cast.voice_of(cast: Cast, name: str) -> Option<u64> { cast.voices.find_index { voice => voice.0 == name } }
+
+pub fn Cast.is_person(cast: Cast, name: str) -> bool { name == "" || name != cast.narrator && name != cast.thought && name != cast.player && cast.voice_of(name).is_none() }
+
+pub fn Cast.difficulty_name(cast: Cast, difficulty: u64) -> str {
+    for (value, name) in cast.difficulties { if value == difficulty { return name.clone() } }
+    ""
+}
+
+// The first person who speaks in a talk.
+pub fn Cast.first_person(cast: Cast, story: Story, conversation: u64) -> Option<str> {
+    for node in story.conversations[conversation].nodes { if cast.is_person(node.line.speaker) { return .Some(node.line.speaker.clone()) } }
+    .None
+}
+
+priv fn Cast.replace_words(cast: Cast, text: str) -> str {
+    let out = text.clone()
+    for (sign, word) in cast.replacements { out = std.text.replace(out, sign, word) }
+    out
+}
+
+priv fn passive_difficulty(speaker: str, conditions: [Condition<str>]) -> u64 {
+    let difficulty: u64 = 0
+    for condition in conditions { if split_fact(condition.fact) is .Some((group, id)) { if group == "passive" && id == speaker { difficulty = condition.value.to_u64() } } }
+    difficulty
+}
+
+// The entry of the line that `next_event` gave last.
+pub fn Cast.line_entry(cast: Cast, story: Story, line: SpokenLine) -> Entry {
+    let is_marked = false
+    let difficulty: u64 = 0
+    match story.last_line {
+        .Some(.Node(i)) => {
+            let node: view Node<str, FlagChange, SpokenLine, ChoiceText> = story.conversations[story.conversation_index].nodes[i]
+            is_marked = cast.shows_marks && cast.mark_tag != "" && node.tags.contains(cast.mark_tag)
+            difficulty = passive_difficulty(line.speaker, node.conditions)
+        }
+        .Some(.Interjection(k)) => { difficulty = passive_difficulty(line.speaker, story.interjections[k].conditions) }
+        .None => ()
+    }
+    if cast.voice_of(line.speaker) is .Some(voice) {
+        return Entry { kind: .Voice, speaker: cast.voices[voice].1.clone(), text: line.text.clone(), label: if difficulty > 0 { "${std.text.upper(cast.difficulty_name(difficulty))}: ${cast.words.success}" } else { "" }, voice: .Some(voice) }
+    }
+    let text = cast.replace_words(line.text)
+    if cast.is_person(line.speaker) { return Entry { kind: if is_marked { .MarkedLine } else { .Line }, speaker: line.speaker.clone(), text } }
+    if line.speaker == cast.player { return Entry { kind: .PlayerLine, speaker: cast.player_name.clone(), text } }
+    Entry { kind: if line.speaker == cast.narrator { .Narrator } else { .Thought }, text }
+}
+
+pub fn Cast.answer_entry(cast: Cast, text: str) -> Entry { Entry { kind: .Answer, speaker: cast.answer_name.clone(), text: text.clone() } }
+
+pub fn Cast.check_entry(cast: Cast, skill: str, check: CheckResult) -> Entry {
+    let voice = cast.voice_of(skill)
+    Entry {
+        kind: if check.succeeded { .CheckPassed } else { .CheckFailed }, speaker: if voice is .Some(i) { cast.voices[i].1.clone() } else { skill.clone() }, text: if check.succeeded { cast.words.success.clone() } else { cast.words.failure.clone() }
+        label: "${cast.words.dice} ${check.dice.0} + ${check.dice.1} · ${cast.words.rank} ${check.bonus} · ${cast.words.needs} ${check.difficulty}", voice
+    }
+}
+
+pub fn Cast.offers<V: interfaces.ValueSource<str>>(cast: Cast, choices: [ChoiceOption], story: Story, values: V) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    for choice in choices {
+        let check: Option<OfferedCheck> = .None
+        if choice.difficulty > 0 {
+            let rank = story.memory.current_value(choice.skill, story.player, values).to_i64()
+            let voice = cast.voice_of(choice.skill)
+            check = .Some(OfferedCheck { voice, skill: choice.skill.clone(), name: if voice is .Some(i) { cast.voices[i].1.clone() } else { choice.skill.clone() }, rank, base_rank: rank, difficulty: choice.difficulty, chance: check_chance(rank, choice.difficulty) })
+        }
+        out.push(Offer { choice_index: choice.choice_index, text: choice.text.clone(), check })
+    }
+    out
+}
+
+// Goes on to the next line. `.None` means that the talk waits for the player or is over.
+pub fn Record.step<V: interfaces.ValueSource<str>>(mut record: Record, mut story: Story, cast: Cast, values: V) -> Option<Turn> {
+    let turn = Turn {}
+    match story.next_event(values) {
+        .Line(line) => {
+            if story.last_line is .Some(.Node(i)) { record.node = story.conversations[story.conversation_index].nodes[i].id.clone() }
+            record.entries.push(cast.line_entry(story, line))
+        }
+        .ValueChanged(change) => turn.changes.push(change)
+        .Choices(choices) => {
+            record.choices = move choices
+            return .None
+        }
+        .Ended => {
+            record.is_over = true
+            return .None
+        }
+    }
+    turn.actions = story.take_actions()
+    .Some(move turn)
+}
+
+// Says an answer and rolls its check. `choice` is the `choice_index` of an offer.
+pub fn Record.choose<V: interfaces.ValueSource<str>>(mut record: Record, mut story: Story, cast: Cast, values: V, choice: u64) -> Turn {
+    let turn = Turn {}
+    let .Some(i) = record.choices.find_index({ option => option.choice_index == choice }) else { return turn }
+    record.entries.push(cast.answer_entry(record.choices[i].text))
+    let talk = story.conversations[story.conversation_index].id.clone()
+    story.memory.record_line(talk, "${record.node}/$choice")
+    if story.choose(choice, values) is .Some(check) { record.entries.push(cast.check_entry(record.choices[i].skill, check)) }
+    record.choices.clear()
+    while story.apply_pending_change(values) is .Some(change) { turn.changes.push(change) }
+    turn.actions = story.take_actions()
+    turn
+}
