@@ -187,6 +187,8 @@ def starts_before(rig, pair, cache=None, frame=None):
     them. The depth is below zero when no pose of the search brings them together.
 
     A search takes from seconds to minutes, so its answer stays on the disk for this rig and these shapes."""
+    if tuple(pair) not in {tuple(own) for own in rig.collide}:
+        raise Broken(f"{pair} is no row of the matrix, or its two layers stand in the other order")  # the search would then find itself in the way
     text = json.dumps([rig.data["bones"], [c.row() for c in rig.capsules], rig.collide, "chain", TRIES, CLEAR, BACK, ON, plant.DEEP, *([frame] if frame else [])], sort_keys=True)
     file = cache and Path(cache) / f"starts-{hashlib.sha256(text.encode()).hexdigest()[:16]}" / f"{pair[0]}-{pair[1]}.json"
     if file and file.exists():
@@ -825,7 +827,7 @@ def things_of_the_scene(bench):
         data["scene"] = [{"name": thing, "at": [at[0], round(at[1] + HANGS, 4), at[2]], "points": [], "shapes": [shape]}]
     bench.rewrite(name, scene)
     rig = with_shapes(body, capsules, [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
-    wrong, right = pull_things(bench, name, rig, [("fingers_r", thing), ("lowerarm_l", thing), ("torso", thing), ("head", thing), ("foot_l", thing)], frame, "")
+    wrong, right = pull_things(bench, name, rig, [(thing, layer) for layer in ("fingers_r", "lowerarm_l", "torso", "head", "foot_l")], frame, "")
     bad, told = bad + wrong, told + right
     # A prop in the hand against the same thing.
     for text, degrees in (("upperarm_r.flex", 45), ("upperarm_r.side", 45), ("lowerarm_r.flex", 40)):
