@@ -29,10 +29,15 @@ pub struct Npc<D: Copy> {
     priv wanted_velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
     // Where the last step that `push_out` has seen ended. A person who stands elsewhere was put there, for example onto a bed.
     priv walked_position: Option<math.Vec2> = .None
-    priv yield_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
-    priv stuck_time: f32 = 0.0
-    priv wait_time: f32 = 0.0
-    priv retries: u32 = 0
+    // How far the person has stepped aside from the goal to make room.
+    pub yield_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub stuck_time: f32 = 0.0
+    pub wait_time: f32 = 0.0
+    pub retries: u32 = 0
+    // The game moves this person itself for now, for example in a fight, in a party, or during a jump or a climb. `update` leaves the person alone, and the others still walk round.
+    pub is_controlled: bool = false
+    // The others walk over somebody who lies.
+    pub is_prone: bool = false
 }
 
 pub fn Npc.activity<D: Copy>(npc: Npc<D>) -> D { npc.stops[npc.stop_index].activity }
@@ -46,13 +51,18 @@ pub struct Npcs<D: Copy> {
     pub goal_tolerance: f32 = 1.0
     pub teleport_minutes: f32 = 15.0
     pub minute: f32 = -1.0
-    priv neighbors: Neighbors
+    // A longer step of the game is cut into steps of this many seconds.
+    pub max_step: f32 = 0.1
+    // The others expect a person to go on in the direction of the last step, and not where the body faces.
+    pub expects_last_direction: bool = false
+    // Neighbors push in the order of their numbers, so that the result does not depend on the index.
+    pub orders_neighbors: bool = false
+    pub neighbors: Neighbors
     priv steering: crowds.Steering
 }
 
 priv const STUCK_TIMEOUT: f32 = 1.0
 priv const SIDESTEP_SPEED: f32 = 0.95
-priv const MAX_STEP: f32 = 0.1
 // A push shorter than this is rounding, and not a solid. No source.
 priv const PUSH_TOLERANCE: f32 = 1.0e-3
 
@@ -69,7 +79,7 @@ pub fn Npcs.update<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
     mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], minute: f32, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
 ) {
     if !npcs.begin_update(minute) { return }
-    let step_count = std.f32.ceil(dt / MAX_STEP).to_u64()
+    let step_count = npcs.step_count(dt)
     let seconds = dt / step_count.to_f32()
     if npcs.avoidance.steering is .Some(config) {
         let nothing = crowds.Obstacles.new(interfaces.Grid { cols: 1, rows: 1, cell_size: 1.0 })
@@ -89,7 +99,7 @@ pub fn Npcs.update_on_workers<D: Copy, G: interfaces.Navigator, S: rand.Generato
 ) needs { std.tasks.Tasks } {
     let .Some(config) = npcs.avoidance.steering else { return npcs.update(mut guide, mut dice, more, minute, dt, push_out) }
     if !npcs.begin_update(minute) { return }
-    let step_count = std.f32.ceil(dt / MAX_STEP).to_u64()
+    let step_count = npcs.step_count(dt)
     let seconds = dt / step_count.to_f32()
     for _ in 0..step_count {
         npcs.begin_steered_step(mut guide, mut dice, more, config, seconds, push_out)
@@ -98,15 +108,26 @@ pub fn Npcs.update_on_workers<D: Copy, G: interfaces.Navigator, S: rand.Generato
     }
 }
 
-// False if the clock has jumped. Then everybody already stands where the new time wants them.
-priv fn Npcs.begin_update<D: Copy>(mut npcs: Npcs<D>, minute: f32) -> bool {
+pub fn Npcs.step_count<D: Copy>(npcs: Npcs<D>, dt: f32) -> u64 { std.f32.ceil(dt / npcs.max_step).to_u64() }
+
+// The parts below are public for a game with rules of its own about rooms, beds, alarms, jumps and climbs. It calls them in the order in which `update` does.
+
+// False if the clock has jumped. Then the game puts everybody where the new time wants them.
+pub fn Npcs.advance_clock<D: Copy>(mut npcs: Npcs<D>, minute: f32) -> bool {
     let jumps = npcs.minute < 0.0 || minutes_between(npcs.minute, minute).abs() > npcs.teleport_minutes
     npcs.minute = minute
-    if jumps {
+    !jumps
+}
+
+pub fn Npcs.keep_previous_positions<D: Copy>(mut npcs: Npcs<D>) { for person in mut npcs.list { if !person.is_controlled { person.previous_position = person.position } } }
+
+// False if the clock has jumped. Then everybody already stands where the new time wants them.
+priv fn Npcs.begin_update<D: Copy>(mut npcs: Npcs<D>, minute: f32) -> bool {
+    if !npcs.advance_clock(minute) {
         npcs.teleport_all()
         return false
     }
-    for person in mut npcs.list { person.previous_position = person.position }
+    npcs.keep_previous_positions()
     true
 }
 
@@ -115,6 +136,7 @@ priv fn Npcs.step<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
 ) {
     npcs.collect_neighbors(more)
     for i in 0..npcs.list.len() {
+        if npcs.list[i].is_controlled { continue }
         let want = npcs.scheduled_stop(i)
         npcs.list[i].moving = false
         if want != npcs.list[i].stop_index { npcs.depart(i, want) }
@@ -128,6 +150,7 @@ priv fn Npcs.begin_steered_step<D: Copy, G: interfaces.Navigator, S: rand.Genera
     mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], config: crowds.SteeringConfig, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
 ) {
     for i in 0..npcs.list.len() {
+        if npcs.list[i].is_controlled { continue }
         let want = npcs.scheduled_stop(i)
         npcs.list[i].moving = false
         npcs.list[i].wanted_velocity = math.Vec2.ZERO
@@ -149,6 +172,7 @@ priv fn Npcs.walker<D: Copy>(npcs: Npcs<D>, i: u64, push_out: (math.Vec2, f32, f
         position: at, velocity: npcs.list[i].velocity, wanted_velocity: npcs.list[i].wanted_velocity, radius: npcs.avoidance.radius, max_speed: npcs.list[i].speed * crowds.MAX_SPEED_SHARE
         feet_height: npcs.list[i].feet_height, priority: npcs.list[i].priority
     }
+    if npcs.list[i].is_controlled { return crowds.Walker { wanted_velocity: math.Vec2.ZERO, is_steered: false, ..walker } }
     if !npcs.list[i].has_arrived || npcs.list[i].stops[npcs.list[i].stop_index].patrol.is_some() { return walker }
     // Somebody whom the game has put onto a bed or a chair stays there, and the others go round.
     if npcs.list[i].walked_position != .Some(at) && npcs.is_in_solid(i, at, push_out) { return crowds.Walker { velocity: math.Vec2.ZERO, is_steered: false, ..walker } }
@@ -178,6 +202,7 @@ priv fn Npcs.want_to_stay<D: Copy>(mut npcs: Npcs<D>, i: u64, config: crowds.Ste
 
 priv fn Npcs.finish_steered_step<D: Copy>(mut npcs: Npcs<D>, config: crowds.SteeringConfig, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
     for i in 0..npcs.list.len() {
+        if npcs.list[i].is_controlled { continue }
         let from = npcs.list[i].position
         let velocity = npcs.steering.velocity(i)
         if velocity != math.Vec2.ZERO {
@@ -201,20 +226,33 @@ priv fn Npcs.finish_steered_step<D: Copy>(mut npcs: Npcs<D>, config: crowds.Stee
     }
 }
 
-priv fn Npcs.collect_neighbors<D: Copy>(mut npcs: Npcs<D>, more: [Neighbor]) {
+// The index of everybody whom somebody can meet: the people, in the order of `list`, and then `more`.
+pub fn Npcs.collect_neighbors<D: Copy>(mut npcs: Npcs<D>, more: [Neighbor]) {
     npcs.neighbors.clear()
     for person in npcs.list {
-        let way = if person.moving { geometry.direction_from_angle(person.facing) } else { math.Vec2.ZERO }
-        npcs.neighbors.add(Neighbor { position: person.position, feet_height: person.feet_height, radius: npcs.avoidance.radius, direction: way })
+        let way = if !person.moving { math.Vec2.ZERO } else if npcs.expects_last_direction { person.position.sub(person.previous_position).normalize_or_zero() } else { geometry.direction_from_angle(person.facing) }
+        npcs.neighbors.add(Neighbor { position: person.position, feet_height: person.feet_height, radius: npcs.avoidance.radius, direction: way, is_prone: person.is_prone })
     }
     for other in more { npcs.neighbors.add(other) }
     npcs.neighbors.build()
 }
 
-priv fn Npcs.scheduled_stop<D: Copy>(npcs: Npcs<D>, i: u64) -> u64 { scheduled_index(npcs.list[i].stops.len(), npcs.minute) { k => npcs.list[i].stops[k].start_minute } }
+// Fills `neighbors.nearby` as `Neighbors.find_near` does, also if the person has moved since `collect_neighbors`.
+pub fn Npcs.find_neighbors<D: Copy>(mut npcs: Npcs<D>, i: u64, reach: f32) -> u64 {
+    let own = npcs.neighbors.find_near(i, reach, npcs.orders_neighbors)
+    let moved = npcs.neighbors.nearby[own].position.distance(npcs.list[i].position)
+    if moved > 0.0 { npcs.neighbors.find_near(i, reach + moved, npcs.orders_neighbors) } else { own }
+}
+
+pub fn Npc.avoiding_agent<D: Copy>(npc: Npc<D>, index: u64) -> AvoidingAgent { AvoidingAgent { index, position: npc.position, feet_height: npc.feet_height } }
+
+pub fn Npc.stop<D: Copy>(npc: Npc<D>) -> ScheduleStop<D> { npc.stops[npc.stop_index] }
+
+pub fn Npcs.scheduled_stop<D: Copy>(npcs: Npcs<D>, i: u64) -> u64 { scheduled_index(npcs.list[i].stops.len(), npcs.minute) { k => npcs.list[i].stops[k].start_minute } }
 
 priv fn Npcs.teleport_all<D: Copy>(mut npcs: Npcs<D>) {
     for i in 0..npcs.list.len() {
+        if npcs.list[i].is_controlled { continue }
         let want = npcs.scheduled_stop(i)
         npcs.depart(i, want)
         npcs.list[i].position = npcs.list[i].goal
@@ -227,18 +265,46 @@ priv fn Npcs.teleport_all<D: Copy>(mut npcs: Npcs<D>) {
 
 priv fn Npcs.depart<D: Copy>(mut npcs: Npcs<D>, i: u64, want: u64) {
     if npcs.list[i].stops[npcs.list[i].stop_index].patrol is .Some(r) { npcs.patrols[r].leave(npcs.list[i].id) }
-    npcs.list[i].stop_index = want
-    npcs.list[i].has_arrived = false
-    npcs.list[i].retries = 0
-    npcs.list[i].wait_time = 0.0
-    npcs.list[i].stuck_time = 0.0
+    npcs.list[i].leave_for(want)
     npcs.list[i].goal = npcs.find_goal(i)
 }
 
+// The person gives up the place and starts for another stop. The game chooses the stop, for example the home after an alarm, and then sets the goal.
+pub fn Npc.leave_for<D: Copy>(mut npc: Npc<D>, want: u64) {
+    npc.stop_index = want
+    npc.has_arrived = false
+    npc.yield_offset = math.Vec2.ZERO
+    npc.start_again()
+}
+
+// Forgets how often and how long the person did not get on.
+pub fn Npc.start_again<D: Copy>(mut npc: Npc<D>) {
+    npc.retries = 0
+    npc.wait_time = 0.0
+    npc.stuck_time = 0.0
+}
+
 priv fn Npcs.find_goal<D: Copy>(npcs: Npcs<D>, i: u64) -> math.Vec2 {
+    let to = npcs.stop_position(i)
+    npcs.find_spot(i, to, npcs.list[i].retries, { q => npcs.is_free(i, q) }) ?? to
+}
+
+// Where the stop of a person is now. A patrol moves on.
+pub fn Npcs.stop_position<D: Copy>(npcs: Npcs<D>, i: u64) -> math.Vec2 {
     let stop = npcs.list[i].stops[npcs.list[i].stop_index]
-    let to = if stop.patrol is .Some(r) { npcs.patrols[r].goal() } else { stop.position }
-    find_vacant_spot(to, i.to_f32(), npcs.list[i].retries, { q => npcs.is_free(i, q) }) ?? to
+    if stop.patrol is .Some(r) { npcs.patrols[r].goal() } else { stop.position }
+}
+
+// The first place near `to` that `fits`, without the first `skip` of them. The game says what fits, for example a place in the same room that no door sweeps over. The search turns another way for each person.
+pub fn Npcs.find_spot<D: Copy>(npcs: Npcs<D>, i: u64, to: math.Vec2, skip: u32, fits: math.Vec2 -> bool) -> Option<math.Vec2> { find_vacant_spot(to, i.to_f32(), skip, fits) }
+
+// Says if nobody else stands or wants to stand within `spacing` of a place, on the same floor. `place_of` gives the place and the floor of another person.
+pub fn Npcs.is_unclaimed<D: Copy>(npcs: Npcs<D>, i: u64, at: math.Vec2, feet_height: f32, spacing: f32, place_of: u64 -> (math.Vec2, f32)) -> bool {
+    for j in 0..npcs.list.len() {
+        let (place, floor) = place_of(j)
+        if j != i && place.distance_sq(at) < spacing * spacing && (floor - feet_height).abs() < npcs.avoidance.floor_height { return false }
+    }
+    true
 }
 
 priv fn Npcs.is_free<D: Copy>(npcs: Npcs<D>, i: u64, at: math.Vec2) -> bool {
@@ -247,13 +313,19 @@ priv fn Npcs.is_free<D: Copy>(npcs: Npcs<D>, i: u64, at: math.Vec2) -> bool {
 }
 
 priv fn Npcs.arrive<D: Copy>(mut npcs: Npcs<D>, i: u64) {
-    npcs.list[i].has_arrived = true
-    npcs.list[i].time_at_stop = 0.0
-    npcs.list[i].retries = 0
-    npcs.list[i].stuck_time = 0.0
-    npcs.list[i].yield_offset = math.Vec2.ZERO
+    let wait_time = npcs.list[i].wait_time
+    npcs.list[i].settle()
+    npcs.list[i].wait_time = wait_time
     npcs.list[i].goal = npcs.list[i].position
-    if npcs.list[i].stops[npcs.list[i].stop_index].facing is .Some(heading) { npcs.list[i].facing = heading }
+}
+
+// The person has come to the stop and turns as the stop says. The goal stays, so that a person who makes room comes back to it.
+pub fn Npc.settle<D: Copy>(mut npc: Npc<D>) {
+    npc.has_arrived = true
+    npc.time_at_stop = 0.0
+    npc.yield_offset = math.Vec2.ZERO
+    npc.start_again()
+    if npc.stops[npc.stop_index].facing is .Some(heading) { npc.facing = heading }
 }
 
 priv fn Npcs.travel<D: Copy, G: interfaces.Navigator>(mut npcs: Npcs<D>, mut guide: G, i: u64, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
@@ -270,11 +342,16 @@ priv fn Npcs.travel<D: Copy, G: interfaces.Navigator>(mut npcs: Npcs<D>, mut gui
 
 priv fn Npcs.retry_goal<D: Copy>(mut npcs: Npcs<D>, i: u64) {
     if npcs.list[i].position.distance(npcs.list[i].goal) < 0.5 { return npcs.arrive(i) }
-    let (tries, rest) = retry_delay(npcs.list[i].retries, i)
-    npcs.list[i].retries = tries
-    npcs.list[i].wait_time = rest
-    npcs.list[i].stuck_time = 0.0
+    npcs.list[i].wait_for_retry(i)
     npcs.list[i].goal = npcs.find_goal(i)
+}
+
+// Each try that fails makes the next wait longer.
+pub fn Npc.wait_for_retry<D: Copy>(mut npc: Npc<D>, i: u64) {
+    let (tries, rest) = retry_delay(npc.retries, i)
+    npc.retries = tries
+    npc.wait_time = rest
+    npc.stuck_time = 0.0
 }
 
 // A person never moves further at once than the body is wide, so nobody jumps over a thin wall.
@@ -304,6 +381,12 @@ priv fn Npcs.is_in_solid<D: Copy>(npcs: Npcs<D>, i: u64, at: math.Vec2, push_out
     push_out(at, npcs.list[i].feet_height, npcs.avoidance.radius).distance(at) > PUSH_TOLERANCE
 }
 
+// Everybody who can matter to a person who walks this fast for one step.
+pub fn Npcs.find_walking_neighbors<D: Copy>(mut npcs: Npcs<D>, i: u64, speed: f32, dt: f32) -> u64 { npcs.find_neighbors(i, npcs.avoidance.walking_reach((speed + SIDESTEP_SPEED) * dt)) }
+
+// How far a person goes sideways in one step, for the side that `CrowdAvoidance.steer` gives.
+pub fn sidestep(way: math.Vec2, side: f32, dt: f32) -> math.Vec2 { geometry.perpendicular(way).scale(side * SIDESTEP_SPEED * dt) }
+
 // `end` is the last point of the way, and `to` the next one.
 priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, end: math.Vec2, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
     if npcs.avoidance.steering is .Some(config) { return npcs.want_to_walk(i, to, end, config, dt) }
@@ -313,10 +396,10 @@ priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, end: mat
     if distance < 1.0e-4 { return }
     let way = to.sub(at).scale(1.0 / distance)
     let meant = npcs.list[i].speed * dt
-    let own = npcs.neighbors.find_near(i, npcs.avoidance.walking_reach(meant + SIDESTEP_SPEED * dt))
+    let own = npcs.find_walking_neighbors(i, npcs.list[i].speed, dt)
     let agent = AvoidingAgent { index: own, position: at, feet_height }
     let (side, keep) = npcs.avoidance.steer(npcs.neighbors.nearby, agent, way)
-    let on = at.add(way.scale(std.f32.min(meant * keep, distance))).add(geometry.perpendicular(way).scale(side * SIDESTEP_SPEED * dt))
+    let on = at.add(way.scale(std.f32.min(meant * keep, distance))).add(sidestep(way, side, dt))
     on = npcs.avoidance.separate(npcs.neighbors.nearby, AvoidingAgent { position: on, ..agent }, npcs.avoidance.radius * 2.0, 1.0)
     npcs.move_past_walls(i, on, push_out)
     on = npcs.list[i].position
@@ -332,21 +415,24 @@ priv fn Npcs.idle<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
     npcs.list[i].time_at_stop += dt
     if npcs.list[i].stops[npcs.list[i].stop_index].patrol is .Some(r) { return npcs.patrol(mut guide, mut dice, i, r, dt, push_out) }
     if npcs.avoidance.steering is .Some(config) { return npcs.want_to_stay(i, config) }
-    let (at, goal) = (npcs.list[i].position, npcs.list[i].goal)
-    let own = npcs.neighbors.find_near(i, npcs.avoidance.resting_reach(at.distance(goal)))
-    let agent = AvoidingAgent { index: own, position: at, feet_height: npcs.list[i].feet_height }
-    let aside = npcs.avoidance.step_aside(npcs.neighbors.nearby, agent, goal, npcs.list[i].yield_offset, (i % 7).to_f32() / 7.0, dt)
-    let .Some(to) = aside else { return }
+    let goal = npcs.list[i].goal
+    let .Some(to) = npcs.find_yield_offset(i, (i % 7).to_f32() / 7.0, dt) else { return }
     // The way back to a stop on a bed or a chair would otherwise end at its side.
     let returns_into_solid = to.length_sq() < npcs.list[i].yield_offset.length_sq() && npcs.is_in_solid(i, goal, push_out)
     if returns_into_solid { npcs.list[i].position = goal.add(to) } else { npcs.move_past_walls(i, goal.add(to), push_out) }
     npcs.list[i].yield_offset = npcs.list[i].position.sub(goal)
 }
 
+// How far from the goal a person who stands there goes in this step to make room, or to come back. `lean` from 0 to 1 decides the side when somebody comes straight on.
+pub fn Npcs.find_yield_offset<D: Copy>(mut npcs: Npcs<D>, i: u64, lean: f32, dt: f32) -> Option<math.Vec2> {
+    let own = npcs.find_neighbors(i, npcs.avoidance.resting_reach(npcs.list[i].position.distance(npcs.list[i].goal)))
+    npcs.avoidance.step_aside(npcs.neighbors.nearby, npcs.list[i].avoiding_agent(own), npcs.list[i].goal, npcs.list[i].yield_offset, lean, dt)
+}
+
 priv fn Npcs.patrol<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
     mut npcs: Npcs<D>, mut guide: G, mut dice: S, i: u64, r: u64, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
 ) {
-    let ahead = find_ahead(npcs.list.len(), i) { j => if npcs.list[j].stops[npcs.list[j].stop_index].patrol == .Some(r) { .Some(0) } else { .None } }
+    let ahead = find_ahead(npcs.list.len(), i) { j => if !npcs.list[j].is_controlled && npcs.list[j].stops[npcs.list[j].stop_index].patrol == .Some(r) { .Some(0) } else { .None } }
     if ahead is .Some(j) {
         let to = npcs.list[j].position
         if to.distance(npcs.list[i].position) <= npcs.follow_distance { return }
@@ -377,16 +463,22 @@ pub fn Npcs.save_state<D: Copy>(npcs: Npcs<D>) -> SaveState {
             }
             for p in npcs.list
         ]
-        patrols: [save.SavedRow { id: patrol.id.clone(), value: patrol.point_index } for patrol in npcs.patrols]
+        patrols: npcs.save_patrols()
+    }
+}
+
+pub fn Npcs.save_patrols<D: Copy>(npcs: Npcs<D>) -> Vec<save.SavedRow<u64>> { [save.SavedRow { id: patrol.id.clone(), value: patrol.point_index } for patrol in npcs.patrols] }
+
+pub fn Npcs.restore_patrols<D: Copy>(mut npcs: Npcs<D>, saved: [save.SavedRow<u64>]) {
+    for patrol in mut npcs.patrols {
+        let row = save.find_row(saved, patrol.id) ?? continue
+        if saved[row].value < patrol.points.len() { patrol.point_index = saved[row].value }
     }
 }
 
 pub fn Npcs.restore<D: Copy>(mut npcs: Npcs<D>, saved: SaveState) {
     npcs.minute = saved.minute
-    for patrol in mut npcs.patrols {
-        let row = save.find_row(saved.patrols, patrol.id) ?? continue
-        if saved.patrols[row].value < patrol.points.len() { patrol.point_index = saved.patrols[row].value }
-    }
+    npcs.restore_patrols(saved.patrols)
     for was in saved.list { for p in mut npcs.list {
         if p.id != was.id { continue }
         let stop_index = find_stop(p.stops.len(), was.start_minute, { i => p.stops[i].start_minute }) ?? continue
