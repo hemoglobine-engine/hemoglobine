@@ -12,6 +12,8 @@ pub struct Solver {
     pub pairs: Vec<(u32, u32)>
     pub on_floor: Vec<bool>
     priv in_hand: Vec<u32>
+    priv placed: Vec<Placed>
+    priv beyond: Vec<Option<armature.Capsule>>
     priv leg_side: Vec<f32>
     priv eased: Vec<u64>
     pub com: Vec<f64>
@@ -58,7 +60,7 @@ pub fn Solver.new(rig: armature.Skeleton, free: [bool]) -> Solver {
     let body = body_dofs(rig)
     let eased = [k for k in 0..n if body[list[k].to_u64()]]
     Solver {
-        eased: move eased, free: move list, column: move columns, pairs: move pairs, on_floor: Vec.filled(rig.capsules.len(), true), in_hand: move in_hand, leg_side: move leg_side, com: Vec.filled(n * 3, 0.0), com_at: math.Vec3.ZERO, affects: move affects, axis: Vec.filled(n, math.Vec3.ZERO),
+        eased: move eased, free: move list, column: move columns, pairs: move pairs, on_floor: Vec.filled(rig.capsules.len(), true), in_hand: move in_hand, placed: Vec.filled(rig.capsules.len(), NOWHERE), beyond: [rig.beyond_joint(c) for c in rig.capsules], leg_side: move leg_side, com: Vec.filled(n * 3, 0.0), com_at: math.Vec3.ZERO, affects: move affects, axis: Vec.filled(n, math.Vec3.ZERO),
         pivot: Vec.filled(n, math.Vec3.ZERO), shift: Vec.filled(n, math.Vec3.ZERO), below: Vec.filled(rig.bones.len(), 0.0), below_at: Vec.filled(rig.bones.len(), math.Vec3.ZERO), bones: rig.bones.len()
     }
 }
@@ -254,31 +256,49 @@ pub fn Solver.gather(mut solver: Solver, mut system: System, mut holds: Holds, r
             system.finish((look.weight * if look.exact { holds.turn(off) } else { off }).to_f64())
         }
     }
+    if problem.collision > 0.0 || problem.floor.is_some() { for i in 0..rig.capsules.len() { solver.placed[i] = Placed.of(rig.capsules[i], pose) } }
     if problem.collision > 0.0 {
+        let margin = if holds.on { 0.0 } else { problem.margin }
+        let has_passing = problem.passing.is_some()
         let hands_meet = problem.goals.any({ goal => meet(hand_of(rig, goal.from.bone), hand_of(rig, goal.to.bone)) })
         for pair in solver.pairs {
             if hands_meet && solver.is_finger_on_hand(rig, pair) { continue }
-            let (a, b) = (rig.capsules[pair.0.to_u64()], rig.capsules[pair.1.to_u64()])
-            if problem.true_shapes && rig.are_siblings(a.bone, b.bone) {
-                a = rig.beyond_joint(a) ?? continue
-                b = rig.beyond_joint(b) ?? continue
+            let (i, j) = (pair.0.to_u64(), pair.1.to_u64())
+            holds.of(.Solid, rig.capsules[i].bone, rig.capsules[j].bone)
+            // Legs that pass each other keep a wider way than their shapes.
+            let pass = has_passing && solver.leg_side[rig.capsules[i].bone.to_u64()] * solver.leg_side[rig.capsules[j].bone.to_u64()] < 0.0
+            if !pass && solver.placed[i].is_clear_of(solver.placed[j], margin) && holds.skip() { continue }
+            if !problem.true_shapes || !rig.are_siblings(rig.capsules[i].bone, rig.capsules[j].bone) {
+                solver.push_apart(mut system, mut holds, rig.capsules[i], solver.placed[i], rig.capsules[j], solver.placed[j], problem)
+                continue
             }
-            holds.of(.Solid, a.bone, b.bone)
-            solver.push_apart(mut system, mut holds, a, b, pose, problem)
+            if solver.beyond[i] is .Some(a) { if solver.beyond[j] is .Some(b) {
+                solver.push_apart(mut system, mut holds, a, Placed.of(a, pose), b, Placed.of(b, pose), problem)
+                continue
+            } }
+            let _ = holds.skip()
         }
-        for held in problem.held { for c in rig.capsules {
-            if held.gripped_by != NONE && rig.under(c.bone, held.gripped_by) { continue }
-            if c.layer == held.ignore || rig.under(c.bone, held.capsule.bone) || c.bone == rig.bones[held.capsule.bone.to_u64()].parent { continue }
-            holds.of(.Prop, held.capsule.bone, c.bone)
-            solver.push_apart(mut system, mut holds, held.capsule, c, pose, problem)
-        } }
+        for held in problem.held {
+            let prop = Placed.of(held.capsule, pose)
+            for i in 0..rig.capsules.len() {
+                let c = rig.capsules[i]
+                let is_clear = prop.is_clear_of(solver.placed[i], margin)
+                if is_clear && !holds.on || held.gripped_by != NONE && rig.under(c.bone, held.gripped_by) { continue }
+                if c.layer == held.ignore || rig.under(c.bone, held.capsule.bone) || c.bone == rig.bones[held.capsule.bone.to_u64()].parent { continue }
+                holds.of(.Prop, held.capsule.bone, c.bone)
+                if is_clear && holds.skip() { continue }
+                solver.push_apart(mut system, mut holds, held.capsule, prop, c, solver.placed[i], problem)
+            }
+        }
         for solid in problem.solids {
             for i in 0..rig.capsules.len() { if solver.on_floor[i] && !problem.touches(rig, rig.capsules[i].bone, solid.thing) {
                 holds.of(.Scene, rig.capsules[i].bone, solid.thing)
+                if solid.is_clear_of(solver.placed[i], margin) && holds.skip() { continue }
                 solver.push_out(mut system, mut holds, rig.capsules[i], solid, pose, problem)
             } }
             for held in problem.held { if solver.places(rig, held.capsule.bone) && !problem.touches(rig, held.capsule.bone, solid.thing) {
                 holds.of(.PropInScene, held.capsule.bone, solid.thing)
+                if solid.is_clear_of(Placed.of(held.capsule, pose), margin) && holds.skip() { continue }
                 solver.push_out(mut system, mut holds, held.capsule, solid, pose, problem)
             } }
         }
@@ -288,9 +308,8 @@ pub fn Solver.gather(mut solver: Solver, mut system: System, mut holds: Holds, r
         for i in 0..rig.capsules.len() {
             if !solver.on_floor[i] { continue }
             let c = rig.capsules[i]
-            let own = pose.global[c.bone.to_u64()]
-            solver.keep_above(mut system, mut holds, .Ground, c.bone, own.point(c.a), c.ra, floor)
-            solver.keep_above(mut system, mut holds, .Ground, c.bone, own.point(c.b), c.rb, floor)
+            solver.keep_above(mut system, mut holds, .Ground, c.bone, solver.placed[i].a, c.ra, floor)
+            solver.keep_above(mut system, mut holds, .Ground, c.bone, solver.placed[i].b, c.rb, floor)
         }
         for held in problem.held {
             let c = held.capsule
@@ -380,13 +399,13 @@ priv fn Solver.keep_shoulder(solver: Solver, mut system: System, rig: armature.S
     system.finish((weight * (angles[shoulder.rise.to_u64()] - wanted)).to_f64())
 }
 
-priv fn Solver.push_apart(solver: Solver, mut system: System, mut holds: Holds, a: armature.Capsule, b: armature.Capsule, pose: armature.Pose, problem: Problem) {
-    let t = if problem.true_shapes { true_touch(a, b, pose) } else { touch(a, b, pose) }
+priv fn Solver.push_apart(solver: Solver, mut system: System, mut holds: Holds, a: armature.Capsule, at: Placed, b: armature.Capsule, other: Placed, problem: Problem) {
+    let side = solver.leg_side[a.bone.to_u64()]
+    let passes = problem.passing.is_some() && side * solver.leg_side[b.bone.to_u64()] < 0.0
+    let least = if passes { -std.f32.INFINITY } else if holds.on { -holds.waiting() } else { -problem.margin }
+    let t = if problem.true_shapes { true_touch_between(a, at.a, at.b, b, other.a, other.b, least) } else { touch_between(a, at.a, at.b, b, other.a, other.b) }
     let near = t
-    if problem.passing is .Some(passing) {
-        let side = solver.leg_side[a.bone.to_u64()]
-        if side * solver.leg_side[b.bone.to_u64()] < 0.0 { t = t.beside(passing, side) }
-    }
+    if passes { if problem.passing is .Some(passing) { t = t.beside(passing, side) } }
     let depth = holds.solid(t.depth + if holds.on { 0.0 } else { problem.margin }, t.depth)
     if depth <= 0.0 { return }
     let at_a = near.at_a.sub(near.normal.scale(a.ra))
