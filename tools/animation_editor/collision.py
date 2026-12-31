@@ -216,10 +216,11 @@ def starts_before(rig, pair, cache=None, frame=None):
         if out["target"]:
             break
     if out["target"]:
-        for touching in light_touches(rig, pair, first, apart, groups, 1):
-            out["way"] = way_in(rig, pair, touching, apart)
-            if out["way"]:
-                break
+        for seed in (1, 2, 3):  # other random poses when the first ones give no way
+            for touching in light_touches(rig, pair, first, apart, groups, seed):
+                out["way"] = way_in(rig, pair, touching, apart)
+                if out["way"]:
+                    return keep_starts(file, out) if file else out
     return keep_starts(file, out) if file else out
 
 
@@ -351,8 +352,8 @@ def show_start(bench, name, rig, frame, handle, mode, seconds=60.0):
         shown = {own["axis"]: own["value"] for own in (state.get("joint") or {}).get("axes", [])}
         if state["error"]:
             return f"the start has an error: {state['error']}"
-        # Every bone of a chain is written to 0.1 degrees.
-        if shown and all(abs(shown.get(axis, 1e9) - value) < 0.6 for axis, value in wanted.items()):
+        # Every bone is written to 0.1 degrees, and the solver shares the turn of a chain a little differently, see `start_miss`.
+        if shown and all(abs(shown.get(axis, 1e9) - value) < (1.5 if len(rig.handle_bones(handle)) > 1 else 0.6) for axis, value in wanted.items()):
             return ""
         if time.monotonic() > end:
             return f"the stage does not show the start: {handle} is {shown} and not { {axis: round(value, 1) for axis, value in wanted.items()} }"
@@ -393,22 +394,30 @@ def pose_clip(bench, name):
         return None
 
 
+def value_of_key(state, name):
+    return next((own["value"] for own in state["values"] if own["key"] == name), None)
+
+
 def standing_pull(bench, pair):
     """The same pair once on a body that stands, where the solver also moves the hips to keep the balance. What has to hold there is the clip: no
     shapes in each other at any moment. Another contact may well come first, so the name of the pair is only told."""
     rig, tag = bench.rig(), f"plan28_{bench.group}_{bench.part[0]}_c2stands"
     if tag not in bench.names:
-        name = bench.add("c2stands", extend=1)
-        for key in (2, 3):
-            bench.key(name, key)
-            for text in ("crouch=0.45", "bend=40"):
-                bench.do("animation_value", name, text)
-                bench.settle()
-            for text in ("upperarm_l.flex=60", "upperarm_r.flex=60", "upperarm_l.side=20", "upperarm_r.side=20"):
-                bench.do("animation_joint", name, text)
-                bench.settle()
+        # All at once: step by step the hands would hang in the thighs of the bent legs for a while, and the solver works long on that.
+        arm = {"upperarm.flex": 60, "upperarm.side": 20, "upperarm.twist": 0, "lowerarm.flex": 20, "clavicle.flex": 0, "clavicle.side": 0, "hand.flex": 0, "hand.side": 0, "hand.twist": 0}
+        key = {"body": {"crouch": 0.45, "bend": 40}, "hands": [{"hand": side, "angles": [{"dof": dof, "degrees": value} for dof, value in arm.items()]} for side in "lr"]}
+        bench.rewrite(bench.add("c2stands", extend=1), lambda data: [own.update(json.loads(json.dumps(key))) for own in data["keys"][1:]])
     name = tag
     bench.do("animation", name)
+    # The weight goes over the other foot first, as a person does it. Without that a lifted foot throws the body over, and the solver looks in vain for a
+    # pose for ten seconds of work and more.
+    foot = next(layer for layer in pair if kind_of(layer) == "foot")
+    weight = 1.0 if foot.endswith("_l") else -1.0
+    if value_of_key(bench.settle(), "weight") != weight:
+        for key in (2, 3):
+            bench.key(name, key)
+            bench.do("animation_value", name, f"weight={weight:g}")
+            bench.settle()
     state = bench.key(name, 3)
     clip = pose_clip(bench, name)
     if not clip:

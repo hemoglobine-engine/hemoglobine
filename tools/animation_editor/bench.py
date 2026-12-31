@@ -94,9 +94,11 @@ class Bench:
 
     # Clips
 
-    def settle(self, seconds=300.0, stands=2):
-        """The state when nothing works on the clip, nothing waits to be written, and two reads agree."""
-        end, before, same = time.monotonic() + seconds, None, 0
+    def settle(self, work=60.0, stands=2):
+        """The state when nothing works on the clip, nothing waits to be written, and two reads agree.
+
+        On a busy Mac the editor gets a tenth of a core, so the clock says little. It fails after `work` seconds of its own work."""
+        used, before, same, looked = self.editor.cpu_seconds(), None, 0, time.monotonic()
         while True:
             state = self.editor.animation()
             gait = state.get("gait") or {}
@@ -106,8 +108,10 @@ class Bench:
             same = same + 1 if not busy and now == before else 0
             if same >= stands - 1 and not busy:
                 return state
-            if time.monotonic() > end:
-                raise Broken(f"the editor did not settle in {seconds:.0f} s: status {state.get('status')}, unsaved {state.get('unsaved')}, error {state.get('error')}")
+            if time.monotonic() > looked + 2.0:
+                looked = time.monotonic()
+                if self.editor.cpu_seconds() - used > work:
+                    raise Broken(f"the editor did not settle in {work:.0f} s of work: status {state.get('status')}, unsaved {state.get('unsaved')}, error {state.get('error')}")
             before = now
             time.sleep(0.06)
 
@@ -141,7 +145,10 @@ class Bench:
         self.settle()
         before = self.editor.animation()["undo_steps"]
         data = json.loads(self.path(name).read_text())
+        old = json.dumps(data)
         change(data)
+        if json.dumps(data) == old:
+            return  # an action before has changed nothing, and the editor makes no step of a file with the same source
         part = self.path(name).with_suffix(".part")
         part.write_text(json.dumps(data) + "\n")
         part.replace(self.path(name))

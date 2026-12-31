@@ -171,7 +171,8 @@ def run_all(options, rows):
                     print(own, flush=True)
 
     def workers(count):
-        threads = [threading.Thread(target=work, args=(HOSTS[i],), daemon=True) for i in range(count)]
+        first = HOSTS.index(options.host)  # a second run beside this one begins with another sample
+        threads = [threading.Thread(target=work, args=(HOSTS[(first + i) % len(HOSTS)],), daemon=True) for i in range(count)]
         for own in threads:
             own.start()
         for own in threads:

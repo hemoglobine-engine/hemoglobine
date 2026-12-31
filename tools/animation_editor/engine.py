@@ -226,21 +226,43 @@ def the_packed_app(bench):
     return f"{len(lines)} rows pass on {app}", "A1, A6, L3 and four pairs of C2 pass"
 
 
-@row("R9", "clock", EDITOR)
+KEYS = (2, 8, 20)
+# One free pull and one into its end for every kind of handle: the hand and the leg into the body, the hips and the spine to where they stop.
+CLOCKED = {"hand": ("hand_l", "move", "animation_move", "z=-0.03", "x=0.4"), "foot": ("foot_l", "move", "animation_move", "y=0.03", "x=0.4"),
+           "hips": ("pelvis", "move", "animation_move", "y=-0.03", "y=-0.8"), "spine": ("spine", "turn", "animation_turn", "flex=5", "flex=90")}
+
+
+@row("R9", "clock", EDITOR, parts=3)
 def time_of_a_step(bench):
-    name = bench.add("r9")
-    bench.do("animation_joint", name, "lowerarm_l.flex=70")
-    bench.settle()
-    free, blocked = [], []
-    for text, seen in (("z=-0.02", free), ("x=0.4", blocked)):
-        for _ in range(20):
-            bench.key(name, 2)
-            bench.select(name, "hand_l", "move", "world")
-            steps = bench.editor.animation()["undo_steps"]
-            begin = time.perf_counter()
-            bench.do("animation_move", name, text)
-            seen.append((time.perf_counter() - begin) * 1000)
-            now = bench.settle()["undo_steps"]
-            if now > steps:
-                bench.undo(name, now - steps)
-    return f"measured under load {os.getloadavg()[0]:.0f}: a free step {statistics.median(free):.0f} ms (most {max(free):.0f}), a step into a contact {statistics.median(blocked):.0f} ms (most {max(blocked):.0f}), each with the state in the reply", "decides nothing"
+    """The time of one pull at the last key of a clip with 2, 8 and 20 keys, half a second apart. The clock says what a person waits on this Mac now, and the
+    seconds of work say what the editor costs, whatever else runs."""
+    told = []
+    for count in bench.mine(KEYS):
+        name = bench.add(f"r9k{count}")
+        # The weight is on the right foot, so that the left one can be lifted.
+        bench.rewrite(name, lambda data: data.update(keys=[{"time": k * 0.5, "body": {"weight": 1}} for k in range(count)]))
+        bench.settle()
+        for kind, (joint, handle, action, free, far) in CLOCKED.items():
+            for label, text in (("free", free), ("blocked", far)):
+                wall, work, ends = [], [], set()
+                for _ in range(3):
+                    bench.key(name, count)
+                    bench.select(name, joint, handle, "world" if handle == "move" else "local")
+                    steps, used, begin = bench.settle()["undo_steps"], bench.editor.cpu_seconds(), time.perf_counter()
+                    reply = bench.do(action, name, text)
+                    wall.append((time.perf_counter() - begin) * 1000)
+                    work.append((bench.editor.cpu_seconds() - used) * 1000)
+                    ends.add(reply["blocked_by"] or "free")
+                    # Undone at once: what the solver makes of a body at the end of its range is no part of the pull, and it can take long.
+                    while bench.editor.animation()["undo_steps"] > steps:
+                        bench.do("animation_undo", name)
+                bench.note(f"{count} keys, {kind} {text}: {statistics.median(wall):.0f} ms on the clock (most {max(wall):.0f}), {statistics.median(work):.0f} ms of work, {'/'.join(sorted(ends))}")
+                told.append((label, statistics.median(wall), statistics.median(work), f"{kind} at {count} keys"))
+    parts = []
+    for label in ("free", "blocked"):
+        own = [row for row in told if row[0] == label]
+        slow = max(own, key=lambda row: row[2])
+        parts.append(f"{label}: work {statistics.median(row[2] for row in own):.0f} ms in the middle, at most {slow[2]:.0f} ({slow[3]}), clock at most {max(row[1] for row in own):.0f} ms")
+    return f"measured under load {os.getloadavg()[0]:.0f}, {'; '.join(parts)}", "decides nothing"
+
+
