@@ -1,6 +1,7 @@
 """Rows A11 and R5 to R9: the old actions against the baseline, the clips of the engine, the compiler, the packed app and the clock."""
 import json
 import os
+import re
 from pathlib import Path
 import statistics
 import subprocess
@@ -55,6 +56,10 @@ def replayed(bench, scripts):
             if not reason and verdicts == ["Not solved", "Solved"] and old.get("sources") == new.get("sources") and any(word in line for word in ("status", "issues", "can_publish", "waits_for_game", "faults")):
                 # Only with the same source, and only from open to solved. The clip itself is measured below.
                 reason, solved_now = "the solver holds now what it lost before, row C3", solved_now | {step}
+            if not reason and "clip_corrections/" in line and corrections(old) == corrections(new):
+                reason = "a correction names the hash of its sources, and the skeleton file has the new pairs of row C1"
+            if not reason and ": state issues " in line and verdicts == ["Not solved", "Not solved"] and old["sources"] == new["sources"] and holds_of(new) <= holds_of(old):
+                reason = "the same clip stays open with no new hold, its numbers come from the true distance of row C2"
             if reason:
                 bench.note(f"meant, {reason}: {script} {line}"[:300])
             else:
@@ -73,6 +78,20 @@ def replayed(bench, scripts):
     if bad:
         raise Wrong(f"{len(bad)} differences in {count} steps. " + " | ".join(own[:260] for own in bad[:6]))
     return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {len(bench.notes)} meant differences", "equal"
+
+
+def holds_of(step):
+    """What the solver of an open clip has lost, without the numbers."""
+    return {re.sub(r"[-\d.]+ (mm|cm|s)", "#", text.split(":")[0]) for text in step["state"]["issues"]}
+
+
+def corrections(step):
+    """The files of corrections after a step without the hash of their sources, which a change of the skeleton file changes too."""
+    found = {}
+    for file, text in step["sources"].items():
+        if file.startswith("clip_corrections/"):
+            found[file] = {key: value for key, value in json.loads(text).items() if key != "sources_sha256"}
+    return found
 
 
 def still_open(bench, name, step, script):

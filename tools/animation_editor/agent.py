@@ -166,8 +166,8 @@ def every_action_is_answered(bench):
         other.join(200)
     # What the solver makes of the pose that is left can take a minute of work. The row asks whether a person can go on in the meantime, and for no solved clip.
     begin = time.monotonic()
-    bench.key(name, 2)
-    bench.select(name, "lowerarm_r", "turn", "local")
+    for action, text in (("key", "2"), ("select", "lowerarm_r"), ("handle", "turn"), ("space", "local")):  # `Bench.select` would wait for the solve
+        bench.do(f"animation_{action}", name, text)
     reply = bench.do("animation_turn", name, "flex=5")
     during = time.monotonic() - begin
     was = bench.editor.animation()["status"]
