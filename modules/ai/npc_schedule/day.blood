@@ -1,0 +1,872 @@
+namespace npc_schedule
+
+priv const MAX_ASIDE_STEP: f32 = 0.126
+priv const MAX_BACK_STEP: f32 = 0.125
+priv const MIN_ESCAPE_SHARE: f32 = 0.5
+priv const BED_RANGE: f32 = 2.5
+// Above this step length people do not avoid each other, because time passes fast.
+priv const MAX_AVOIDING_STEP: f32 = 0.1
+priv const MAX_GIVEN_UP: u64 = 64
+
+pub fn Npc.is_resident<D: Copy>(npc: Npc<D>) -> bool { npc.is_patient && !npc.is_follower }
+pub fn Npc.is_asleep<D: Copy>(npc: Npc<D>) -> bool { npc.lie_progress >= 1.0 && !npc.is_waking }
+pub fn Npc.is_seated<D: Copy>(npc: Npc<D>) -> bool { npc.has_arrived && npc.stops.len() > 0 && npc.stop().sits }
+pub fn Npc.is_looking<D: Copy>(npc: Npc<D>) -> bool { npc.look_remaining > 0.0 }
+pub fn Npc.is_sheltering<D: Copy>(npc: Npc<D>) -> bool { npc.shelter_minutes > 0.0 }
+pub fn Npc.home_space<D: Copy>(npc: Npc<D>) -> Option<u64> { if npc.home_stop is .Some(k) { npc.stops[k].space } else { .None } }
+pub fn Npc.can_be_alarmed<D: Copy>(npc: Npc<D>) -> bool { npc.is_resident() && !npc.is_controlled && !npc.is_down && !npc.in_vehicle }
+
+pub fn Npc.look_at<D: Copy>(mut npc: Npc<D>, at: math.Vec2, seconds: f32) {
+    npc.look_target = at
+    npc.look_remaining = seconds
+}
+
+// The person looks at the place, and then stays at home until the minutes of shelter are over.
+pub fn Npc.raise_alarm<D: Copy>(mut npc: Npc<D>, at: math.Vec2, look_seconds: f32, shelter_minutes: f32) {
+    if !npc.is_sheltering() && npc.lie_progress <= 0.0 { npc.look_at(at, look_seconds) }
+    npc.shelter_minutes = shelter_minutes
+}
+
+// The stop of the hour, or the one at home as long as the person shelters.
+pub fn Npc.wanted_stop<D: Copy>(npc: Npc<D>, minute: f32) -> u64 {
+    let scheduled = npc.scheduled_stop(minute)
+    if !npc.is_sheltering() { return scheduled }
+    let .Some(home) = npc.home_stop else { return scheduled }
+    if npc.stops[scheduled].space == npc.stops[home].space { scheduled } else { home }
+}
+
+pub fn Npc.find_floor<D: Copy, W: Surroundings>(mut npc: Npc<D>, world: W) {
+    let footing = world.find_footing(npc.position, npc.feet_height)
+    npc.floor = footing.floor
+    npc.space = footing.space
+    npc.feet_height = footing.feet_height
+    npc.floor_position = npc.position
+}
+
+pub fn Npc.clear_path<D: Copy>(mut npc: Npc<D>) {
+    npc.path.clear()
+    npc.path_id = 0
+    npc.stuck_time = 0.0
+}
+
+pub fn Npc.reset_goal<D: Copy>(mut npc: Npc<D>) {
+    npc.goal = npc.position
+    npc.yield_offset = math.Vec2.ZERO
+    npc.moving = false
+}
+
+pub fn Npc.start_leap<D: Copy>(mut npc: Npc<D>, jump: character_controller.Jump) {
+    npc.leap = jump
+    npc.leap_time = 0.0
+    npc.previous_leap_time = 0.0
+    npc.moving = false
+    let offset = geometry.xz(jump.to).sub(npc.position)
+    if offset.length() > 0.01 { npc.facing = geometry.angle_from_direction(offset) }
+}
+
+priv fn Npc.step_leap<D: Copy, W: Surroundings>(mut npc: Npc<D>, world: W, dt: f32) {
+    npc.previous_leap_time = npc.leap_time
+    npc.leap_time += dt
+    if npc.leap_time >= npc.leap.duration() {
+        npc.leap_time = -1.0
+        npc.previous_leap_time = -1.0
+        npc.position = geometry.xz(npc.leap.to)
+        npc.feet_height = npc.leap.to.y
+        npc.find_floor(world)
+        npc.finish_crossing()
+        return
+    }
+    let p = npc.leap.position_at(npc.leap.air_progress(npc.leap_time))
+    npc.position = geometry.xz(p)
+    npc.feet_height = p.y
+    npc.floor = .None
+}
+
+pub fn Npc.finish_crossing<D: Copy>(mut npc: Npc<D>) {
+    if npc.path.is_active() { npc.path.next_index += 1 }
+    npc.stuck_time = 0.0
+}
+
+// The jump or the vault that the next point of the path needs, if it is possible from here. If it is not, the person counts as stuck.
+pub fn Npc.try_cross<D: Copy, W: Surroundings>(mut npc: Npc<D>, world: W, reach: f32) -> Option<character_controller.Jump> {
+    let crossing = world.find_crossing(npc.path.points, npc.path.next_index, npc.position, npc.feet_height, npc.stuck_time, reach)
+    if crossing.skips_point { npc.path.next_index += 1 }
+    if crossing.is_shut { npc.stuck_time = 60.0 }
+    crossing.jump
+}
+
+priv fn Npc.try_climb<D: Copy, W: Surroundings>(mut npc: Npc<D>, world: W) -> bool {
+    let .Some(grip) = world.find_climb(npc.path.points, npc.path.next_index, npc.position) else { return false }
+    npc.grip = .Some(grip)
+    npc.moving = false
+    npc.stuck_time = 0.0
+    npc.facing = geometry.angle_from_direction(grip.direction)
+    true
+}
+
+priv fn Npc.step_climb<D: Copy, W: Surroundings>(mut npc: Npc<D>, world: W, start: character_controller.ClimbState, dt: f32) {
+    let grip = start
+    let is_over = grip.step(npc.speed, dt)
+    let p = grip.feet_position()
+    npc.position = geometry.xz(p)
+    npc.feet_height = p.y
+    npc.floor = .None
+    npc.space = .None
+    npc.facing = geometry.angle_from_direction(grip.direction)
+    npc.moving = grip.elapsed >= character_controller.GRAB_DURATION
+    npc.grip = if is_over { .None } else { .Some(grip) }
+    if is_over {
+        npc.find_floor(world)
+        npc.path.set_segment_start(npc.position)
+        npc.stuck_time = 0.0
+    }
+}
+
+// The body goes to the bed in the middle of the movement. Before that it kneels, and after that it lies.
+pub fn bed_entry_progress(lie_progress: f32) -> f32 { geometry.smoothstep(0.28, 0.7, lie_progress) }
+
+// Lies down, or gets up if `dt` is less than zero.
+pub fn Npc.step_lie_down<D: Copy>(mut npc: Npc<D>, bed: StopBed, dt: f32) {
+    npc.lie_progress = std.f32.clamp(npc.lie_progress + dt / (if dt < 0.0 { bed.get_up_time } else { bed.lie_down_time }), 0.0, 1.0)
+    npc.position = npc.goal.lerp(geometry.xz(bed.position), bed_entry_progress(npc.lie_progress))
+    npc.facing = geometry.angle_from_direction(bed.head_direction)
+}
+
+pub fn Npc.step_get_up<D: Copy>(mut npc: Npc<D>, dt: f32) {
+    if npc.lie_progress > 0.0 { if npc.stop().bed is .Some(bed) { npc.step_lie_down(bed, -dt) } }
+    if npc.lie_progress <= 0.0 { npc.is_waking = false }
+}
+
+priv fn Npc.reset_look_around<D: Copy>(mut npc: Npc<D>) {
+    npc.idle_facing = npc.facing
+    npc.look_time = 0.0
+}
+
+priv fn Npc.look_around<D: Copy>(mut npc: Npc<D>, dt: f32) {
+    npc.look_time += dt
+    npc.facing = idle_look_angle(npc.idle_facing, npc.look_time)
+}
+
+pub fn Npcs.manners<D: Copy>(npcs: Npcs<D>, i: u64) -> Manners { if npcs.list[i].is_resident() { npcs.day.patient } else { npcs.day.pressing } }
+
+// A free place near `to`, for a stop, a file or a follower.
+pub fn Npcs.find_free_place<D: Copy, W: Surroundings>(npcs: Npcs<D>, i: u64, world: W, to: math.Vec2, feet_height: f32, space: Option<u64>) -> math.Vec2 {
+    let skip = if npcs.list[i].is_resident() { npcs.list[i].retries } else { 0 }
+    npcs.find_spot(i, to, skip, { q => npcs.is_place_free(i, world, to, q, feet_height, space) }) ?? world.push_out(to, feet_height)
+}
+
+priv fn Npcs.is_place_free<D: Copy, W: Surroundings>(npcs: Npcs<D>, i: u64, world: W, from: math.Vec2, at: math.Vec2, feet_height: f32, space: Option<u64>) -> bool {
+    if !world.is_place_free(from, at, feet_height, space) { return false }
+    let spacing = npcs.manners(i).goal_spacing
+    if npcs.visitor.position.distance(at) < std.f32.max(npcs.visitor.radius + 0.45, spacing) && (npcs.visitor.feet_height - feet_height).abs() < npcs.avoidance.floor_height { return false }
+    npcs.is_unclaimed(i, at, feet_height, spacing, { j =>
+        let npc: view Npc<D> = npcs.list[j]
+        if npc.is_follower { (npc.position, npc.feet_height) } else { (npc.goal.add(npc.yield_offset), npc.stop().feet_height) }
+    })
+}
+
+priv fn Npcs.find_day_goal<D: Copy, W: Surroundings>(npcs: Npcs<D>, i: u64, world: W) -> math.Vec2 {
+    let npc: view Npc<D> = npcs.list[i]
+    let stop = npc.stop()
+    if stop.bed is .Some(bed) { return bed.side ?? (world.find_bed_side(bed.id, npc.position) ?? geometry.xz(bed.position)) }
+    if stop.patrol is .Some(r) { return npcs.find_free_place(i, world, npcs.patrols[r].follow_position(npcs.day.file_spacing * stop.place_in_file.to_f32()), stop.feet_height, stop.space) }
+    if stop.sits { return stop.position }
+    npcs.find_free_place(i, world, stop.position, stop.feet_height, stop.space)
+}
+
+// The index of the neighbours with the visitor, for example the player.
+pub fn Npcs.collect_with_visitor<D: Copy>(mut npcs: Npcs<D>, visitor: Neighbor) {
+    npcs.visitor = visitor
+    npcs.collect_neighbors([visitor])
+}
+
+// Puts everybody except the followers where this minute wants them. The random numbers depend only on the person and the minute.
+pub fn Npcs.place_all<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, world: W, visitor: Neighbor, minute: f32) {
+    npcs.minute = minute
+    npcs.visitor = visitor
+    for npc in mut npcs.list { if !npc.is_follower {
+        npc.goal = math.Vec2.new(-1.0e6, 0.0)
+        npc.retries = 0
+        npc.look_remaining = 0.0
+        npc.is_leaving_road = false
+    } }
+    for i in 0..npcs.list.len() {
+        if npcs.list[i].is_follower { continue }
+        npcs.list[i].stop_index = npcs.list[i].wanted_stop(minute)
+        let stop = npcs.list[i].stop()
+        if stop.patrol is .Some(r) && stop.place_in_file == 0 { npcs.patrols[r].start(rand.hash_pair(i, (minute / 5.0).to_u64())) }
+    }
+    for i in 0..npcs.list.len() {
+        if npcs.list[i].is_follower { continue }
+        let goal = npcs.find_day_goal(i, world)
+        if npcs.list[i].is_controlled {
+            npcs.list[i].goal = goal
+            continue
+        }
+        npcs.list[i].place_at_stop(i, world, goal, visitor, npcs.day.join_delay)
+    }
+    npcs.collect_with_visitor(visitor)
+}
+
+priv fn Npc.place_at_stop<D: Copy, W: Surroundings>(mut npc: Npc<D>, i: u64, world: W, goal: math.Vec2, visitor: Neighbor, join_delay: f32) {
+    let stop = npc.stops[npc.stop_index]
+    npc.settle()
+    npc.goal = goal
+    npc.position = goal
+    npc.facing = stop.facing ?? (rand.hash_pair(i, 7) * 2.0 * std.f32.PI - std.f32.PI)
+    npc.idle_facing = npc.facing
+    npc.lie_progress = 0.0
+    if stop.bed is .Some(bed) {
+        let is_taken = visitor.is_prone && visitor.position.distance(geometry.xz(bed.position)) < 0.5 && (visitor.feet_height - bed.position.y).abs() < 1.0
+        if !is_taken {
+            npc.lie_progress = 1.0
+            npc.position = geometry.xz(bed.position)
+            npc.facing = geometry.angle_from_direction(bed.head_direction)
+        }
+    }
+    npc.feet_height = stop.feet_height
+    npc.find_floor(world)
+    npc.keep_previous_pose()
+    npc.moving = false
+    npc.talk_partner = .None
+    npc.path.clear()
+    npc.path_id = 0
+    npc.trail_print = .None
+    npc.is_waking = false
+    npc.look_time = 4.0 * rand.hash_pair(i, 5)
+    npc.time_at_stop = 20.0 + 40.0 * rand.hash_pair(i, 3)
+    npc.wait_time = if npc.is_patient { 1.0 + 5.0 * rand.hash_pair(i, 4) } else { join_delay }
+}
+
+pub fn Npc.keep_previous_pose<D: Copy>(mut npc: Npc<D>) {
+    npc.previous_position = npc.position
+    npc.previous_feet_height = npc.feet_height
+    npc.previous_lie_progress = npc.lie_progress
+}
+
+pub fn Npcs.pass_shelter_time<D: Copy>(mut npcs: Npcs<D>, minute: f32) {
+    if npcs.minute < 0.0 { return }
+    let minutes = minutes_between(npcs.minute, minute)
+    if minutes <= 0.0 { return }
+    for npc in mut npcs.list { npc.shelter_minutes = std.f32.max(npc.shelter_minutes - minutes, 0.0) }
+}
+
+// One update of people with rooms, doors, beds, alarms, cars, jumps and climbs. The caller has moved the clock with `advance_clock` and has built the index with `collect_with_visitor`.
+// `occupied_bed` is the bed in which the visitor lies.
+pub fn Npcs.update_day<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, world: W, occupied_bed: Option<math.Vec3>, dt: f32) {
+    for npc in mut npcs.list { if !npc.is_controlled { npc.keep_previous_pose() } }
+    let count = std.num.max(npcs.step_count(dt), 1)
+    let seconds = dt / count.to_f32()
+    for k in 0..count {
+        let visitor = npcs.visitor
+        if k > 0 { npcs.collect_with_visitor(visitor) }
+        for i in 0..npcs.list.len() { npcs.step_person(mut office, i, world, occupied_bed, seconds) }
+        for npc in mut npcs.list {
+            if !npc.has_arrived || npc.is_controlled || npc.is_follower || npc.in_vehicle || npc.lie_progress > 0.0 || npc.leap_time >= 0.0 { continue }
+            if npc.position != npc.floor_position || npc.floor is .None && (world.ground_height(npc.position) - npc.feet_height).abs() > 0.002 { npc.find_floor(world) }
+        }
+    }
+}
+
+priv fn Npcs.step_person<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, world: W, occupied_bed: Option<math.Vec3>, dt: f32) {
+    if npcs.list[i].is_controlled { return }
+    npcs.list[i].begin_step()
+    if npcs.list[i].is_follower { return }
+    if npcs.list[i].leap_time >= 0.0 { return npcs.list[i].step_leap(world, dt) }
+    if npcs.list[i].is_waking { return npcs.list[i].step_get_up(dt) }
+    if npcs.list[i].grip is .Some(grip) { return npcs.list[i].step_climb(world, grip, dt) }
+    let leaves_road = npcs.leave_road(i, world, dt)
+    let looks = !leaves_road && npcs.list[i].is_looking() && npcs.list[i].lie_progress <= 0.0
+    if looks {
+        npcs.list[i].look_remaining = std.f32.max(npcs.list[i].look_remaining - dt, 0.0)
+        npcs.list[i].talk_partner = .None
+        npcs.list[i].turn_to(npcs.list[i].look_target)
+    }
+    let want = npcs.list[i].wanted_stop(npcs.minute)
+    if !leaves_road && !looks && (want == npcs.list[i].stop_index || npcs.leave_for_stop(i, world, want, dt)) {
+        if npcs.list[i].has_arrived {
+            npcs.stay(mut office, i, world, occupied_bed, dt)
+        } else if npcs.waiting == .Some(i) && npcs.list[i].lie_progress <= 0.0 {
+            npcs.list[i].turn_to(npcs.visitor.position)
+        } else { npcs.travel_day(mut office, i, world, dt) }
+    }
+    if npcs.list[i].moving || npcs.list[i].position != npcs.list[i].floor_position { npcs.list[i].find_floor(world) }
+}
+
+priv fn Npcs.leave_road<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, dt: f32) -> bool {
+    if !npcs.list[i].is_resident() || npcs.list[i].lie_progress > 0.0 || npcs.cars.len() == 0 && !npcs.list[i].is_leaving_road { return false }
+    let .Some(to) = npcs.find_step_off_road(i, world, dt) else {
+        if npcs.list[i].is_leaving_road { npcs.list[i].wait_time = npcs.day.car_passed_wait }
+        npcs.list[i].is_leaving_road = false
+        return false
+    }
+    npcs.list[i].facing = geometry.angle_from_direction(to.sub(npcs.list[i].position))
+    npcs.list[i].is_leaving_road = true
+    npcs.list[i].has_arrived = false
+    npcs.list[i].talk_partner = .None
+    npcs.list[i].clear_path()
+    npcs.list[i].retries = 0
+    npcs.list[i].yield_offset = math.Vec2.ZERO
+    npcs.list[i].position = to
+    npcs.list[i].moving = true
+    true
+}
+
+priv fn Npcs.find_step_off_road<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, dt: f32) -> Option<math.Vec2> {
+    if npcs.list[i].space is .Some(space) { if world.is_walled(space) { return .None } }
+    let away = npcs.avoidance.leave_box_path(npcs.cars, npcs.list[i].position, npcs.list[i].feet_height, rand.hash_pair(i, 31))?
+    let direction = away.normalize_or_zero()
+    let length = std.f32.min(away.length(), npcs.day.car_escape_speed * dt)
+    let own = npcs.find_neighbors(i, npcs.avoidance.walking_reach(length))
+    let at = npcs.list[i].position
+    for turn in [1.0f32, -1.0] {
+        let way = direction.scale(turn)
+        let to = npcs.push_out(i, own, world, at.add(way.scale(length)), 1.0)
+        if to.sub(at).dot(way) < length * MIN_ESCAPE_SHARE || !world.is_ground_free(to) { continue }
+        if world.space_at(to, npcs.list[i].feet_height) == npcs.list[i].space { return .Some(to) }
+    }
+    .None
+}
+
+// `share` is how much of the spacing to the others counts.
+priv fn Npcs.push_out<D: Copy, W: Surroundings>(npcs: Npcs<D>, i: u64, own: u64, world: W, at: math.Vec2, share: f32) -> math.Vec2 {
+    let npc: view Npc<D> = npcs.list[i]
+    let apart = npcs.avoidance.separate(npcs.neighbors.nearby, AvoidingAgent { position: at, ..npc.avoiding_agent(own) }, npcs.manners(i).spacing, share)
+    world.bring_inside(world.push_out_of_things(world.push_out(apart, npc.feet_height), npc.feet_height))
+}
+
+pub fn Npcs.leave_for_stop<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, want: u64, dt: f32) -> bool {
+    if npcs.list[i].lie_progress > 0.0 {
+        if npcs.list[i].stop().bed is .Some(bed) { npcs.list[i].step_lie_down(bed, -dt) }
+        if npcs.list[i].lie_progress > 0.0 { return false }
+    }
+    if !npcs.list[i].is_patient && npcs.list[i].stops[want].patrol.is_some() && npcs.list[i].stop().patrol.is_none() { npcs.patrol_departures.push(i) }
+    npcs.list[i].leave_for(want)
+    let goal = npcs.find_day_goal(i, world)
+    npcs.list[i].goal = goal
+    npcs.list[i].time_at_stop = 0.0
+    npcs.list[i].talk_partner = .None
+    npcs.list[i].path.clear()
+    npcs.list[i].path_id = 0
+    npcs.list[i].trail_print = .None
+    npcs.list[i].has_arrived = npcs.list[i].position.distance(goal) < 0.12 && npcs.list[i].space == npcs.list[i].stop().space
+    npcs.list[i].wait_time = if npcs.list[i].has_arrived || !npcs.list[i].is_patient || npcs.list[i].is_sheltering() { 0.0 } else { 4.0 * rand.hash_pair(i, want + 11) }
+    npcs.resume_patrol(i)
+    true
+}
+
+// Who walks in file goes on from here, and not from the first point.
+priv fn Npcs.resume_patrol<D: Copy>(mut npcs: Npcs<D>, i: u64) {
+    let .Some(r) = npcs.list[i].stop().patrol else { return }
+    if npcs.patrols[r].random_order { return }
+    npcs.patrols[r].leave(i)
+    npcs.list[i].has_arrived = true
+    npcs.list[i].trail_print = .None
+    npcs.list[i].wait_time = npcs.day.join_delay
+    npcs.list[i].reset_look_around()
+}
+
+priv fn Npcs.request_path<D: Copy, W, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, world: W, to: math.Vec2, space: Option<u64>) {
+    let npc: view Npc<D> = npcs.list[i]
+    let route = Route { who: i, from: npc.position, to, from_space: npc.space, to_space: space, crosses: !npc.is_patient, is_limping: npc.is_limping }
+    npcs.list[i].path_id = office.request(world, route)
+}
+
+// The answer to `PathOffice.request`. The points are taken.
+pub fn Npcs.receive_path<D: Copy>(mut npcs: Npcs<D>, id: u64, mut points: Vec<math.Vec2>, is_found: bool) {
+    for i in 0..npcs.list.len() {
+        if npcs.list[i].path_id != id { continue }
+        npcs.list[i].path_id = 0
+        if is_found && points.len() > 1 {
+            npcs.list[i].path.set(mut points, 1)
+            npcs.list[i].stuck_time = 0.0
+            if !npcs.list[i].has_arrived { if npcs.list[i].path.goal() is .Some(end) { if end.distance(npcs.list[i].goal) < 2.0 { npcs.list[i].goal = end } } }
+        } else if npcs.list[i].is_resident() {
+            npcs.list[i].wait_for_retry(i)
+            npcs.list[i].path.clear()
+        } else {
+            npcs.list[i].retries += 1
+            npcs.list[i].wait_time = 1.5
+        }
+    }
+}
+
+priv fn Npcs.travel_day<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, world: W, dt: f32) {
+    if npcs.list[i].path_id != 0 { return }
+    if npcs.list[i].is_resident() { return npcs.travel_patiently(mut office, i, world, dt) }
+    let space = npcs.list[i].stop().space
+    if !npcs.list[i].path.is_active() {
+        if npcs.list[i].position.distance(npcs.list[i].goal) < 0.2 || npcs.list[i].retries > npcs.day.max_tries { return npcs.arrive_at_stop(i) }
+        npcs.list[i].wait_time -= dt
+        if npcs.list[i].wait_time > 0.0 { return }
+        if npcs.list[i].path.points.len() > 0 { npcs.list[i].retries += 1 }
+        return npcs.request_path(mut office, i, world, npcs.list[i].goal, space)
+    }
+    npcs.walk_path(i, world, 1.0, dt)
+    let timeout = npcs.day.pressing.stuck_timeout
+    if npcs.list[i].stuck_time > timeout {
+        npcs.detour_count += 1
+        npcs.list[i].path.clear()
+        npcs.list[i].retries += 1
+        npcs.list[i].stuck_time = timeout * 0.5
+        npcs.list[i].wait_time = 0.0
+        if npcs.list[i].position.distance(npcs.list[i].goal) >= 0.2 { npcs.request_path(mut office, i, world, npcs.list[i].goal, space) }
+    }
+}
+
+priv fn Npcs.travel_patiently<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, world: W, dt: f32) {
+    let space = npcs.list[i].stop().space
+    if !npcs.list[i].path.is_active() {
+        let at = npcs.list[i].position
+        let distance = at.distance(npcs.list[i].goal)
+        if distance < 0.2 { return npcs.arrive_at_stop(i) }
+        if npcs.list[i].path.points.len() > 0 {
+            npcs.list[i].path.clear()
+            if at.distance(npcs.list[i].path_start) < 1.0 { return npcs.give_way(i, distance) }
+        }
+        npcs.list[i].wait_time -= dt
+        if npcs.list[i].wait_time > 0.0 { return }
+        if at.distance(npcs.list[i].path_start) > 2.0 { npcs.list[i].retries = 0 }
+        npcs.list[i].path_start = at
+        if npcs.list[i].retries > 0 { npcs.list[i].goal = npcs.find_day_goal(i, world) }
+        return npcs.request_path(mut office, i, world, npcs.list[i].goal, space)
+    }
+    let hurries = npcs.list[i].is_sheltering() && npcs.list[i].space != space
+    npcs.walk_path(i, world, if hurries { npcs.day.hurry_factor } else { 1.0 }, dt)
+    let spacing = npcs.day.patient.spacing + 0.02
+    let own = npcs.find_neighbors(i, spacing - npcs.avoidance.radius)
+    if npcs.avoidance.find_blocker(npcs.neighbors.nearby, npcs.list[i].avoiding_agent(own), spacing) is .Some(blocker) {
+        let j = npcs.neighbors.ids[blocker]
+        if j < npcs.list.len() && npcs.list[j].has_arrived && npcs.list[j].is_resident() && npcs.list[j].stop().patrol.is_none() {
+            let from = npcs.list[i].position
+            npcs.step_back(j, world, from, npcs.day.patient.goal_spacing, dt)
+        }
+    }
+    if npcs.list[i].stuck_time > npcs.day.patient.stuck_timeout { npcs.give_way(i, npcs.list[i].position.distance(npcs.list[i].goal)) }
+}
+
+// Somebody who is stuck near the goal stays there. Elsewhere the next try waits longer.
+priv fn Npcs.give_way<D: Copy>(mut npcs: Npcs<D>, i: u64, distance: f32) {
+    let stop = npcs.list[i].stop()
+    if distance < 0.5 && stop.bed is .None && npcs.list[i].space == stop.space {
+        npcs.list[i].goal = npcs.list[i].position
+        return npcs.arrive_at_stop(i)
+    }
+    npcs.detour_count += 1
+    npcs.list[i].wait_for_retry(i)
+    npcs.list[i].path.clear()
+}
+
+priv fn Npcs.step_back<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, from: math.Vec2, space: f32, dt: f32) {
+    if npcs.list[i].lie_progress > 0.0 { return }
+    let own = npcs.find_neighbors(i, npcs.day.patient.spacing + MAX_ASIDE_STEP - npcs.avoidance.radius)
+    let to = back_away(npcs.list[i].position, npcs.list[i].facing, from, space, std.f32.min(MAX_BACK_STEP, dt * npcs.list[i].speed), { p => npcs.find_place_behind(i, own, world, p, from) })
+    if to is .Some(p) {
+        npcs.list[i].yield_offset = p.sub(npcs.list[i].goal)
+        npcs.list[i].position = p
+    }
+}
+
+priv fn Npcs.find_place_behind<D: Copy, W: Surroundings>(npcs: Npcs<D>, i: u64, own: u64, world: W, p: math.Vec2, from: math.Vec2) -> Option<math.Vec2> {
+    let npc: view Npc<D> = npcs.list[i]
+    let to = world.bring_inside(world.push_out(p, npc.feet_height))
+    if to.distance(npc.goal) > npcs.day.max_goal_drift || to.distance(npc.position) > MAX_ASIDE_STEP || world.space_at(to, npc.feet_height) != npc.space { return .None }
+    if npcs.avoidance.find_blocker(npcs.neighbors.nearby, AvoidingAgent { position: to, ..npc.avoiding_agent(own) }, std.f32.min(npc.position.distance(from), npcs.day.patient.spacing)) is .Some(_) { return .None }
+    .Some(to)
+}
+
+priv fn Npcs.arrive_at_stop<D: Copy>(mut npcs: Npcs<D>, i: u64) {
+    if npcs.list[i].retries > npcs.day.max_tries {
+        npcs.list[i].goal = npcs.list[i].position
+        if npcs.given_up.len() < MAX_GIVEN_UP { npcs.given_up.push(GivenUp { who: i, position: npcs.list[i].position, stop_index: npcs.list[i].stop_index }) }
+    }
+    npcs.list[i].settle()
+    npcs.list[i].path.clear()
+    npcs.list[i].reset_look_around()
+}
+
+// One step along the path, with `haste` as the share of the own speed. A jump or a climb on the way begins here.
+pub fn Npcs.walk_path<D: Copy, W: Copy + Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, haste: f32, dt: f32) {
+    let own = npcs.find_walking_neighbors(i, npcs.list[i].speed * haste, dt)
+    let avoids = dt < MAX_AVOIDING_STEP
+    if avoids && !npcs.list[i].is_follower {
+        if npcs.list[i].try_cross(world, 1.0) is .Some(jump) { return npcs.list[i].start_leap(jump) }
+        if npcs.list[i].try_climb(world) { return }
+    }
+    let before = npcs.list[i].position
+    let to = npcs.list[i].path.next_point().sub(before)
+    let way = if to.length() > 1.0e-4 { to.normalize_or_zero() } else { geometry.direction_from_angle(npcs.list[i].facing) }
+    if avoids && world.is_door_shut(before, npcs.list[i].path.points[npcs.list[i].path.next_index..]) { return }
+    let (side, keep) = if avoids { npcs.avoidance.steer(npcs.neighbors.nearby, npcs.list[i].avoiding_agent(own), way) } else { (0.0f32, 1.0f32) }
+    let is_resident = npcs.list[i].is_resident()
+    let speed = npcs.list[i].speed * haste * (if is_resident { 1.0f32 } else { world.speed_factor(before, npcs.list[i].floor, way) }) * keep
+    let corridor = PersonCorridor { world, feet_height: npcs.list[i].feet_height }
+    if !avoids { return npcs.list[i].jump_along(corridor, speed * dt) }
+    let path = std.mem.replace(mut npcs.list[i].path, pathfinding.Path {})
+    npcs.list[i].follow_path(mut path, corridor, character_controller.PathMoveConfig { speed, turn_rate: npcs.day.turn_rate, corner_radius: npcs.day.corner_radius }, way, side, dt)
+    npcs.list[i].path = move path
+    let manners = npcs.manners(i)
+    let share = if is_resident && npcs.list[i].retries < npcs.day.tries_before_squeeze { 1.0f32 } else { 1.0 - std.f32.clamp((npcs.list[i].stuck_time - manners.squeeze_start) / manners.squeeze_time, 0.0, 1.0) }
+    let on = npcs.push_out(i, own, world, npcs.list[i].position, share)
+    npcs.list[i].position = on
+    let speed_share = if speed > 0.0 { npcs.list[i].motion.speed / speed } else { 1.0 }
+    npcs.list[i].stuck_time = update_stuck_time(npcs.list[i].stuck_time, on.sub(before).dot(way), npcs.list[i].speed * std.f32.min(haste, 1.0) * speed_share * dt, dt)
+}
+
+// While time passes fast nobody plays a jump or a climb.
+priv fn Npc.jump_along<D: Copy, K: character_controller.PathCorridor>(mut npc: Npc<D>, corridor: K, length: f32) {
+    let before = npc.position
+    let pose = character_controller.PathPose { position: before, facing: geometry.direction_from_angle(npc.facing), next_index: npc.path.next_index }
+    let left = length
+    while left > 0.0 && pose.next_index < npc.path.points.len() {
+        let motion = character_controller.PathMotion.new()
+        left -= motion.advance(corridor, npc.path.points, mut pose, 0.0, left).length
+        if pose.next_index == 0 || pose.next_index >= npc.path.points.len() || pose.position != npc.path.points[pose.next_index - 1] { continue }
+        if corridor.is_crossing(pose.position, npc.path.points[pose.next_index]) {
+            pose.position = npc.path.points[pose.next_index]
+            pose.next_index += 1
+        }
+    }
+    let offset = pose.position.sub(before)
+    if offset.length() > 1.0e-4 { npc.facing = geometry.angle_from_direction(offset) }
+    npc.position = pose.position
+    npc.path.next_index = pose.next_index
+    npc.moving = true
+}
+
+priv fn Npcs.stay<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, world: W, occupied_bed: Option<math.Vec3>, dt: f32) {
+    npcs.list[i].time_at_stop += dt
+    let stop = npcs.list[i].stop()
+    if stop.patrol is .Some(r) { return npcs.step_patrol(mut office, i, r, world, dt) }
+    if stop.bed is .Some(bed) {
+        let is_taken = if occupied_bed is .Some(at) { at.distance(bed.position) < 0.3 } else { false }
+        if npcs.list[i].goal.distance(geometry.xz(bed.position)) < BED_RANGE && (!is_taken || npcs.list[i].lie_progress > 0.0) { npcs.list[i].step_lie_down(bed, dt) }
+        return
+    }
+    npcs.list[i].talk_partner = .None
+    if npcs.waiting == .Some(i) { return }
+    if stop.talk_group is .Some(group) && !stop.sits { npcs.find_talk_partner(i, world, group) }
+    if npcs.list[i].talk_partner is .Some(j) {
+        npcs.list[i].facing = geometry.angle_from_direction(npcs.list[j].position.sub(npcs.list[i].position))
+    } else if stop.looks_around {
+        if stop.facing is .Some(facing) { npcs.list[i].idle_facing = facing }
+        npcs.list[i].look_around(dt)
+    } else if stop.facing is .Some(facing) { npcs.list[i].facing = facing }
+    if npcs.list[i].is_resident() {
+        if npcs.visitor.position.distance_sq(npcs.list[i].position) >= npcs.day.visitor_range * npcs.day.visitor_range { return }
+        let spacing = npcs.day.patient.spacing
+        let own = npcs.find_neighbors(i, spacing - npcs.avoidance.radius)
+        if npcs.avoidance.find_blocker(npcs.neighbors.nearby, npcs.list[i].avoiding_agent(own), spacing) is .Some(j) { npcs.step_back(i, world, npcs.neighbors.nearby[j].position, spacing, dt) }
+    } else if !stop.sits { npcs.make_room(i, world, dt) }
+}
+
+pub fn Npcs.make_room<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, dt: f32) {
+    if dt > MAX_AVOIDING_STEP { return }
+    let .Some(aside) = npcs.find_yield_offset(i, rand.hash_pair(i, 31), dt) else { return }
+    let to = world.bring_inside(world.push_out(npcs.list[i].goal.add(aside), npcs.list[i].feet_height))
+    if world.space_at(to, npcs.list[i].feet_height) != npcs.list[i].space || npcs.list[i].is_follower && npcs.list[i].floor is .Some(floor) && floor.slope.length_sq() > 0.0 { return }
+    npcs.list[i].yield_offset = to.sub(npcs.list[i].goal)
+    npcs.list[i].position = to
+}
+
+priv fn Npcs.find_talk_partner<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, group: u64) {
+    let at = npcs.list[i].position
+    let best = npcs.day.talk_range
+    for j in npcs.find_near(at, best) {
+        let npc: view Npc<D> = npcs.list[j]
+        if j == i || npcs.waiting == .Some(j) || !npc.has_arrived || npc.stop().talk_group != .Some(group) || npc.space != npcs.list[i].space || (npc.feet_height - npcs.list[i].feet_height).abs() > npcs.avoidance.floor_height { continue }
+        let distance = npc.position.distance(at)
+        if distance >= best { continue }
+        if npc.space is .Some(space) { if world.is_wall_between(space, npc.position, at) { continue } }
+        best = distance
+        npcs.list[i].talk_partner = .Some(j)
+    }
+}
+
+priv const INDEX_MARGIN: f32 = 1.0
+
+// The numbers of everybody who can be within `reach`. The index is up to one step old, so the caller tests the distance.
+pub fn Npcs.find_near<D: Copy>(npcs: Npcs<D>, at: math.Vec2, reach: f32) -> Vec<u64> {
+    let found: Vec<spatial_index.IndexedPoint> = []
+    npcs.neighbors.find_around(at, reach + INDEX_MARGIN, mut found)
+    [point.id for point in found if point.id < npcs.list.len()]
+}
+
+pub fn Npcs.is_any_near<D: Copy>(npcs: Npcs<D>, at: math.Vec2, reach: f32, is_wanted: Npc<D> -> bool) -> bool {
+    npcs.neighbors.is_any_around(at, reach + INDEX_MARGIN, { i => i < npcs.list.len() && is_wanted(npcs.list[i]) })
+}
+
+priv fn Npcs.place_in_file<D: Copy>(npcs: Npcs<D>, j: u64, r: u64) -> Option<u64> {
+    let npc: view Npc<D> = npcs.list[j]
+    if npc.is_controlled || npc.is_follower || npc.is_down || !npc.has_arrived || npc.stop().patrol != .Some(r) { return .None }
+    .Some(npc.stop().place_in_file)
+}
+
+priv fn Npcs.step_patrol<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, r: u64, world: W, dt: f32) {
+    let place = npcs.list[i].stop().place_in_file
+    let ahead = find_ahead(npcs.list.len(), i) { j => if j == i { .Some(place) } else { npcs.place_in_file(j, r) } }
+    if ahead is .Some(j) { return npcs.follow_in_file(mut office, i, j, r, world, dt) }
+    if npcs.patrols[r].take_lead(i, npcs.list[i].position) { npcs.list[i].clear_path() }
+    if npcs.list[i].path_id != 0 { return }
+    if npcs.list[i].path.is_active() {
+        npcs.walk_path(i, world, 1.0, dt)
+        npcs.patrols[r].trail.extend_to(npcs.list[i].position, false)
+        if npcs.list[i].leap_time >= 0.0 || npcs.list[i].grip.is_some() { npcs.patrols[r].add_crossing(npcs.list[i].path.points[npcs.list[i].path.next_index - 1], npcs.list[i].path.next_point()) }
+        if !npcs.list[i].path.is_active() || npcs.list[i].stuck_time > npcs.day.pressing.stuck_timeout {
+            npcs.list[i].wait_time = npcs.patrols[r].pause_time(rand.hash_pair(i, office.last_id() + 5))
+            npcs.list[i].stuck_time = 0.0
+            npcs.list[i].path.stop()
+            npcs.list[i].reset_look_around()
+        }
+        return
+    }
+    npcs.list[i].look_around(dt)
+    npcs.list[i].wait_time -= dt
+    if npcs.list[i].wait_time > 0.0 { return }
+    if npcs.patrols[r].next_point(rand.hash_pair(i, office.last_id())) is .Some(to) {
+        npcs.list[i].goal = to
+        npcs.request_path(mut office, i, world, to, .None)
+    }
+}
+
+priv fn Npcs.follow_in_file<D: Copy, W: Copy + Surroundings, O: PathOffice<W>>(mut npcs: Npcs<D>, mut office: O, i: u64, j: u64, r: u64, world: W, dt: f32) {
+    let walks = npcs.list[i].path.is_active()
+    let at = npcs.list[i].position
+    let distance = at.distance(npcs.list[j].position)
+    if distance <= npcs.day.file_spacing || !walks && distance <= npcs.day.file_spacing * npcs.day.file_slack {
+        if walks { if npcs.list[i].trail_print is .Some(on) { npcs.list[i].trail_print = .Some(on.saturating_sub(npcs.list[i].path.points.len() - npcs.list[i].path.next_index)) } }
+        npcs.list[i].clear_path()
+        npcs.list[i].wait_time = 0.0
+        npcs.list[i].facing = npcs.list[j].facing
+        return
+    }
+    if npcs.list[i].path_id != 0 { return }
+    let print = npcs.list[i].trail_print
+    if !walks {
+        npcs.list[i].wait_time -= dt
+        if npcs.list[i].wait_time > 0.0 { return }
+        let most = 6 + (npcs.list[i].speed * dt / npcs.patrols[r].trail.spacing).to_u64()
+        let track = npcs.patrols[r].follow_trail(mut print, mut npcs.list[i].path, at, most)
+        npcs.list[i].trail_print = print
+        match track {
+            .Lost => {
+                npcs.list[i].goal = npcs.list[j].position
+                npcs.list[i].wait_time = npcs.day.join_delay
+                return npcs.request_path(mut office, i, world, npcs.list[j].position, .None)
+            }
+            .Waiting => return
+            .Moving => ()
+        }
+    }
+    npcs.patrols[r].extend_path(mut print, mut npcs.list[i].path, at, npcs.day.file_path_length)
+    npcs.list[i].trail_print = print
+    let pace = character_controller.PathMoveConfig { speed: npcs.list[i].speed, turn_rate: npcs.day.turn_rate }
+    npcs.walk_path(i, world, pace.braking_speed(distance - npcs.day.file_spacing) / pace.speed, dt)
+    if npcs.list[i].stuck_time > npcs.day.pressing.stuck_timeout {
+        npcs.list[i].path.stop()
+        npcs.list[i].stuck_time = 0.0
+    }
+}
+
+// The game moves the person from now on, for example in a fight. A jump, a climb and a sleep end at once.
+pub fn Npcs.take_control<D: Copy>(mut npcs: Npcs<D>, i: u64) {
+    if npcs.list[i].is_controlled { return }
+    npcs.list[i].is_controlled = true
+    npcs.list[i].has_arrived = false
+    npcs.list[i].motion.stop()
+    npcs.list[i].is_waking = false
+    npcs.list[i].leap_time = -1.0
+    npcs.list[i].previous_leap_time = -1.0
+    npcs.list[i].grip = .None
+    npcs.list[i].lie_progress = 0.0
+    npcs.list[i].previous_lie_progress = 0.0
+    npcs.list[i].talk_partner = .None
+    npcs.list[i].path.clear()
+    npcs.list[i].path_id = 0
+}
+
+pub fn Npcs.release_control<D: Copy>(mut npcs: Npcs<D>, i: u64) {
+    npcs.list[i].clear_path()
+    npcs.list[i].floor_position = math.Vec2.new(-1.0, -1.0)
+    npcs.list[i].is_controlled = false
+    npcs.list[i].has_arrived = false
+    npcs.list[i].retries = 0
+    npcs.list[i].wait_time = if npcs.list[i].is_patient { 0.5 + 1.5 * rand.hash_pair(i, 77) } else { 0.0 }
+    npcs.resume_patrol(i)
+}
+
+pub fn Npcs.send_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2) {
+    npcs.list[i].goal = to
+    npcs.list[i].wait_time = 0.0
+    npcs.list[i].retries = 0
+    npcs.list[i].has_arrived = false
+    npcs.list[i].path_id = 0
+    npcs.list[i].lie_progress = 0.0
+    npcs.list[i].path.clear()
+}
+
+// Everybody stands still for one step, for example in a turn of a fight. Whoever is getting up goes on with it.
+pub fn Npcs.hold_still<D: Copy>(mut npcs: Npcs<D>, dt: f32) {
+    for npc in mut npcs.list { if !npc.is_controlled {
+        npc.keep_previous_pose()
+        npc.moving = false
+        if npc.is_waking { npc.step_get_up(dt) }
+    } }
+}
+
+pub fn Npcs.join_party<D: Copy>(mut npcs: Npcs<D>, i: u64) {
+    npcs.list[i].clear_path()
+    npcs.list[i].is_follower = true
+    npcs.list[i].has_arrived = false
+    npcs.list[i].talk_partner = .None
+    npcs.list[i].retries = 0
+    npcs.list[i].wait_time = 0.0
+    npcs.list[i].lie_progress = 0.0
+    npcs.list[i].trail_print = .None
+    npcs.list[i].reset_goal()
+}
+
+pub fn Npcs.leave_party<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, visitor: Neighbor, dt: f32) {
+    npcs.list[i].is_follower = false
+    npcs.list[i].in_vehicle = false
+    npcs.list[i].lie_progress = 0.0
+    if npcs.minute < 0.0 { return }
+    npcs.visitor = visitor
+    let _ = npcs.leave_for_stop(i, world, npcs.scheduled_stop(i), dt)
+}
+
+pub fn Npcs.teleport<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, at: math.Vec2, feet_height: f32, facing: f32) {
+    npcs.list[i].clear_path()
+    npcs.list[i].position = at
+    npcs.list[i].feet_height = feet_height
+    npcs.list[i].find_floor(world)
+    npcs.list[i].facing = facing
+    npcs.list[i].lie_progress = 0.0
+    npcs.list[i].keep_previous_pose()
+    npcs.list[i].in_vehicle = false
+    npcs.list[i].retries = 0
+    npcs.list[i].wait_time = 0.0
+    npcs.list[i].reset_goal()
+    if i < npcs.neighbors.count() { npcs.neighbors.move_to(i, at) }
+}
+
+priv const BED_RADIUS: f32 = 0.5
+priv const PERSON_RADIUS: f32 = 0.625
+
+pub fn Npcs.is_bed_occupied<D: Copy>(npcs: Npcs<D>, bed: math.Vec3) -> bool {
+    let at = geometry.xz(bed)
+    npcs.is_any_near(at, BED_RADIUS) { npc => npc.lie_progress > 0.0 && npc.feet_height - 0.5 < bed.y && bed.y < npc.feet_height + 1.0 && npc.position.distance(at) < BED_RADIUS }
+}
+
+// Says if the bed belongs to the day of somebody.
+pub fn Npcs.is_bed_owned<D: Copy>(npcs: Npcs<D>, bed: u64) -> bool {
+    for npc in npcs.list { if !npc.is_follower { for stop in npc.stops { if stop.bed is .Some(own) { if own.id == bed { return true } } } } }
+    false
+}
+
+pub fn Npcs.is_anyone_at<D: Copy>(npcs: Npcs<D>, at: math.Vec2, feet_height: f32) -> bool {
+    npcs.is_any_near(at, PERSON_RADIUS) { npc => npc.position.distance_sq(at) < PERSON_RADIUS * PERSON_RADIUS && (npc.feet_height - feet_height).abs() < npcs.avoidance.floor_height && !npc.is_down }
+}
+
+// Says if a change of the ground may send the person on another way: only on foot outside, and not in the middle of a jump or a climb.
+pub fn Npc.can_leave_path<D: Copy>(npc: Npc<D>) -> bool {
+    npc.path.is_active() && npc.path.next_index > 0 && !npc.is_controlled && !npc.is_follower && npc.space.is_none() && npc.leap_time < 0.0 && npc.grip.is_none()
+}
+
+// Somebody else wakes the person. True when it stands.
+pub fn Npc.step_forced_wake<D: Copy>(mut npc: Npc<D>, dt: f32) -> bool {
+    npc.previous_lie_progress = npc.lie_progress
+    npc.previous_position = npc.position
+    npc.is_waking = true
+    npc.step_get_up(dt)
+    npc.lie_progress <= 0.0
+}
+
+@derive(Copy) pub struct ControlledPose { pub position: math.Vec2, pub previous_position: math.Vec2, pub feet_height: f32, pub previous_feet_height: f32, pub facing: f32, pub moving: bool }
+
+// Where the game has moved a person whom it controls. Somebody who rests on the ground stands exactly on it.
+pub fn Npcs.set_pose<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, pose: ControlledPose) {
+    npcs.list[i].position = pose.position
+    npcs.list[i].feet_height = pose.feet_height
+    npcs.list[i].find_floor(world)
+    let on_floor = npcs.list[i].feet_height
+    let rests = pose.position == pose.previous_position && pose.feet_height == pose.previous_feet_height && npcs.list[i].floor is .None && (on_floor - pose.feet_height).abs() < 0.2
+    npcs.list[i].previous_position = pose.previous_position
+    if !rests { npcs.list[i].feet_height = pose.feet_height }
+    npcs.list[i].previous_feet_height = if rests { on_floor } else { pose.previous_feet_height }
+    npcs.list[i].facing = pose.facing
+    npcs.list[i].moving = pose.moving
+    npcs.neighbors.move_to(i, pose.position)
+}
+
+@derive(Copy) pub struct DaySave {
+    pub position: math.Vec2
+    pub feet_height: f32
+    pub facing: f32
+    pub start_minute: f32
+    pub has_arrived: bool
+    pub time_at_stop: f32
+    pub goal: math.Vec2
+    pub lie_progress: f32
+    pub wait_time: f32
+    pub look_target: math.Vec2
+    pub look_remaining: f32
+    pub shelter_minutes: f32
+}
+
+// Before a load: nobody is controlled or alarmed.
+pub fn Npcs.forget_day<D: Copy>(mut npcs: Npcs<D>) {
+    for npc in mut npcs.list {
+        npc.is_controlled = false
+        npc.look_target = math.Vec2.ZERO
+        npc.look_remaining = 0.0
+        npc.shelter_minutes = 0.0
+    }
+}
+
+// False if the save does not fit the person, for example because the stop is gone. Then the person stays where `place_all` has put it.
+pub fn Npcs.restore_day<D: Copy, W: Surroundings>(mut npcs: Npcs<D>, i: u64, world: W, saved: DaySave) -> bool {
+    let stop_index = npcs.list[i].find_stop(saved.start_minute) ?? return false
+    if npcs.list[i].is_follower || !(saved.feet_height.abs() < 1000.0) { return false }
+    npcs.list[i].restore_day(stop_index, world, saved)
+    let stop = npcs.list[i].stops[stop_index]
+    let .Some(r) = stop.patrol else { return true }
+    if stop.place_in_file == 0 && saved.has_arrived && npcs.patrols[r].goal().distance(npcs.list[i].position) > 1.0 { npcs.patrols[r].repeat_point() }
+    true
+}
+
+priv fn Npc.restore_day<D: Copy, W: Surroundings>(mut npc: Npc<D>, stop_index: u64, world: W, saved: DaySave) {
+    npc.position = saved.position
+    npc.feet_height = saved.feet_height
+    npc.find_floor(world)
+    npc.facing = if saved.facing.abs() < 7.0 { saved.facing } else { 0.0 }
+    npc.reset_look_around()
+    npc.is_waking = false
+    npc.stop_index = stop_index
+    npc.has_arrived = saved.has_arrived
+    npc.time_at_stop = std.f32.clamp(saved.time_at_stop, 0.0, 1.0e6)
+    npc.goal = saved.goal
+    npc.yield_offset = if saved.has_arrived && saved.lie_progress == 0.0 && npc.stops[stop_index].patrol.is_none() { npc.position.sub(npc.goal) } else { math.Vec2.ZERO }
+    npc.lie_progress = std.f32.clamp(saved.lie_progress, 0.0, 1.0)
+    npc.keep_previous_pose()
+    npc.wait_time = std.f32.clamp(saved.wait_time, -1.0e6, 1.0e4)
+    npc.look_target = saved.look_target
+    npc.look_remaining = saved.look_remaining
+    npc.shelter_minutes = saved.shelter_minutes
+}
+
+priv const DOOR_RANGE: f32 = 4.0
+priv const DOOR_FLOOR_HEIGHT: f32 = 1.6
+
+// Says if a closed door stands in the next steps of somebody.
+pub fn is_door_in_way(door: collision.Doorway, at: math.Vec2, way: [math.Vec2]) -> bool { at.distance_sq(door.center) < 4.0 && door.is_on_path(at, way, 0.5) }
+
+// Says if somebody comes through a door so soon that it has to open now, or still stands in its swing. `lead_time` is how long the door takes.
+pub fn Npcs.needs_door<D: Copy>(npcs: Npcs<D>, door: collision.Doorway, floor_height: f32, is_open: bool, lead_time: f32) -> bool {
+    let radius = npcs.avoidance.radius
+    if npcs.is_any_near(door.center, DOOR_RANGE, { npc =>
+        npc.position.distance_sq(door.center) <= DOOR_RANGE * DOOR_RANGE && (npc.feet_height - floor_height).abs() <= DOOR_FLOOR_HEIGHT && npc.lie_progress <= 0.0 && (!npc.has_arrived || npc.path.is_active())
+                && (is_open && door.is_in_swing(npc.position, radius) || door.is_on_path(npc.position, npc.path.points[npc.path.next_index..], 0.7 + npc.speed * lead_time))
+    }) { return true }
+    is_open && npcs.visitor.position.distance_sq(door.center) < DOOR_RANGE * DOOR_RANGE && door.is_in_swing(npcs.visitor.position, radius)
+}
