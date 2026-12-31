@@ -73,7 +73,8 @@ def pair_matrix(bench):
     return f"{len(lines)} pairs of {len(rig.layers)} layers: {sum(' collide ' in l for l in lines)} collide, {sum(' adjacent ' in l for l in lines)} adjacent, {sum('overlaps' in l for l in lines)} overlap at rest. Shapes moved by {miss * 1000:.3f} mm", "one state for every pair, left and right mirror, old shapes equal"
 
 
-ARM, LEG = ("upperarm", "lowerarm", "hand", "fingers", "thumb"), ("thigh", "calf", "foot")
+# `shoulder` and `upper_thigh` are layers of clothes that John of DWAR wears on these limbs.
+ARM, LEG = ("shoulder", "upperarm", "lowerarm", "hand", "fingers", "thumb"), ("upper_thigh", "thigh", "calf", "foot")
 SOLVER_MARGIN = 0.004  # metres, `margin` of ik.Problem
 CLEAR = 0.005  # metres that all other shapes keep where a pull starts and where it meets its pair: 1 mm more than the solver keeps. No source
 
