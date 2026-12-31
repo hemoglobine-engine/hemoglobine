@@ -278,6 +278,8 @@ The Mac profile merges the project's `shaders/` folder with the engine shaders. 
 {"libraries":["tint"],"headers":[{"shader":"tint","slang":"static const float4 TINT = float4(0.08,0.16,0.24,1.0);"}]}
 ```
 
+A game with a renderer of its own can keep Metal files in this folder that it compiles itself at startup. Name each of them without its ending under `metal`, for example `{"metal":["ground","trees"]}`. The packer leaves them as they are and refuses a name that belongs to an engine file. Open them with `only_metal` of `shader_library.Shaders.open`, because the engine puts its Slang files into the same folder of the app, and its Metal helpers into `shaders/metal`.
+
 Keep sources and includes together in that folder. Use simple names with letters, digits and underscores. The offline tool checks the declarations and follows the includes. It cannot inspect the configuration inside the executable. An undeclared source fails packaging, and a mismatch between the supplied headers and the executable can still fail startup. The existing native Metal library is packed automatically.
 
 By default the Mac profile builds from the merged sources. For reuse, run `tools/pack_shaders.sh --sources MERGED_SHADER_DIRECTORY out/CUSTOM` with a directory containing the engine and project files together. Check with `tools/pack_shaders.sh --verify out/CUSTOM/compiled_shaders MERGED_SHADER_DIRECTORY`. Supplied packs must satisfy both the engine and staged sources. Use the default build when overriding a built-in shader.
