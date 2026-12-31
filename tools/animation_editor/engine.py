@@ -55,6 +55,8 @@ def replayed(bench, scripts):
             if not reason and verdicts == ["Not solved", "Solved"] and old.get("sources") == new.get("sources") and any(word in line for word in ("status", "issues", "can_publish", "waits_for_game", "faults")):
                 # Only with the same source, and only from open to solved. The clip itself is measured below.
                 reason, solved_now = "the solver holds now what it lost before, row C3", solved_now | {step}
+            if not reason and "clip_corrections/" in line and corrections(old) == corrections(new):
+                reason = "a correction names the hash of its sources, and the skeleton file has the new pairs of row C1"
             if reason:
                 bench.note(f"meant, {reason}: {script} {line}"[:300])
             else:
@@ -73,6 +75,15 @@ def replayed(bench, scripts):
     if bad:
         raise Wrong(f"{len(bad)} differences in {count} steps. " + " | ".join(own[:260] for own in bad[:6]))
     return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {len(bench.notes)} meant differences", "equal"
+
+
+def corrections(step):
+    """The files of corrections after a step without the hash of their sources, which a change of the skeleton file changes too."""
+    found = {}
+    for file, text in step["sources"].items():
+        if file.startswith("clip_corrections/"):
+            found[file] = {key: value for key, value in json.loads(text).items() if key != "sources_sha256"}
+    return found
 
 
 def still_open(bench, name, step, script):
