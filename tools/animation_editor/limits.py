@@ -223,15 +223,16 @@ def preview_is_the_game(bench):
 
 @row("L8", "gates", EDITOR)
 def no_fault_for_the_game(bench):
+    """The neck leans 30 degrees to the side in the file, where 18 is the limit. No foot moves by that and nothing touches, so this is the only fault."""
     name = bench.add("l8")
-    bench.rewrite(name, lambda data: data["keys"][-1].update(joints=[{"dof": "foot_l.flex", "degrees": plant.ANKLE}]))
+    bench.rewrite(name, lambda data: data["keys"][-1].update(joints=[{"dof": "neck_01.side", "degrees": 30}]))
     state = bench.settle()
     refused = bench.editor.refusal("animation_publish", name)
     given = bench.built(name).exists()
     if not refused or given or state["can_publish"]:
         raise Wrong(f"publish says '{refused or 'done'}', can_publish is {state['can_publish']}, the file of the game is {'there' if given else 'not there'}")
-    if not re.search(r"foot|ankle|limit|range|past", refused, re.I):
-        raise Wrong(f"the refusal does not name the fault: '{refused}'")
+    if not (re.search(r"neck", refused, re.I) and re.search(r"limit|range|past", refused, re.I)):
+        raise Wrong(f"the refusal does not name the neck and its limit: '{refused}'. The state says {[state['error'], *state['issues'], *(f['text'] for f in state['faults'])][:4]}")
     return f"refused: '{refused}'", "refused, with the fault in the sentence"
 
 

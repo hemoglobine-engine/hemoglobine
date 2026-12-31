@@ -9,7 +9,7 @@ import time
 
 from . import regression
 from .bench import EDITOR, INDEPENDENT, Wrong, row
-from .session import ROOT, Broken, remove_tree
+from .session import ROOT, SHARED_MOTION, Broken, copy, remove_tree
 
 BLOOD = os.environ.get("BLOOD", str(Path.home() / ".blood/bin/blood"))
 COMPILE_SECONDS = 1500  # no source, a full check on a busy Mac
@@ -17,7 +17,7 @@ COMPILE_SECONDS = 1500  # no source, a full check on a busy Mac
 MEANT = (
     ("views", "new views (contract, `animation_view`)"), ("values", "sliders with the ranges of the rig (row L1)"), ("shows_controls", "handles on every body (row A12)"),
     ("Only the human body has handles", "handles on every body (row A12)"), ("Expected -", "sliders with the ranges of the rig (row L1)"), ("The available views are", "new views (contract)"),
-    ("These overlays need the human pose editor", "overlays on every body (row A12)"), ("Choose a joint-key clip first", "`animation_joint` on a human (contract)"),
+    ("does not go to the game:", "a clip with a fault stays out of the game (Design 2)"), ("These overlays need the human pose editor", "overlays on every body (row A12)"), ("Choose a joint-key clip first", "`animation_joint` on a human (contract)"),
 )
 
 
@@ -40,16 +40,24 @@ def replayed(bench, scripts):
         after = regression.record(bench.editor, bench.assets, script)
         (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
         count += len(before)
+        # A clip that a gate refuses stays unpublished in the states that follow, and nothing else of them changes by it.
+        held_back = next((i + 1 for i, row_ in enumerate(after) if "does not go to the game:" in row_.get("refusal", "")), len(after) + 1)
         for line in regression.difference(before, after):
+            step = int(line.split()[1])
             reason = next((why for sign, why in MEANT if f"state {sign} " in line or sign in line and "refusal" in line), "")
+            if not reason and step >= held_back and any(f"state {key} " in line for key in ("can_publish", "waits_for_game", "can_show_game")):
+                reason = "follows from the refused publish"
             if reason:
-                bench.note(f"meant, {reason}: {line}"[:300])
+                bench.note(f"meant, {reason}: {script} {line}"[:300])
             else:
                 bad.append(f"{script} {line}")
-        # The next script has a library without the clips of this one.
+        # The next script has a library without the clips of this one, and with the tables as they came.
         for path in list(bench.assets.glob("animation/*/*")) + list(bench.assets.glob("animation/*/*/*")) + list(bench.assets.glob("clip_corrections/*")):
             if path.is_file() and path.name.split(".")[0] in bench.names:
                 path.unlink()
+                own = path.relative_to(bench.assets)
+                if str(own).removeprefix("animation/") in SHARED_MOTION:
+                    copy(bench.stage.engine / own, path)
         bench.editor.quit()
         bench.editor.start()
     if bad:

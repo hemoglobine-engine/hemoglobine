@@ -112,18 +112,23 @@ def every_action_is_answered(bench):
     state or by a refusal, and none may leave the editor unable to answer the next."""
     from .session import Editor
     name = bench.add("x1", extend=2)
+    trace = (bench.out / "x1-actions.txt").open("w")  # the last line is the action that got no answer
     second = Editor(bench.editor.program, bench.editor.root, bench.out, name="second")
     second.connect(bench.editor.address)
     slowest, count, refused, waits = (0.0, ""), 0, {}, []
 
+    times = {}
+
     def send(action, text=""):
         nonlocal slowest, count
         begin = time.monotonic()
+        print(f"{count + 1} {action} {text}", file=trace, flush=True)
         try:
             bench.editor.do(action, name, text)
         except Refused as problem:
             refused[str(problem)] = refused.get(str(problem), 0) + 1
         count += 1
+        times.setdefault(action, []).append(time.monotonic() - begin)
         slowest = max(slowest, (time.monotonic() - begin, f"{action} {text}"))
 
     def watch(done):
@@ -136,25 +141,64 @@ def every_action_is_answered(bench):
     done = threading.Event()
     other = threading.Thread(target=watch, args=(done,), daemon=True)
     other.start()
-    # A pull into the body, one that is free, turns, and the same with an undo, a redo, another key, another joint, a check or a value right behind them.
-    pulls = [("hand_l", "animation_move", "x=0.4"), ("hand_l", "animation_move", "z=-0.05"), ("pelvis", "animation_move", "y=-0.05"), ("foot_l", "animation_move", "y=0.05"), ("upperarm_l", "animation_turn", "side=-60"), ("spine", "animation_turn", "flex=30"), ("lowerarm_r", "animation_turn", "flex=20")]
-    behind = [("animation_undo", ""), ("animation_redo", ""), ("animation_key", "3"), ("animation_select", ""), ("animation_check", ""), ("animation_value", "bend=5"), ("animation_time", "0.2"), ("animation_key", "extend"), ("animation_undo", ""), ("animation_undo", "")]
+    # Hand, foot, hips, spine and look, blocked and free. Behind them comes at once another pull, an undo, a redo, another key, a check or an edit.
+    pulls = [("hand_l", "animation_move", "x=0.4"), ("hand_l", "animation_move", "z=-0.05"), ("foot_l", "animation_move", "y=0.05"), ("foot_r", "animation_move", "x=0.4"), ("pelvis", "animation_move", "y=-0.05"), ("pelvis", "animation_move", "z=-0.3"),
+             ("spine", "animation_turn", "flex=90"), ("spine", "animation_turn", "twist=10"), ("look", "animation_move", "x=0.05"), ("upperarm_l", "animation_turn", "side=-60")]
+    behind = [("animation_undo", ""), None, ("animation_undo", ""), ("animation_check", ""), ("animation_key", "3"), ("animation_undo", ""), ("animation_redo", ""), ("animation_value", "bend=5"), ("animation_time", "0.2"), ("animation_key", "extend"), ("animation_undo", "")]
     try:
         for number, (joint, action, text) in enumerate(pulls * 3):
             send("animation_key", "2")
             send("animation_select", joint)
-            send(action, text)
-            send(*behind[number % len(behind)])
-            send(action, text)
-            send(*behind[(number + 3) % len(behind)])
+            send(action, text)  # the solve of the edit before still runs
+            next_one = behind[number % len(behind)]
+            if next_one:
+                send(*next_one)
+            else:
+                send(action, text)
     finally:
         done.set()
         other.join(200)
     state = bench.settle()
     waits.sort()
     second.connection.close()
-    for text, times in refused.items():
-        bench.note(f"{times} x '{text}'")
+    for text, often in refused.items():
+        bench.note(f"{often} x '{text}'")
+    for action, own in sorted(times.items()):
+        bench.note(f"{action}: {len(own)} times, middle {sorted(own)[len(own) // 2] * 1000:.0f} ms, most {max(own) * 1000:.0f} ms")
     if other.is_alive() or state["status"] not in ("Solved", "Approved", "Not solved"):
         raise Wrong(f"after {count} actions the editor is {state['status']}, and the second reader {'waits' if other.is_alive() else 'is done'}")
     return f"{count} actions without a pause, all answered, {sum(refused.values())} refused, the slowest {slowest[0]:.1f} s ({slowest[1]}). `state` for a second reader: middle {waits[len(waits) // 2] * 1000:.0f} ms, most {waits[-1]:.1f} s, {len(waits)} reads. Then {state['status']}", "every action gets an answer, and the clip settles"
+
+
+SETTLES = 30.0  # seconds. No source: 233a4fe9 needed 4 s of work for these steps, and a busy Mac gives a program a tenth of a core
+
+
+@row("X2", "answers", EDITOR)
+def an_edit_behind_a_blocked_pull(bench):
+    """Not a row of the plan: a person pulls an arm to a stop and moves a slider at once. The clip must settle, and a second clip must not wait for it."""
+    name, told = bench.add("x2"), []
+    for joint, action, text in (("upperarm_l", "animation_turn", "side=-60"), ("hand_l", "animation_move", "x=0.4")):
+        bench.key(name, 2)
+        bench.do("animation_select", name, joint)
+        reply = bench.do(action, name, text)
+        if reply["blocked_by"] != "contact":
+            raise Wrong(f"{action} {text} is blocked by '{reply['blocked_by']}', and a contact is needed here")
+        used, begin = bench.editor.cpu_seconds(), time.monotonic()
+        bench.do("animation_value", name, "bend=5" if joint == "upperarm_l" else "bend=6")
+        # The second clip comes while the first one is solved.
+        other = f"{name}_{'second' if joint == 'upperarm_l' else 'third'}"
+        bench.names.append(other)
+        bench.do("animation_add", other)
+        late = {}
+        for clip in (other, name):
+            bench.do("animation", clip)
+            while bench.editor.animation()["status"] == "Checking":
+                if time.monotonic() - begin > 10 * SETTLES:
+                    raise Wrong(f"{action} {text}, then an edit: {'the second clip' if clip == other else 'the clip'} is Checking after {10 * SETTLES:.0f} s and {bench.editor.cpu_seconds() - used:.0f} s of work")
+                time.sleep(0.05)
+            late[clip] = time.monotonic() - begin
+        work = bench.editor.cpu_seconds() - used
+        told.append(f"{action} {text}, then an edit: the second clip after {late[other]:.1f} s, the clip after {late[name]:.1f} s, {work:.1f} s of work")
+        if work > SETTLES:
+            raise Wrong("; ".join(told))
+    return "; ".join(told), f"both clips settle, with less than {SETTLES:.0f} s of work"
