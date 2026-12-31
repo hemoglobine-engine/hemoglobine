@@ -841,7 +841,7 @@ def things_of_the_scene(bench):
         return hand_on_a_thing(bench)
     thing = ("box", "bar")[bench.part[0] - 1]
     shape = {"box": {"from": [0.0, 0.0, 0.1], "to": [0.0, 0.0, -0.1], "radius": 0.15, "flat": [0.0, 0.1, 0.0]}, "bar": {"from": [-0.3, 0.0, 0.0], "to": [0.3, 0.0, 0.0], "radius": 0.02}}[thing]
-    at = (0.0, 1.3, -0.35)  # in front of the chest, where a bent trunk and both hands come. No source
+    at = {"box": (0.0, 1.3, -0.35), "bar": (0.0, 1.3, -0.25)}[thing]  # in front of the chest, where a bent trunk and both hands come first. No source
     body = bench.rig()
     capsules = [scene_shapes(body, thing, shape, at)]
     frame, bad, told = open_pose(body), [], []
@@ -878,8 +878,8 @@ FINGER_IN_THING = 0.002  # metres, GATE-34
 
 
 def hand_on_a_thing(bench):
-    """A hand goes from the side of a standing body to a thing, stays on it and lets it go. While it holds the thing it may touch it, before and after that
-    not, and nothing else of the body may ever."""
+    """A hand goes from the side of a standing body to a thing, stays on it and lets it go. The hand that holds the thing and its fingers lie at most 2 mm in
+    it, in any frame, so also on the way there and back (GATE-34 and the decision of the coordinator, 2026-12-31). For the rest of the body it is 0.5 mm."""
     body, bad, told = bench.rig(), [], []
     for thing, (shape, point, at) in HOLDS.items():
         name = bench.add(f"c6hold{thing}")
@@ -895,13 +895,11 @@ def hand_on_a_thing(bench):
         found = Replay(rig, clip).crossings(rig.collide, SOLVED)
         own_hand = {"hand_r", "fingers_r", "thumb_r"}
         touch = [own for own in found if thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]
-        # A finger lies at most 2 mm in a thing in any frame (GATE-34). For the palm the book has no number, so its depth is told.
-        fingers = [own for own in touch if "hand_r" not in (own["what"], own["with"]) and own["value"] > FINGER_IN_THING]
-        others = [own for own in found if own not in touch or own["to"] < 0.8 or own["from"] > 1.4] + fingers
+        wrong = [own for own in found if own not in touch or own["value"] > FINGER_IN_THING]
         off = max(min(-pair_depth(rig, clip.at(time)[0], (thing, layer)) for layer in own_hand) for time in (0.8, 1.1, 1.4))
-        said = f"{thing}: the hand is {max(off, 0) * 1000:.1f} mm from it while it holds it" + "".join(f", {own['what']} with {own['with']} {own['value'] * 1000:.1f} mm from {own['from']:.2f} s to {own['to']:.2f} s" for own in touch)
-        if others:
-            bad.append(f"{said}, and wrong: {brief(others)}")
+        said = f"{thing}: the hand is {max(off, 0) * 1000:.1f} mm from it while it holds it" + "".join(f", {own['what']} with {own['with']} {own['value'] * 1000:.1f} mm from {own['from']:.2f} s to {own['to']:.2f} s" for own in touch if own["value"] > FINGER_IN_THING / 2)
+        if wrong:
+            bad.append(f"{said}, and wrong: {brief(wrong)}")
         elif off > SOLVER_MARGIN + 0.001:
             bad.append(f"{said}, so it holds nothing")
         else:
