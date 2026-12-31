@@ -1,0 +1,188 @@
+namespace interiors
+
+// A wall model that stands between two rooms, with its length in metres.
+@derive(std.Json) pub struct PartitionModel { pub model: str, pub length: f64 }
+
+// Furniture on which somebody can lie, with its half sizes and the height of the place.
+@derive(std.Json) pub struct BedKind { pub kind: str, pub height: f32, pub half_length: f32, pub half_width: f32 }
+
+// Who sleeps in a building: the items of this kind name their building and the number of their bed, and the building gets so many pieces of furniture in this room.
+@derive(std.Json) pub struct Residents { pub item_kind: str, pub building_key: str, pub bed_key: str, pub furniture: str, pub room: str }
+
+@derive(std.Json) pub struct InteriorStyle {
+    // How many metres a unit of the file with the openings has.
+    pub unit: f64 = 1.0
+    // How high the floor lies above the ground of a building.
+    pub floor_height: f32 = 0.0
+    pub outer_wall: f64
+    // The longest one first. The rest of a wall takes the last one, squeezed, if at least `min_partition` is left.
+    pub partitions: Vec<PartitionModel>
+    pub min_partition: f64
+    // The model of a building without the parts that hide its rooms has the name of the whole one with this ending.
+    pub cutaway_ending: str
+    // The kind of the objects that hold a door, a partition or a piece of furniture.
+    pub object_kind: str
+    pub beds: Vec<BedKind> = []
+    pub residents: Option<Residents> = .None
+    pub doors: DoorNames = DoorNames {}
+    pub door_pose_count: u64 = 33
+}
+
+pub struct Furniture {
+    pub id: str
+    pub building: u64
+    pub room: str
+    pub model: str
+    pub position: math.Vec3
+    pub angle: f32
+    pub half_extents: math.Vec2
+    pub height: f32
+    pub placed_model: u32
+}
+
+// A piece of an inner wall, from end to end in the frame of its building.
+@derive(Copy) pub struct Partition { pub building: u32, pub start: math.Vec2, pub end: math.Vec2, pub placed_model: u32 }
+
+// The rooms of a building, in the order of `Builder.buildings`.
+pub struct Interior { pub plan: house_generator.Plan, pub doors: Vec<DoorSwing>, pub bed_count: u64 }
+
+pub struct Interiors { pub houses: Vec<Interior> = [], pub furniture: Vec<Furniture> = [], pub partitions: Vec<Partition> = [] }
+
+// What `Interiors.build` reads: the table of the rooms and the furniture, the openings of the models, and the folder with the rigs of the doors.
+pub struct InteriorFiles { pub catalog: str, pub openings: str, pub rigs: str }
+
+// So much may a wall be too short for a whole piece.
+priv const LENGTH_SLACK: f64 = 6.25e-8
+
+priv fn count_beds(residents: Residents, items: [levels.Item]) -> Map<str, u64> fails { data_tables.DataError } {
+    let beds_by_building: Map<str, u64> = Map.new()
+    for item in items {
+        if item.kind != residents.item_kind { continue }
+        let home = item.text(residents.building_key)?
+        let count = item.number(residents.bed_key, 0.0)?.to_u64() + 1
+        beds_by_building.insert(home.clone(), std.num.max(beds_by_building.lookup_str(home) ?? 0, count))
+    }
+    beds_by_building
+}
+
+// Gives every building of the world its rooms, doors, inner walls and furniture. The id of a building is the seed of its rooms. Call it when all structures stand.
+pub fn Interiors.build(mut builder: world_builder.Builder, style: InteriorStyle, files: InteriorFiles, items: [levels.Item]) -> Interiors needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    let catalog = data_tables.load<house_generator.Catalog>(files.catalog)?
+    catalog.check() catch { data_tables.DataError { message } => fail data_tables.make_error("${files.catalog}: $message") }
+    let openings = load_openings(files.openings, style.unit)?
+    let beds_by_building = if style.residents is .Some(residents) { count_beds(residents, items)? } else { Map.new() }
+    let sites: Vec<(u32, house_generator.Site)> = []
+    let bed_counts: Vec<u64> = []
+    for building in builder.buildings {
+        let .Some(shape) = openings.get_view_str(building.model) else { fail data_tables.make_error("${files.openings}: ${building.model} has no openings") }
+        let count = beds_by_building.lookup_str(building.id) ?? 0
+        let required: Option<house_generator.RequiredItem> = .None
+        if style.residents is .Some(residents) { if count > 0 { required = .Some(house_generator.RequiredItem { kind: residents.furniture.clone(), count, room: residents.room.clone() }) } }
+        sites.push((rand.hash_key(0, building.id), shape.to_site(building, move required)))
+        bed_counts.push(count)
+    }
+    let plans = std.tasks.par_map_dynamic(sites, 4, { x => house_generator.Plan.new(x.1, catalog, x.0) })
+    builder.number_structures()
+    let interiors = Interiors {}
+    let k: u64 = 0
+    for plan in move plans {
+        let doors = interiors.furnish(mut builder, style, files.rigs, k, openings, plan)?
+        interiors.houses.push(Interior { plan, doors, bed_count: bed_counts[k] })
+        k += 1
+    }
+    interiors
+}
+
+priv struct House { id: str, center: math.Vec2, x_axis: math.Vec2, angle: f32, half_extents: math.Vec2, index: u64, floor: f32 }
+
+priv fn House.to_world(house: House, x: f32, z: f32) -> math.Vec2 { house.center.add(house.x_axis.scale(x)).add(geometry.perpendicular(house.x_axis).scale(z)) }
+
+priv fn set_visibility(mut builder: world_builder.Builder, placed: u32, visibility: world_builder.Visibility, house: u64, door: u64 = 0) {
+    builder.placed_models[placed.to_u64()].visibility = visibility
+    builder.placed_models[placed.to_u64()].structure = house.to_u32()
+    builder.placed_models[placed.to_u64()].door = door.to_u32()
+}
+
+// The game asks the building where such a thing is, so the object itself has no place.
+priv fn add_inside(mut builder: world_builder.Builder, style: InteriorStyle, house: House, height: f32) {
+    let _ = builder.add_object(world_builder.Object {
+        id: house.id.clone(), kind: style.object_kind.clone(), model: "", position: math.Vec3.new(0.0, height, 0.0), angle: 0.0, footprint: .Free, height: 0.0, walkable: true, is_low: true, climbable: false
+    })
+}
+
+priv fn Interiors.furnish(
+    mut interiors: Interiors, mut builder: world_builder.Builder, style: InteriorStyle, rigs_folder: str, index: u64, openings: Map<str, ModelOpenings>, plan: house_generator.Plan
+) -> Vec<DoorSwing> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let building: view world_builder.Building = builder.buildings[index]
+    let ground = building.ground_height
+    let (model, whole, object) = (building.model.clone(), building.placed_model, building.object)
+    let house = House {
+        id: building.id.clone(), center: building.center, x_axis: building.x_axis, angle: geometry.angle_from_direction(building.x_axis), half_extents: math.Vec2.new(building.length, building.width).scale(0.5), index
+        floor: ground + style.floor_height
+    }
+    let rotation = world_builder.yaw_rotation(house.angle)
+    builder.placed_models[whole.to_u64()].visibility = .Exterior
+    builder.placed_models[whole.to_u64()].structure = index.to_u32()
+    let cutaway = builder.place_model("$model${style.cutaway_ending}", world_builder.at_height(house.center, ground), rotation)
+    set_visibility(mut builder, cutaway, .Cutaway, index)
+    builder.placed_models[cutaway.to_u64()].object = object
+    builder.placed_models[cutaway.to_u64()].skin = builder.placed_models[whole.to_u64()].skin
+    let doors: Vec<DoorSwing> = []
+    let .Some(shape) = openings.get_view_str(model) else { return doors }
+    for leaf in shape.doors {
+        let hinge = world_builder.at_height(house.to_world(leaf.hinge[0].to_f32(), leaf.hinge[1].to_f32()), ground + leaf.hinge[2].to_f32())
+        let swing = leaf.swing(style.doors, rigs_folder, style.door_pose_count, hinge, rotation)?
+        add_inside(mut builder, style, house, ground)
+        let placed = builder.place_model(leaf.model, swing.hinge, swing.closed_rotation)
+        set_visibility(mut builder, placed, .Door, index, doors.len())
+        doors.push(swing)
+    }
+    for wall in plan.partitions {
+        let end = (if wall.splits_x { house.half_extents.y } else { house.half_extents.x }).to_f64()
+        add_inside(mut builder, style, house, house.floor)
+        interiors.add_wall(mut builder, style, house, wall, wall.gap_start, -end + style.outer_wall)
+        interiors.add_wall(mut builder, style, house, wall, wall.gap_end, end - style.outer_wall)
+    }
+    for n in 0..plan.furniture.len() {
+        let stood: view house_generator.PlacedFurniture = plan.furniture[n]
+        let at = world_builder.at_height(house.to_world(stood.x.to_f32(), stood.y.to_f32()), house.floor)
+        let angle = house.angle + stood.angle.to_f32()
+        add_inside(mut builder, style, house, house.floor)
+        let placed_model = builder.place_model(stood.kind, at, world_builder.scaled(world_builder.yaw_rotation(angle), 1.0, stood.height_scale.to_f32(), 1.0))
+        set_visibility(mut builder, placed_model, .Interior, index)
+        interiors.furniture.push(Furniture {
+            id: "${house.id}/$n", building: index, room: plan.rooms[stood.room_index].purpose.clone(), model: stood.kind.clone(), position: at, angle
+            half_extents: math.Vec2.new(stood.length.to_f32(), stood.depth.to_f32()).scale(0.5), height: stood.height.to_f32(), placed_model
+        })
+        for bed in style.beds { if bed.kind == stood.kind { builder.add_bed(at, angle, bed.height, math.Vec2.new(bed.half_length, bed.half_width)) } }
+    }
+    doors
+}
+
+priv fn along_wall(wall: house_generator.Partition, at: f64) -> math.Vec2 { if wall.splits_x { math.Vec2.new(wall.position.to_f32(), at.to_f32()) } else { math.Vec2.new(at.to_f32(), wall.position.to_f32()) } }
+
+// Fills the way from the doorway to the outer wall with models of falling length.
+priv fn Interiors.add_wall(mut interiors: Interiors, mut builder: world_builder.Builder, style: InteriorStyle, house: House, wall: house_generator.Partition, from: f64, to: f64) {
+    let way = if to < from { -1.0f64 } else { 1.0 }
+    let length = (to - from).abs()
+    let rotation = world_builder.yaw_rotation(house.angle + (if wall.splits_x { std.f32.PI * 0.5 } else { 0.0 }))
+    let at: f64 = 0.0
+    for piece in style.partitions {
+        while length - at >= piece.length - LENGTH_SLACK {
+            interiors.add_partition(mut builder, house, wall, piece.model, from + way * (at + piece.length * 0.5), piece.length * 0.5, rotation)
+            at += piece.length
+        }
+    }
+    let rest = length - at
+    if rest >= style.min_partition && style.partitions.len() > 0 {
+        let last: view PartitionModel = style.partitions[style.partitions.len() - 1]
+        interiors.add_partition(mut builder, house, wall, last.model, from + way * (at + rest * 0.5), rest * 0.5, world_builder.scaled(rotation, (rest / last.length).to_f32(), 1.0, 1.0))
+    }
+}
+
+priv fn Interiors.add_partition(mut interiors: Interiors, mut builder: world_builder.Builder, house: House, wall: house_generator.Partition, model: str, at: f64, half: f64, turn: math.Mat3) {
+    let middle = along_wall(wall, at)
+    let placed_model = builder.place_model(model, world_builder.at_height(house.to_world(middle.x, middle.y), house.floor), turn)
+    set_visibility(mut builder, placed_model, .Interior, house.index)
+    interiors.partitions.push(Partition { building: house.index.to_u32(), start: along_wall(wall, at - half), end: along_wall(wall, at + half), placed_model })
+}
