@@ -1,0 +1,421 @@
+namespace stats_screen
+
+@derive(Copy) pub enum SheetEvent { Opened, Closed, NextCharacter, Touched, ConfirmNeeded, StatRaised(u64), PerkPicked(u64) }
+
+@derive(Copy) pub struct SheetCommands { pub back: bool = false, pub close: bool = false, pub next_character: bool = false, pub raise: bool = false }
+
+@derive(Copy, Eq) priv enum SheetTarget { Nothing, Stat(u64), Group(u64), Remark(u64), RaiseHint, Close, Perk(u64), NextRank, HeaderRaise, Back }
+
+priv struct StatDetail { stat: u64, page: StatPage, motto: Vec<str>, description: Vec<str>, current_lines: Vec<str>, next_lines: Vec<str>, is_lowered: bool }
+
+priv struct RemarkRow { is_negative: bool, label: str, summary: str, font_size: f32, title: str, note: str, rows: Vec<(str, Vec<str>)>, hit_rect: game_ui.Rect, tooltip_rect: game_ui.Rect }
+
+pub struct Sheet {
+    pub style: SheetStyle
+    pub texts: SheetTexts
+    pub events: Vec<SheetEvent> = []
+    pub stat_list: StatList
+    pub tree: PerkTree
+    keys: SheetKeys = SheetKeys {}
+    origin_x: f32 = 0.0
+    origin_y: f32 = 0.0
+    scale: f32 = 2.0
+    cursor: game_ui.Cursor = game_ui.Cursor {}
+    is_cursor_inside: bool = false
+    is_cursor_in_tree: bool = false
+    last_time: f64 = 0.0
+    fade: game_ui.ScreenFade
+    backdrop: game_ui.ScreenFade
+    hovered: SheetTarget = .Nothing
+    shown_version: Option<u64> = .None
+    owner_name: str = ""
+    is_built: bool = false
+    has_initial_selection: bool = false
+    selection_x: game_ui.Tween = game_ui.Tween.new(0.0)
+    selection_y: game_ui.Tween = game_ui.Tween.new(0.0)
+    detail: game_ui.Crossfade<StatDetail>
+    mottos: Vec<Vec<str>> = []
+    remarks: Vec<RemarkRow> = []
+    remark_rects: Vec<game_ui.Rect> = []
+    hover: game_ui.HoverStates<SheetTarget>
+    pinned_remark: Option<u64> = .None
+    remark_tooltip: game_ui.HoverPreview
+    tree_view: TreeView
+}
+
+pub fn Sheet.new(move style: SheetStyle, move texts: SheetTexts, stat_count: u64, pool_count: u64) -> Sheet {
+    let fade = game_ui.ScreenFade { open_duration: style.open_duration, close_duration: style.close_duration }
+    let backdrop = style.backdrop_fade
+    let tree = PerkTree.new(style.max_rank + 2)
+    Sheet {
+        style: move style, texts: move texts, stat_list: StatList.new(stat_count, pool_count), tree: move tree, fade, backdrop, detail: game_ui.Crossfade.new(), hover: game_ui.HoverStates.new()
+        remark_tooltip: game_ui.HoverPreview.new(), tree_view: TreeView {}
+    }
+}
+
+priv fn SheetStyle.card_count(style: SheetStyle) -> u64 { style.groups.len() * style.columns }
+
+priv fn SheetStyle.stat_color(style: SheetStyle, stat: u64) -> game_ui.Color { if stat < style.stat_colors.len() { style.stat_colors[stat] } else { style.colors.highlight } }
+
+priv fn SheetStyle.card_rect(style: SheetStyle, stat: u64) -> game_ui.Rect {
+    game_ui.Rect { x: style.cards_x + (stat % style.columns).to_f32() * style.card_pitch_x, y: style.cards_y + (stat / style.columns).to_f32() * style.card_pitch_y + 26.0, w: style.card_width, h: style.card_height }
+}
+
+priv fn SheetStyle.card_hit_rect(style: SheetStyle, stat: u64) -> game_ui.Rect {
+    let rect = style.card_rect(stat)
+    game_ui.Rect { x: rect.x - 4.0, y: rect.y - 4.0, w: rect.w + 8.0, h: rect.h + 70.0 }
+}
+
+priv fn SheetStyle.raise_button_rect(style: SheetStyle, stat: u64) -> game_ui.Rect {
+    let rect = style.card_rect(stat)
+    game_ui.Rect { x: rect.x + rect.w - 12.0, y: rect.y + rect.h + 50.0, w: 12.0, h: 12.0 }
+}
+
+priv fn SheetStyle.group_button_rect(style: SheetStyle, group: u64) -> game_ui.Rect { game_ui.Rect { x: style.cards_right - 12.0, y: style.cards_y + group.to_f32() * style.card_pitch_y + 2.5, w: 12.0, h: 12.0 } }
+
+priv fn can_raise_now<S: SheetSource>(source: S, stat: u64) -> bool { source.can_change() && source.rules().can_raise(source.character(), stat) }
+
+pub fn Sheet.layout(mut sheet: Sheet, canvas: game_ui.Canvas) {
+    let page = menus.PageFrame.centered(canvas, sheet.style.footer, sheet.style.page_width, sheet.style.page_height)
+    sheet.scale = canvas.scale * page.scale
+    sheet.origin_x = std.f32.round(page.x * canvas.scale)
+    sheet.origin_y = std.f32.round(page.top * canvas.scale)
+}
+
+pub fn Sheet.edge_area(sheet: Sheet, canvas: game_ui.Canvas) -> game_ui.Rect {
+    let foot = (sheet.origin_y + sheet.style.bottom * sheet.scale) / canvas.scale
+    let top = foot - sheet.style.edge_above
+    game_ui.Rect { x: 0.0, y: top, w: canvas.w, h: std.f32.max(top, std.f32.min(foot + sheet.style.edge_below, canvas.h - sheet.style.footer)) - top }
+}
+
+pub fn Sheet.set_keys(mut sheet: Sheet, move keys: SheetKeys) {
+    sheet.keys = move keys
+    sheet.shown_version = .None
+}
+
+pub fn Sheet.open(mut sheet: Sheet, now: f64) {
+    if sheet.fade.is_open { return }
+    sheet.last_time = now
+    sheet.is_built = false
+    sheet.shown_version = .None
+    sheet.stat_list.open()
+    sheet.pinned_remark = .None
+    sheet.cursor = game_ui.Cursor {}
+    sheet.hovered = .Nothing
+    sheet.remark_tooltip = game_ui.HoverPreview.new()
+    sheet.tree.reset()
+    sheet.fade.open(now)
+    sheet.backdrop.open(now)
+    sheet.events.push(.Opened)
+}
+
+pub fn Sheet.close(mut sheet: Sheet, now: f64) {
+    if !sheet.fade.is_open { return }
+    sheet.stat_list.confirm.cancel(now)
+    sheet.remark_tooltip.dismiss(now)
+    sheet.fade.close(now)
+    sheet.backdrop.close(now)
+    sheet.events.push(.Closed)
+}
+
+pub fn Sheet.is_open(sheet: Sheet) -> bool { sheet.fade.is_open }
+pub fn Sheet.is_visible(sheet: Sheet, now: f64) -> bool { sheet.fade.is_visible(now) || sheet.backdrop.is_visible(now) }
+
+pub fn Sheet.preload<S: SheetSource, A: Artwork>(mut sheet: Sheet, mut canvas: game_ui.Canvas, source: S, mut artwork: A, now: f64) {
+    let before = now - 10.0
+    sheet.open(before)
+    sheet.layout(canvas)
+    sheet.refresh(mut canvas, source, before)
+    sheet.draw(mut canvas, source, mut artwork, now)
+    let stat = sheet.stat_list.selected
+    sheet.open_tree(mut canvas, source, stat, before)
+    sheet.draw(mut canvas, source, mut artwork, now)
+    sheet.tree.reset()
+    sheet.close(before)
+    sheet.events.clear()
+}
+
+priv fn Sheet.build_detail<S: SheetSource>(sheet: Sheet, mut canvas: game_ui.Canvas, source: S, stat: u64) -> StatDetail {
+    let style: view SheetStyle = sheet.style
+    let width = style.detail_picture.w
+    let page = source.stat_page(stat)
+    let current_lines = canvas.wrap_text(page.current_text, style.text, width - 46.0)
+    let next_lines = canvas.wrap_text(page.next_text, style.text, width - 46.0)
+    StatDetail {
+        stat, motto: canvas.wrap_text(sheet.texts.stats[stat].motto, style.motto, width, true), description: canvas.wrap_text(sheet.texts.stats[stat].description, style.text, width, true)
+        current_lines: move current_lines, next_lines: move next_lines, is_lowered: source.rules().effective_rank(source.character(), stat) < source.character().ranks[stat], page: move page
+    }
+}
+
+priv fn Sheet.wrap_remark(sheet: Sheet, mut canvas: game_ui.Canvas, s: str) -> Vec<str> { canvas.wrap_text(s, sheet.style.text, sheet.style.remark_width - 86.0, true) }
+
+priv fn Sheet.build_remarks<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, source: S) {
+    let all: Vec<RemarkRow> = []
+    for remark in source.remarks() {
+        let rows = [(row.0.clone(), sheet.wrap_remark(mut canvas, row.1)) for row in remark.rows]
+        all.push(RemarkRow {
+            is_negative: remark.is_negative, label: remark.label.clone(), summary: remark.summary.clone(), font_size: sheet.style.large_text.size, title: remark.label.clone(), note: remark.note.clone()
+            rows: move rows, hit_rect: game_ui.EMPTY_RECT, tooltip_rect: game_ui.EMPTY_RECT
+        })
+    }
+    let limit = sheet.style.max_remarks
+    if all.len() > limit {
+        let rest = all.len() - limit + 1
+        let rows: Vec<(str, Vec<str>)> = []
+        for r in all[limit - 1..all.len()] {
+            rows.push((r.label.clone(), if r.is_negative && r.rows.len() > 0 { r.rows[0].1.clone() } else { sheet.wrap_remark(mut canvas, r.summary) }))
+        }
+        all.truncate(limit - 1)
+        all.push(RemarkRow {
+            is_negative: true, label: "+ $rest ${sheet.texts.more}", summary: "", font_size: sheet.style.large_text.size, title: "$rest ${sheet.texts.more}", note: "", rows: move rows
+            hit_rect: game_ui.EMPTY_RECT, tooltip_rect: game_ui.EMPTY_RECT
+        })
+    }
+    let left = sheet.style.left
+    let end = sheet.style.cards_x - 12.0
+    let large = sheet.style.large_text
+    for i in 0..all.len() {
+        let y = sheet.style.remark_y + i.to_f32() * sheet.style.remark_pitch
+        if all[i].is_negative {
+            let width = canvas.text_width(all[i].label, sheet.style.header)
+            all[i].hit_rect = game_ui.Rect { x: left - 4.0, y: y - 13.0, w: width + 8.0, h: 18.0 }
+            all[i].font_size = canvas.fit_font_size(all[i].summary, large, 10.0, end - (left + width + 12.0))
+        } else {
+            all[i].font_size = canvas.fit_font_size(all[i].summary, large, 10.0, end - left)
+            all[i].hit_rect = game_ui.Rect { x: left - 4.0, y: y - 14.0, w: canvas.text_width(all[i].summary, game_ui.TextStyle { size: all[i].font_size, ..large }) + 8.0, h: 19.0 }
+        }
+        let h: f32 = 40.0
+        for row in all[i].rows { h += 22.0 + std.f32.max(0.0, row.1.len().to_f32() - 1.0) * 15.0 }
+        let below = all[i].hit_rect.y + all[i].hit_rect.h + 10.0
+        all[i].tooltip_rect = game_ui.Rect { x: left - 8.0, y: if below + h > sheet.style.bottom - 12.0 { all[i].hit_rect.y - 10.0 - h } else { below }, w: sheet.style.remark_width, h }
+    }
+    sheet.remarks = move all
+    if sheet.pinned_remark is .Some(pinned) { if pinned >= sheet.remarks.len() { sheet.pinned_remark = .None } }
+}
+
+priv fn Sheet.is_outdated<S: SheetSource>(sheet: Sheet, source: S) -> bool { sheet.shown_version != .Some(source.content_version()) || sheet.owner_name != source.owner_name() || !sheet.is_built }
+
+pub fn Sheet.refresh<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, source: S, now: f64) {
+    let still = !sheet.is_built
+    let same = sheet.owner_name == source.owner_name()
+    sheet.shown_version = .Some(source.content_version())
+    sheet.owner_name = source.owner_name().to_owned()
+    sheet.is_built = true
+    if sheet.mottos.len() == 0 { for i in 0..sheet.style.card_count() {
+        let lines = canvas.wrap_text(sheet.texts.stats[i].motto, game_ui.regular(11.0), sheet.style.card_width, true)
+        sheet.mottos.push(move lines)
+    } }
+    if !sheet.has_initial_selection {
+        sheet.has_initial_selection = true
+        for i in 1..sheet.style.card_count() { if source.character().ranks[i] > source.character().ranks[sheet.stat_list.selected] { sheet.stat_list.selected = i } }
+        sheet.stat_list.displayed = sheet.stat_list.selected
+        let rect = sheet.style.card_rect(sheet.stat_list.selected)
+        sheet.selection_x.snap(rect.x)
+        sheet.selection_y.snap(rect.y)
+    }
+    sheet.build_remarks(mut canvas, source)
+    sheet.stat_list.refresh(source.rules(), source.character(), source.can_change(), still, now)
+    let detail = sheet.build_detail(mut canvas, source, sheet.stat_list.displayed)
+    if still { sheet.detail.set(move detail) } else { sheet.detail.transition_to(move detail, 0.12, now) }
+    if sheet.tree.stat.is_some() { sheet.build_tree(mut canvas, source, now, !same) }
+}
+
+priv fn Sheet.close_button_rect(sheet: Sheet, mut canvas: game_ui.Canvas) -> game_ui.Rect {
+    let w = sheet.key_hint_width(mut canvas, sheet.keys.close, sheet.texts.close)
+    game_ui.Rect { x: sheet.style.right - w - 6.0, y: sheet.style.header_y - 15.0, w: w + 12.0, h: 22.0 }
+}
+
+priv fn Sheet.raise_hint_rect(sheet: Sheet, mut canvas: game_ui.Canvas) -> game_ui.Rect {
+    let .Some(detail) = sheet.detail.current else { return game_ui.EMPTY_RECT }
+    if detail.page.raise_label == "" || !sheet.stat_list.can_raise(detail.stat) { return game_ui.EMPTY_RECT }
+    game_ui.Rect { x: sheet.style.detail_picture.x - 6.0, y: sheet.raise_label_y(detail) - 15.0, w: sheet.key_hint_width(mut canvas, sheet.keys.raise, detail.page.raise_label) + 12.0, h: 22.0 }
+}
+
+priv fn Sheet.find_hovered<S: SheetSource>(sheet: Sheet, mut canvas: game_ui.Canvas, source: S) -> SheetTarget {
+    if !sheet.is_cursor_inside { return .Nothing }
+    let (x, y) = (sheet.cursor.position.x, sheet.cursor.position.y)
+    if sheet.tree.is_open() { return sheet.find_hovered_in_tree(mut canvas) }
+    for i in 0..sheet.style.card_count() { if sheet.style.card_hit_rect(i).contains(x, y) { return .Stat(i) } }
+    for a in 0..sheet.style.groups.len() { if can_raise_now(source, sheet.style.groups[a].stat) && sheet.style.group_button_rect(a).expand(4.0).contains(x, y) { return .Group(a) } }
+    for i in 0..sheet.remarks.len() { if sheet.remarks[i].hit_rect.contains(x, y) { return .Remark(i) } }
+    if sheet.close_button_rect(mut canvas).contains(x, y) { return .Close }
+    if sheet.raise_hint_rect(mut canvas).contains(x, y) { return .RaiseHint }
+    .Nothing
+}
+
+priv fn Sheet.focus_targets<S: SheetSource>(sheet: Sheet, mut canvas: game_ui.Canvas, source: S) -> (Vec<SheetTarget>, Vec<game_ui.Rect>) {
+    if sheet.tree.is_open() { return sheet.focus_targets_in_tree(mut canvas) }
+    let targets: Vec<SheetTarget> = []
+    let rects: Vec<game_ui.Rect> = []
+    for i in 0..sheet.style.card_count() {
+        targets.push(.Stat(i))
+        rects.push(sheet.style.card_hit_rect(i))
+    }
+    for a in 0..sheet.style.groups.len() { if can_raise_now(source, sheet.style.groups[a].stat) {
+        targets.push(.Group(a))
+        rects.push(sheet.style.group_button_rect(a))
+    } }
+    for i in 0..sheet.remarks.len() {
+        targets.push(.Remark(i))
+        rects.push(sheet.remarks[i].hit_rect)
+    }
+    targets.push(.Close)
+    rects.push(sheet.close_button_rect(mut canvas))
+    let raise_hint = sheet.raise_hint_rect(mut canvas)
+    if raise_hint.w > 0.0 {
+        targets.push(.RaiseHint)
+        rects.push(raise_hint)
+    }
+    (targets, rects)
+}
+
+priv fn Sheet.default_target(sheet: Sheet) -> SheetTarget {
+    if !sheet.tree.is_open() { return .Stat(sheet.stat_list.selected) }
+    if sheet.tree.stat is .Some(stat) && sheet.stat_list.can_raise(stat) { return .NextRank }
+    if sheet.tree.nodes.len() > 0 { .Perk(0) } else { .Back }
+}
+
+priv fn Sheet.point_at_default(mut sheet: Sheet, targets: [SheetTarget], rects: [game_ui.Rect]) {
+    let target = sheet.default_target()
+    let .Some(i) = targets.find_index({ other => other == target }) else { return }
+    sheet.cursor = game_ui.Cursor { position: math.Vec2.new(rects[i].x + rects[i].w * 0.5, rects[i].y + rects[i].h * 0.5), target: rects[i], is_by_key: true }
+}
+
+priv fn Sheet.update_cursor<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, source: S, context: game_ui.ScreenContext) {
+    let is_lost = sheet.cursor.is_by_key && sheet.is_cursor_in_tree != sheet.tree.is_open()
+    sheet.is_cursor_in_tree = sheet.tree.is_open()
+    if is_lost || context.is_direction_pressed() {
+        let (targets, rects) = sheet.focus_targets(mut canvas, source)
+        if is_lost || sheet.hovered == .Nothing { sheet.point_at_default(targets, rects) } else { sheet.cursor.update(context, rects) }
+    } else { sheet.cursor.update(context, []) }
+    sheet.is_cursor_inside = context.input.mouse_inside || sheet.cursor.is_by_key
+    sheet.hovered = sheet.find_hovered(mut canvas, source)
+}
+
+pub fn Sheet.handle_input<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, mut source: S, context: game_ui.ScreenContext, commands: SheetCommands) -> bool {
+    if !sheet.fade.is_open { return false }
+    let now = context.now
+    sheet.layout(canvas)
+    if sheet.is_outdated(source) { sheet.refresh(mut canvas, source, now) }
+    let pointer = math.Vec2.new((context.input.mouse_x.to_f32() - sheet.origin_x) / sheet.scale, (context.input.mouse_y.to_f32() - sheet.origin_y) / sheet.scale)
+    sheet.update_cursor(mut canvas, source, context.with_pointer(pointer))
+    let is_in_tree = sheet.tree.is_open()
+    if commands.back {
+        if is_in_tree { sheet.close_tree(now) } else if sheet.pinned_remark.is_some() { sheet.pin_remark(.None) } else { sheet.close(now) }
+        return true
+    }
+    if commands.close {
+        sheet.close(now)
+        return true
+    }
+    if commands.next_character && !is_in_tree { sheet.events.push(.NextCharacter) }
+    if commands.raise {
+        if is_in_tree { sheet.raise_in_tree(mut canvas, mut source, now) } else {
+            let stat = sheet.stat_list.hovered ?? sheet.stat_list.selected
+            sheet.raise_stat(mut canvas, mut source, stat, now)
+        }
+    }
+    if context.input.left_pressed || sheet.cursor.is_by_key && context.actions.is_pressed(.Confirm) { sheet.handle_click(mut canvas, mut source, now) }
+    sheet.cursor.position.y < sheet.style.bottom
+}
+
+priv fn Sheet.handle_click<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, mut source: S, now: f64) {
+    match sheet.hovered {
+        .Stat(i) => {
+            if !sheet.cursor.is_by_key && can_raise_now(source, i) && sheet.style.raise_button_rect(i).expand(4.0).contains(sheet.cursor.position.x, sheet.cursor.position.y) { return sheet.raise_stat(mut canvas, mut source, i, now) }
+            sheet.stat_list.confirm.cancel(now)
+            sheet.select_stat(i, now)
+            sheet.open_tree(mut canvas, source, i, now)
+        }
+        .Group(a) => {
+            let stat = sheet.style.groups[a].stat
+            sheet.raise_group(mut canvas, mut source, stat, now)
+        }
+        .Remark(i) => sheet.pin_remark(if sheet.pinned_remark == .Some(i) { .None } else { .Some(i) })
+        .RaiseHint => {
+            let stat = sheet.stat_list.displayed
+            sheet.raise_stat(mut canvas, mut source, stat, now)
+        }
+        .Close => sheet.close(now)
+        .Perk(i) => sheet.pick_perk(mut canvas, mut source, i, now)
+        .NextRank | .HeaderRaise => sheet.raise_in_tree(mut canvas, mut source, now)
+        .Back => sheet.close_tree(now)
+        .Nothing => {
+            sheet.stat_list.confirm.cancel(now)
+            sheet.tree.confirm.cancel(now)
+            sheet.pin_remark(.None)
+        }
+    }
+}
+
+priv fn Sheet.select_stat(mut sheet: Sheet, i: u64, now: f64) {
+    let rect = sheet.style.card_rect(i)
+    sheet.stat_list.selected = i
+    sheet.selection_x.animate_to(now, rect.x, 0.14, .OutCubic, 0.0)
+    sheet.selection_y.animate_to(now, rect.y, 0.14, .OutCubic, 0.0)
+}
+
+priv fn Sheet.pin_remark(mut sheet: Sheet, i: Option<u64>) {
+    if sheet.pinned_remark == i { return }
+    sheet.pinned_remark = i
+    sheet.events.push(.Touched)
+}
+
+priv fn Sheet.is_confirmed(mut sheet: Sheet, press_result: PressResult) -> bool {
+    if press_result == .ConfirmNeeded { sheet.events.push(.ConfirmNeeded) }
+    press_result == .Confirmed
+}
+
+priv fn Sheet.raise_stat<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, mut source: S, stat: u64, now: f64) {
+    let press = sheet.stat_list.press(stat, now)
+    if !sheet.is_confirmed(press) { return }
+    source.raise_stat(stat)
+    sheet.finish_raise(stat, now)
+    sheet.refresh(mut canvas, source, now)
+}
+
+priv fn Sheet.finish_raise(mut sheet: Sheet, stat: u64, now: f64) {
+    sheet.stat_list.play_raise_pulse(stat, now)
+    sheet.events.push(.StatRaised(stat))
+}
+
+priv fn Sheet.raise_group<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, mut source: S, stat: u64, now: f64) {
+    let press = sheet.stat_list.press(stat, now)
+    if !sheet.is_confirmed(press) { return }
+    source.raise_stat(stat)
+    sheet.events.push(.StatRaised(stat))
+    sheet.refresh(mut canvas, source, now)
+}
+
+pub fn Sheet.update<S: SheetSource>(mut sheet: Sheet, mut canvas: game_ui.Canvas, source: S, now: f64) -> f64 {
+    sheet.layout(canvas)
+    let dt = std.f64.clamp(now - sheet.last_time, 0.0, 0.1)
+    sheet.last_time = now
+    if !sheet.is_visible(now) { return 0.0 }
+    if sheet.is_outdated(source) { sheet.refresh(mut canvas, source, now) }
+    if sheet.fade.is_open {
+        let over: Option<u64> = match sheet.hovered { .Stat(i) => .Some(i), _ => .None }
+        if sheet.stat_list.update(over, now) {
+            let detail = sheet.build_detail(mut canvas, source, sheet.stat_list.displayed)
+            sheet.detail.transition_to(move detail, 0.12, now)
+        }
+    }
+    let lit: Option<SheetTarget> = match sheet.hovered { .Perk(_) | .NextRank | .Nothing => .None, _ => .Some(sheet.hovered) }
+    sheet.hover.update(if sheet.fade.is_open { lit } else { .None }, now)
+    let over_remark: Option<u64> = match sheet.hovered { .Remark(i) => .Some(i), _ => .None }
+    sheet.remark_tooltip.set_hovered(if !sheet.fade.is_open || sheet.tree.is_open() { .None } else if sheet.pinned_remark.is_some() { sheet.pinned_remark } else { over_remark }, now)
+    sheet.remark_rects.clear()
+    for i in 0..sheet.remarks.len() { sheet.remark_rects.push(sheet.remarks[i].tooltip_rect) }
+    sheet.remark_tooltip.update(sheet.remark_rects, sheet.pinned_remark.is_some(), 0.14, now)
+    if sheet.tree.opacity(now) > 0.0 { sheet.update_tree(now) }
+    dt
+}
+
+pub fn Sheet.shows_picture(sheet: Sheet, stat: u64, now: f64) -> bool {
+    if sheet.tree.stat == .Some(stat) { return true }
+    if sheet.tree.opacity(now) >= 1.0 { return false }
+    let (new, old) = sheet.detail.opacities(now)
+    if new > 0.0 { if sheet.detail.current is .Some(detail) { if detail.stat == stat { return true } } }
+    if old > 0.0 { if sheet.detail.previous is .Some(detail) { if detail.stat == stat { return true } } }
+    false
+}
