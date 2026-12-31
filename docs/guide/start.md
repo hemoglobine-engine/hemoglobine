@@ -250,14 +250,14 @@ Mac build profiles link Metal libraries offline. The packer checks them against 
 
 The legacy file-list mode without a profile or a supplied pack can start the game once with `--pack-shaders` to collect project-specific Slang entries. That mode still compiles Metal source on the player's Mac. List the game’s own shaders in `AppConfig.shader_files`.
 
-Use `tools/app.sh --profile` from a game folder after **Save profile**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. Without `--program` it links the current source with `--release`, as **Export** in the editor does. Supply `--program PATH` to pack an existing executable instead, or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change on the page **Export** so you can review unsaved settings before choosing **Reset** in its "…" menu.
+Use `tools/app.sh --profile` from a game folder after **Save profile**. This uses the saved Mac name, icon, extra project paths and output `out/Name.app`. Without `--program` it links the current source with `--release`, as **Export** in the editor does. Supply `--program PATH` to pack an existing executable instead, or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change on the page **Export** so you can review unsaved settings before choosing **Reset** in its "…" menu.
 
-Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
+Use `--with-engine` to select the editor profile layout. This adds engine shaders and starter fonts. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
 
 Use a profile or pass `--compiled-shaders DIR` to package without starting the supplied program. The checks for a supplied pack depend on the layout.
 
-- **With `--quality`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against both the current engine and the staged `Resources/shaders` sources before signing. A project override can invalidate an engine pack.
-- **Without `--quality`**, supply the project files explicitly, including the shader source folders. The Mac packer checks that the directory contains both `.metal` and `.spv` files. You must match the game’s sources, entry points and generated headers yourself.
+- **With `--with-engine`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against both the current engine and the staged `Resources/shaders` sources before signing. A project override can invalidate an engine pack.
+- **Without `--with-engine`**, supply the project files explicitly, including the shader source folders. The Mac packer checks that the directory contains both `.metal` and `.spv` files. You must match the game’s sources, entry points and generated headers yourself.
 
 ### Prepare a reusable engine shader pack
 
@@ -286,7 +286,7 @@ By default the Mac profile builds from the merged sources. For reuse, run `tools
 
 ### Package a game from the editor
 
-Choose **Export…** in the menu beside **Run**, or press ⌘K and search for **Export…**. Set **Platform** to **macOS** or **Windows**. Pick a **Name**, a **Quality** and an optional square PNG as **Icon**. **Icon** lists the PNG files of the project. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
+Choose **Export…** in the menu beside **Run**, or press ⌘K and search for **Export…**. Set **Platform** to **macOS** or **Windows**. Pick a **Name** and an optional square PNG as **Icon**. **Icon** lists the PNG files of the project. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
 
 **Save profile** in the "…" menu writes both targets to `build_profiles.json`. The Windows SDK and redistributable paths stay in the editor session. Clear **SDK folder** to use `LIB`. Leave **Runtime** blank if the PC already has the Visual C++ x64 Redistributable.
 
@@ -301,7 +301,7 @@ Both targets include these project files when present.
 
 The engine samples also include any shared models, textures or data listed in `tools/sample_assets.tsv`. Each file keeps its path relative to the engine. An independent project with the same name gets its own files only.
 
-The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below.
+The package holds no graphics quality. The player chooses it in the game. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below.
 
 A Mac profile can name more project paths in `mac.resources` of `build_profiles.json`, for data that the packer does not find by itself. The command-line Mac profile reads them too and uses the saved icon if none was specified. The packer follows known level, prefab, model, texture and sound references and rejects missing files, ambiguous destinations and paths leading outside the project. The signed `Resources/resource_manifest.json` lists each other resource with its size and SHA-256 digest.
 
@@ -317,7 +317,7 @@ mkdir -p out
 tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app out/Hello-Windows
 ```
 
-The destination must be new. By default the packer checks the executable, builds the engine shader pack on the Mac and validates the SPIR-V. To reuse a pack, pass `--compiled-shaders PATH/TO/compiled_shaders`. Windows runs the engine verifier above with or without `--quality`, then compares the Metal and Vulkan slots. It copies the original SPIR-V files for binding rewrites at runtime.
+The destination must be new. By default the packer checks the executable, builds the engine shader pack on the Mac and validates the SPIR-V. To reuse a pack, pass `--compiled-shaders PATH/TO/compiled_shaders`. Windows runs the engine verifier above, then compares the Metal and Vulkan slots. It copies the original SPIR-V files for binding rewrites at runtime.
 
 The executable sits beside `Resources`. At startup that folder becomes the working directory. The game can open `assets` and the engine reads `shaders` and `compiled_shaders`.
 
@@ -332,10 +332,10 @@ Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributab
 
 ```sh
 python3 -I tools/inspect_bundles.py outpost out/PACK/compiled_shaders \
-    --mac out/Outpost.app --windows out/Outpost-Windows --quality high
+    --mac out/Outpost.app --windows out/Outpost-Windows
 ```
 
-It checks the project and shared files, fonts, shader sources, compiled entries and quality setting. On macOS it checks the signed manifest, arm64 architecture, deployment floor and signature. Pass `--compare-mac SECOND.app` to compare two Mac resource manifests. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
+It checks the project and shared files, fonts, shader sources and compiled entries. On macOS it checks the signed manifest, arm64 architecture, deployment floor and signature. Pass `--compare-mac SECOND.app` to compare two Mac resource manifests. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
 
 ### Compare two Mac apps and check delivery
 

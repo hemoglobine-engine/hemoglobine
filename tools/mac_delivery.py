@@ -251,17 +251,14 @@ def standalone(args):
     code = {p for p in files if is_code(app / p)}
     checks.check("code", "expected only the main Mach-O executable", code ^ {exe})
     checks.check("manifest", "resource inventory, size or digest mismatch", manifest_errors(app, files))
-    quality = RESOURCES + "quality.txt"
     errors = []
     # BuildProfile.problem and tools/inspect_bundles.py define the profile layout.
-    if quality not in files or (app / quality).read_bytes().strip() not in (b"low", b"medium", b"high", b"highest"):
-        errors.append(quality)
     if RESOURCES + "shaders" not in folders:
         errors.append(RESOURCES + "shaders")
     for suffix in (".metallib", ".metal", ".spv"):
         if not any(p.startswith(SHADERS) and p.endswith(suffix) for p in files):
             errors.append(SHADERS + "*" + suffix)
-    checks.check("profile", "invalid quality or missing shaders", errors)
+    checks.check("profile", "missing shaders", errors)
     return checks.finish(f"standalone {app}")
 
 

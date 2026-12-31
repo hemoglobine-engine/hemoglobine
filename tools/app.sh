@@ -2,29 +2,30 @@
 # Makes a macOS app from a built program and its files.
 #   tools/app.sh --profile [--program out/my_game] [--compiled-shaders DIR]
 # --profile uses the saved Mac settings. Without --program it links the game with --release, as the Build panel of the editor does.
-#   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--quality PRESET] [FILE ...]
+#   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--with-engine] [FILE ...]
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
 # path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
 # With --compiled-shaders, give the compiled_shaders directory matching this build.
-# With --quality, a fresh Metal pack is linked offline unless a complete
+# With --with-engine, a fresh Metal pack is linked offline unless a complete
 # engine pack from tools/pack_shaders.sh is supplied.
 # The profile checks current engine source keys and payloads before signing.
-# Custom file lists without --quality check only for both file types.
+# Custom file lists without --with-engine check only for both file types.
 # Packaging then copies both shader targets without starting the supplied program.
-# --quality low|medium|high|highest|extreme adds the editor profile's engine shaders and fonts.
-# With --quality, omit FILE to use the editor's list of project files.
+# --with-engine adds the shaders and the starter fonts of the engine, as Export in the editor does.
+# With --with-engine, omit FILE to use the editor's list of project files.
 # CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
 # The script leaves an existing app in place. Choose another name to build again.
 set -euo pipefail
 fail() { echo "app.sh: error: $1" >&2; exit 1; }
-app='' program='' id='' icon='' version=0.1 compiled='' quality='' category=public.app-category.games
+app='' program='' id='' icon='' version=0.1 compiled='' with_engine='' category=public.app-category.games
 files=()
 profile=no
 overrides=no
 while [ $# -gt 0 ]; do
 	case $1 in
 		--profile) profile=yes; shift ;;
-		--app|--program|--id|--icon|--version|--category|--compiled-shaders|--quality)
+		--with-engine) with_engine=yes; overrides=yes; shift ;;
+		--app|--program|--id|--icon|--version|--category|--compiled-shaders)
 			case $1 in --program|--compiled-shaders) ;; *) overrides=yes ;; esac
 			[ $# -ge 2 ] || fail "$1 needs a value"
 			case $1 in
@@ -34,7 +35,6 @@ while [ $# -gt 0 ]; do
 				--icon) icon=$2 ;;
 				--version) version=$2 ;;
 				--category) category=$2 ;;
-				--quality) [ -n "$2" ] || fail 'give a quality preset'; quality=$2 ;;
 				--compiled-shaders) [ -n "$2" ] || fail 'give a shader directory'; compiled=$2 ;;
 			esac
 			shift 2 ;;
@@ -46,7 +46,7 @@ if [ "$profile" = yes ]; then
 	[ "$overrides" = no ] && [ ${#files[@]} -eq 0 ] || fail '--profile accepts only --program and --compiled-shaders'
 else
 	[ -n "$app" ] && [ -n "$program" ] && [ -n "$id" ] || fail 'give --app, --program and --id'
-	[ ${#files[@]} -gt 0 ] || [ -n "$quality" ] || fail 'give a FILE or use --quality for the project files'
+	[ ${#files[@]} -gt 0 ] || [ -n "$with_engine" ] || fail 'give a FILE or use --with-engine for the project files'
 fi
 engine=$(cd "$(dirname "$0")/.." && pwd -P)
 project=$(pwd -P)
@@ -76,5 +76,5 @@ fi
 if [ "$profile" = yes ]; then
 	"$packer/mac_app" "$engine" "$project" --profile "$program" "$compiled"
 else
-	"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$quality" ${files[@]+"${files[@]}"}
+	"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$with_engine" ${files[@]+"${files[@]}"}
 fi

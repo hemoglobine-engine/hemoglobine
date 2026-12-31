@@ -46,7 +46,7 @@ def check_manifest(resources):
     return rows
 
 
-def check_resources(project, shaders, resources, quality, mac):
+def check_resources(project, shaders, resources, mac):
     # As in both packers, project files take precedence over shared files.
     required = {}
     for name in ("assets", "levels", "materials", "prefabs", "level.json", "kinds.json",
@@ -81,7 +81,7 @@ def check_resources(project, shaders, resources, quality, mac):
     if mac:
         for row in check_manifest(resources):
             relative = Path(row["path"])
-            if relative.parts[0] in ("quality.txt", "icon.icns", "compiled_shaders"):
+            if relative.parts[0] in ("icon.icns", "compiled_shaders"):
                 continue
             if relative not in required:
                 source = project / relative
@@ -90,8 +90,6 @@ def check_resources(project, shaders, resources, quality, mac):
                 required[relative] = source
     for relative, source in required.items():
         expect(source, resources / relative)
-    if (resources / "quality.txt").read_text().strip() != quality:
-        raise SystemExit(f"Expected {quality} in {resources}")
     suffixes = {".spv", ".metal", ".metallib"} if mac else {".spv"}
     packed = [f for f in files(shaders) if f.suffix in suffixes]
     if {f.suffix for f in packed} != suffixes:
@@ -101,7 +99,7 @@ def check_resources(project, shaders, resources, quality, mac):
         raise SystemExit(f"Compiled shader inventory differs in {installed}")
     for item in packed:
         expect(item, installed / item.relative_to(shaders))
-    print(f"{resources}: {len(required)} source files, {len(packed)} compiled files, {quality}")
+    print(f"{resources}: {len(required)} source files, {len(packed)} compiled files")
 
 
 def main():
@@ -112,7 +110,6 @@ def main():
     parser.add_argument("--mac", type=Path, help="macOS .app")
     parser.add_argument("--compare-mac", type=Path, help="second Mac profile build with the same resources")
     parser.add_argument("--windows", type=Path, help="Windows package directory")
-    parser.add_argument("--quality", choices=("low", "medium", "high", "highest"), default="high")
     args = parser.parse_args()
     if bool(args.project) == bool(args.sample):
         parser.error("choose either a sample or --project")
@@ -142,7 +139,7 @@ def main():
         if version(declared) < version(target[1]):
             raise SystemExit(f"App declares macOS {declared} but {program.name} needs {target[1]}")
         print(f"{program.name} requires macOS {target[1]}, bundle declares {declared}")
-        check_resources(project, args.shaders, contents / "Resources", args.quality, True)
+        check_resources(project, args.shaders, contents / "Resources", True)
         if args.compare_mac:
             other = args.compare_mac.resolve()
             if other == contents.parent:
@@ -159,7 +156,7 @@ def main():
         description = subprocess.check_output(["file", "-b", str(programs[0])], text=True)
         if "PE32+" not in description or "x86-64" not in description:
             raise SystemExit(f"Unexpected executable type {description}")
-        check_resources(project, args.shaders, args.windows / "Resources", args.quality, False)
+        check_resources(project, args.shaders, args.windows / "Resources", False)
 
 
 if __name__ == "__main__":

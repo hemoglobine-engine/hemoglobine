@@ -1252,7 +1252,7 @@ The inspector loads the models and decodes each distinct texture with the same r
 
 ## Graphics quality
 
-A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high`, `highest` and `extreme`. Without a preset it uses `Scene`.
+A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set. The names are `low`, `medium`, `high`, `highest` and `extreme`. Without a preset it uses `Scene`.
 
 In the editor, open **Perspective** above a running game and pick the preset in **Quality**. Override single steps under **Quality** on **Sun and sky**. **Automatic** follows the preset. Changing the preset leaves explicit overrides in place. The readouts below the steps show the last prepared frame. These preferences last for the session and stay separate from **Keep in level**.
 

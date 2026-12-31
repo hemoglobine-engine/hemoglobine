@@ -85,7 +85,6 @@ def main():
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--assets", type=Path, help="game assets to install as Resources/assets")
     sources.add_argument("--project", type=Path, help="project folder, including assets and optional game data")
-    parser.add_argument("--quality", choices=("low", "medium", "high", "highest"))
     parser.add_argument("--icon", type=Path, help="PNG for the Windows game window")
     parser.add_argument("--data", type=Path, action="append", default=[], help="game JSON file to place beside assets, repeat for each")
     parser.add_argument("--runtime", type=Path, help="redistributable x64 VCRUNTIME140.dll")
@@ -185,8 +184,6 @@ def main():
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 copy_missing(source, target)
-        if args.quality:
-            (resources / "quality.txt").write_text(args.quality + "\n", encoding="utf-8")
         if args.icon:
             write_icon(args.icon, resources / "icon.ico", Path(work))
         for item in data.values():
