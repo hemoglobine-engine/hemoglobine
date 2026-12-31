@@ -50,19 +50,21 @@ HOOVES = [
 ]
 
 
-def settled(editor, seconds=300.0):
-    """The state when nothing works on the clip any more and two reads agree."""
-    before, end = None, time.monotonic() + seconds
+def settled(editor, work=60.0):
+    """The state when nothing works on the clip any more and two reads agree. It fails after so many seconds of work of the editor, see `Bench.settle`."""
+    before, used, looked = None, editor.cpu_seconds(), time.monotonic()
     while True:
         state = editor.animation()
         gait = state.get("gait") or {}
         busy = state.get("status") in ("Checking", "Reading") or state.get("kind") in ("reading", "") or gait.get("is_solving") or gait and not gait.get("is_saved") or state.get("correction") == "saving" or not is_drawn(state)
-        # The clip of an animal plays as soon as it is chosen.
-        kept = {key: value for key, value in state.items() if key not in VOLATILE and not (state.get("is_playing") and key in ("seconds", "chosen_keyframe"))}
+        # The clip of an animal plays as soon as it is chosen, and the camera goes along with it.
+        kept = {key: value for key, value in state.items() if key not in VOLATILE and not (state.get("is_playing") and key in ("seconds", "chosen_keyframe", "joint", "camera"))}
         if not busy and kept == before:
             return kept
-        if time.monotonic() > end:
-            raise Broken(f"the editor did not settle in {seconds:.0f} s: {state.get('status')} {state.get('error')}")
+        if time.monotonic() > looked + 2.0:
+            looked = time.monotonic()
+            if editor.cpu_seconds() - used > work:
+                raise Broken(f"the editor did not settle in {work:.0f} s of work: {state.get('status')} {state.get('error')}")
         before = kept
         time.sleep(SETTLED_SECONDS if not busy else 0.1)
 
