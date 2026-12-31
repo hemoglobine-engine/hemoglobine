@@ -8,16 +8,18 @@ import sys
 import time
 
 from . import regression
-from .bench import EDITOR, INDEPENDENT, Wrong, row
+from .bench import EDITOR, INDEPENDENT, Wrong, brief, row
+from .replay import Replay
 from .session import ROOT, SHARED_MOTION, Broken, copy, remove_tree
 
 BLOOD = os.environ.get("BLOOD", str(Path.home() / ".blood/bin/blood"))
 COMPILE_SECONDS = 1500  # no source, a full check on a busy Mac
 # What plan 28 changes on purpose in the answers of the old actions. Such a difference is printed and is no fault.
+# What the plan changes in the answers to the old actions, each with the row or the decision that asks for it.
 MEANT = (
-    ("views", "new views (contract, `animation_view`)"), ("values", "sliders with the ranges of the rig (row L1)"), ("shows_controls", "handles on every body (row A12)"),
-    ("Only the human body has handles", "handles on every body (row A12)"), ("Expected -", "sliders with the ranges of the rig (row L1)"), ("The available views are", "new views (contract)"),
-    ("does not go to the game:", "a clip with a fault stays out of the game (Design 2)"), ("These overlays need the human pose editor", "overlays on every body (row A12)"), ("Choose a joint-key clip first", "`animation_joint` on a human (contract)"),
+    ("views", "new views, rows A9 and A10 and the contract of `animation_view`"), ("values", "sliders with the ranges of the rig, row L1"), ("shows_controls", "handles on every body, row A12"),
+    ("Only the human body has handles", "handles on every body, row A12"), ("Expected -", "sliders with the ranges of the rig, row L1"), ("The available views are", "new views, rows A9 and A10"),
+    ("does not go to the game:", "a clip with a fault stays out of the game, row L8 and Design 2"), ("These overlays need the human pose editor", "overlays on every body, row A12"), ("Choose a joint-key clip first", "`animation_joint` on a human, contract"),
 )
 
 
@@ -41,16 +43,24 @@ def replayed(bench, scripts):
         (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
         count += len(before)
         # A clip that a gate refuses stays unpublished in the states that follow, and nothing else of them changes by it.
+        solved_now = set()
         held_back = next((i + 1 for i, row_ in enumerate(after) if "does not go to the game:" in row_.get("refusal", "")), len(after) + 1)
         for line in regression.difference(before, after):
             step = int(line.split()[1])
             reason = next((why for sign, why in MEANT if f"state {sign} " in line or sign in line and "refusal" in line), "")
             if not reason and step >= held_back and any(f"state {key} " in line for key in ("can_publish", "waits_for_game", "can_show_game")):
-                reason = "follows from the refused publish"
+                reason = "follows from the refused publish, row L8"
+            old, new = before[step - 1], after[step - 1]
+            verdicts = [own.get("status") or own.get("state", {}).get("status") for own in (old, new)]
+            if not reason and verdicts == ["Not solved", "Solved"] and old.get("sources") == new.get("sources") and any(word in line for word in ("status", "issues", "can_publish", "waits_for_game", "faults")):
+                # Only with the same source, and only from open to solved. The clip itself is measured below.
+                reason, solved_now = "the solver holds now what it lost before, row C3", solved_now | {step}
             if reason:
                 bench.note(f"meant, {reason}: {script} {line}"[:300])
             else:
                 bad.append(f"{script} {line}")
+        if solved_now:
+            bad += still_open(bench, name, after[max(solved_now) - 1], script)
         # The next script has a library without the clips of this one, and with the tables as they came.
         for path in list(bench.assets.glob("animation/*/*")) + list(bench.assets.glob("animation/*/*/*")) + list(bench.assets.glob("clip_corrections/*")):
             if path.is_file() and path.name.split(".")[0] in bench.names:
@@ -63,6 +73,23 @@ def replayed(bench, scripts):
     if bad:
         raise Wrong(f"{len(bad)} differences in {count} steps. " + " | ".join(own[:260] for own in bad[:6]))
     return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {len(bench.notes)} meant differences", "equal"
+
+
+def still_open(bench, name, step, script):
+    """A clip that the old solver left open and the new one calls solved must be clean by the replay of the driver, or the new word is worth nothing."""
+    text = next(text for file, text in step["sources"].items() if file.endswith(f"{name}.json"))
+    before = bench.editor.animation()["undo_steps"]
+    bench.do("animation", name)
+    if bench.path(name).read_text() != text:
+        bench.path(name).write_text(text)
+        bench.editor.wait(lambda s: s["undo_steps"] != before, "reading of the source of that step", 20.0)
+    try:
+        replay = Replay(bench.rig(), bench.solved(name))
+    except Broken as problem:
+        return [f"{script}: the clip that is solved now cannot be measured: {problem}"]
+    found = replay.crossings(bench.rig().collide) + replay.limits()
+    bench.note(f"{script}: the clip that the old solver left open has {len(found)} faults at {len(replay.times)} poses")
+    return [f"{script}: called solved, and {brief(found)}"] if found else []
 
 
 @row("A11", "camera", INDEPENDENT, parts=4)

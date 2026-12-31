@@ -4,8 +4,11 @@ import re
 import threading
 import time
 
-from .bench import EDITOR, MIXED, Wrong, python, row
+from . import plant
+from .bench import EDITOR, MIXED, Wrong, brief, python, row
+from .collision import both_depths, is_crossing_of, plant_pair
 from .coverage import BOOK, rows_of
+from .replay import Replay
 from .session import ROOT, Refused
 
 NEW = ("animation_select", "animation_handle", "animation_space", "animation_move", "animation_turn", "animation_camera", "animation_check", "animation_export", "animation_sheet")
@@ -202,3 +205,26 @@ def an_edit_behind_a_blocked_pull(bench):
         if work > SETTLES:
             raise Wrong("; ".join(told))
     return "; ".join(told), f"both clips settle, with less than {SETTLES:.0f} s of work"
+
+
+@row("X3", "answers", MIXED)
+def a_hand_closes(bench):
+    """Not a row of the plan: the arm pose `fists` of the project from a body at rest. The fingers pass the thumb on their way, and no solver holds these two
+    apart, so the limit of the book counts (0.01 of the height, GATE-14). A thumb that lies deeper in the fingers is a fault."""
+    name, rig = bench.add("x3"), bench.rig()
+    bench.do("animation_key", name, "2")
+    bench.do("animation_targets", name, '{"left":{"pose":"fists"},"right":{"pose":"fists"}}')
+    clip = bench.solved(name)
+    pair, limit = ("fingers_l", "thumb_l"), 0.01 * rig.height
+    near, true = both_depths(rig, clip, pair)
+    crossed = Replay(rig, clip).crossings(rig.collide)
+    if crossed:
+        raise Wrong(f"the solved clip crosses: {brief(crossed)}")
+    copy = plant.copy_of(clip)
+    _, _, at, depth = plant_pair(bench, copy, pair)
+    if depth <= limit:
+        raise Wrong(f"the driver plants the thumb only {depth * 1000:.1f} mm deep, and the limit is {limit * 1000:.1f}")
+    said = bench.judge(copy, "x3planted")["faults"]
+    if not any(is_crossing_of(own, pair) for own in said):
+        raise Wrong(f"a thumb {depth * 1000:.1f} mm deep in the fingers at {at:.2f} s is not seen: {brief(said)}")
+    return f"solved, fingers and thumb at most {true:.1f} mm deep on the way; planted {depth * 1000:.1f} mm: {brief([own for own in said if is_crossing_of(own, pair)])}", f"solved below {limit * 1000:.1f} mm, and the planted thumb is a FAIL"

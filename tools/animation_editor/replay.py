@@ -11,6 +11,13 @@ from .rig import add, back, cross, dot, length, lerp, scale, sub, times, turned,
 
 ANGLE_SLACK = 0.1  # degrees, animation_check/playback.blood HINGE_SLACK
 SOLVED = 0.0005  # metres, ik.SOLVED
+BOOK_BODY = 0.01  # of the height, GATE-14: what the book accepts between two parts of a body that no solver holds apart
+
+
+def in_one_hand(a, b):
+    """Two layers of the same hand. The gesture places its fingers, and `ik.Solver` leaves these pairs out ("The grip places the fingers of a hand"), so by
+    Design 3 of plan 28 they are no lost hold of a solver and have the limit of the book, in solved clips too."""
+    return a[-2:] == b[-2:] and all(own[:-2] in ("hand", "fingers", "thumb") for own in (a, b))
 SLIDE = 0.005  # metres, FEET-1, docs/animation-compendium/code/check.py SLIP
 TOUCH = 0.005  # metres, check.py TOUCH
 YAW_ARM, YAW_DRIFT = 0.1, 0.0005  # plan 28 row C8: 0.5 mm at 10 cm
@@ -80,6 +87,8 @@ class Replay:
 
         Between two poses each pair that could have met there is looked at again in halves: a shape cannot go farther than its two ends go."""
         rig, out, sets = self.rig, [], []
+        by_hand = max(above, BOOK_BODY * rig.height)
+        most = lambda a, b: by_hand if in_one_hand(a, b) else above
         wanted = {}
         for a, b in pairs:
             wanted.setdefault(a, set()).add(b)
@@ -115,13 +124,14 @@ class Replay:
                     continue
                 a, b = now[i], now[j]
                 deep = shapes.depth(a[1], a[2], b[1], b[2])
-                if deep > above:
-                    note(out, "crossing", a[0], time, deep, above, self.step, b[0])
-                elif old is not None and self._can_meet(way, room[pair], -deep, above):
-                    near.append((pair, room[pair], -deep))
+                limit = most(a[0], b[0])
+                if deep > limit:
+                    note(out, "crossing", a[0], time, deep, limit, self.step, b[0])
+                elif old is not None and self._can_meet(way, room[pair], -deep, limit):
+                    near.append((pair, room[pair], -deep, limit))
                 room[pair] = -deep
             if old is not None and near:
-                self._between(between, (old_time, old), (time, now), near, above, out)
+                self._between(between, (old_time, old), (time, now), near, out)
             old, old_time = now, time
         return out
 
@@ -130,7 +140,7 @@ class Replay:
         """Between two moments two shapes lie deepest when they first close the gap from before and then open the one after it."""
         return (way - before - after) / 2 > above
 
-    def _between(self, between, start, end, near, above, out):
+    def _between(self, between, start, end, near, out):
         (start_time, first), (end_time, last) = start, end
         if end_time - start_time < 2 * FINEST:
             return
@@ -138,19 +148,19 @@ class Replay:
         middle = between(middle_time)
         gone = lambda i, a, b: max(length(sub(a[i][2][e], b[i][2][e])) for e in (0, 1))
         left, right = [], []
-        for (i, j), before, after in near:
+        for (i, j), before, after, limit in near:
             deep = shapes.depth(middle[i][1], middle[i][2], middle[j][1], middle[j][2])
-            if deep > above:
-                note(out, "crossing", middle[i][0], middle_time, deep, above, self.step, middle[j][0])
+            if deep > limit:
+                note(out, "crossing", middle[i][0], middle_time, deep, limit, self.step, middle[j][0])
                 continue
-            if self._can_meet(gone(i, first, middle) + gone(j, first, middle), before, -deep, above):
-                left.append(((i, j), before, -deep))
-            if self._can_meet(gone(i, middle, last) + gone(j, middle, last), -deep, after, above):
-                right.append(((i, j), -deep, after))
+            if self._can_meet(gone(i, first, middle) + gone(j, first, middle), before, -deep, limit):
+                left.append(((i, j), before, -deep, limit))
+            if self._can_meet(gone(i, middle, last) + gone(j, middle, last), -deep, after, limit):
+                right.append(((i, j), -deep, after, limit))
         if left:
-            self._between(between, start, (middle_time, middle), left, above, out)
+            self._between(between, start, (middle_time, middle), left, out)
         if right:
-            self._between(between, (middle_time, middle), end, right, above, out)
+            self._between(between, (middle_time, middle), end, right, out)
 
     def slides(self):
         """The widest way of each sole point over each whole declared contact, peak to peak, and how far the foot turns in it."""

@@ -12,12 +12,11 @@ import time
 
 from . import plant, shapes
 from .bench import EDITOR, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
-from .replay import SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
+from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
 from .rig import Clip, Skeleton, add, back, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
 from .session import ROOT, Broken, Refused
 
 THROUGH = 0.10  # metres, plan 28 row C2
-BOOK_BODY = 0.01  # of the height, GATE-14: what the book accepts between body parts of a clip that no solver made
 PROP_GROUND = 0.005  # metres, animation_check/motion.blood prop_ground
 # animation_check/fault_words.blood WORDS: what the editor calls a layer in a sentence for a person.
 WORDS = {"torso": "trunk", "neck": "neck", "head": "head", "upperarm": "upper arm", "lowerarm": "forearm", "hand": "hand", "fingers": "fingers", "thumb": "thumb", "thigh": "thigh", "calf": "shin", "foot": "foot", "floor": "ground"}
@@ -30,7 +29,9 @@ def kind_of(layer):
 def names_layer(text, layer):
     """Whether a sentence names a layer, with its side. `left` alone is not enough: "The left hand touches the right thigh" does not name the right hand."""
     side = {"_l": "left ", "_r": "right "}.get(layer[-2:], "")
-    return re.search(rf"\b{side}{WORDS.get(kind_of(layer), layer)}\b", text.lower()) is not None
+    # A layer that only one skeleton has, such as `pack`, keeps its name and loses its underscores, as `part_words` says it.
+    word = WORDS.get(kind_of(layer)) or kind_of(layer).replace("_", " ")
+    return re.search(rf"\b{side}{word}\b", text.lower()) is not None
 
 
 def is_crossing_of(fault, pair):
@@ -476,8 +477,12 @@ def every_pair(bench):
                 near, true = both_depths(rig, clip, pair)
                 how += f". The pair is {near:.2f} mm deep by ik.touch and {true:.2f} mm truly"
                 deep = Replay(rig, clip).crossings(rig.collide, SOLVED)
+                at_key = max(shapes.depth(a, shapes.ends(rig, a, last), b, shapes.ends(rig, b, last)) for last in [rig.pose(*clip.at(clip.duration))] for a in rig.capsules if a.layer == pair[0] for b in rig.capsules if b.layer == pair[1])
                 if deep:
                     problem = f"the clip crosses: {'; '.join(told_depths(rig, clip, deep)[:3])}"
+                elif at_key > SOLVED:
+                    # Only a pair of one hand gets here. Between the keys it has the limit of the book, but the pull itself stops at 0.5 mm.
+                    problem = f"the pull went {at_key * 1000:.2f} mm deep at its key"
             else:
                 # The pull stopped and named the pair, but nobody has measured how deep the shapes lie, so the row does not hold yet.
                 problem = f"depth not measured, the clip is open: {(state['issues'] or [f['text'] for f in state['faults']] or ['without a word'])[0]}"
