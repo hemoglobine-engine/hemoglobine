@@ -1,0 +1,138 @@
+namespace landscape
+
+// The coarse heights of a terrain for a paper map, with the shade of its hills. A cell is `step` cells of the terrain wide.
+pub struct Relief { pub cols: u64, pub rows: u64, pub cell_size: f32, pub heights: Vec<f32>, pub shade: Vec<u8> }
+
+// Three passes of a box come close to a bell curve.
+priv const BLUR_PASSES: u64 = 3
+
+pub fn blur_grid(move cells: Vec<f32>, cols: u64, rows: u64, radius: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let k = 1.0 / (2 * radius + 1).to_f32()
+    let reach = radius.to_i64()
+    for _ in 0..BLUR_PASSES {
+        let across: Vec<f32> = Vec.filled(cells.len(), 0.0)
+        std.tasks.par_for_chunks_mut(mut across, cols, { y, mut out =>
+            let row = y * cols
+            for x in 0..cols {
+                let sum: f32 = 0.0
+                for i in -reach..reach + 1 { sum += cells[row + std.num.clamp(x.to_i64() + i, 0, cols.to_i64() - 1).to_u64()] }
+                out[x] = sum * k
+            }
+        })
+        let down: Vec<f32> = Vec.filled(cells.len(), 0.0)
+        std.tasks.par_for_chunks_mut(mut down, cols, { y, mut out =>
+            for i in -reach..reach + 1 {
+                let row = std.num.clamp(y.to_i64() + i, 0, rows.to_i64() - 1).to_u64() * cols
+                for x in 0..cols { out[x] += across[row + x] * k }
+            }
+        })
+        cells = move down
+    }
+    cells
+}
+
+// The light comes from the upper left corner at 45 degrees, as on printed maps. `steepness` makes the hills higher for the shade alone, and
+// `contrast` is the change of a grey from the 128 of level ground.
+pub fn Terrain.build_relief(ground: Terrain, step: u64, steepness: f32, contrast: f32) -> Relief needs { std.tasks.Tasks } {
+    let cols = (ground.cols - 1) / step + 1
+    let rows = (ground.rows - 1) / step + 1
+    let cell_size = ground.spacing * step.to_f32()
+    let half = (step / 2).to_i64()
+    let n = step.to_i64()
+    let means: Vec<f32> = Vec.filled(cols * rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut means, cols, { r, mut out =>
+        for c in 0..cols {
+            let sum: f32 = 0.0
+            for y in -half..n - half { for x in -half..n - half {
+                let column = std.num.clamp(c.to_i64() * n + x, 0, ground.cols.to_i64() - 1).to_u64()
+                let row = std.num.clamp(r.to_i64() * n + y, 0, ground.rows.to_i64() - 1).to_u64()
+                sum += ground.heights.get(row * ground.cols + column)
+            } }
+            out[c] = sum / (n * n).to_f32()
+        }
+    })
+    let form = blur_grid(means.clone(), cols, rows, 3)
+    let heights = blur_grid(move means, cols, rows, 1)
+    let shade: Vec<u8> = Vec.filled(cols * rows, 0)
+    let k = steepness / (2.0 * cell_size)
+    std.tasks.par_for_chunks_mut(mut shade, cols, { r, mut out =>
+        let up = (if r == 0 { 0u64 } else { r - 1 }) * cols
+        let down = std.num.min(r + 1, rows - 1) * cols
+        for c in 0..cols {
+            let slope_x = (form[r * cols + std.num.min(c + 1, cols - 1)] - form[r * cols + (if c == 0 { 0u64 } else { c - 1 })]) * k
+            let slope_y = (form[down + c] - form[up + c]) * k
+            let light = (0.5 * slope_x + 0.5 * slope_y + 0.7071) / std.f32.sqrt(slope_x * slope_x + slope_y * slope_y + 1.0) - 0.7071
+            out[c] = std.f32.clamp(128.0 + contrast * light, 0.0, 255.0).to_u8()
+        }
+    })
+    Relief { cols, rows, cell_size, heights: move heights, shade: move shade }
+}
+
+// The peaks that no height within `reach` metres exceeds, and the pits below all others there. A peak stands at least `min_peak` over the
+// lowest height around it, and a pit lies at least `min_pit` under the highest one. The grid begins in the corner 0, 0.
+pub fn Relief.find_peaks_and_pits(relief: Relief, reach: f32, min_peak: f32, min_pit: f32) -> Vec<math.Vec2> {
+    let cols = relief.cols.to_i64()
+    let rows = relief.rows.to_i64()
+    let cells = std.f32.round(reach / relief.cell_size).to_i64()
+    let found: Vec<math.Vec2> = []
+    for r in 2..rows - 2 { for c in 2..cols - 2 {
+        let height = relief.heights[(r * cols + c).to_u64()]
+        let is_peak = true
+        let is_pit = true
+        for y in -1i64..2 {
+            if !is_peak && !is_pit { break }
+            for x in -1i64..2 {
+                if x == 0 && y == 0 { continue }
+                let other = relief.heights[((r + y) * cols + c + x).to_u64()]
+                let is_later = y > 0 || (y == 0 && x > 0)
+                is_peak = is_peak && (other < height || (other == height && is_later))
+                is_pit = is_pit && (other > height || (other == height && is_later))
+            }
+        }
+        if !is_peak && !is_pit { continue }
+        let (low, high) = relief.height_range(c, r, cells)
+        if is_peak && high <= height && height - low > min_peak || is_pit && low >= height && high - height > min_pit { found.push(math.Vec2.new(c.to_f32() * relief.cell_size, r.to_f32() * relief.cell_size)) }
+    } }
+    found
+}
+
+priv fn Relief.height_range(relief: Relief, c: i64, r: i64, reach: i64) -> (f32, f32) {
+    let cols = relief.cols.to_i64()
+    let rows = relief.rows.to_i64()
+    let low = relief.heights[(r * cols + c).to_u64()]
+    let high = low
+    let y = -reach
+    while y <= reach {
+        let x = -reach
+        while x <= reach {
+            if x * x + y * y <= reach * reach && c + x >= 0 && r + y >= 0 && c + x < cols && r + y < rows {
+                let height = relief.heights[((r + y) * cols + c + x).to_u64()]
+                low = std.f32.min(low, height)
+                high = std.f32.max(high, height)
+            }
+            x += 3
+        }
+        y += 3
+    }
+    (low, high)
+}
+
+@derive(Copy) pub struct ContourPoint { pub position: math.Vec2, pub slope: Slope }
+
+// The point of the contour at `height` that is reached from `from` straight up or down the slope.
+pub fn Terrain.find_contour(ground: Terrain, from: math.Vec2, height: f32) -> Option<ContourPoint> {
+    let p = from
+    let slope = ground.slope(p.x, p.y)
+    for _ in 0..24 {
+        let gradient = math.Vec2.new(slope.slope_x, slope.slope_z)
+        let steepness = gradient.length_sq()
+        if steepness < 1.0e-4 { return .None }
+        let step = gradient.scale((height - slope.height) / steepness)
+        let length = step.length()
+        if length > 3.0 { step = step.scale(3.0 / length) }
+        p = p.add(step)
+        slope = ground.slope(p.x, p.y)
+        if (slope.height - height).abs() < 0.02 { return .Some(ContourPoint { position: p, slope }) }
+    }
+    .None
+}
