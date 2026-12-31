@@ -1,0 +1,101 @@
+namespace model_renderer
+
+// A game with a look of its own brings its pipelines, and shaders that read the rows and the vertices by `metal_shader_header`. The renderer still loads, places, culls, sorts and uploads its models.
+// It compiles no shader of the engine. `surface` takes the place of each pipeline for a picture and `shadow` that of each pipeline for a shadow map. Such a game calls `draw_surfaces`, `draw`, `draw_shapes` and `bind_run`.
+pub fn Renderer.with_pipelines(gpu: platform.Gpu, surface: platform.Pipeline, shadow: platform.Pipeline) -> Renderer needs { platform.Rt } {
+    Renderer.from_pipelines(
+        gpu, RendererPipelines { surface, textured: surface, plain: surface, plain_textured: surface, shadow }, MaterialDraws.from_pipelines(gpu, surface, surface, shadow)
+    )
+}
+
+// For shaders/metal/models.metal. `model_rows[model_shown[instance_id]]` is the row of an instance.
+pub fn metal_shader_header() -> platform.ShaderHeader {
+    let rows = "#define MODEL_ROW_ARGS constant Stand* model_rows [[buffer(${INSTANCE_SLOT})]], const device uint* model_shown [[buffer(${VISIBLE_SLOT})]]"
+    platform.ShaderHeader {
+        shader: "models"
+        text: "$rows\n#define MODEL_VERTEX_ARGS const device uint* model_vertices [[buffer(${VERTEX_SLOT})]]\nconstant uint MODEL_VERTEX_WORDS = ${models.VERTEX_STRIDE};\nconstant float MODEL_DETAIL_PIXELS = ${DETAIL_PIXELS};\n"
+    }
+}
+
+// Another way from the distance of an instance to its level of detail. A detail is the size in metres of what is `DETAIL_PIXELS` wide on the screen, divided by the size of the instance.
+@derive(Copy) pub struct DetailRule {
+    // Takes the place of the largest scale of the instance.
+    pub size: Option<f32> = .None
+    // Measures along the view to the middle of the model, and not to the nearest point of its box.
+    pub from_middle: bool = false
+    // The model gets no coarser than this.
+    pub coarsest: f32 = std.f32.INFINITY
+    // The model does not end with its last level.
+    pub stays: bool = false
+    // Up to the detail `near_end` the model is finer. `near_share` is the least share that remains.
+    pub near_share: f32 = 1.0
+    pub near_end: f32 = 0.0
+    // The model shows only between these two, which count without its size.
+    pub nearest: f32 = 0.0
+    pub farthest: f32 = std.f32.INFINITY
+}
+
+// `world_detail` counts without the size of the instance.
+fn DetailRule.is_drawn(rule: DetailRule, world_detail: f32, detail: f32, lod_end: f32) -> bool { (rule.stays || detail < lod_end) && world_detail >= rule.nearest && world_detail <= rule.farthest }
+
+fn DetailRule.limit(rule: DetailRule, detail: f32) -> f32 {
+    let finer = if rule.near_share < 1.0 { detail * std.f32.clamp(detail / rule.near_end, rule.near_share, 1.0) } else { detail }
+    std.f32.min(finer, rule.coarsest)
+}
+
+// Only such a rule needs new levels when the camera turns on the spot.
+fn Renderer.measures_from_middle(renderer: Renderer) -> bool {
+    for block in renderer.blocks { if block.bits.ruled != 0 { return true } }
+    false
+}
+
+fn shadow_level(entry: ModelEntry, level: LodDraw) -> LodDraw {
+    let .Some(cast) = entry.model.shadow_lod else { return level }
+    if cast.index_count == 0 || cast.index_count >= level.index_count { return level }
+    LodDraw { first_index: entry.first_index + cast.first_index, index_count: cast.index_count, ..level }
+}
+
+// A table of the game can count models by it. Another model takes it when this one is unloaded.
+pub fn ModelHandle.number(handle: ModelHandle) -> u64 { handle.index }
+
+// The detail of an instance in this frame. Call it after `begin_frame`.
+pub fn Renderer.instance_detail(renderer: Renderer, handle: InstanceHandle) -> f32 { renderer.blocks[handle.index / ROWS_PER_BLOCK].detail(handle.index % ROWS_PER_BLOCK) }
+
+// Instances of a list that follow each other and share a level of a model. A game can draw something of its own for them, such as the lines of the model. `draw_count` says how many a list has.
+@derive(Copy) pub struct InstanceRun { pub model: ModelHandle, pub lod: u64, pub instance_count: u64, priv first: u64 }
+
+pub fn Renderer.instance_run(renderer: Renderer, list: u64, number: u64) -> InstanceRun {
+    let call = renderer.lists[list].draw_calls[number]
+    InstanceRun { model: ModelHandle { index: call.level.model, generation: renderer.entries[call.level.model].generation }, lod: call.level.lod, instance_count: call.instance_count, first: call.first_instance }
+}
+
+pub fn Renderer.finest_detail(renderer: Renderer, list: u64, run: InstanceRun) -> f32 {
+    let finest = std.f32.INFINITY
+    for i in run.first..run.first + run.instance_count {
+        let slot = renderer.lists[list].visible_instances[i].to_u64()
+        finest = std.f32.min(finest, renderer.blocks[slot / ROWS_PER_BLOCK].detail(slot % ROWS_PER_BLOCK))
+    }
+    finest
+}
+
+// Once in a pass, before `bind_run`.
+pub fn Renderer.bind_rows(renderer: Renderer, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } { renderer.bind_instances(pass, view) }
+
+// From here on `model_shown` begins with the first instance of the run.
+pub fn Renderer.bind_run(renderer: Renderer, pass: platform.RenderPass, list: u64, run: InstanceRun) needs { platform.Rt } {
+    pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), (renderer.lists[list].first_visible + run.first) * 4)
+}
+
+// All that the shadow of a list depends on, for the key of a map that keeps it.
+pub fn Renderer.add_to_shadow_key(renderer: Renderer, list: u64, mut key: shadows.ShadowMapKey) {
+    let casters: view DrawList = renderer.lists[list]
+    for call in casters.draw_calls {
+        key.add(call.level.model.to_u32())
+        key.add(call.level.lod.to_u32())
+        key.add(call.instance_count.to_u32())
+    }
+    for slot in casters.visible_instances {
+        let first = slot.to_u64() % ROWS_PER_BLOCK * models.INSTANCE_STRIDE
+        key.add_floats(renderer.blocks[slot.to_u64() / ROWS_PER_BLOCK].rows[first..first + LAST_TRANSFORM_FLOAT])
+    }
+}

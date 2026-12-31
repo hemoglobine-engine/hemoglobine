@@ -1,6 +1,7 @@
 constant float FINEST_GROW = 0.8;
 
-struct Stand { float4 x, y, z; float f, size; uint part, tint; float4 more; };
+// The last three are x, y and z of the last frame. An instance with `numbers` has them in `part`, `tint` and `more`.
+struct Stand { float4 x, y, z; float f, size; uint part, tint; float4 more; float4 last_x, last_y, last_z; };
 
 static inline float share_of(float s, float f) { return 1 - smoothstep(FINEST_GROW * s, s, f); }
 

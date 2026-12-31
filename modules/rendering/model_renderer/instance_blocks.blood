@@ -60,13 +60,15 @@ struct InstanceBlock {
     bones: Vec<f32> = []
     // It takes the place of `bones` when these get new places, and keeps its memory for the next time.
     priv spare_bones: Vec<f32> = []
+    // One for each row, or none if no instance of the block has ever had a rule.
+    priv detail_rules: Vec<DetailRule> = []
 }
 
-// These bits change only with the instance and never with the camera. `lit` says that the instance has a light or a flash of its own, and `emissive` that the instance or a material of its model gives light. What is `rebuilding` counts as both.
-@derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, lit: u64 = 0, rebuilding: u64 = 0, outlined: u64 = 0, opens: u64 = 0, scanned: u64 = 0 }
+// These bits change only with the instance and never with the camera. `lit` says that the instance has a light or a flash of its own, and `emissive` that the instance or a material of its model gives light. What is `rebuilding` counts as both. `ruled` has a `DetailRule`, and `numbered` has numbers of the game in its row.
+@derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, lit: u64 = 0, rebuilding: u64 = 0, outlined: u64 = 0, opens: u64 = 0, scanned: u64 = 0, ruled: u64 = 0, numbered: u64 = 0 }
 
 // `seen_change` is the last change that the renderer has read before. With `measures_all` also the blocks that nobody has changed measure their distances.
-@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, parallel: bool, measures_all: bool, mirror_changed: bool }
+@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, back: math.Vec3, detail_per_meter: f32, parallel: bool, measures_all: bool, mirror_changed: bool }
 
 // Must match `Stand` in shaders/models.slang. The transform of the last frame is for the caller.
 fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32, in_mirror: bool) {
@@ -84,12 +86,13 @@ fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, inst
     if !in_mirror { own_light |= NO_WATER_MIRROR_BIT }
     row[OWN_LIGHT_FLOAT] = std.f32.from_bits(own_light)
     row[19] = std.f32.from_bits(instance.flash_color.pack())
+    if instance.numbers is .Some(numbers) { for i in 0..numbers.len() { row[FIRST_BONE_FLOAT + i] = std.f32.from_bits(numbers[i]) } }
 }
 
 // All switches made since the last frame share one scan of the existing rows.
 // Upload only changed copies to each ring slot. Their transforms and poses stay put.
 priv fn InstanceBlock.refresh_mirror(mut block: InstanceBlock, entries: [ModelEntry]) {
-    let rest = block.bits.used
+    let rest = block.bits.used & ~block.bits.numbered
     let changed: u64 = 0
     while rest != 0 {
         let row = rest.trailing_zeros()
@@ -224,6 +227,8 @@ priv fn RowBits.clear_row(mut bits: RowBits, row: u64) {
     bits.outlined &= others
     bits.opens &= others
     bits.scanned &= others
+    bits.ruled &= others
+    bits.numbered &= others
 }
 
 priv fn transformed_half_size(matrix: math.Mat3, half: math.Vec3) -> math.Vec3 {
@@ -247,12 +252,12 @@ priv fn posed_reach(matrix: math.Mat3, center: math.Vec3, half: math.Vec3, pose:
 }
 
 priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, slot: u64, instance: ModelInstance, model: models.Model, draw_extent: math.Vec3, frame_number: u64, is_new: bool, in_mirror: bool) {
-    let axis_scale = instance.axis_scale.scale(instance.scale)
-    let size = std.f32.max(axis_scale.x, std.f32.max(axis_scale.y, axis_scale.z))
-    let turn = instance.rotation.to_mat3()
+    let (turn, axis_scale) = instance.turn_and_scale()
+    let largest_scale = instance.largest_scale()
+    let size = if instance.detail_rule is .Some(rule) { rule.size ?? largest_scale } else { largest_scale }
     let matrix = math.Mat3.from_cols(turn.x_axis.scale(axis_scale.x), turn.y_axis.scale(axis_scale.y), turn.z_axis.scale(axis_scale.z))
     let center = instance.position.add(matrix.mul_vec3(model.center))
-    let length = model.longest_side() * size
+    let length = model.longest_side() * largest_scale
     let is_posed = instance.pose.len() > 0
     let half = model.bounds_max.sub(model.center)
     let detail_reach = if is_posed { posed_reach(matrix, model.center, half, instance.pose) } else { transformed_half_size(matrix, half) }
@@ -277,7 +282,7 @@ priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, slot: u6
     let bone_reference: u32 = if is_posed { block.bone_reference(row) } else { 0 }
     let values: [f32; 32] = [0.0; 32]
     write_instance_row(mut values, matrix, center, instance, block.rows[first + DETAIL_FLOAT], size, bone_reference, in_mirror)
-    let is_rebuilding = instance.is_rebuilding(center.y + detail_reach.y)
+    let is_rebuilding = instance.numbers.is_none() && instance.is_rebuilding(center.y + detail_reach.y)
     if is_rebuilding { mark_rebuilding(mut values, slot) }
     if is_new { copy_transform(mut values, 0, LAST_TRANSFORM_FLOAT) } else {
         for i in LAST_TRANSFORM_FLOAT..values.len() { values[i] = block.rows[first + i] }
@@ -294,6 +299,12 @@ priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, slot: u6
     block.bits.used |= bit
     if instance.casts_shadow { block.bits.casting |= bit }
     if instance.is_moving { block.bits.moving |= bit }
+    if instance.numbers.is_some() { block.bits.numbered |= bit }
+    if instance.detail_rule is .Some(rule) {
+        block.bits.ruled |= bit
+        while block.detail_rules.len() < ROWS_PER_BLOCK { block.detail_rules.push(DetailRule {}) }
+        block.detail_rules[row] = rule
+    }
     if !instance.is_visible || !(instance.opacity > 0.0) { return }
     block.bits.shown |= bit
     if instance.opacity >= 1.0 { block.bits.opaque |= bit }
@@ -369,11 +380,22 @@ priv fn InstanceBlock.measure_distances(mut block: InstanceBlock, entries: [Mode
         let (low, high) = block.detail_box(row)
         let distance = frame.eye.sub(frame.eye.max(low).min(high)).length()
         let first = row * models.INSTANCE_STRIDE
-        let detail = (if frame.parallel { 1.0 } else { distance }) * frame.detail_per_meter / block.rows[first + SIZE_FLOAT]
+        let world_detail = (if frame.parallel { 1.0 } else { distance }) * frame.detail_per_meter
+        let detail = world_detail / block.rows[first + SIZE_FLOAT]
+        let is_drawn = detail < entry.model.lod_end
+        if block.bits.ruled >> row & 1 == 1 {
+            let rule = block.detail_rules[row]
+            if rule.from_middle && !frame.parallel {
+                world_detail = block.center(row).sub(frame.eye).dot(frame.back).abs() * frame.detail_per_meter
+                detail = world_detail / block.rows[first + SIZE_FLOAT]
+            }
+            is_drawn = rule.is_drawn(world_detail, detail, entry.model.lod_end)
+            detail = rule.limit(detail)
+        }
         block.distances[row] = distance
         if detail.to_bits() != block.rows[first + DETAIL_FLOAT].to_bits() { changed |= 1u64 << row }
         block.rows[first + DETAIL_FLOAT] = detail
-        if !(detail < entry.model.lod_end) { continue }
+        if !is_drawn { continue }
         block.lod_keys[row] = entry.first_lod_key + models.find_lod(entry.model.lods, detail).to_u32()
         block.drawn |= 1u64 << row
     }

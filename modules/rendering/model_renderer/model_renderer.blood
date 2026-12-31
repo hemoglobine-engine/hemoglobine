@@ -63,6 +63,7 @@ pub struct Renderer {
     pub work: ModelWork = ModelWork {}
     priv frame_number: u64 = 0
     priv eye: math.Vec3 = math.Vec3.ZERO
+    priv back: math.Vec3 = math.Vec3.ZERO
     priv detail_per_meter: f32 = 0.0
     priv parallel: bool = false
     // The number of the frame that moved the camera last.
@@ -115,6 +116,8 @@ pub fn load_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } f
     models.Model.decode(name, file, MIN_SIZE_FRACTION) ?? fail platform.GpuError { message: "$path is not a model" }
 }
 
+@derive(Copy) struct RendererPipelines { surface: platform.Pipeline, textured: platform.Pipeline, plain: platform.Pipeline, plain_textured: platform.Pipeline, shadow: platform.Pipeline }
+
 pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Renderer needs { platform.Rt } fails { platform.GpuError } {
     let library = shaders.library("model_renderer")?
     let formats = shader_library.SURFACE_COLOR_FORMATS
@@ -124,9 +127,13 @@ pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Rende
     let plain_textured = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_solid_vs", fragment_function: "textured_solid_fs", color_formats: [formats[0], formats[1]], depth_format: .Some(.Depth32F) })?
     let shade = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_cast_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
     let material_draws = MaterialDraws.new(gpu, library)?
+    Renderer.from_pipelines(gpu, RendererPipelines { surface: faces, textured, plain, plain_textured, shadow: shade }, move material_draws)
+}
+
+fn Renderer.from_pipelines(gpu: platform.Gpu, pipelines: RendererPipelines, move material_draws: MaterialDraws) -> Renderer needs { platform.Rt } {
     let room: u64 = 4096
     Renderer {
-        surface_pipeline: faces, textured_pipeline: textured, plain_pipeline: plain, plain_textured_pipeline: plain_textured, shadow_pipeline: shade, material_draws, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: [], rebuild_buffers: gpu.create_ring_buffer(room)
+        surface_pipeline: pipelines.surface, textured_pipeline: pipelines.textured, plain_pipeline: pipelines.plain, plain_textured_pipeline: pipelines.plain_textured, shadow_pipeline: pipelines.shadow, material_draws, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: [], rebuild_buffers: gpu.create_ring_buffer(room)
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
         outline_buffers: gpu.create_ring_buffer(room), outline_index_buffers: gpu.create_ring_buffer(room), scan_buffers: gpu.create_ring_buffer(room), scan_index_buffers: gpu.create_ring_buffer(room)
     }
@@ -199,7 +206,8 @@ priv fn sort_by_first_use(mut mesh: models.Model) {
 fn pack_models(group: str, move meshes: Vec<models.Model>, textures: [TextureImage], keep_probe_geometry: bool = false) -> PackedModels fails { platform.GpuError } {
     for mesh in mut meshes { use_lost_bumps(mut mesh, textures) }
     for i in 0..meshes.len() {
-        if meshes[i].vertex_count() == 0 || meshes[i].lods.len() == 0 { fail platform.GpuError { message: "the model ${meshes[i].name} has no surface" } }
+        // A model of lines alone has a level without triangles. Only a game that draws its lines sees it.
+        if meshes[i].vertex_count() == 0 && meshes[i].lines.is_empty() || meshes[i].lods.len() == 0 { fail platform.GpuError { message: "the model ${meshes[i].name} has no surface" } }
         if !meshes[i].tints.is_empty() && meshes[i].tints.len() != meshes[i].vertex_count() { fail platform.GpuError { message: "invalid vertex colours in ${meshes[i].name}" } }
         for k in 0..i { if meshes[k].name == meshes[i].name { fail platform.GpuError { message: "the model group $group holds the model ${meshes[i].name} twice" } } }
         let files = texture_files_of(meshes[i])
@@ -440,8 +448,7 @@ pub fn Renderer.instance_bounds(renderer: Renderer, instance: ModelInstance) -> 
     let (low, high) = renderer.model_bounds(instance.model)
     let center = low.add(high).scale(0.5)
     let half = high.sub(low).scale(0.5)
-    let scale = instance.axis_scale.scale(instance.scale)
-    let turn = instance.rotation.to_mat3()
+    let (turn, scale) = instance.turn_and_scale()
     let reach = turn.x_axis.abs().scale(half.x * scale.x.abs()).add(turn.y_axis.abs().scale(half.y * scale.y.abs())).add(turn.z_axis.abs().scale(half.z * scale.z.abs()))
     let middle = instance.position.add(turn.mul_vec3(center.mul(scale)))
     math.Aabb.new(middle.sub(reach), middle.add(reach))
@@ -508,14 +515,16 @@ priv fn Renderer.start_frame(mut renderer: Renderer, instances: Instances, view:
     }
     while renderer.blocks.len() * ROWS_PER_BLOCK < instances.slots.len() { renderer.blocks.push(InstanceBlock {}) }
     let detail_per_meter = DETAIL_PIXELS / view.pixels_per_meter(1.0)
-    if renderer.eye != view.cam.eye || renderer.detail_per_meter != detail_per_meter || renderer.parallel != view.cam.orthographic() {
+    let has_turned = renderer.back != view.cam.back && renderer.measures_from_middle()
+    renderer.back = view.cam.back
+    if has_turned || renderer.eye != view.cam.eye || renderer.detail_per_meter != detail_per_meter || renderer.parallel != view.cam.orthographic() {
         renderer.parallel = view.cam.orthographic()
         renderer.eye = view.cam.eye
         renderer.detail_per_meter = detail_per_meter
         renderer.camera_change = renderer.frame_number
     }
     let has_new_camera = renderer.camera_change == renderer.frame_number
-    let frame = FrameUpdate { number: renderer.frame_number, seen_change: renderer.seen_change, eye: renderer.eye, detail_per_meter, parallel: renderer.parallel, measures_all: has_new_camera || renderer.has_new_lod_keys, mirror_changed: renderer.mirror_changed }
+    let frame = FrameUpdate { number: renderer.frame_number, seen_change: renderer.seen_change, eye: renderer.eye, back: renderer.back, detail_per_meter, parallel: renderer.parallel, measures_all: has_new_camera || renderer.has_new_lod_keys, mirror_changed: renderer.mirror_changed }
     renderer.has_new_lod_keys = false
     renderer.mirror_changed = false
     frame
@@ -914,7 +923,7 @@ pub fn Renderer.bind_scans(renderer: Renderer, pass: platform.RenderPass) needs 
     pass.set_fragment_buffer(SCAN_SLOT, renderer.scan_buffers.current_buffer(), 0)
 }
 
-priv fn Renderer.bind_instances(renderer: Renderer, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+fn Renderer.bind_instances(renderer: Renderer, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
     pass.set_vertex_data(0, view.constants)
     pass.set_vertex_buffer(INSTANCE_SLOT, renderer.instance_buffers.current_buffer(), 0)
     pass.set_vertex_buffer(BONE_SLOT, renderer.bone_buffers.current_buffer(), 0)
@@ -1032,10 +1041,11 @@ pub fn Visibility.draw_remaining(visibility: Visibility, renderer: Renderer, pas
 }
 
 // With `shade` it draws into a shadow map, and otherwise into a pass that has only the first two surface targets. A pipeline must have the formats of its pass, so `draw_surfaces` is for a pass with all of them.
-pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, shade: bool, range: DrawRange = DrawRange {}) needs { platform.Rt } {
+// With `uses_shadow_levels` a model casts the shadow of the level that its file has for shadows, where that has fewer triangles.
+pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, shade: bool, range: DrawRange = DrawRange {}, uses_shadow_levels: bool = false) needs { platform.Rt } {
     pass.set_depth_state(renderer.depth_state)
     if shade {
-        renderer.draw_list(pass, view, list, range, renderer.shadow_pipeline, .None, .None, .Some(MaterialPass { kind: .Shadow, solid: renderer.shadow_pipeline, masked: renderer.material_draws.masked_shadow_pipeline }))
+        renderer.draw_list(pass, view, list, range, renderer.shadow_pipeline, .None, .None, .Some(MaterialPass { kind: .Shadow, solid: renderer.shadow_pipeline, masked: renderer.material_draws.masked_shadow_pipeline }), false, uses_shadow_levels)
     } else {
         renderer.draw_list(pass, view, list, range, renderer.plain_pipeline, .Some(renderer.plain_textured_pipeline), .Front, .None)
     }
@@ -1048,7 +1058,7 @@ pub fn Renderer.draw_shapes(renderer: Renderer, pass: platform.RenderPass, view:
 }
 
 fn Renderer.draw_list(
-    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange, pipeline: platform.Pipeline, textured_pipeline: Option<platform.Pipeline>, cull_mode: platform.CullMode, material_pass: Option<MaterialPass>, occluders: bool = false
+    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange, pipeline: platform.Pipeline, textured_pipeline: Option<platform.Pipeline>, cull_mode: platform.CullMode, material_pass: Option<MaterialPass>, occluders: bool = false, uses_shadow_levels: bool = false
 ) needs { platform.Rt } {
     assert list < renderer.list_count
     pass.set_pipeline(pipeline)
@@ -1067,6 +1077,8 @@ fn Renderer.draw_list(
             if call.instance_count == 0 { continue }
         }
         let level = call.level
+        if level.index_count == 0 { continue }
+        if uses_shadow_levels { call.level = shadow_level(renderer.entries[level.model], level) }
         let buffers = renderer.entries[level.model].buffers
         if bound_group != .Some(buffers.id) {
             buffers.bind(pass)
@@ -1105,9 +1117,8 @@ priv fn Renderer.draw_direct(
 pub fn Renderer.draw_single_model(mut renderer: Renderer, pass: platform.RenderPass, view: camera.View, instance: ModelInstance, pipelines: ModelPipelines) needs { platform.Rt } {
     assert renderer.is_loaded(instance.model) && instance.pose.is_empty()
     let model = instance.model.index
-    let axis_scale = instance.axis_scale.scale(instance.scale)
-    let size = std.f32.max(axis_scale.x, std.f32.max(axis_scale.y, axis_scale.z))
-    let rotation = instance.rotation.to_mat3()
+    let (rotation, axis_scale) = instance.turn_and_scale()
+    let size = instance.largest_scale()
     let matrix = math.Mat3.from_cols(rotation.x_axis.scale(axis_scale.x), rotation.y_axis.scale(axis_scale.y), rotation.z_axis.scale(axis_scale.z))
     let center = instance.position.add(matrix.mul_vec3(renderer.entries[model].model.center))
     let detail = DETAIL_PIXELS / (view.pixels_per_meter(view.cam.eye.distance(center)) * size)
