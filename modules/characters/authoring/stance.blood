@@ -1,0 +1,130 @@
+namespace authoring
+
+// The ways that the numbers of the body lead the hips over the ground, in metres of the world: `weight` for 1 of the weight, `forward` for one metre.
+// On two feet the weight goes along the line from the left foot to the right one, and `forward` square to it, to the front of the body.
+// While one foot is up, both stand on one point or a knee carries the body, there is no such line. `forward` then goes where the body looks, and `weight` leads nowhere.
+@derive(Copy) pub struct HipWays { pub weight: math.Vec3, pub forward: math.Vec3 }
+
+// Feet nearer to each other than this stand on one point. No source.
+priv const ONE_POINT: f32 = 0.05
+
+// The front of the body in the plane of the ground.
+priv fn front_of(turn: f32) -> math.Vec3 { math.Quat.from_rotation_y(turn * DEGREE).mul_vec3(math.Vec3.NEG_Z) }
+
+fn KeyState.hip_ways(state: KeyState, rig: armature.Skeleton) -> HipWays {
+    let front = front_of(state.body.turn)
+    let line = weight_at(rig, state.feet, 1.0).sub(weight_at(rig, state.feet, 0.0))
+    let stands = [false, false]
+    for f in 0..state.feet.len() { if state.pass || state.feet[f].planted() { stands[if rig.bones[rig.feet[f].bone.to_u64()].rest.x < 0.0 { 0u64 } else { 1u64 }] = true } }
+    if state.rests.len() > 0 || !stands[0] || !stands[1] || line.length() < ONE_POINT { return HipWays { weight: math.Vec3.ZERO, forward: front } }
+    let across = math.Vec3.new(line.z, 0.0, -line.x).normalize_or_zero()
+    HipWays { weight: line.scale(0.5), forward: if across.dot(front) < 0.0 { across.neg() } else { across } }
+}
+
+// How far each bone goes when the hips of a standing body go one metre: the legs turn about the ankles, and the rest goes along.
+priv fn shares_of_way(rig: armature.Skeleton) -> Vec<f32> {
+    let pose = rig.rest_pose()
+    let points = rig.mass_points(pose)
+    let out: Vec<f32> = []
+    for b in 0..rig.bones.len() {
+        let share: f32 = 1.0
+        for f in 0..rig.feet.len() { if leg_of(rig, f) is .Some(leg) { if rig.under(b.to_u32(), leg.root) {
+            let (ankle, hip) = (pose.global[rig.feet[f].bone.to_u64()].p.y, pose.global[leg.root.to_u64()].p.y)
+            share = std.f32.clamp((points[b].y - ankle) / std.f32.max(hip - ankle, 0.01), 0.0, 1.0)
+        } } }
+        out.push(share)
+    }
+    out
+}
+
+priv fn mass_with_hips(rig: armature.Skeleton) -> f32 {
+    let shares = shares_of_way(rig)
+    let out: f32 = 0.0
+    for b in 0..shares.len() { out += rig.bones[b].mass * shares[b] }
+    std.f32.max(out, 0.1)
+}
+
+// The way on which `forward` leads the hips, frame by frame, or nothing when no key does. It goes as the hips themselves go from key to key.
+fn Plan.led_ways(plan: Plan, kit: Kit, loops: bool, step: f32, count: u64, frames: Vec<Vec<f32>>) -> Vec<math.Vec3> {
+    if !plan.keys.any({ key => key.led != math.Vec3.ZERO }) { return [] }
+    let still = plan.clone()
+    for key in mut still.keys {
+        key.angles[0] -= key.led.x
+        key.angles[2] -= key.led.z
+    }
+    let without = still.timeline(kit, loops, step, count)
+    [math.Vec3.new(frames[f][0] - without[f][0], 0.0, frames[f][2] - without[f][2]) for f in 0..count]
+}
+
+// How far the pressure under the feet goes when the hips go along these ways: a body that gains speed to one side presses to the other one.
+fn led_pressure(rig: armature.Skeleton, pose: armature.Pose, ways: [math.Vec3], f: u64, step: f32, loops: bool) -> math.Vec3 {
+    let last = ways.len() - 1
+    let before = if f > 0 { f - 1 } else if loops { last - 1 } else { 0 }
+    let after = if f < last { f + 1 } else if loops { 1 } else { last }
+    let gains = ways[before].add(ways[after]).sub(ways[f].scale(2.0)).scale(1.0 / (step * step * GRAVITY))
+    let shares = shares_of_way(rig)
+    let points = rig.mass_points(pose)
+    let (mass, high) = (0.0f32, 0.0f32)
+    for b in 0..shares.len() {
+        mass += rig.bones[b].mass * shares[b]
+        high += rig.bones[b].mass * shares[b] * points[b].y
+    }
+    ways[f].scale(mass).sub(gains.scale(high))
+}
+
+// How far a line through `from` stays inside of a hull, back and forth.
+priv fn way_inside(hull: [math.Vec3], from: math.Vec3, way: math.Vec3) -> (f32, f32) {
+    if hull.len() < 3 { return (0.0, 0.0) }
+    let (lo, hi) = (-std.f32.INFINITY, std.f32.INFINITY)
+    for i in 0..hull.len() {
+        let a = hull[i]
+        let edge = hull[(i + 1) % hull.len()].sub(a)
+        let gap = edge.x * (from.z - a.z) - edge.z * (from.x - a.x)
+        let rate = edge.x * way.z - edge.z * way.x
+        if std.f32.abs(rate) < 1.0e-7 {
+            if gap < 0.0 { return (0.0, 0.0) }
+        } else if rate > 0.0 { lo = std.f32.max(lo, -gap / rate) } else { hi = std.f32.min(hi, -gap / rate) }
+    }
+    if lo > hi { (0.0, 0.0) } else { (std.f32.min(lo, 0.0), std.f32.max(hi, 0.0)) }
+}
+
+// How far `forward` can lead the hips until the weight leaves the feet and the knees that carry the body. A body that flies, hangs, sits or lies has no such way.
+fn KeyState.forward_range(state: KeyState, rig: armature.Skeleton) -> (f32, f32) {
+    if state.airborne || state.flies || state.rests.any({ rest => rest.carries_hips(rig) }) { return (0.0, 0.0) }
+    let support: Vec<math.Vec3> = []
+    for f in 0..state.feet.len() { if state.feet[f].planted() { support_of(rig, f, state.feet[f], mut support) } }
+    for rest in state.rests { rest.support(mut support) }
+    let middle = if state.rests.is_empty() { weight_at(rig, state.feet, state.right_share(rig)) } else if state.over_knees(rig) is .Some(place) { math.Vec3.new(place.x, 0.0, place.y) } else { ik.center_of(support) }
+    let (lo, hi) = way_inside(ik.hull_of(support), middle, state.hip_ways(rig).forward)
+    let share = mass_with_hips(rig)
+    (lo / share, hi / share)
+}
+
+// Where the hips go from the place that the balance gives them.
+fn KeyState.way_forward(state: KeyState, rig: armature.Skeleton) -> math.Vec3 {
+    if state.body.forward == 0.0 { return math.Vec3.ZERO }
+    let (lo, hi) = state.forward_range(rig)
+    state.hip_ways(rig).forward.scale(std.f32.clamp(state.body.forward, lo, hi))
+}
+
+// What a key says about the stand of the body, without a solve.
+priv fn ClipSource.stance_at(source: ClipSource, kit: Kit, k: u64) -> KeyState fails { data_tables.DataError } {
+    let key: view Key = source.keys[k]
+    let feet: Vec<FootPose> = []
+    for f in 0..kit.rig.feet.len() {
+        let own = source.foot_at(kit, k, kit.foot_side(f))?
+        feet.push(FootPose { x: own.at[0], z: own.at[1], yaw: own.yaw * DEGREE, pitch: own.pitch * DEGREE, lift: own.lift, toe: own.toe * DEGREE, roll: own.roll * DEGREE, free: source.foot_is_free(k, own.foot) })
+    }
+    let rests = [Rest.new(kit.rig, rest)? for rest in key.rests]
+    KeyState { time: key.time, leaves: key.time + key.hold, pass: key.pass, airborne: key.airborne, lag: key.lag, feet: move feet, rests: move rests, steps: [], hands: [], loose: [], gestures: [], body: source.body_at(k), look: LookKey {}, angles: [], named: [] }
+}
+
+// The ways of the hips at a key, for a pull and for what a pull has done.
+pub fn ClipSource.hip_ways(source: ClipSource, kit: Kit, k: u64) -> HipWays fails { data_tables.DataError } { source.stance_at(kit, k)?.hip_ways(kit.rig) }
+
+// The lowest and the highest `forward` of a key in metres, from the feet that stand at it and the weight that it gives them.
+pub fn ClipSource.forward_range(source: ClipSource, kit: Kit, k: u64) -> (f32, f32) fails { data_tables.DataError } {
+    let (lo, hi) = source.stance_at(kit, k)?.forward_range(kit.rig)
+    // Whole millimetres, as the file has them.
+    (std.f32.ceil(lo * 1000.0) / 1000.0, std.f32.floor(hi * 1000.0) / 1000.0)
+}

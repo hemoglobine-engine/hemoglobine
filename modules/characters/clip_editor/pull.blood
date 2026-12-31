@@ -1,0 +1,146 @@
+namespace clip_editor
+
+// What the person pulls, with the whole way since the drag began. `follows` stops the pull where the body cannot follow it any more.
+@derive(Copy) enum Pull { Move { control: BodyControl, offset: math.Vec3, follows: bool }, Turn { handle: u64, axis: TurnAxis, degrees: f32 } }
+
+// The keys hold metres with three digits and most degrees with one (`listed` and `rounded` in `authoring/edit.blood`).
+const PLACE_STEP: f32 = 0.001
+const TURN_STEP: f32 = 0.1
+// Two ways whose directions differ by less than the last digits of their numbers. No source.
+const SAME_WAY: f32 = 0.999_999
+
+// f32 tells whole steps of `PLACE_STEP` apart up to 2^24 of them. A longer way has no last digit, and its search has no end. In metres.
+pub const LONGEST_WAY: f32 = 16_777.0
+
+// The way of a pull, or as much of it as a pull can count.
+pub fn bounded_way(offset: math.Vec3) -> math.Vec3 {
+    // The square of a longer way can be too large for f32, so the longest side counts.
+    let most = std.f32.max(std.f32.max(std.f32.abs(offset.x), std.f32.abs(offset.y)), std.f32.abs(offset.z))
+    if most > LONGEST_WAY { offset.scale(LONGEST_WAY / most) } else { offset }
+}
+
+fn Pull.length(pull: Pull) -> f32 { match pull { .Move { offset, .. } => offset.length() / PLACE_STEP, .Turn { degrees, .. } => std.f32.abs(degrees) / TURN_STEP } }
+
+
+// Whether this pull goes the same way as an older one.
+fn Pull.goes_on(pull: Pull, old: Pull) -> bool {
+    match (pull, old) {
+        (.Move { control, offset, follows }, .Move { control: before, offset: way, follows: followed }) => control == before && follows == followed && offset.normalize_or_zero().dot(way.normalize_or_zero()) > SAME_WAY
+        (.Turn { handle, axis, degrees }, .Turn { handle: before, axis: around, degrees: by }) => handle == before && axis == around && degrees * by > 0.0
+        _ => false
+    }
+}
+
+fn Pull.is_same(pull: Pull, other: Pull) -> bool {
+    match (pull, other) {
+        (.Move { control, offset, follows }, .Move { control: own, offset: way, follows: followed }) => control == own && follows == followed && offset.x == way.x && offset.y == way.y && offset.z == way.z
+        (.Turn { handle, axis, degrees }, .Turn { handle: own, axis: around, degrees: by }) => handle == own && axis == around && degrees == by
+        _ => false
+    }
+}
+
+// A joint that stands at its end already can still get another last digit. That is no change.
+fn Pull.is_nothing(pull: Pull, applied: math.Vec3) -> bool { match pull { .Move { follows, .. } => follows && applied.length() < PLACE_STEP, .Turn { .. } => applied.length() < TURN_STEP } }
+
+// A pull that something stopped, and the clip that it left. From there the same pull goes no farther: another solve of the arm could else find a way for one more millimetre each time.
+struct StoppedPull { source: authoring.ClipSource, key: u64, pull: Pull, result: HandleResult }
+
+// What a pull has come to. Without a source the clip is as it was before the drag.
+struct PullAnswer { pull: Pull, result: HandleResult, source: Option<authoring.ClipSource> = .None }
+
+// Every pull starts again from the clip at the beginning of the drag, so it makes no difference how the mouse came here.
+// While the mouse drags, another thread makes the tries, and the last pose that was allowed stays on the stage. An action gets its answer at once.
+fn ClipEditor.pull(mut editor: ClipEditor, pull: Pull) {
+    if !editor.drag.has_moved {
+        editor.find_or_insert_dragged_key() catch { data_tables.DataError { message } => return editor.refuse_pull(message) }
+        editor.drag.has_moved = true
+    }
+    let is_stopped = if editor.stopped is .Some(stopped) { stopped.key == editor.drag.key && same_source(editor.drag.undo_source, stopped.source) && pull.goes_on(stopped.pull) } else { false }
+    if pull.length() == 0.0 || is_stopped {
+        editor.drag.goal = .None
+        let result = if is_stopped && pull.length() > 0.0 { if editor.stopped is .Some(stopped) { HandleResult { applied: math.Vec3.ZERO, ..stopped.result.clone() } } else { HandleResult {} } } else { HandleResult {} }
+        return editor.take_answer(PullAnswer { pull, result })
+    }
+    editor.drag.goal = .Some(pull)
+    if !editor.drag.by_mouse { editor.answer_now() } else if editor.drag.asked.is_none() { editor.ask(pull) }
+}
+
+priv fn ClipEditor.refuse_pull(mut editor: ClipEditor, why: str) {
+    editor.message = why.clone()
+    editor.selection.last = HandleResult { reason: why.clone() }
+    editor.drag.goal = .None
+    editor.finish_drag()
+}
+
+// A file of the project has changed. What was found about the old files counts no more, and neither does the answer that is still away, so the drag
+// asks again. On a body with other bones it ends with the last pose that was allowed.
+fn ClipEditor.restart_pull(mut editor: ClipEditor) {
+    editor.stopped = .None
+    let .Some(start) = editor.drag.start_pose else { return }
+    let fits = start.global.len() == editor.kit.rig.bones.len() && editor.drag.start_dofs == editor.kit.rig.dofs.len()
+    if editor.drag.joint is .Some(i) { fits = fits && i < editor.joints.len() }
+    editor.drag.asked = .None
+    editor.drag.desk = .None
+    editor.drag.stopped = .None
+    if !fits { return editor.refuse_pull("The skeleton has changed during this pull. Pull again.") }
+    if editor.drag.goal is .Some(goal) { editor.ask(goal) }
+}
+
+// The desk of this drag, with what its tries have found already.
+priv fn ClipEditor.take_desk(mut editor: ClipEditor) -> Option<PullDesk> {
+    let own = std.mem.take(mut editor.drag.desk)
+    if own.is_some() { return own }
+    let (.Some(source), .Some(pose)) = (editor.drag.start_source.clone(), editor.drag.start_pose.clone()) else { return .None }
+    .Some(PullDesk { kit: editor.kit.clone(), joints: editor.joints.clone(), key: editor.drag.key, start_source: move source, start_pose: move pose, shown_plan: editor.drag.shown_plan.clone(), start_plan: editor.known_plan() })
+}
+
+// The last place of a drag that is over.
+fn ClipEditor.answer_last(mut editor: ClipEditor) {
+    editor.drag.asked = .None
+    editor.answer_now()
+    editor.finish_drag()
+}
+
+// Makes the tries here.
+priv fn ClipEditor.answer_now(mut editor: ClipEditor) {
+    let .Some(goal) = editor.drag.goal else { return }
+    let .Some(desk) = editor.take_desk() else { return editor.refuse_pull("This clip has no pose yet") }
+    let answer = desk.answer(goal) catch { data_tables.DataError { message } => return editor.refuse_pull(message) }
+    editor.drag.desk = .Some(move desk)
+    editor.drag.goal = .None
+    editor.take_answer(answer)
+}
+
+// Gives the tries to the owner's threads, as a draft of this clip. One at a time: the newest place of the mouse waits in `goal`.
+priv fn ClipEditor.ask(mut editor: ClipEditor, pull: Pull) {
+    let .Some(desk) = editor.take_desk() else { return editor.refuse_pull("This clip has no pose yet") }
+    editor.drag.asked = .Some(editor.push_pull(pull, desk))
+}
+
+// The answer to the last question. Another place of the mouse can wait already, and then this pose is one on the way there.
+fn ClipEditor.receive_pull(mut editor: ClipEditor, move result: JobResult) {
+    let JobResult { revision, answer, desk, plan, clip, error, .. } = move result
+    if editor.drag.asked != .Some(revision) { return }
+    editor.drag.asked = .None
+    editor.drag.desk = move desk
+    let .Some(goal) = editor.drag.goal else {
+        if editor.drag.is_ending { editor.finish_drag() }
+        return
+    }
+    let .Some(found) = answer else { return editor.refuse_pull(error) }
+    let is_last = goal.is_same(found.pull)
+    if is_last { editor.drag.goal = .None }
+    editor.show_answer(found, plan, clip, is_last)
+    if !is_last { editor.ask(goal) } else if editor.drag.is_ending { editor.finish_drag() }
+}
+
+fn ClipEditor.take_answer(mut editor: ClipEditor, answer: PullAnswer) {
+    editor.note_answer(answer)
+    editor.show_dragged(answer.source)
+}
+
+fn ClipEditor.note_answer(mut editor: ClipEditor, answer: PullAnswer) {
+    editor.drag.stopped = .None
+    if answer.result.blocked != .None { if answer.source is .Some(left) { editor.drag.stopped = .Some(StoppedPull { source: left.clone(), key: editor.drag.key, pull: answer.pull, result: answer.result.clone() }) } }
+    editor.selection.last = answer.result.clone()
+}

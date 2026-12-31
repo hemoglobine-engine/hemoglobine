@@ -4,7 +4,11 @@ namespace authoring
 
 priv const GAP: f32 = 0.04
 priv const LOOK_LEVER: f32 = 0.25
+// The look target comes no nearer to the eyes than this, in metres. No source.
+pub const NEAREST_LOOK: f32 = 0.3
 priv const LEAST_LIFT: f32 = 0.008
+// The file keeps millimetres, so half of one changes nothing.
+priv const LEAST_WAY: f32 = 0.0005
 priv const FREE_LOOK: math.Vec3 = math.Vec3 { x: 0.0, y: 1.62, z: -12.0 }
 
 priv fn rounded(x: f32, parts: f32) -> f32 { std.f32.round(x * parts) / parts }
@@ -94,7 +98,7 @@ priv fn Key.set_foot(mut key: Key, goal: FootKey) {
     } else { key.feet.push(move own) }
 }
 
-priv fn ClipSource.follower(source: ClipSource, k: u64) -> Option<u64> { if k + 1 < source.keys.len() && !source.is_copy(k + 1) { .Some(k + 1) } else { .None } }
+fn ClipSource.follower(source: ClipSource, k: u64) -> Option<u64> { if k + 1 < source.keys.len() && !source.is_copy(k + 1) { .Some(k + 1) } else { .None } }
 
 pub fn ClipSource.set_hand(mut source: ClipSource, k: u64, goal: HandKey) {
     if !source.keys[k].sets_hand(goal.hand) {
@@ -114,6 +118,7 @@ priv fn BodyState.key(body: BodyState) -> BodyKey {
         side: .Some(body.side)
         twist: .Some(body.twist)
         weight: .Some(body.weight)
+        forward: if body.forward == 0.0 { .None } else { .Some(body.forward) }
     }
 }
 
@@ -129,6 +134,7 @@ priv fn BodyKey.changed(own: BodyKey, before: BodyState, now: BodyState) -> Body
         side: changed(own.side, before.side, now.side)
         twist: changed(own.twist, before.twist, now.twist)
         weight: changed(own.weight, before.weight, now.weight)
+        forward: changed(own.forward, before.forward, now.forward)
     }
 }
 
@@ -144,6 +150,7 @@ priv fn BodyKey.kept(next: BodyKey, own: BodyKey, before: BodyState, now: BodySt
         side: kept(next.side, own.side, before.side, now.side)
         twist: kept(next.twist, own.twist, before.twist, now.twist)
         weight: kept(next.weight, own.weight, before.weight, now.weight)
+        forward: kept(next.forward, own.forward, before.forward, now.forward)
     }
 }
 
@@ -159,6 +166,7 @@ priv fn BodyKey.over(next: BodyKey, removed: BodyKey) -> BodyKey {
         side: first_of(next.side, removed.side)
         twist: first_of(next.twist, removed.twist)
         weight: first_of(next.weight, removed.weight)
+        forward: first_of(next.forward, removed.forward)
     }
 }
 
@@ -203,6 +211,8 @@ priv fn BodyKey.between(own: BodyKey, a: BodyState, b: BodyState, t: f32) -> Bod
         side: between(own.side, a.side, b.side, t, 10.0)
         twist: between(own.twist, a.twist, b.twist, t, 10.0)
         weight: between(own.weight, a.weight, b.weight, t, 100.0)
+        // A loop comes back to a first key that may not name it.
+        forward: between(if a.forward == b.forward { own.forward } else { .Some(b.forward) }, a.forward, b.forward, t, 1000.0)
     }
 }
 
@@ -247,8 +257,29 @@ pub fn ClipSource.add_key(mut source: ClipSource, kit: Kit, time: f32, pose: arm
         if next == at && from.is_none() && to.is_none() { continue }
         key.hands.push(HandKey { hand: side.clone(), lets_go: true })
     }
+    source.join_joints(kit, mut key, a, next, share, pose)?
     source.keys.insert(at, move key) catch { _ => fail data_tables.make_error("There is no place for this key") }
     at
+}
+
+// The joints of a key between two others. An axis that only one of them keeps stands where the body shows it.
+priv fn ClipSource.join_joints(source: ClipSource, kit: Kit, mut key: Key, a: u64, b: u64, share: f32, pose: armature.Pose) fails { data_tables.DataError } {
+    if !source.keys.any({ own => own.joints.len() > 0 }) { return }
+    let parts = dof_parts(kit.rig)?
+    let (from, to) = (source.joints_at(kit, parts, a), source.joints_at(kit, parts, b))
+    let shown = kit.rig.angles_of(pose)
+    let joints: Vec<AngleData> = []
+    for own in from {
+        let dof = kit.rig.dof(own.dof)?.to_u64()
+        if to.find_index({ other => other.dof == own.dof }) is .Some(i) {
+            if own.degrees != to[i].degrees { joints.push(AngleData { dof: own.dof.clone(), degrees: rounded(std.f32.lerp(own.degrees, to[i].degrees, share), 10.0) }) }
+        } else if !key.takes(kit, parts, dof) { joints.push(AngleData { dof: own.dof.clone(), degrees: rounded(shown[dof] / DEGREE, 10.0) }) }
+    }
+    for own in to {
+        let dof = kit.rig.dof(own.dof)?.to_u64()
+        if !from.any({ other => other.dof == own.dof }) && !key.takes(kit, parts, dof) { joints.push(AngleData { dof: own.dof.clone(), degrees: rounded(shown[dof] / DEGREE, 10.0) }) }
+    }
+    key.joints = move joints
 }
 
 priv fn goal_grips(goal: Option<HandKey>) -> bool { if goal is .Some(own) { own.grip != "" } else { false } }
@@ -256,6 +287,11 @@ priv fn goal_grips(goal: Option<HandKey>) -> bool { if goal is .Some(own) { own.
 pub fn ClipSource.remove_key(mut source: ClipSource, kit: Kit, k: u64) fails { data_tables.DataError } {
     if k == 0 || source.is_copy(k) { fail data_tables.make_error("The first key and the end of a loop stay") }
     if source.follower(k) is .Some(next) {
+        if source.keys[k].joints.len() > 0 {
+            let parts = dof_parts(kit.rig)?
+            let kept = [own.clone() for own in source.keys[k].joints if !source.keys[next].names_joint(kit, parts, own.dof)]
+            for own in kept { source.keys[next].set_joint(own) }
+        }
         for own in source.keys[k].hands.clone() {
             if source.keys[next].sets_hand(own.hand) { continue }
             source.keys[next].set_hand(source.hand_at(k, own.hand) ?? HandKey { hand: own.hand.clone(), free: true })
@@ -290,6 +326,7 @@ pub fn ClipSource.number(source: ClipSource, k: u64, number: Number) -> f32 {
     }
 }
 
+// `set_number_in` knows the rig and keeps a number of the spine inside of it. Without a rig the number stays as it comes, and the plan limits the pose.
 pub fn ClipSource.set_number(mut source: ClipSource, k: u64, number: Number, value: f32) {
     let body = source.body_at(k)
     match number {
@@ -302,14 +339,29 @@ pub fn ClipSource.set_number(mut source: ClipSource, k: u64, number: Number, val
             source.keys[k].hold = rounded(std.f32.clamp(value, 0.0, std.f32.max(most, 0.0)), 100.0)
             return
         }
-        .Bend => { body.bend = rounded(std.f32.clamp(value, -60.0, 90.0), 10.0) }
+        .Bend => { body.bend = rounded(value, 10.0) }
         .Crouch => { body.crouch = rounded(std.f32.clamp(value, 0.0, 1.0), 1000.0) }
         .Turn => { body.turn = rounded(std.f32.clamp(value, -180.0, 180.0), 10.0) }
-        .Twist => { body.twist = rounded(std.f32.clamp(value, -60.0, 60.0), 10.0) }
-        .Side => { body.side = rounded(std.f32.clamp(value, -45.0, 45.0), 10.0) }
+        .Twist => { body.twist = rounded(value, 10.0) }
+        .Side => { body.side = rounded(value, 10.0) }
         .Weight => { body.weight = rounded(std.f32.clamp(value, -1.0, 1.0), 100.0) }
     }
     source.set_body(k, body)
+}
+
+// Sets a number inside of the ranges of the rig. The joints that the number moves are no longer kept by themselves.
+pub fn ClipSource.set_number_in(mut source: ClipSource, kit: Kit, k: u64, number: Number, value: f32) fails { data_tables.DataError } {
+    let (lo, hi) = kit.number_range(number)
+    match number {
+        .Bend | .Twist | .Side => source.release_part(kit, k, SPINE_PART)?
+        .Turn => {
+            source.release_part(kit, k, HIPS_PART)?
+            source.release_legs(kit, k)?
+        }
+        .Crouch | .Weight => source.release_legs(kit, k)?
+        .Time | .Hold => {}
+    }
+    source.set_number(k, number, std.f32.clamp(value, lo, hi))
 }
 
 priv fn ClipSource.own_goal(source: ClipSource, kit: Kit, k: u64, hand: u64) -> HandKey fails { data_tables.DataError } {
@@ -334,10 +386,10 @@ pub fn Key.of_pose(kit: Kit, pose: armature.Pose, time: f32) -> Key fails { data
 }
 
 // A hand that holds or touches something. The other states leave the arm to its joints.
-priv fn HandKey.is_bound(key: HandKey) -> bool { !key.free && !key.lets_go && !key.poses_arm() && !only_gesture(key) }
+fn HandKey.is_bound(key: HandKey) -> bool { !key.free && !key.lets_go && !key.poses_arm() && !only_gesture(key) }
 
 // An arm that touches nothing has no goal to move. A hand on its way from or to a hold is not free, or else a pull between two keys would break the hold.
-priv fn ClipSource.arm_is_free(source: ClipSource, kit: Kit, k: u64, hand: u64) -> bool {
+fn ClipSource.arm_is_free(source: ClipSource, kit: Kit, k: u64, hand: u64) -> bool {
     let side = kit.hand_side(hand)
     let .Some(goal) = source.hand_at(k, side) else { return true }
     if !goal.lets_go { return goal.poses_arm() }
@@ -362,13 +414,17 @@ priv fn ClipSource.gesture_at(source: ClipSource, kit: Kit, k: u64, side: str) -
 // Ten times the pull on the hand, so that the arm stays outside the body when the mouse goes through it. No source.
 priv const FIRM_BODY: f32 = 900.0
 
+// A hundred times the pull on the hand. The wishes of the joints then hold it off its place by less than the last digit of the angles. No source.
+priv const EXACT_PLACE: f32 = 9000.0
+
 // Turns the joints of a free arm until `from` lies at `to`. The key keeps the angles, so the arm goes along with the chest.
-priv fn ClipSource.turn_arm(mut source: ClipSource, kit: Kit, k: u64, hand: u64, pose: armature.Pose, from: ik.Anchor, to: math.Vec3) fails { data_tables.DataError } {
+// With `exact` the arm goes on to that very place, if its joints allow it. Else the wishes of the joints keep it a few millimetres away.
+priv fn ClipSource.turn_arm(mut source: ClipSource, kit: Kit, k: u64, hand: u64, pose: armature.Pose, from: ik.Anchor, to: math.Vec3, exact: bool) fails { data_tables.DataError } {
     let free = kit.arm_dofs(hand)?
     let start = kit.rig.angles_of(pose)
     kit.rig.clamp(mut start)
     let problem = ik.Problem { reference: [a for a in start], prior: kit.priors(KEY_PRIOR), collision: FIRM_BODY }
-    // The weight of a hand on its place in `Target.add`. Not exact: the window waits for this solve at each move of the mouse, also when the place is out of reach.
+    // The weight of a hand on its place in `Target.add`. No hold: the window waits for this solve at each move of the mouse, also when the place is out of reach.
     problem.goals.push(ik.Goal.new(from, ik.Anchor.world(armature.Transform { p: to, q: math.Quat.IDENTITY }), 90.0, 0.0))
     // The mouse goes on from the pose at the start of the pull, so one solve from there keeps the arm from jumping between two bends.
     // A straight arm shows the solver no way to bend, so the elbow gets the bend that the distance of the palm asks for.
@@ -384,19 +440,36 @@ priv fn ClipSource.turn_arm(mut source: ClipSource, kit: Kit, k: u64, hand: u64,
     let reached = kit.rig.rest_pose()
     let _ = solver.solve(kit.rig, problem, mut turned, mut reached, 60)
     kit.rig.clamp(mut turned)
+    if exact {
+        // It begins at the pose above, so the arm bends the same way. What touches the body stops the pull itself, not this solve.
+        let last = ik.Problem { reference: [a for a in turned], prior: kit.priors(KEY_PRIOR), collision: FIRM_BODY, margin: 0.0 }
+        last.goals.push(ik.Goal.new(from, ik.Anchor.world(armature.Transform { p: to, q: math.Quat.IDENTITY }), EXACT_PLACE, 0.0))
+        let _ = solver.solve(kit.rig, last, mut turned, mut reached, 60)
+        kit.rig.clamp(mut turned)
+    }
+    let angles = kit.arm_angles(hand, turned)?
+    // Fingers that a person turned by themselves stay as they are.
+    if source.hand_at(k, kit.hand_side(hand)) is .Some(goal) { for own in goal.angles { if !angles.any({ one => one.dof == own.dof }) { angles.push(own.clone()) } } }
+    source.release_part(kit, k, LIMB_PARTS + hand)?
+    source.write_arm(kit, k, hand, angles)?
+}
+
+// Gives a key the joints of an arm that touches nothing. The fingers stay as they are.
+fn ClipSource.write_arm(mut source: ClipSource, kit: Kit, k: u64, hand: u64, angles: Vec<AngleData>) fails { data_tables.DataError } {
     let side = kit.hand_side(hand)
     let next = source.follower(k)
     let gesture = source.gesture_at(kit, k, side)?
     let later = if next is .Some(n) { source.gesture_at(kit, n, side)? } else { "" }
-    source.set_hand(k, HandKey { hand: side.clone(), gesture: move gesture, angles: kit.arm_angles(hand, turned)? })
+    source.set_hand(k, HandKey { hand: side.clone(), gesture: move gesture, angles: angles.clone() })
     // `set_hand` gives the next key the arm that it had. It keeps its fingers too.
     if next is .Some(n) { if source.gesture_at(kit, n, side)? != later { if source.keys[n].hand(side) is .Some(i) { source.keys[n].hands[i].gesture = move later } } }
 }
 
-pub fn ClipSource.move_hand(mut source: ClipSource, kit: Kit, plan: Plan, k: u64, hand: u64, pose: armature.Pose, by: math.Vec3) fails { data_tables.DataError } {
+// `exact` is for a pull along an axis or in a plane, which must not leave it.
+pub fn ClipSource.move_hand(mut source: ClipSource, kit: Kit, plan: Plan, k: u64, hand: u64, pose: armature.Pose, by: math.Vec3, exact: bool = false) fails { data_tables.DataError } {
     if source.arm_is_free(kit, k, hand) {
         let palm = ik.Anchor.site(kit.rig, kit.rig.hands[hand].palm)
-        return source.turn_arm(kit, k, hand, pose, palm, palm.at(pose).p.add(by))?
+        return source.turn_arm(kit, k, hand, pose, palm, palm.at(pose).p.add(by), exact)?
     }
     let goal = source.own_goal(kit, k, hand)?
     let base = HandKey { hand: goal.hand.clone(), point: goal.point.clone(), to: goal.to.clone() }
@@ -405,11 +478,11 @@ pub fn ClipSource.move_hand(mut source: ClipSource, kit: Kit, plan: Plan, k: u64
     source.set_hand(k, goal)
 }
 
-pub fn ClipSource.move_elbow(mut source: ClipSource, kit: Kit, k: u64, hand: u64, pose: armature.Pose, by: math.Vec3) fails { data_tables.DataError } {
+pub fn ClipSource.move_elbow(mut source: ClipSource, kit: Kit, k: u64, hand: u64, pose: armature.Pose, by: math.Vec3, exact: bool = false) fails { data_tables.DataError } {
     if source.arm_is_free(kit, k, hand) {
         for limb in kit.rig.limbs { if limb.end == kit.rig.hands[hand].bone {
             let elbow = ik.Anchor { bone: limb.joint, local: armature.Transform.IDENTITY }
-            return source.turn_arm(kit, k, hand, pose, elbow, elbow.at(pose).p.add(by))?
+            return source.turn_arm(kit, k, hand, pose, elbow, elbow.at(pose).p.add(by), exact)?
         } }
         return
     }
@@ -428,6 +501,11 @@ pub fn ClipSource.move_elbow(mut source: ClipSource, kit: Kit, k: u64, hand: u64
 }
 
 pub fn ClipSource.move_foot(mut source: ClipSource, kit: Kit, k: u64, foot: u64, by: math.Vec3) fails { data_tables.DataError } {
+    source.release_part(kit, k, LIMB_PARTS + kit.rig.hands.len() + foot)?
+    source.shift_foot(kit, k, foot, by)?
+}
+
+fn ClipSource.shift_foot(mut source: ClipSource, kit: Kit, k: u64, foot: u64, by: math.Vec3) fails { data_tables.DataError } {
     let goal = source.foot_at(kit, k, kit.foot_side(foot))?
     let lift = goal.lift + by.y
     goal.at = [rounded(goal.at[0] + by.x, 1000.0), rounded(goal.at[1] + by.z, 1000.0)]
@@ -435,27 +513,52 @@ pub fn ClipSource.move_foot(mut source: ClipSource, kit: Kit, k: u64, foot: u64,
     source.set_foot(kit, k, goal)?
 }
 
-pub fn ClipSource.move_hips(mut source: ClipSource, kit: Kit, k: u64, pose: armature.Pose, by: math.Vec3) fails { data_tables.DataError } {
+// Feet nearer to each other than this carry the weight as if they stood so far apart, in metres. No source.
+priv const NARROW_STANCE: f32 = 0.05
+
+// The arrows, the planes and the numbers of an agent are `exact`: they lead the hips forward too. A dot goes along the picture and changes only the
+// height and the weight, the latter by the line from foot to foot in the file.
+pub fn ClipSource.move_hips(mut source: ClipSource, kit: Kit, k: u64, pose: armature.Pose, by: math.Vec3, exact: bool = false) fails { data_tables.DataError } {
+    source.release_legs(kit, k)?
     let body = source.body_at(k)
-    let a = source.foot_at(kit, k, kit.foot_side(0))?
-    let b = source.foot_at(kit, k, kit.foot_side(1))?
-    let line = math.Vec3.new(b.at[0] - a.at[0], 0.0, b.at[1] - a.at[1])
-    let long = std.f32.max(line.length(), 0.05)
     let flat = math.Vec3.new(by.x, 0.0, by.z)
-    let along = flat.dot(line) / long
     body.crouch = rounded(std.f32.clamp(body.crouch - by.y / leg_travel(kit.rig), 0.0, 1.0), 1000.0)
-    body.weight = rounded(std.f32.clamp(body.weight + 2.0 * along / long, -1.0, 1.0), 100.0)
+    if !exact {
+        let a = source.foot_at(kit, k, kit.foot_side(0))?
+        let b = source.foot_at(kit, k, kit.foot_side(1))?
+        let line = math.Vec3.new(b.at[0] - a.at[0], 0.0, b.at[1] - a.at[1])
+        let long = std.f32.max(line.length(), NARROW_STANCE)
+        let along = flat.dot(line) / long
+        body.weight = rounded(std.f32.clamp(body.weight + 2.0 * along / long, -1.0, 1.0), 100.0)
+        source.set_body(k, body)
+        return
+    }
+    let ways = source.hip_ways(kit, k)?
+    let far = ways.weight.length_sq()
+    if far > 0.0 { body.weight = rounded(std.f32.clamp(body.weight + flat.dot(ways.weight) / far, -1.0, 1.0), 100.0) }
+    let ahead = flat.dot(ways.forward)
+    if std.f32.abs(ahead) >= LEAST_WAY {
+        // The weight on the feet says how far they let the hips go.
+        let leaning = source.clone()
+        leaning.set_body(k, body)
+        let (lo, hi) = leaning.forward_range(kit, k)?
+        body.forward = rounded(std.f32.clamp(body.forward + ahead, lo, hi), 1000.0)
+    }
     source.set_body(k, body)
 }
 
-pub fn ClipSource.move_look(mut source: ClipSource, kit: Kit, k: u64, pose: armature.Pose, by: math.Vec3) fails { data_tables.DataError } {
+// A pull across the gaze turns it, as if the hand held a short stick in front of the eyes. With `exact` the part along the gaze moves the target nearer or farther.
+pub fn ClipSource.move_look(mut source: ClipSource, kit: Kit, k: u64, pose: armature.Pose, by: math.Vec3, exact: bool = false) fails { data_tables.DataError } {
+    source.release_head(kit, k)?
     let look = source.look_at(k)
     let eye = kit.rig.site_at(pose, kit.rig.eye).p
     let base = if look.to == "world" { armature.Transform.IDENTITY } else { kit.rig.site_at(pose, kit.rig.site(look.to)?) }
     let way = base.point(armature.vec3(look.at, math.Vec3.ZERO)).sub(eye)
-    let far = std.f32.max(way.length(), 0.3)
-    let to = eye.add(way.normalize_or_zero().scale(LOOK_LEVER).add(by).normalize_or_zero().scale(far))
-    look.at = listed(base.inverse().point(to), 100.0)
+    let far = std.f32.max(way.length(), NEAREST_LOOK)
+    let ahead = way.normalize_or_zero()
+    let along = if exact { by.dot(ahead) } else { 0.0 }
+    let to = eye.add(ahead.scale(LOOK_LEVER).add(if exact { by.sub(ahead.scale(along)) } else { by }).normalize_or_zero().scale(if exact { std.f32.max(far + along, NEAREST_LOOK) } else { far }))
+    look.at = listed(base.inverse().point(to), if exact { 1000.0 } else { 100.0 })
     source.set_look(k, look)
 }
 
@@ -481,6 +584,8 @@ priv fn push_text(mut parts: Vec<str>, name: str, value: str) { parts.push("\"$n
 priv fn push_number(mut parts: Vec<str>, name: str, value: f32) { parts.push("\"$name\": ${digits(value)}") }
 priv fn push_list(mut parts: Vec<str>, name: str, list: [f32]) { if list.len() > 0 { parts.push("\"$name\": [${std.text.join([digits(x) for x in list], ", ")}]") } }
 
+priv fn push_angles(mut parts: Vec<str>, name: str, list: [AngleData]) { if list.len() > 0 { parts.push("\"$name\": [${std.text.join(["{\"dof\": ${quoted(angle.dof)}, \"degrees\": ${digits(angle.degrees)}}" for angle in list], ", ")}]") } }
+
 priv fn object(parts: Vec<str>) -> str { "{${std.text.join(parts, ", ")}}" }
 
 priv fn HandKey.text(key: HandKey) -> str {
@@ -489,7 +594,7 @@ priv fn HandKey.text(key: HandKey) -> str {
     if key.free { parts.push("\"free\": true") }
     if key.lets_go { parts.push("\"lets_go\": true") }
     if key.pose != "" { push_text(mut parts, "pose", key.pose) }
-    if key.angles.len() > 0 { parts.push("\"angles\": [${std.text.join(["{\"dof\": ${quoted(angle.dof)}, \"degrees\": ${digits(angle.degrees)}}" for angle in key.angles], ", ")}]") }
+    push_angles(mut parts, "angles", key.angles)
     if key.gesture != "" { push_text(mut parts, "gesture", key.gesture) }
     if key.free || key.lets_go || key.poses_arm() || only_gesture(key) { return object(parts) }
     if key.grip != "" { push_text(mut parts, "grip", key.grip) } else {
@@ -510,6 +615,7 @@ priv fn HandKey.text(key: HandKey) -> str {
 priv fn FootKey.text(key: FootKey) -> str {
     let parts: Vec<str> = []
     push_text(mut parts, "foot", key.foot)
+    if key.free { parts.push("\"free\": true") }
     push_list(mut parts, "at", key.at)
     if key.yaw < 999.0 { push_number(mut parts, "yaw", key.yaw) }
     if key.lift != 0.0 { push_number(mut parts, "lift", key.lift) }
@@ -523,8 +629,15 @@ priv fn FootKey.text(key: FootKey) -> str {
 priv fn BodyKey.text(key: BodyKey) -> str {
     let parts: Vec<str> = []
     for (name, value) in [
-        ("crouch", key.crouch), ("pitch", key.pitch), ("roll", key.roll), ("turn", key.turn), ("bend", key.bend), ("side", key.side), ("twist", key.twist), ("weight", key.weight)
+        ("crouch", key.crouch), ("pitch", key.pitch), ("roll", key.roll), ("turn", key.turn), ("bend", key.bend), ("side", key.side), ("twist", key.twist), ("weight", key.weight), ("forward", key.forward), ("firm", key.firm)
     ] { if value is .Some(number) { push_number(mut parts, name, number) } }
+    object(parts)
+}
+
+priv fn RestKey.text(key: RestKey) -> str {
+    let parts: Vec<str> = []
+    push_text(mut parts, "part", key.part)
+    push_list(mut parts, "at", key.at)
     object(parts)
 }
 
@@ -552,6 +665,8 @@ pub fn Key.text(key: Key) -> str {
     if key.look is .Some(look) { parts.push("\"look\": ${look.text()}") }
     if key.feet.len() > 0 { parts.push("\"feet\": [${std.text.join([foot.text() for foot in key.feet], ", ")}]") }
     if key.hands.len() > 0 { parts.push("\"hands\": [${std.text.join([hand.text() for hand in key.hands], ", ")}]") }
+    if key.rests.len() > 0 { parts.push("\"rests\": [${std.text.join([rest.text() for rest in key.rests], ", ")}]") }
+    push_angles(mut parts, "joints", key.joints)
     object(parts)
 }
 

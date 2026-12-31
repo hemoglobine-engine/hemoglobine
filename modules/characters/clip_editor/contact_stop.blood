@@ -1,0 +1,160 @@
+namespace clip_editor
+
+// What a drag may not do: press two shapes deeper into each other than they were when it began. It knows the pose at the beginning and nothing of
+// the way of the mouse, so the same pull always ends in the same pose.
+pub struct ContactStop {
+    // The skeleton with the pairs that the drag can bring together.
+    rig: armature.Skeleton
+    around: animation_check.Around
+    time: f32
+    start: Vec<f32>
+    priv allowed: Vec<animation_check.PoseTouch> = []
+    // The names of shapes that find their own way, because no key places them.
+    priv loose: Vec<str> = []
+    // The feet that the drag does not move. The solver of the clip keeps them on the ground.
+    priv standing: Vec<str> = []
+    // The legs that the solver places. Joints that turn evenly push their feet into the ground on the way to a squat, and the solver does not.
+    priv placed: Vec<str> = []
+    // The radius of the thinnest shape that can touch.
+    priv thin: f32
+}
+
+// The name of the ground in `animation_check.PoseTouch`.
+const FLOOR_NAME: str = "floor"
+// The last digits of two solves of the same place, in metres. No source.
+priv const DEPTH_NOISE: f32 = 1.0e-5
+
+pub fn ContactStop.new(rig: armature.Skeleton, around: animation_check.Around, time: f32, start: [f32]) -> ContactStop {
+    let thin = std.f32.INFINITY
+    for own in rig.capsules { thin = std.f32.min(thin, std.f32.min(own.ra, own.rb)) }
+    for prop in around.props { for own in prop.shapes { thin = std.f32.min(thin, std.f32.min(own.capsule.ra, own.capsule.rb)) } }
+    let stop = ContactStop { rig: rig.clone(), around: around.clone(), time, start: [x for x in start], thin }
+    stop.allow(start)
+    stop
+}
+
+// A pull that moves nothing but one limb leaves all other shapes where they are, so nobody has to measure them again.
+fn ContactStop.keep_limb(mut stop: ContactStop, first: u32) {
+    let moving = [false for _ in stop.rig.layers]
+    for own in stop.rig.capsules { if stop.rig.under(own.bone, first) { moving[own.layer.to_u64()] = true } }
+    stop.rig.collide.retain({ pair => moving[pair.0.to_u64()] || moving[pair.1.to_u64()] })
+}
+
+// What touches in this pose already may stay, but not go deeper.
+pub fn ContactStop.allow(mut stop: ContactStop, angles: [f32]) {
+    for own in animation_check.pose_touches(stop.rig, posed(stop.rig, angles), stop.around, stop.time, ik.SOLVED) { stop.allowed.push(own.clone()) }
+}
+
+// An arm that no key places hangs where the solver of the whole clip lets it, out of the way of the rest, so it holds no drag up.
+fn ContactStop.leave_out(mut stop: ContactStop, first: u32) {
+    for own in stop.rig.capsules { if stop.rig.under(own.bone, first) { stop.loose.push(stop.rig.layers[own.layer.to_u64()].clone()) } }
+    for prop in stop.around.props { if prop.shapes.any({ own => stop.rig.under(own.capsule.bone, first) }) { stop.loose.push(prop.name.clone()) } }
+}
+
+fn ContactStop.stand_on(mut stop: ContactStop, foot: armature.Foot) {
+    for own in stop.rig.capsules { if own.bone == foot.bone || own.bone == foot.toe { stop.standing.push(stop.rig.layers[own.layer.to_u64()].clone()) } }
+}
+
+fn ContactStop.place_leg(mut stop: ContactStop, first: u32) {
+    for own in stop.rig.capsules { if stop.rig.under(own.bone, first) { stop.placed.push(stop.rig.layers[own.layer.to_u64()].clone()) } }
+}
+
+// Whether the shape with this name goes along with a bone: a part of the body, or a prop in its hand.
+fn ContactStop.moves(stop: ContactStop, name: str, bone: u32) -> bool {
+    stop.rig.capsules.any({ own => stop.rig.layers[own.layer.to_u64()] == name && stop.rig.under(own.bone, bone) }) || stop.around.props.any({ prop => prop.name == name && prop.shapes.any({ own => stop.rig.under(own.capsule.bone, bone) }) })
+}
+
+// One sentence. The part that the person moves comes first.
+pub fn ContactStop.text(stop: ContactStop, touch: animation_check.PoseTouch, moved: u32) -> str {
+    let (own, other) = if !stop.moves(touch.what, moved) && stop.moves(touch.with, moved) { (touch.with.clone(), touch.what.clone()) } else { (touch.what.clone(), touch.with.clone()) }
+    touch_text(own, other)
+}
+
+// Two names stand in the list once, with their deepest shapes.
+priv fn same_pair(a: animation_check.PoseTouch, b: animation_check.PoseTouch) -> bool { a.what == b.what && a.with == b.with }
+
+priv fn ContactStop.is_free(stop: ContactStop, touch: animation_check.PoseTouch, free_of_ground: Vec<str>) -> bool { stop.loose.contains(touch.what) || stop.loose.contains(touch.with) || touch.with == FLOOR_NAME && free_of_ground.contains(touch.what) }
+
+// How deep two shapes may lie in each other: `least`, or as deep as at the beginning.
+priv fn ContactStop.limit_of(stop: ContactStop, touch: animation_check.PoseTouch, least: f32) -> f32 {
+    let most = least
+    for old in stop.allowed { if same_pair(old, touch) { most = std.f32.max(most, old.depth + DEPTH_NOISE) } }
+    most
+}
+
+priv fn ContactStop.deepest(stop: ContactStop, pose: armature.Pose, least: f32, free_of_ground: Vec<str>) -> Option<animation_check.PoseTouch> {
+    for own in animation_check.pose_touches(stop.rig, pose, stop.around, stop.time, least) { if !stop.is_free(own, free_of_ground) && own.depth > stop.limit_of(own, least) { return .Some(own.clone()) } }
+    .None
+}
+
+// What keeps the body from this pose.
+pub fn ContactStop.blocker_there(stop: ContactStop, angles: [f32]) -> Option<animation_check.PoseTouch> { stop.deepest(posed(stop.rig, angles), ik.SOLVED, stop.standing) }
+
+// What keeps the body from this pose, or from the way to it.
+pub fn ContactStop.blocker(stop: ContactStop, angles: [f32]) -> Option<animation_check.PoseTouch> {
+    let pose = posed(stop.rig, angles)
+    if stop.deepest(pose, ik.SOLVED, stop.standing) is .Some(touch) { return .Some(touch) }
+    stop.look_between(angles, 0.0, posed(stop.rig, stop.start), 1.0, pose)
+}
+
+// The shapes that are at least so near to each other in a pose.
+fn ContactStop.near_shapes(stop: ContactStop, pose: armature.Pose, near: f32) -> Vec<animation_check.PoseTouch> { animation_check.pose_touches(stop.rig, pose, stop.around, stop.time, near) }
+
+// Whether shapes are nearer to each other than `near` that were not so near `before`.
+fn ContactStop.meets(stop: ContactStop, pose: armature.Pose, near: f32, before: Vec<animation_check.PoseTouch>) -> bool {
+    stop.near_shapes(pose, near).any({ own => !stop.is_free(own, stop.standing) && !before.any({ old => same_pair(old, own) && own.depth <= old.depth + ik.SOLVED }) })
+}
+
+priv fn turned_evenly(from: [f32], to: [f32], share: f32) -> Vec<f32> { [std.f32.lerp(from[d], to[d], share) for d in 0..to.len()] }
+
+// Looks at the middle of the way between two poses, and goes on in both halves as long as two shapes could still meet there. Shapes that stay far
+// from each other are done with one look. A dip in the way between two poses that touch is allowed: only what goes in by the whole thinnest shape goes through.
+priv fn ContactStop.look_between(stop: ContactStop, to: [f32], from: f32, first: armature.Pose, till: f32, last: armature.Pose) -> Option<animation_check.PoseTouch> {
+    let ways = stop.ways(first, last)
+    let most: f32 = 0.0
+    for own in ways { most = std.f32.max(most, own.1) }
+    if most <= 0.0 { return .None }
+    let least = std.f32.max(stop.thin, ik.SOLVED)
+    let middle = (from + till) * 0.5
+    let pose = posed(stop.rig, turned_evenly(stop.start, to, middle))
+    let can_meet = false
+    for own in animation_check.pose_touches(stop.rig, pose, stop.around, stop.time, least - most) {
+        if stop.is_free(own, stop.placed) { continue }
+        let limit = stop.limit_of(own, least)
+        if own.depth > limit { return .Some(own.clone()) }
+        if own.depth + (way_of(ways, own.what) + way_of(ways, own.with)) * 0.5 > limit { can_meet = true }
+    }
+    // Between two poses that are nearer than the thinnest shape nothing passes unseen.
+    if !can_meet || most <= stop.thin { return .None }
+    if stop.look_between(to, from, first, middle, pose) is .Some(touch) { return .Some(touch) }
+    stop.look_between(to, middle, pose, till, last)
+}
+
+// How far each named shape goes between two poses at most. An end that turns by up to half a turn goes at most PI / 2 times as far as its straight way.
+priv fn ContactStop.ways(stop: ContactStop, from: armature.Pose, to: armature.Pose) -> Vec<(str, f32)> {
+    let ways = [(name.clone(), 0.0f32) for name in stop.rig.layers]
+    for own in stop.rig.capsules { ways[own.layer.to_u64()].1 = std.f32.max(ways[own.layer.to_u64()].1, way_between(own, from, to)) }
+    for prop in stop.around.props { if stop.time >= prop.from && stop.time <= prop.to {
+        let most: f32 = 0.0
+        for own in prop.shapes { most = std.f32.max(most, way_between(own.capsule, from, to)) }
+        ways.push((prop.name.clone(), most))
+    } }
+    ways
+}
+
+priv fn way_between(own: armature.Capsule, from: armature.Pose, to: armature.Pose) -> f32 {
+    let (a, b) = (from.global[own.bone.to_u64()], to.global[own.bone.to_u64()])
+    std.f32.max(a.point(own.a).distance(b.point(own.a)), a.point(own.b).distance(b.point(own.b))) * std.f32.PI * 0.5
+}
+
+// The ground and the things of the scene stay where they are.
+priv fn way_of(ways: Vec<(str, f32)>, name: str) -> f32 {
+    for own in ways { if own.0 == name { return own.1 } }
+    0.0
+}
+
+fn posed(rig: armature.Skeleton, angles: [f32]) -> armature.Pose {
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    pose
+}

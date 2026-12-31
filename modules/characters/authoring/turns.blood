@@ -1,0 +1,378 @@
+namespace authoring
+
+// How far a joint turns about each of its axes, in degrees, from the pose where the turn began.
+@derive(Copy) pub struct JointTurn { pub flex: f32 = 0.0, pub side: f32 = 0.0, pub twist: f32 = 0.0 }
+
+priv const TURN_AXES: [armature.Axis; 3] = [.Flex, .Side, .Twist]
+// The file keeps tenths of a degree, so half of one changes nothing.
+priv const LEAST_TURN: f32 = 0.05
+// The numbers of the body are tenths too, and two of them can share one axis of the rig. Beyond this the key keeps the joints themselves. No source.
+priv const NUMBER_MISS: f32 = 0.06
+// The sine of the pitch from which the roll of the hips is a turn of its own and not a second heading: 30 degrees. No source.
+priv const LEANS_OVER: f32 = 0.5
+
+priv fn JointTurn.part(by: JointTurn, axis: u64) -> f32 { if axis == 0 { by.flex } else if axis == 1 { by.side } else { by.twist } }
+
+priv fn side_word(side: str) -> str { if side == "l" { "left" } else { "right" } }
+
+priv fn armature.JointHandle.first_dof(handle: armature.JointHandle, rig: armature.Skeleton) -> Option<u64> {
+    for dof in rig.bones[handle.bone.to_u64()].dofs { if dof != armature.NONE { return .Some(dof.to_u64()) } }
+    .None
+}
+
+// Why the joint cannot turn at this key, in one sentence, or nothing. An arm with a hold turns only through its elbow handle.
+pub fn ClipSource.turn_refusal(source: ClipSource, kit: Kit, k: u64, handle: armature.JointHandle) -> str {
+    if k >= source.keys.len() { return "There is no such keyframe" }
+    if source.is_copy(k) { return "The end of a loop returns to keyframe 1. Turn the joint there" }
+    let parts = dof_parts(kit.rig) catch { data_tables.DataError { message } => return message.clone() }
+    let dof = handle.first_dof(kit.rig) ?? return "This joint does not turn"
+    let part = parts[dof]
+    let look = source.look_at(k)
+    if part == HEAD_PART && look.goes_through_sights() { return "The eye looks through ${look.to}, so the prop places the head. Turn the arms or the spine" }
+    if part < LIMB_PARTS || part >= LIMB_PARTS + kit.rig.hands.len() { return "" }
+    let hand = part - LIMB_PARTS
+    let side = kit.hand_side(hand)
+    if source.hand_at(k, side) is .Some(goal) {
+        if goal.is_bound() { return "The ${side_word(side)} hand ${if goal.grip != "" { "holds ${goal.grip}" } else { "touches ${goal.to}" }}. Pull its elbow to turn this arm" }
+        if goal.lets_go && !source.arm_is_free(kit, k, hand) { return "The ${side_word(side)} hand is on its way between two holds. Pull its elbow at one of those keys" }
+    }
+    let wrist = kit.rig.hands[hand].bone
+    if handle.bone == wrist || !kit.rig.under(handle.bone, wrist) { return "" }
+    for own in source.held { if own.hand == side && source.keys[k].time >= own.from && (own.to < 0.0 || source.keys[k].time <= own.to) { return "The ${side_word(side)} hand holds the ${own.prop}, and the grip closes its fingers. Turn the wrist or the arm" } }
+    ""
+}
+
+// The key of the plan that belongs to a key of the source. A key that was just added has none.
+priv fn Plan.key_of(plan: Plan, source: ClipSource, k: u64) -> Option<u64> { plan.keys.find_index({ key => std.f32.abs(key.time - source.keys[k].time) < 1.0e-4 }) }
+
+// The nearest hundredth of a degree that lies inside of the range. The key of an arm holds as much, so a turn back gives the number that stood there.
+priv fn hundredth_inside(x: f32, lo: f32, hi: f32) -> f32 {
+    let near = rounded(x, 100.0)
+    if near > hi { std.f32.floor(hi * 100.0 + 1.0e-3) / 100.0 } else if near < lo { std.f32.ceil(lo * 100.0 - 1.0e-3) / 100.0 } else { near }
+}
+
+// Turns the handle and stops at its ranges. An axis that goes back to its middle goes first, because it opens the cone for the other one.
+priv fn armature.JointHandle.turn_by(handle: armature.JointHandle, rig: armature.Skeleton, mut angles: [f32], by: JointTurn, tenths: bool) {
+    let start = [handle.value(rig, angles, axis) for axis in TURN_AXES]
+    for opens in [true, false] { for k in 0..3 {
+        let wish = by.part(k)
+        if std.f32.abs(wish) < LEAST_TURN || (start[k] * wish < 0.0) != opens { continue }
+        let axis = TURN_AXES[k]
+        let from = handle.value(rig, angles, axis) / DEGREE
+        let range = handle.range(rig, angles, axis)
+        let to = if tenths { hundredth_inside(from + wish, range.lo / DEGREE, range.hi / DEGREE) } else { from + wish }
+        handle.turn(rig, mut angles, axis, (to - from) * DEGREE)
+    } }
+}
+
+priv fn armature.JointHandle.dofs(handle: armature.JointHandle, rig: armature.Skeleton) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for bone in handle.bones { for dof in rig.bones[bone.to_u64()].dofs { if dof != armature.NONE { out.push(dof.to_u64()) } } }
+    out
+}
+
+// Turns a joint of the pose and writes it into the field of the key that keeps it. `pose` is the body at the key when the turn began.
+// Where the field is only a wish of the solver, the key keeps the joint in `joints` too, so the turn ends where it was asked.
+pub fn ClipSource.turn_joint(mut source: ClipSource, kit: Kit, plan: Plan, k: u64, handle: armature.JointHandle, pose: armature.Pose, by: JointTurn) fails { data_tables.DataError } {
+    let refusal = source.turn_refusal(kit, k, handle)
+    if refusal != "" { fail data_tables.make_error(refusal) }
+    let rig: view armature.Skeleton = kit.rig
+    let parts = dof_parts(rig)?
+    let part = parts[handle.first_dof(rig) ?? return]
+    let shown = rig.angles_of(pose)
+    rig.clamp(mut shown)
+    let before = if plan.key_of(source, k) is .Some(own) { plan.keys[own].angles.clone() } else { shown.clone() }
+    if part >= LIMB_PARTS && part < LIMB_PARTS + rig.hands.len() { return source.turn_in_arm(kit, k, part - LIMB_PARTS, handle, before, shown, by)? }
+    let is_spine = part == SPINE_PART && handle.bones.len() == spine_bones(rig)?.len()
+    let is_hips = handle.bone == 0
+    let angles = before.clone()
+    handle.turn_by(rig, mut angles, by, !is_spine && !is_hips)
+    let own = handle.dofs(rig)
+    if !own.any({ d => std.f32.abs(angles[d] - before[d]) > 1.0e-6 }) { return }
+    if is_spine { return source.turn_spine(kit, plan, k, own, angles)? }
+    if is_hips { return source.turn_hips(kit, k, own, angles)? }
+    if part == HEAD_PART { return source.turn_head(kit, plan, parts, k, before, angles)? }
+    if part >= LIMB_PARTS { source.lead_foot(kit, k, part - LIMB_PARTS - rig.hands.len(), handle.bone, before, angles)? }
+    source.keep_joints(kit, k, own, angles)
+}
+
+priv fn ClipSource.keep_joints(mut source: ClipSource, kit: Kit, k: u64, dofs: [u64], angles: [f32]) {
+    for d in dofs { source.keys[k].set_joint(AngleData { dof: kit.rig.dof_name(d), degrees: rounded(angles[d] / DEGREE, 100.0) }) }
+}
+
+fn Key.set_joint(mut key: Key, own: AngleData) { if key.joint(own.dof) is .Some(i) { key.joints[i] = own.clone() } else { key.joints.push(own.clone()) } }
+
+priv fn Key.drop_joints(mut key: Key, kit: Kit, dofs: [u64]) {
+    if key.joints.is_empty() { return }
+    let names = [kit.rig.dof_name(d) for d in dofs]
+    key.joints = [own.clone() for own in key.joints if !names.contains(own.dof)]
+}
+
+fn Key.names_joint(key: Key, kit: Kit, parts: [u64], name: str) -> bool {
+    if key.joint(name).is_some() { return true }
+    let dof = kit.rig.dof(name) catch { data_tables.DataError { .. } => return false }
+    key.takes(kit, parts, dof.to_u64())
+}
+
+// The joints that a key keeps, its own and those of the keys before, as `Plan.new` finds them.
+fn ClipSource.joints_at(source: ClipSource, kit: Kit, parts: [u64], k: u64) -> Vec<AngleData> {
+    let found = Key { time: 0.0 }
+    for i in 0..=k {
+        found.joints = [own.clone() for own in found.joints if !source.keys[i].names_joint(kit, parts, own.dof)]
+        for own in source.keys[i].joints { found.set_joint(own) }
+    }
+    found.joints
+}
+
+// The next key keeps the joints that it had before this key got its own.
+priv fn ClipSource.leave_joints(mut source: ClipSource, kit: Kit, parts: [u64], old: ClipSource, k: u64, dofs: [u64]) {
+    let next = source.follower(k) ?? return
+    let names = [kit.rig.dof_name(d) for d in dofs]
+    for own in old.joints_at(kit, parts, k) { if names.contains(own.dof) && !old.keys[next].names_joint(kit, parts, own.dof) { source.keys[next].set_joint(own) } }
+}
+
+// Gives the joints of a part back to the other fields of the key, because a pull on a handle moves them. A tilt of the head stays: no other field has it.
+fn ClipSource.release_part(mut source: ClipSource, kit: Kit, k: u64, part: u64) fails { data_tables.DataError } {
+    if source.keys[k].joints.is_empty() { return }
+    let parts = dof_parts(kit.rig)?
+    let dofs = [d for d in 0..parts.len() if parts[d] == part && (part != HEAD_PART || kit.rig.dofs[d].axis != .Side)]
+    let old = source.clone()
+    source.leave_joints(kit, parts, old, k, dofs)
+    source.keys[k].drop_joints(kit, dofs)
+}
+
+fn ClipSource.release_legs(mut source: ClipSource, kit: Kit, k: u64) fails { data_tables.DataError } { for foot in 0..kit.rig.feet.len() { source.release_part(kit, k, LIMB_PARTS + kit.rig.hands.len() + foot)? } }
+
+// The head follows its look target again at this key.
+pub fn ClipSource.release_head(mut source: ClipSource, kit: Kit, k: u64) fails { data_tables.DataError } { source.release_part(kit, k, HEAD_PART)? }
+
+// A body that lies has its hips and its spine from what it lies on, and its numbers are only wishes.
+priv fn ClipSource.lies_at(source: ClipSource, k: u64) -> bool { source.keys[k].rests.any({ rest => rest.at.len() != 3 || rest.at[1] == 0.0 }) }
+
+// What each axis of the whole spine takes from one degree of -bend, twist and -side, in the order flex, side, twist. `Plan.numbers` shares it out.
+priv fn spine_rows(rig: armature.Skeleton) -> [math.Vec3; 3] fails { data_tables.DataError } {
+    let out = [math.Vec3.ZERO; 3]
+    let spine = spine_bones(rig)?
+    for axis in 0..3 {
+        let total: f32 = 0.0
+        for own in spine { if rig.bones[own.to_u64()].dofs[axis] != armature.NONE { total += spread_of(rig, rig.bones[own.to_u64()].dofs[axis]) } }
+        for own in spine {
+            let bone: view armature.Bone = rig.bones[own.to_u64()]
+            if bone.dofs[axis] == armature.NONE { continue }
+            out[axis] = out[axis].add((if axis == 0 { bone.flex } else if axis == 1 { bone.side } else { bone.aim }).scale(spread_of(rig, bone.dofs[axis]) / total))
+        }
+    }
+    out
+}
+
+priv fn sums_of(rig: armature.Skeleton, spine: [u32], angles: [f32]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for own in spine { for axis in 0..3 { out[axis] += armature.angle(angles, rig.bones[own.to_u64()].dofs[axis]) / DEGREE } }
+    out
+}
+
+// A number of the body that moves by less than the file can say stays as it was typed.
+// It goes by whole tenths of a degree from there, so the way back ends at the same number.
+priv fn moved_number(old: f32, new: f32) -> f32 { if std.f32.abs(new - old) < LEAST_TURN { old } else { rounded(old + rounded(new - old, 10.0), 100.0) } }
+
+// The turn of a number that lies nearest to the one before, so that a heading does not jump by a whole turn.
+priv fn near_turn(old: f32, new: f32) -> f32 { new + 360.0 * std.f32.round((old - new) / 360.0) }
+
+priv fn ClipSource.turn_spine(mut source: ClipSource, kit: Kit, plan: Plan, k: u64, dofs: [u64], angles: [f32]) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let spine = spine_bones(rig)?
+    let rows = spine_rows(rig)?
+    let wanted = sums_of(rig, spine, angles)
+    let given = sums_of(rig, spine, plan.posture)
+    let body = source.body_at(k)
+    let whole = rows[0].dot(rows[1].cross(rows[2]))
+    let fits = false
+    // Without three free axes the numbers cannot say every turn.
+    if std.f32.abs(whole) > 1.0e-3 {
+        let n = rows[1].cross(rows[2]).scale(wanted[0] - given[0]).add(rows[2].cross(rows[0]).scale(wanted[1] - given[1])).add(rows[0].cross(rows[1]).scale(wanted[2] - given[2])).scale(1.0 / whole)
+        body.bend = moved_number(body.bend, -n.x)
+        body.twist = moved_number(body.twist, n.y)
+        body.side = moved_number(body.side, -n.z)
+        let state = plan.keys[0].clone()
+        state.body = body.clone()
+        state.pins.clear()
+        let named = [part == SPINE_PART for part in 0..part_count(rig)]
+        let reached = sums_of(rig, spine, plan.numbers(rig, state, named, angles)?)
+        fits = !source.lies_at(k)
+        for axis in 0..3 { if std.f32.abs(reached[axis] - wanted[axis]) > NUMBER_MISS { fits = false } }
+    }
+    source.turn_trunk(kit, k, dofs, angles, body, fits)?
+}
+
+// The numbers of the hips for a turn in the world, as `turn_of` reads them.
+priv fn hip_numbers(rig: armature.Skeleton, body: BodyState, turn: math.Quat) -> BodyState {
+    let out = body.clone()
+    let up = turn.mul_vec3(math.Vec3.Y)
+    let across = std.f32.hypot(up.x, up.z)
+    if !several_pairs(rig) && across >= LEANS_OVER {
+        let way: f32 = if body.pitch < 0.0 { -1.0 } else { 1.0 }
+        let heading = std.f32.atan2(-up.x * way, -up.z * way)
+        let pitch = way * std.f32.atan2(across, up.y)
+        let left = math.Quat.from_rotation_y(heading).mul(math.Quat.from_rotation_x(-pitch)).conjugate().mul(turn)
+        out.turn = moved_number(body.turn, near_turn(body.turn, heading / DEGREE))
+        out.pitch = moved_number(body.pitch, near_turn(body.pitch, pitch / DEGREE))
+        out.roll = moved_number(body.roll, near_turn(body.roll, armature.twist_angle(left, math.Vec3.Y) / DEGREE))
+        return out
+    }
+    let own = if several_pairs(rig) { turn } else { turn.mul(math.Quat.from_rotation_y(-body.roll * DEGREE)) }
+    let (yaw, pitch, roll) = heading_pitch_roll(own)
+    out.turn = moved_number(body.turn, near_turn(body.turn, yaw))
+    out.pitch = moved_number(body.pitch, pitch)
+    if several_pairs(rig) { out.roll = moved_number(body.roll, -roll) }
+    out
+}
+
+// The turn as a heading about Y, then a pitch that lowers the front, then a roll about the line backwards, in degrees, as the sole of a foot has them.
+priv fn heading_pitch_roll(turn: math.Quat) -> (f32, f32, f32) {
+    let ahead = turn.mul_vec3(math.Vec3.NEG_Z)
+    let yaw = std.f32.atan2(-ahead.x, -ahead.z)
+    let pitch = -std.f32.atan2(ahead.y, std.f32.hypot(ahead.x, ahead.z))
+    let left = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_x(-pitch)).conjugate().mul(turn)
+    (yaw / DEGREE, pitch / DEGREE, armature.twist_angle(left, math.Vec3.Z) / DEGREE)
+}
+
+priv fn ClipSource.turn_hips(mut source: ClipSource, kit: Kit, k: u64, dofs: [u64], angles: [f32]) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = hip_numbers(rig, source.body_at(k), rig.bones[0].turn(angles))
+    let reached = [a for a in angles]
+    rig.bones[0].angles(turn_of(rig, body, 0.0, 0.0, 0.0), mut reached)
+    let fits = !source.lies_at(k) && dofs.all({ d => std.f32.abs(near_turn(0.0, (reached[d] - angles[d]) / DEGREE)) <= NUMBER_MISS })
+    source.turn_trunk(kit, k, dofs, angles, body, fits)?
+}
+
+// Writes the numbers of the hips or of the spine, and the joints themselves where the numbers do not reach them.
+priv fn ClipSource.turn_trunk(mut source: ClipSource, kit: Kit, k: u64, dofs: [u64], angles: [f32], body: BodyState, fits: bool) fails { data_tables.DataError } {
+    let old = source.clone()
+    let parts = dof_parts(kit.rig)?
+    let kept = dofs.any({ d => source.keys[k].joint(kit.rig.dof_name(d)).is_some() })
+    source.set_body(k, body)
+    if !kept {
+        source.leave_joints(kit, parts, old, k, dofs)
+        if !fits { if source.follower(k) is .Some(next) { if !old.keys[next].names_joint(kit, parts, kit.rig.dof_name(dofs[0])) {
+            // The next key names its own numbers, so that the joints of this one end there.
+            let had = old.body_at(next)
+            let own = source.keys[next].body.clone() ?? BodyKey {}
+            source.keys[next].body = .Some(if parts[dofs[0]] == SPINE_PART { BodyKey { bend: first_of(own.bend, .Some(had.bend)), side: first_of(own.side, .Some(had.side)), twist: first_of(own.twist, .Some(had.twist)), ..own } } else {
+                BodyKey { pitch: first_of(own.pitch, .Some(had.pitch)), roll: first_of(own.roll, .Some(had.roll)), turn: first_of(own.turn, .Some(had.turn)), ..own }
+            })
+        } } }
+    }
+    source.keys[k].drop_joints(kit, dofs)
+    if !fits { source.keep_joints(kit, k, dofs, angles) }
+}
+
+// The look goes along with the head, and the key keeps the whole of the neck and the head: the solver would share the turn out in its own way.
+priv fn ClipSource.turn_head(mut source: ClipSource, kit: Kit, plan: Plan, parts: [u64], k: u64, before: [f32], angles: [f32]) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let old = source.clone()
+    let dofs = [d for d in 0..parts.len() if parts[d] == HEAD_PART]
+    let look = source.look_at(k)
+    // The prop gives the place of a look at one of its points.
+    if !look.to.contains(".") {
+        let (was, now) = (rig.rest_pose(), rig.rest_pose())
+        rig.apply(before, mut was)
+        rig.apply(angles, mut now)
+        let (from, to) = (rig.site_at(was, rig.eye), rig.site_at(now, rig.eye))
+        let base = if look.to == "world" { armature.Transform.IDENTITY } else { rig.site_at(was, rig.site(look.to)?) }
+        let at = to.point(from.inverse().point(base.point(armature.vec3(look.at, math.Vec3.ZERO))))
+        look.at = listed(base.inverse().point(at), 100.0)
+        source.set_look(k, look)
+    }
+    source.leave_joints(kit, parts, old, k, [d for d in dofs if !old.keys[k].joints.any({ own => own.dof == rig.dof_name(d) })])
+    // Only `joints` holds a tilt, so it would go on into each later look. Those keys keep the tilt that they had.
+    for d in dofs {
+        let name = rig.dof_name(d)
+        if rig.dofs[d].axis != .Side || old.joints_at(kit, parts, k).any({ own => own.dof == name }) { continue }
+        for j in k + 1..source.keys.len() {
+            if source.is_copy(j) || source.keys[j].joint(name).is_some() { break }
+            if source.keys[j].look.is_none() { continue }
+            if plan.key_of(source, j) is .Some(own) { source.keys[j].set_joint(AngleData { dof: name.clone(), degrees: rounded(plan.keys[own].angles[d] / DEGREE, 100.0) }) }
+        }
+    }
+    source.keep_joints(kit, k, dofs, angles)
+}
+
+fn ClipSource.foot_is_free(source: ClipSource, k: u64, foot: str) -> bool {
+    let free = false
+    for i in 0..=k { for own in source.keys[i].feet { if own.foot == foot { free = own.free } } }
+    free
+}
+
+// Moves the goal of the foot along with a turn of its leg. A foot without a goal hangs from its joints alone.
+priv fn ClipSource.lead_foot(mut source: ClipSource, kit: Kit, k: u64, foot: u64, bone: u32, before: [f32], angles: [f32]) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let own: view armature.Foot = rig.feet[foot]
+    let side = kit.foot_side(foot)
+    if source.foot_is_free(k, side) { return }
+    let goal = source.foot_at(kit, k, side)?
+    if bone == own.toe {
+        // Toes with a goal lie flat under a raised heel. Toes in line with the sole have no number, so only `joints` keeps them.
+        if goal.pitch <= 0.0 && !on_toes(rig, foot) { return }
+        let bend = toe_bend(rig, foot).to_u64()
+        goal.toe = moved_number(goal.toe, goal.toe - (angles[bend] - before[bend]) / DEGREE)
+        source.set_foot(kit, k, goal)?
+        return
+    }
+    let (was, now) = (rig.rest_pose(), rig.rest_pose())
+    rig.apply(before, mut was)
+    rig.apply(angles, mut now)
+    let (from, to) = (was.global[own.bone.to_u64()], now.global[own.bone.to_u64()])
+    if bone != own.bone { return source.shift_foot(kit, k, foot, to.p.sub(from.p))? }
+    let (yaw, pitch, roll) = heading_pitch_roll(from.q)
+    let (next_yaw, next_pitch, next_roll) = heading_pitch_roll(to.q)
+    goal.yaw = moved_number(goal.yaw, goal.yaw + near_turn(0.0, next_yaw - yaw))
+    goal.pitch = moved_number(goal.pitch, goal.pitch + next_pitch - pitch)
+    goal.roll = moved_number(goal.roll, goal.roll + near_turn(0.0, next_roll - roll))
+    source.set_foot(kit, k, goal)?
+}
+
+// Turns a joint of an arm that touches nothing. An arm that had no angles yet takes those that the window shows.
+priv fn ClipSource.turn_in_arm(mut source: ClipSource, kit: Kit, k: u64, hand: u64, handle: armature.JointHandle, planned: [f32], shown: [f32], by: JointTurn) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let goal = source.hand_at(k, kit.hand_side(hand)) ?? HandKey { hand: kit.hand_side(hand), free: true }
+    let before = [a for a in if goal.poses_arm() { planned } else { shown }]
+    let typed = if goal.pose != "" { kit.arm_poses[kit.arm_pose(goal.pose)?].angles.clone() } else if goal.angles.len() > 0 { goal.angles.clone() } else { kit.arm_angles(hand, before)? }
+    let angles = before.clone()
+    handle.turn_by(rig, mut angles, by, true)
+    let own = handle.dofs(rig)
+    if !own.any({ d => std.f32.abs(angles[d] - before[d]) > 1.0e-6 }) { return }
+    for d in own {
+        let name = kit.arm_dof_name(hand, d)?
+        let now = rounded(angles[d] / DEGREE, 100.0)
+        if typed.find_index({ one => one.dof == name }) is .Some(i) {
+            if std.f32.abs(typed[i].degrees - now) > 0.01 { typed[i].degrees = now }
+        } else if std.f32.abs(angles[d] - before[d]) > 1.0e-6 { typed.push(AngleData { dof: name, degrees: now }) }
+    }
+    source.keys[k].drop_joints(kit, own)
+    source.write_arm(kit, k, hand, typed)?
+}
+
+// The limbs that some key of the clip holds: an arm with a goal or with angles, a leg whose foot has a place, or a limb with a joint of its own.
+pub fn ClipSource.held_limbs(source: ClipSource, kit: Kit) -> Vec<str> {
+    let rig: view armature.Skeleton = kit.rig
+    let parts = dof_parts(rig) catch { data_tables.DataError { .. } => return [] }
+    let out: Vec<str> = []
+    for limb in rig.limbs {
+        let holds = false
+        let own_part = part_count(rig)
+        for hand in 0..rig.hands.len() { if rig.hands[hand].bone == limb.end {
+            own_part = LIMB_PARTS + hand
+            for key in source.keys { for own in key.hands { if own.hand == kit.hand_side(hand) && (own.is_bound() || own.poses_arm()) { holds = true } } }
+        } }
+        for foot in 0..rig.feet.len() { if rig.feet[foot].bone == limb.end {
+            own_part = LIMB_PARTS + rig.hands.len() + foot
+            for k in 0..source.keys.len() { if !source.foot_is_free(k, kit.foot_side(foot)) { holds = true } }
+        } }
+        for key in source.keys { for own in key.joints {
+            let dof = rig.dof(own.dof) catch { data_tables.DataError { .. } => continue }
+            if parts[dof.to_u64()] == own_part { holds = true }
+        } }
+        if holds { out.push(limb.name.clone()) }
+    }
+    out
+}

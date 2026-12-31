@@ -1,0 +1,287 @@
+namespace armature
+
+// What a joint can do, from the ranges that the skeleton file gives it. Nobody types a kind.
+@derive(Copy, Eq) pub enum JointKind { Fixed, Hinge, Cone, ConeTwist }
+
+// A joint that a person can take hold of. A chain whose bones move together, such as the spine, is one handle: `bones` holds the chain from
+// the hips outwards, and `bone` the one that carries the handle.
+pub struct JointHandle { pub name: str, pub bone: u32, pub bones: Vec<u32>, pub kind: JointKind }
+
+// A turn about an axis of the world as turns about the axes of the joint, in radians, inside of its ranges. `rest` is the part of the turn that the joint cannot make.
+@derive(Copy) pub struct JointSplit { pub flex: f32 = 0.0, pub side: f32 = 0.0, pub twist: f32 = 0.0, pub rest: f32 = 0.0 }
+
+// A split goes along the turn in steps of 2 degrees, so that a wish far past the end of a range cannot come back from the other side. No source.
+priv const SPLIT_STEP: f32 = std.f32.PI / 90.0
+priv const SPLIT_ROUNDS: u64 = 24 // No source.
+priv const SPLIT_PRECISION: f32 = 1.0e-6 // No source.
+priv const AXES: [Axis; 3] = [.Flex, .Side, .Twist]
+
+pub fn JointKind.name(kind: JointKind) -> str { match kind { .Fixed => "fixed", .Hinge => "hinge", .Cone => "cone", .ConeTwist => "cone+twist" } }
+
+// A joint that bends about one axis and twists counts as cone+twist: its cone is flat.
+pub fn Skeleton.joint_kind(skeleton: Skeleton, bone: u64) -> JointKind {
+    let own: view Bone = skeleton.bones[bone]
+    if own.derived() { return .Fixed }
+    let (bends, sways, twists) = (own.dofs[0] != NONE, own.dofs[1] != NONE, own.dofs[2] != NONE)
+    if bends && sways { return if twists { .ConeTwist } else { .Cone } }
+    if bends || sways { return if twists { .ConeTwist } else { .Hinge } }
+    if twists { .Hinge } else { .Fixed }
+}
+
+pub fn Skeleton.joint_handles(skeleton: Skeleton) -> Vec<JointHandle> {
+    let handles: Vec<JointHandle> = []
+    let taken: Vec<bool> = Vec.filled(skeleton.bones.len(), false)
+    for i in 0..skeleton.bones.len() {
+        let kind = skeleton.joint_kind(i)
+        if taken[i] || kind == .Fixed { continue }
+        let (bones, leader) = skeleton.coupled_run(i.to_u32())
+        for bone in bones { taken[bone.to_u64()] = true }
+        let name = if bones.len() > 1 { skeleton.bones[i].group.clone() } else { skeleton.bones[i].name.clone() }
+        handles.push(JointHandle { name, bone: leader, bones: move bones, kind })
+    }
+    handles
+}
+
+// The bones that move with the first one, and the bone that the others follow.
+priv fn Skeleton.coupled_run(skeleton: Skeleton, first: u32) -> (Vec<u32>, u32) {
+    let path: Vec<u32> = [first]
+    for i in first.to_u64() + 1..skeleton.bones.len() {
+        let bone: view Bone = skeleton.bones[i]
+        if bone.parent == path[path.len() - 1] && !bone.derived() && bone.group != "" && bone.group == skeleton.bones[first.to_u64()].group { path.push(i.to_u32()) }
+    }
+    let (count, leader): (u64, u32) = (1, first)
+    for i in 0..path.len() {
+        let long: u64 = 0
+        while long < path.len() && (long == i || skeleton.follows(path[long], path[i])) { long += 1 }
+        if i < long && long > count {
+            count = long
+            leader = path[i]
+        }
+    }
+    (path.slice(0, count), leader)
+}
+
+priv fn Skeleton.follows(skeleton: Skeleton, bone: u32, leader: u32) -> bool {
+    for k in 0..3 { if skeleton.coupled_share(bone, leader, k).is_none() { return false } }
+    true
+}
+
+priv fn Skeleton.coupled_share(skeleton: Skeleton, bone: u32, leader: u32, k: u64) -> Option<f32> {
+    let (own, of) = (skeleton.bones[bone.to_u64()].dofs[k], skeleton.bones[leader.to_u64()].dofs[k])
+    if own == NONE || of == NONE { return .None }
+    for c in skeleton.couplings { if c.dof == own && c.of == of { return .Some(c.share) } }
+    .None
+}
+
+priv fn JointHandle.share(handle: JointHandle, skeleton: Skeleton, bone: u32, k: u64) -> f32 { if bone == handle.bone { 1.0 } else { skeleton.coupled_share(bone, handle.bone, k) ?? 1.0 } }
+
+// The handle with this name, or the one that moves the bone with this name.
+pub fn find_handle(handles: [JointHandle], skeleton: Skeleton, name: str) -> Option<u64> {
+    for i in 0..handles.len() { if handles[i].name == name { return .Some(i) } }
+    let bone = skeleton.find_bone(name) ?? return .None
+    while bone != NONE {
+        for i in 0..handles.len() { if handles[i].bones.contains(bone) { return .Some(i) } }
+        let own: view Bone = skeleton.bones[bone.to_u64()]
+        bone = if own.bend_of != NONE { own.bend_of } else { own.parent }
+    }
+    .None
+}
+
+priv fn Axis.place(axis: Axis) -> Option<u64> { match axis { .Flex => .Some(0), .Side => .Some(1), .Twist => .Some(2), .MoveX | .MoveY | .MoveZ => .None } }
+
+// The axes that the joint can turn about: Flex, Side, Twist.
+pub fn JointHandle.axes(handle: JointHandle, skeleton: Skeleton) -> Vec<Axis> {
+    let axes: Vec<Axis> = []
+    for k in 0..3 { if skeleton.bones[handle.bone.to_u64()].dofs[k] != NONE { axes.push(AXES[k]) } }
+    axes
+}
+
+// The rotation of the world that the first bone of the handle turns in.
+priv fn JointHandle.parent_turn(handle: JointHandle, skeleton: Skeleton, pose: Pose) -> math.Quat {
+    let parent = skeleton.bones[handle.bones[0].to_u64()].parent
+    if parent == NONE { math.Quat.IDENTITY } else { pose.global[parent.to_u64()].q }
+}
+
+// The place of the joint, and the frame whose X is the axis of Flex, Y that of Side and Z that of Twist, in the world.
+// These are the axes of the rest pose of the bone that carries the handle, turned with the parent and with a twist that comes before the swing. While a joint is bent about two
+// axes, its real axes are not square to each other: `axis_in_world` has them. A side axis that points the other way in the skeleton file,
+// as at the thigh, makes Z point against the axis of Twist.
+pub fn JointHandle.frame(handle: JointHandle, skeleton: Skeleton, pose: Pose) -> Transform {
+    let i = handle.bone.to_u64()
+    let own: view Bone = skeleton.bones[i]
+    let turn = if own.parent == NONE { math.Quat.IDENTITY } else { pose.global[own.parent.to_u64()].q }
+    if own.twist_first { turn = turn.mul(math.Quat.from_axis_angle(own.aim, twist_angle(pose.local[i], own.aim))) }
+    Transform { p: pose.global[i].p, q: turn.mul(from_basis(own.flex, own.side, own.flex.cross(own.side))).normalize_or_identity() }
+}
+
+// The line in the world that the end of the handle turns about, by the right hand, while the angle about this axis grows in the present pose.
+pub fn JointHandle.axis_in_world(handle: JointHandle, skeleton: Skeleton, pose: Pose, axis: Axis) -> math.Vec3 {
+    let k = axis.place() ?? return math.Vec3.ZERO
+    handle.speeds(skeleton, handle.parent_turn(skeleton, pose), skeleton.angles_of(pose))[k].normalize_or_zero()
+}
+
+// The turning speed of the last bone in the world for a speed of 1 about each axis of the handle. The bones share it as the couplings say.
+priv fn JointHandle.speeds(handle: JointHandle, skeleton: Skeleton, parent: math.Quat, angles: [f32]) -> [math.Vec3; 3] {
+    let sum = [math.Vec3.ZERO; 3]
+    let whole: [f32; 3] = [0.0; 3]
+    let turned = parent
+    for index in handle.bones {
+        let bone: view Bone = skeleton.bones[index.to_u64()]
+        let bend = bone.flex.scale(angle(angles, bone.dofs[0])).add(bone.side.scale(angle(angles, bone.dofs[1])))
+        let twisted = turned.mul(math.Quat.from_axis_angle(bone.aim, angle(angles, bone.dofs[2])))
+        let (swing_in, twist_in) = if bone.twist_first { (twisted, turned) } else { (turned, turned.mul(from_rotation_vector(bend))) }
+        let own = [swing_in.mul_vec3(rotation_vector_speed(bend, bone.flex)), swing_in.mul_vec3(rotation_vector_speed(bend, bone.side)), twist_in.mul_vec3(bone.aim)]
+        for k in 0..3 {
+            let share = handle.share(skeleton, index, k)
+            sum[k] = sum[k].add(own[k].scale(share))
+            whole[k] += share
+        }
+        turned = turned.mul(bone.turn(angles)).normalize_or_identity()
+    }
+    for k in 0..3 { if whole[k] > 0.0 { sum[k] = sum[k].scale(1.0 / whole[k]) } }
+    sum
+}
+
+// The turning speed of `from_rotation_vector(v)` while v grows along a direction: the left Jacobian of the rotation group.
+priv fn rotation_vector_speed(v: math.Vec3, along: math.Vec3) -> math.Vec3 {
+    let long = v.length()
+    if long < 1.0e-4 { return along.add(v.cross(along).scale(0.5)) }
+    let n = v.scale(1.0 / long)
+    let (s, c) = std.f32.sin_cos(long)
+    along.scale(s / long).add(n.scale((1.0 - s / long) * n.dot(along))).add(n.cross(along).scale((1.0 - c) / long))
+}
+
+// The angle of the whole handle about one axis in radians. A chain gives the sum of its bones.
+pub fn JointHandle.value(handle: JointHandle, skeleton: Skeleton, angles: [f32], axis: Axis) -> f32 {
+    let k = axis.place() ?? return 0.0
+    let sum: f32 = 0.0
+    for bone in handle.bones { sum += angle(angles, skeleton.bones[bone.to_u64()].dofs[k]) }
+    sum
+}
+
+// How far the handle goes about one axis in radians while its other axes stay where they are. A chain gives the sum of its bones.
+pub fn JointHandle.range(handle: JointHandle, skeleton: Skeleton, angles: [f32], axis: Axis) -> AxisRange {
+    let k = axis.place() ?? return AxisRange {}
+    let sum = AxisRange {}
+    for bone in handle.bones { sum = sum.plus(skeleton.open_range(angles, bone, k)) }
+    sum
+}
+
+// RIG-5. The range of one bone about one axis that the swing cone leaves open.
+priv fn Skeleton.open_range(skeleton: Skeleton, angles: [f32], bone: u32, k: u64) -> AxisRange {
+    let own: view Bone = skeleton.bones[bone.to_u64()]
+    if own.dofs[k] == NONE { return AxisRange {} }
+    let whole = skeleton.dof_range(own.dofs[k])
+    if k == 2 || own.dofs[1 - k] == NONE { return whole }
+    let share = skeleton.dof_range(own.dofs[1 - k]).share(angle(angles, own.dofs[1 - k]))
+    let open = std.f32.sqrt(std.f32.max(1.0 - share * share, 0.0))
+    AxisRange { lo: whole.lo * open, hi: whole.hi * open }
+}
+
+priv fn Skeleton.dof_range(skeleton: Skeleton, dof: u32) -> AxisRange { AxisRange { lo: skeleton.dofs[dof.to_u64()].lo, hi: skeleton.dofs[dof.to_u64()].hi } }
+
+// Turns the handle by radians about one of its axes, and stops at the range.
+// The bones of a chain share the turn as the couplings say. What a bone at its end leaves over goes to the others.
+pub fn JointHandle.turn(handle: JointHandle, skeleton: Skeleton, mut angles: [f32], axis: Axis, by: f32) {
+    let k = axis.place() ?? return
+    if by == 0.0 || skeleton.bones[handle.bone.to_u64()].dofs[k] == NONE { return }
+    let left = by
+    for bone in handle.bones {
+        let dof = skeleton.bones[bone.to_u64()].dofs[k].to_u64()
+        let inside = skeleton.open_range(angles, bone, k).clamp(angles[dof])
+        left += angles[dof] - inside
+        angles[dof] = inside
+    }
+    for _ in handle.bones {
+        let open: f32 = 0.0
+        for bone in handle.bones { if skeleton.has_room(angles, bone, k, left) { open += handle.share(skeleton, bone, k) } }
+        if open <= 0.0 { return }
+        let wish = left
+        for bone in handle.bones {
+            if !skeleton.has_room(angles, bone, k, wish) { continue }
+            let dof = skeleton.bones[bone.to_u64()].dofs[k].to_u64()
+            let from = angles[dof]
+            angles[dof] = skeleton.open_range(angles, bone, k).clamp(from + wish * handle.share(skeleton, bone, k) / open)
+            left -= angles[dof] - from
+        }
+        if handle.bones.len() == 1 || left.abs() <= SPLIT_PRECISION { return }
+    }
+}
+
+priv fn Skeleton.has_room(skeleton: Skeleton, angles: [f32], bone: u32, k: u64, by: f32) -> bool {
+    let range = skeleton.open_range(angles, bone, k)
+    let now = angle(angles, skeleton.bones[bone.to_u64()].dofs[k])
+    if by > 0.0 { now < range.hi } else { now > range.lo }
+}
+
+// Turns the handle by all parts of a split. The axis that goes back to its middle goes first, because it opens the cone for the other one.
+pub fn JointHandle.turn_split(handle: JointHandle, skeleton: Skeleton, mut angles: [f32], split: JointSplit) {
+    let side = handle.value(skeleton, angles, .Side)
+    if (side + split.side).abs() < side.abs() {
+        handle.turn(skeleton, mut angles, .Side, split.side)
+        handle.turn(skeleton, mut angles, .Flex, split.flex)
+    } else {
+        handle.turn(skeleton, mut angles, .Flex, split.flex)
+        handle.turn(skeleton, mut angles, .Side, split.side)
+    }
+    handle.turn(skeleton, mut angles, .Twist, split.twist)
+}
+
+// Splits a turn by radians about an axis of the world into turns of the joint.
+pub fn JointHandle.split_turn(handle: JointHandle, skeleton: Skeleton, pose: Pose, axis: math.Vec3, by: f32) -> JointSplit {
+    let line = axis.normalize_or_zero()
+    if line.length_sq() < 0.5 { return JointSplit { rest: by } }
+    let parent = handle.parent_turn(skeleton, pose)
+    let start = skeleton.angles_of(pose)
+    let angles = start.clone()
+    let rest = math.Vec3.ZERO
+    let done: f32 = 0.0
+    while done < by.abs() {
+        let part = std.f32.min(SPLIT_STEP, by.abs() - done)
+        let to = math.Quat.from_axis_angle(line, if by < 0.0 { -part } else { part }).mul(handle.last_turn(skeleton, parent, angles)).normalize_or_identity()
+        handle.follow(skeleton, parent, to, mut angles)
+        rest = rest.add(left_over(to, handle.last_turn(skeleton, parent, angles)))
+        done += SPLIT_STEP
+    }
+    JointSplit {
+        flex: handle.value(skeleton, angles, .Flex) - handle.value(skeleton, start, .Flex)
+        side: handle.value(skeleton, angles, .Side) - handle.value(skeleton, start, .Side)
+        twist: handle.value(skeleton, angles, .Twist) - handle.value(skeleton, start, .Twist)
+        rest: if by < 0.0 { -rest.length() } else { rest.length() }
+    }
+}
+
+priv fn left_over(to: math.Quat, now: math.Quat) -> math.Vec3 { to_rotation_vector(to.mul(now.conjugate())) }
+
+// The rotation of the last bone in the world.
+priv fn JointHandle.last_turn(handle: JointHandle, skeleton: Skeleton, parent: math.Quat, angles: [f32]) -> math.Quat {
+    let turned = parent
+    for bone in handle.bones { turned = turned.mul(skeleton.bones[bone.to_u64()].turn(angles)).normalize_or_identity() }
+    turned
+}
+
+// Brings the last bone as near to a rotation of the world as the ranges let it come.
+priv fn JointHandle.follow(handle: JointHandle, skeleton: Skeleton, parent: math.Quat, to: math.Quat, mut angles: [f32]) {
+    let own: view Bone = skeleton.bones[handle.bone.to_u64()]
+    if handle.bones.len() == 1 && own.dofs[0] != NONE && own.dofs[1] != NONE {
+        let before = angle(angles, own.dofs[2])
+        own.angles(parent.conjugate().mul(to).normalize_or_identity(), mut angles)
+        // The hips turn round and round, so their twist goes on past half a turn.
+        if own.dofs[2] != NONE { angles[own.dofs[2].to_u64()] = before + shorter_way(angles[own.dofs[2].to_u64()] - before) }
+        skeleton.clamp_bone(mut angles, handle.bone.to_u64())
+        return
+    }
+    for _ in 0..SPLIT_ROUNDS {
+        let most: f32 = 0.0
+        for k in 0..3 {
+            if own.dofs[k] == NONE { continue }
+            let speed = handle.speeds(skeleton, parent, angles)[k]
+            let before = handle.value(skeleton, angles, AXES[k])
+            handle.turn(skeleton, mut angles, AXES[k], speed.dot(left_over(to, handle.last_turn(skeleton, parent, angles))) / speed.length_sq())
+            most = std.f32.max(most, (handle.value(skeleton, angles, AXES[k]) - before).abs())
+        }
+        if most <= SPLIT_PRECISION { return }
+    }
+}
+
+priv fn shorter_way(angle: f32) -> f32 { if angle > std.f32.PI { angle - std.f32.TAU } else if angle < -std.f32.PI { angle + std.f32.TAU } else { angle } }

@@ -16,12 +16,16 @@ struct AnimationWorker {
     results: std.sync.Channel<clip_editor.JobResult>
     gaits: std.sync.Channel<gait_editor.Job>
     gait_results: std.sync.Channel<gait_editor.JobResult>
-    pictures: std.sync.Channel<BodyPicture>
+    pictures: std.sync.Channel<StudioOrder>
     drawn: std.sync.Channel<DrawnBody>
+    drawn_sheets: std.sync.Channel<DrawnSheet>
     // Jobs of an older batch have nothing to say any more.
     newest_batch: std.sync.Atomic<u64>
     is_stopped: std.sync.Atomic<u64>
 }
+
+// One picture of the body for the window, or a whole sheet for a file. One thread draws both, because they share the renderer.
+enum StudioOrder { Body(BodyPicture), Sheet(SheetOrder) }
 
 priv const UNBOUNDED: u64 = 0
 
@@ -30,7 +34,8 @@ fn AnimationWorker.new(move engine: str) -> AnimationWorker {
         engine: move engine, folders: std.sync.Channel.new<ClipFolder>(UNBOUNDED), loaded: std.sync.Channel.new<LoadedClips>(UNBOUNDED)
         drafts: std.sync.Channel.new<clip_editor.Job>(UNBOUNDED), solves: std.sync.Channel.new<clip_editor.Job>(UNBOUNDED), background: std.sync.Channel.new<clip_editor.Job>(UNBOUNDED)
         gaits: std.sync.Channel.new<gait_editor.Job>(UNBOUNDED), gait_results: std.sync.Channel.new<gait_editor.JobResult>(UNBOUNDED)
-        results: std.sync.Channel.new<clip_editor.JobResult>(UNBOUNDED), pictures: std.sync.Channel.new<BodyPicture>(1), drawn: std.sync.Channel.new<DrawnBody>(1)
+        results: std.sync.Channel.new<clip_editor.JobResult>(UNBOUNDED), pictures: std.sync.Channel.new<StudioOrder>(1), drawn: std.sync.Channel.new<DrawnBody>(1)
+        drawn_sheets: std.sync.Channel.new<DrawnSheet>(UNBOUNDED)
         newest_batch: std.sync.Atomic.new(0u64), is_stopped: std.sync.Atomic.new(0u64)
     }
 }
@@ -47,10 +52,11 @@ fn AnimationWorker.stop(worker: AnimationWorker) {
     worker.gait_results.close()
     worker.pictures.close()
     worker.drawn.close()
+    worker.drawn_sheets.close()
 }
 
 fn AnimationWorker.release(move worker: AnimationWorker) needs { std.sys.Process } {
-    let AnimationWorker { renderer, folders, loaded, drafts, solves, background, results, gaits, gait_results, pictures, drawn, .. } = move worker
+    let AnimationWorker { renderer, folders, loaded, drafts, solves, background, results, gaits, gait_results, pictures, drawn, drawn_sheets, .. } = move worker
     let project = std.sync.Mutex.into_inner<PreviewLink>(move renderer)
     PreviewLink.release(move project)
     std.sync.Channel.release(move folders)
@@ -63,6 +69,7 @@ fn AnimationWorker.release(move worker: AnimationWorker) needs { std.sys.Process
     std.sync.Channel.release(move gait_results)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move drawn)
+    std.sync.Channel.release(move drawn_sheets)
 }
 
 fn AnimationWorker.send(worker: AnimationWorker, move job: clip_editor.Job) {
@@ -169,10 +176,13 @@ fn AnimationWorker.run_newest(worker: AnimationWorker, jobs: std.sync.Channel<cl
     loop {
         if waiting.len() == 0 { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }) }
         while jobs.try_recv() is .Ok(job) {
-            if waiting.find_index({ older => older.name == job.name }) is .Some(i) { waiting[i] = move job } else { waiting.push(move job) }
+            if waiting.find_index({ older => older.name == job.name && !older.is_pull() }) is .Some(i) && !job.is_pull() { waiting[i] = move job } else { waiting.push(move job) }
         }
         if worker.is_stopped.load(.Acquire) != 0 { return }
-        let job = waiting.pop() catch { std.NotFound { .. } => continue }
+        // The clip that the person works on goes before the others, and a pull before everything.
+        let next = waiting.len() - 1
+        for i in 0..waiting.len() { if waiting[i].is_pull() || waiting[i].is_chosen && !waiting[next].is_pull() { next = i } }
+        let job = waiting.remove(next) catch { std.NotFound { .. } => continue }
         let _ = worker.results.send(job.run_with_balance())
     }
 }
@@ -199,8 +209,11 @@ fn AnimationWorker.run_background(worker: AnimationWorker) needs { std.sys.Fs } 
 fn AnimationWorker.run_pictures(worker: AnimationWorker) needs { std.sys.Process, std.sys.Clock, platform.Rt, std.sys.Fs, std.tasks.Tasks } {
     let studio = BodyStudio {}
     loop {
-        let picture = try { worker.pictures.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let _ = worker.drawn.send(studio.draw(move picture, worker.renderer))
+        let order = try { worker.pictures.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match move order {
+            .Body(picture) => { let _ = worker.drawn.send(studio.draw(move picture, worker.renderer)) }
+            .Sheet(sheet) => { let _ = worker.drawn_sheets.send(studio.draw_sheet(sheet, worker.renderer)) }
+        }
     }
     studio.free()
 }

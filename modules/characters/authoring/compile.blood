@@ -63,6 +63,42 @@ fn Plan.pull_of(plan: Plan, span: Span, t: f32, wide: f32) -> f32 {
     ramp(t, span, wide, span.from <= plan.keys[0].time + 1.0e-4 || plan.loops && span.from <= 1.0e-4, span.to >= plan.length - 1.0e-4)
 }
 
+// `lay_palms` makes the goals of a flat palm without the number of the thing on which it lies.
+priv fn Plan.name_things(plan: Plan, kit: Kit, spans: [Span], times: [f32], mut problems: Vec<ik.Problem>) {
+    for s in spans {
+        let thing = plan.thing_of(kit, s.data)
+        if thing == ik.NONE || !plan.lies_flat(s.data) { continue }
+        let bone = kit.rig.hands[s.hand].bone
+        for f in 0..times.len() {
+            if plan.pull_of(s, times[f], kit.style.ramp) <= 0.0 { continue }
+            for goal in mut problems[f].goals { if goal.from.bone == bone && goal.to.bone == ik.NONE { goal.thing = thing } }
+        }
+    }
+}
+
+// The number of a hand and of the thing on which it has its goal, and the times between which the solver knows that goal, with the way there and back.
+// At these two times themselves it does not know the goal.
+pub fn Plan.things_touched(plan: Plan, kit: Kit) -> Vec<(u32, u32, f32, f32)> {
+    let out: Vec<(u32, u32, f32, f32)> = []
+    if plan.solids.is_empty() || plan.step <= 0.0 { return out }
+    let spans = spans_of(plan)
+    plan.find_approaches(kit, mut spans)
+    let count = std.num.max(std.f32.round(plan.length / plan.step).to_u64(), 1) + 1
+    for s in spans {
+        let target = plan.target(kit, s.hand, s.data, s.from) catch { data_tables.DataError { .. } => continue }
+        if target.thing == ik.NONE || s.data.weight <= 0.0 { continue }
+        let hand = kit.rig.hands.find_index({ own => kit.rig.under(target.from.bone, own.bone) }) ?? continue
+        let from: Option<f32> = .None
+        for f in 0..=count {
+            let knows = f < count && plan.pull_of(s, f.to_f32() * plan.step, kit.style.ramp) > 0.0
+            if knows && from.is_none() { from = .Some((f.to_f32() - 1.0) * plan.step) }
+            if !knows { if from is .Some(start) { out.push((hand.to_u32(), target.thing, start, f.to_f32() * plan.step)) } }
+            if !knows { from = .None }
+        }
+    }
+    out
+}
+
 pub struct FootAt { pub pose: FootPose, pub planted: bool, pub weight: f32 = 0.45 }
 
 fn FootAt.goal_weight(at: FootAt) -> f32 { if at.planted { 1.0 } else if at.pose.free { 0.0 } else { at.weight } }
@@ -139,6 +175,84 @@ priv fn drift(kit: Kit, seed: u64, t: f32, length: f32, loops: bool) -> math.Vec
     math.Vec3.new(noise(seed + 1, t, length, loops), noise(seed + 5, t, length, loops), noise(seed + 9, t, length, loops) * 0.6).scale(kit.style.drift)
 }
 
+// The solver gets more frames of a loop than the clip has, `pad` on each side.
+priv fn frame_in_loop(f: u64, pad: u64, count: u64) -> u64 { if pad > 0 { (f + (count - 1) * 4 - pad) % (count - 1) } else { f } }
+
+// Breath that moves a joint by less does not count. No source: the thousandth part of a degree.
+priv const NO_BREATH: f32 = 1.75e-5
+priv const HUSH_HALVINGS: u64 = 8
+
+// The frames from and to which the breath is too much, and the share of it that is left there.
+@derive(Copy) priv struct Hush { first: u64, last: u64, share: f32 }
+
+// Between two keys that both name a joint no solver may turn it, and only breath and noise move it. A held pose breathes on. But where the breath alone pushes two
+// shapes into each other, only so much of it stays as leaves them apart, at the least none. It fades out before that passage and in after it over the time of a ramp.
+priv fn Plan.hush(plan: Plan, kit: Kit, loops: bool, step: f32, count: u64, pad: u64, mut lower: Vec<ik.Problem>, mut upper: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    let rig: view armature.Skeleton = kit.rig
+    let calm = plan.timeline(kit, loops, step, count, false)
+    for f in 0..count {
+        rig.clamp(mut calm[f])
+        plan.keep_unnamed(f.to_f32() * step, kit.style.ramp, mut calm[f])
+    }
+    let solver = ik.Solver.new(rig, ik.body_dofs(rig))
+    let passages: Vec<Hush> = []
+    for own in 0..count {
+        let f = pad + own
+        let breathing = breathing_dofs(lower[f].locked, frames[f], calm[own])
+        if breathing.is_empty() { continue }
+        let problem = both(lower[f], upper[f])
+        let still = solver.contacts(rig, problem, breathe_less(frames[f], calm[own], breathing, 0.0), ik.SOLVED * 0.5)
+        if !is_deeper(solver.contacts(rig, problem, frames[f], ik.SOLVED * 0.5), still) { continue }
+        let (low, high) = (0.0f32, 1.0f32)
+        for _ in 0..HUSH_HALVINGS {
+            let share = (low + high) * 0.5
+            if is_deeper(solver.contacts(rig, problem, breathe_less(frames[f], calm[own], breathing, share), ik.SOLVED * 0.5), still) { high = share } else { low = share }
+        }
+        let n = passages.len()
+        if n > 0 && (own - passages[n - 1].last).to_f32() * step <= kit.style.ramp * 2.0 {
+            passages[n - 1].last = own
+            passages[n - 1].share = std.f32.min(passages[n - 1].share, low)
+        } else { passages.push(Hush { first: own, last: own, share: low }) }
+    }
+    if passages.is_empty() { return }
+    for f in 0..frames.len() {
+        let own = frame_in_loop(f, pad, count)
+        let share: f32 = 1.0
+        for passage in passages { share = std.f32.min(share, passage.share_at(own, if loops { count - 1 } else { 0 }, step, kit.style.ramp)) }
+        if share >= 1.0 { continue }
+        let breathing = breathing_dofs(lower[f].locked, frames[f], calm[own])
+        frames[f] = breathe_less(frames[f], calm[own], breathing, share)
+        for d in breathing {
+            lower[f].reference[d] = frames[f][d]
+            upper[f].reference[d] = frames[f][d]
+        }
+    }
+}
+
+priv fn breathing_dofs(locked: [bool], frame: [f32], calm: [f32]) -> Vec<u64> { [d for d in 0..frame.len() if locked[d] && std.f32.abs(frame[d] - calm[d]) > NO_BREATH] }
+
+priv fn breathe_less(frame: [f32], calm: [f32], breathing: [u64], share: f32) -> Vec<f32> {
+    let out = [x for x in frame]
+    for d in breathing { out[d] = std.f32.lerp(calm[d], frame[d], share) }
+    out
+}
+
+// True when two shapes lie deeper in each other than they do without the breath.
+priv fn is_deeper(loud: [ik.OpenHold], still: [ik.OpenHold]) -> bool {
+    loud.any({ own => !still.any({ other => other.hold.kind == own.hold.kind && other.hold.from == own.hold.from && other.hold.to == own.hold.to && own.by <= other.by + 1.0e-6 }) })
+}
+
+// `round` is the number of frames after which a loop begins again, and 0 for a clip that does not.
+priv fn Hush.share_at(hush: Hush, f: u64, round: u64, step: f32, ramp: f32) -> f32 {
+    let far: f32 = std.f32.INFINITY
+    let turns: u64 = if round > 0 { 3 } else { 1 }
+    for turn in 0..turns {
+        let at = f.to_f32() + round.to_f32() * if turn == 1 { 1.0 } else if turn == 2 { -1.0 } else { 0.0 }
+        far = std.f32.min(far, std.f32.max(std.f32.max(hush.first.to_f32() - at, at - hush.last.to_f32()), 0.0))
+    }
+    std.f32.lerp(hush.share, 1.0, minimum_jerk(std.f32.clamp(far * step / std.f32.max(ramp, 1.0e-3), 0.0, 1.0)))
+}
+
 pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.DataError } {
     let rig: view armature.Skeleton = kit.rig
     let plan = Plan.new(kit, source)?
@@ -155,14 +269,17 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
     let upper_problems: Vec<ik.Problem> = []
     let times: Vec<f32> = []
     let keyed = rig.rest_pose()
+    let pinned = plan.has_pins()
+    let ways = plan.led_ways(kit, source.loops, step, count, timeline)
     for f in 0..total {
-        let own = if pad > 0 { (f + (count - 1) * 4 - pad) % (count - 1) } else { f }
+        let own = frame_in_loop(f, pad, count)
         let t = own.to_f32() * step
         times.push(t)
         let first = [x for x in timeline[own]]
         rig.clamp(mut first)
         plan.keep_unnamed(t, kit.style.ramp, mut first)
-        let lower = ik.Problem { reference: [x for x in first], balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0, prior: [TRAJECTORY_PRIOR for _ in 0..rig.dofs.len()], locked: plan.locks(t, kit.style.ramp), exact: true }
+        let lower = ik.Problem { reference: [x for x in first], true_shapes: true, balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0, prior: [TRAJECTORY_PRIOR for _ in 0..rig.dofs.len()], locked: plan.locks(t, kit.style.ramp), exact: true }
+        if pinned { plan.lock_pins(t, step, mut lower.locked) }
         let upper = lower.clone()
         let k = plan.key_at(t)
         let next = std.num.min(k + 1, ends)
@@ -176,7 +293,7 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
         let planted: u64 = 0
         for foot in 0..rig.feet.len() {
             let at = plan.foot_at(kit, foot, t)
-            add_foot(rig, foot, at.pose, mut lower, at.goal_weight())
+            add_foot(rig, foot, at.pose, mut lower, at.goal_weight(), 1.0 - if pinned { plan.pin_share(toe_bend(rig, foot), t) } else { 0.0 })
             if at.planted {
                 support_of(rig, foot, at.pose, mut lower.support)
                 planted += 1
@@ -191,6 +308,12 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
         }
         let falls = plan.keys[k].falls && next > k
         if planted == 0 || airborne || falls { lower.support.clear() }
+        if ways.len() > 0 {
+            // The weight goes along with the hips that a key leads.
+            lower.center_at = .Some(ik.center_of(lower.support).add(led_pressure(rig, keyed, ways, own, step, source.loops)))
+            // `ik.Trajectory` draws the first and the last frame to the middle of the feet alone, so there the frames beside them lead.
+            if (f == 0 || f + 1 == total) && ways[own] != math.Vec3.ZERO { lower.centering = 0.0 }
+        }
         for s in spans {
             let w = plan.pull_of(s, t, kit.style.ramp)
             let approach = s.approach(t)
@@ -214,10 +337,13 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
             plan.add_look(kit, plan.keys[next].look, t, 0.8 * u, mut upper)?
         }
         plan.add_props(kit, t, mut upper)
+        plan.add_solids(t, mut lower)
+        plan.add_solids(t, mut upper)
         frames.push(move first)
         lower_problems.push(move lower)
         upper_problems.push(move upper)
     }
+    if pinned { plan.hush(kit, source.loops, step, count, pad, mut lower_problems, mut upper_problems, mut frames) }
     let lower_dofs = plan.half_dofs(rig, false)
     let upper_dofs = plan.half_dofs(rig, true)
     let balance = Balance.new(plan, rig, times, kit.style.ramp, lower_problems)
@@ -239,6 +365,7 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
         for f in 0..total { for d in 0..upper_dofs.len() { if plan.is_upper(d) { frames[f][d] = arms[f][d] } } }
         upper_path.problems = [p.clone() for p in upper_problems]
         plan.lay_palms(kit, spans, times, frames, mut upper_path.problems)?
+        plan.name_things(kit, spans, times, mut upper_path.problems)
         plan.hang_arms(kit, spans, times, step, mut upper_path.problems, mut frames)?
         if anything_moves(upper_path.problems, upper_dofs) {
             let result = upper_path.solve(mut upper, rig, mut frames)
@@ -250,10 +377,12 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
     }
     plan.close_on_prop(kit, spans, times, step, count, pad, mut frames)?
     for f in 0..total { plan.keep_unnamed(times[f], kit.style.ramp, mut frames[f]) }
+    if pinned { for f in 0..total { plan.keep_cones(rig, times[f], step, mut frames[f]) } }
     let own: Vec<Vec<f32>> = [frames[pad + f].clone() for f in 0..count]
     if source.loops {
         close_loop(rig, mut own)
         for f in 0..count { plan.keep_unnamed(times[pad + f], kit.style.ramp, mut own[f]) }
+        plan.follow_pins(step, mut own)
     }
     let clip = written(plan, kit, source, own, spans, step)?
     if source.moves { plan.carry(rig, mut clip) }

@@ -1,0 +1,560 @@
+namespace rig_clips
+
+// Something hard that the body wears, such as a bag, with the bone that carries it. The points lie on its surface, in the rest pose.
+pub struct DrawnGear { pub name: str, pub bone: u32, pub points: Vec<math.Vec3> }
+
+// The body as the project draws it in the rest pose, with its clothes, on the bones of the skeleton.
+pub struct DrawnBody { pub skin: body_measure.SkinnedBody, pub gear: Vec<DrawnGear> = [] }
+
+priv const BODY_STEP: f32 = 0.008
+priv const HAND_STEP: f32 = 0.002
+priv const GEAR_STEP: f32 = 0.006
+priv const LEAST_STEP: f32 = 0.004
+priv const SAMPLES_PER_CELL: f32 = 0.5
+priv const MARGIN: f32 = 0.06
+priv const HAND_MARGIN: f32 = 0.02
+priv const MOST_POINTS: u64 = 1200
+priv const ROWS_PER_PART: f32 = 14.0
+priv const GATE_14_SHARE: f32 = 0.01
+priv const HAND_5_DEPTH: f32 = 0.002
+priv const SOLE_GIVES_PER_HEIGHT: f32 = 0.003
+priv const REST_TOUCH: f32 = 1.0e-5
+priv const NEAR: f32 = 0.05
+priv const NO_ROW: u64 = 0xffff_ffff_ffff_ffff
+
+// The skin that some shapes cover: that of a few bones, or the piece of it that lies against another part of the body.
+priv const TRUNK: u64 = 1
+priv const LIMBS: u64 = 3
+
+priv struct Part { bone: u32, layer: u32, skin: Vec<u32>, against: Option<u32> = .None, is_piece: bool = false, reach: f32 = 0.0, rows: Vec<u64> = [], rank: u64 = LIMBS }
+
+priv struct ShapeFitter {
+    rig: armature.Skeleton
+    parts: Vec<Part>
+    skins: Vec<Vec<math.Vec3>>
+    body: Vec<body_measure.SkinField>
+    hand: Vec<body_measure.SkinField>
+    stand: armature.Pose
+    standing_skins: Vec<Vec<math.Vec3>>
+    thinnest: f32
+    finger: f32
+    turns: Vec<u64>
+    twins: Vec<u64>
+}
+
+// The skeleton with shapes that hold the drawn body, at rest and when it stands. It looks at `kept` first, and `code` is the folder of the engine, so that a change of the fit fits again.
+pub fn DrawnBody.fit(drawn: DrawnBody, skeleton: armature.Skeleton, assets: str, code: str, kept: str) -> armature.Skeleton
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    let rig = skeleton.clone()
+    let stands = rig.hands.len() > 0 && std.sys.Fs.exists("$assets/animation/style.json")?
+    let key = drawn.key(rig, if stands { assets } else { "" }, code)?
+    rig.measure(drawn.skin)?
+    if read_kept_shapes(kept, key) is .Some(found) {
+        rig.layers = found.layers.clone()
+        rig.capsules = found.capsules.clone()
+        rig.shape_bones = [[own.bone] for own in found.capsules]
+        rig.collide = found.collide.clone()
+        return rig
+    }
+    let fitter = ShapeFitter.new(move rig, drawn.skin)
+    fitter.fit_parts()
+    fitter.part()
+    fitter.wear(drawn.gear)
+    if stands {
+        let desk = authoring.Kit.load(assets, fitter.rig.name)?
+        desk.rig = fitter.rig.clone()
+        desk.rig.collide = pairs_of(fitter.rig)
+        let stood = authoring.compile(desk, authoring.ClipSource { name: "stand", keys: [authoring.Key { time: 0.0 }] })?
+        let stand = fitter.rig.rest_pose()
+        fitter.rig.apply(stood.frames[0], mut stand)
+        fitter.stand_up(drawn.skin, move stand)
+        fitter.fit_parts()
+        fitter.part()
+    }
+    fitter.hold_the_rest()
+    fitter.part()
+    fitter.rig.collide = pairs_of(fitter.rig)
+    keep_shapes(kept, key, fitter.rig)
+    fitter.rig
+}
+
+// Every two layers collide that no joint joins and that do not lie in each other at rest.
+priv fn pairs_of(rig: armature.Skeleton) -> Vec<(u32, u32)> {
+    let bare = rig.clone()
+    bare.collide = []
+    [(own.a, own.b) for own in bare.pair_states() if own.state == .Missing && own.depth_at_rest > -std.f32.INFINITY]
+}
+
+priv fn layer_of(mut rig: armature.Skeleton, name: str) -> u32 {
+    if rig.layers.find_index({ known => known == name }) is .Some(at) { return at.to_u32() }
+    rig.layers.push(name.clone())
+    (rig.layers.len() - 1).to_u32()
+}
+
+// A bone whose skin the file gives to a bone of another group, such as a collarbone, moves on its own and gets its own shapes.
+priv fn parts_of(mut rig: armature.Skeleton) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let own_bones: Vec<u32> = []
+    for i in 0..rig.capsules.len() {
+        let own = rig.capsules[i]
+        if rig.bones[own.bone.to_u64()].mirror < own.bone { continue }
+        let at = out.find_index({ part => part.bone == own.bone && part.layer == own.layer }) ?? out.len()
+        if at == out.len() { out.push(Part { bone: own.bone, layer: own.layer, skin: [own.bone] }) }
+        for bone in rig.shape_bones[i] {
+            if out[at].skin.any({ known => known == bone }) || rig.capsules.any({ other => other.bone == bone }) { continue }
+            if rig.bones[bone.to_u64()].group == rig.bones[own.bone.to_u64()].group { out[at].skin.push(bone) } else if rig.bones[bone.to_u64()].mirror >= bone { own_bones.push(bone) }
+        }
+    }
+    for bone in own_bones {
+        let name = rig.bones[bone.to_u64()].name.clone()
+        let mirror = rig.bones[rig.bones[bone.to_u64()].mirror.to_u64()].name.clone()
+        let layer = layer_of(mut rig, name)
+        let _ = layer_of(mut rig, mirror)
+        out.push(Part { bone, layer, skin: [bone], rank: TRUNK })
+    }
+    out
+}
+
+priv fn ShapeFitter.new(move rig: armature.Skeleton, body: body_measure.SkinnedBody) -> ShapeFitter {
+    let owners = rig.owners(body)
+    let (thinnest, thickest) = (std.f32.INFINITY, 0.0f32)
+    for own in rig.capsules { if rig.hands.any({ hand => own.bone != hand.bone && rig.under(own.bone, hand.bone) }) {
+        thinnest = std.f32.min(thinnest, std.f32.min(own.ra, own.rb))
+        thickest = std.f32.max(thickest, std.f32.max(own.ra, own.rb))
+    } }
+    if rig.hands.is_empty() {
+        for own in rig.capsules { thinnest = std.f32.min(thinnest, std.f32.min(own.ra, own.rb)) }
+        thickest = thinnest
+    }
+    let samples = body_measure.sample_faces(body, owners, BODY_STEP * SAMPLES_PER_CELL)
+    let (low, high) = body_measure.bounds_of([p.at for p in samples], MARGIN)
+    let body_fields: Vec<body_measure.SkinField> = [body_measure.SkinField.new([p.at for p in samples], low, high, BODY_STEP, thickest, [])]
+    let skins: Vec<Vec<math.Vec3>> = [[] for _ in 0..rig.bones.len()]
+    let hand_fields: Vec<body_measure.SkinField> = []
+    let left = if rig.hands.is_empty() { armature.NONE } else { rig.hands[0].bone }
+    for p in samples { if left == armature.NONE || !rig.under(p.bone, left) { skins[p.bone.to_u64()].push(p.at) } }
+    if left != armature.NONE {
+        let (hand_low, hand_high) = body_measure.bounds_of([p.at for p in samples if rig.under(p.bone, left)], HAND_MARGIN)
+        let near = body_measure.SkinnedBody { points: body.points.clone(), bones: [], shares: [], triangles: [] }
+        for t in 0..body.triangles.len() / 3 {
+            let ids = body.triangles[t * 3..t * 3 + 3]
+            let (from, to) = body_measure.bounds_of([body.points[id.to_u64()] for id in ids], 0.0)
+            if from.x > hand_high.x || from.y > hand_high.y || from.z > hand_high.z || to.x < hand_low.x || to.y < hand_low.y || to.z < hand_low.z { continue }
+            for id in ids { near.triangles.push(id) }
+        }
+        let fine = body_measure.sample_faces(near, owners, HAND_STEP * SAMPLES_PER_CELL)
+        hand_fields.push(body_measure.SkinField.new([p.at for p in fine], hand_low, hand_high, HAND_STEP, thickest, body_fields))
+        for p in fine { if rig.under(p.bone, left) { skins[p.bone.to_u64()].push(p.at) } }
+    }
+    let parts = parts_of(mut rig)
+    rig.capsules = []
+    rig.shape_bones = []
+    let standing_skins: Vec<Vec<math.Vec3>> = [[] for _ in 0..rig.bones.len()]
+    let fitter = ShapeFitter {
+        stand: rig.rest_pose(), standing_skins: move standing_skins, parts: move parts, rig: move rig, skins: move skins, body: move body_fields
+        hand: move hand_fields, thinnest, finger: thickest, turns: [], twins: []
+    }
+    fitter.cut_parts()
+    fitter.choose_pairs()
+    fitter
+}
+
+priv fn ShapeFitter.above(fitter: ShapeFitter, bone: u32) -> u32 {
+    let up = fitter.rig.bones[bone.to_u64()].parent
+    while up != armature.NONE && !fitter.parts.any({ part => part.bone == up || fitter.rig.bones[part.bone.to_u64()].mirror == up }) { up = fitter.rig.bones[up.to_u64()].parent }
+    up
+}
+
+priv fn ShapeFitter.is_middle(fitter: ShapeFitter, bone: u32) -> bool { fitter.rig.bones[bone.to_u64()].mirror == bone }
+
+priv fn ShapeFitter.are_joined(fitter: ShapeFitter, a: u32, b: u32) -> bool {
+    for own in fitter.parts { for other in fitter.parts {
+        if own.layer != a || other.layer != b { continue }
+        if own.bone == other.bone || fitter.above(own.bone) == other.bone || fitter.above(other.bone) == own.bone { return true }
+    } }
+    false
+}
+
+// The layers of the trunk are fitted from the head down. A bone in the middle whose skin lies against another one there that no joint joins to it, as a collar against a chin, is cut into two, and so is a limb that lies against its twin.
+priv fn ShapeFitter.cut_parts(mut fitter: ShapeFitter) {
+    let trunk = fitter.parts[0].layer
+    for part in mut fitter.parts { if fitter.rig.bones[part.bone.to_u64()].mirror == part.bone { part.rank = if part.layer == trunk { TRUNK + 1 } else { 0 } } }
+    let seen = [fitter.part_skin(part, fitter.body[0]) for part in fitter.parts]
+    let pieces: Vec<Part> = []
+    for i in 0..fitter.parts.len() {
+        let (bone, layer) = (fitter.parts[i].bone, fitter.parts[i].layer)
+        let name = fitter.rig.layers[layer.to_u64()].clone()
+        if fitter.is_middle(bone) {
+            for k in 0..fitter.parts.len() {
+                let other = fitter.parts[k].layer
+                if other == layer || !fitter.is_middle(fitter.parts[k].bone) || !fitter.rig.under(fitter.parts[k].bone, bone) || fitter.are_joined(layer, other) || !are_near(seen[i], seen[k], NEAR) { continue }
+                let piece = layer_of(mut fitter.rig, "${name}_by_${fitter.rig.layers[other.to_u64()]}")
+                pieces.push(Part { bone, layer: piece, skin: fitter.parts[i].skin.clone(), against: .Some(other), is_piece: true, rank: TRUNK + 1 })
+                fitter.parts[i].against = .Some(other)
+                break
+            }
+            continue
+        }
+        let reach = std.f32.NEG_INFINITY
+        for p in seen[i] { if p.x > -fitter.finger { reach = std.f32.max(reach, fitter.along(bone, p)) } }
+        if reach == std.f32.NEG_INFINITY || !seen[i].any({ p => fitter.along(bone, p) > reach }) { continue }
+        let piece = layer_of(mut fitter.rig, "inner_$name")
+        let _ = layer_of(mut fitter.rig, armature.mirrored("inner_$name"))
+        pieces.push(Part { bone, layer: piece, skin: fitter.parts[i].skin.clone(), against: .Some(layer), is_piece: true, reach, rank: fitter.parts[i].rank })
+        fitter.parts[i].against = .Some(layer)
+        fitter.parts[i].reach = reach
+    }
+    for piece in move pieces { fitter.parts.push(piece) }
+    let order: Vec<u64> = []
+    for i in 0..fitter.parts.len() { if fitter.parts[i].rank == 0 { order.push(i) } }
+    order.reverse()
+    for rank in TRUNK..=LIMBS { for i in 0..fitter.parts.len() { if fitter.parts[i].rank == rank { order.push(i) } } }
+    let sorted: Vec<Part> = []
+    for i in order { sorted.push(fitter.parts[i].copied()) }
+    fitter.parts = move sorted
+}
+
+priv fn Part.copied(part: Part) -> Part { Part { bone: part.bone, layer: part.layer, skin: part.skin.clone(), against: part.against, is_piece: part.is_piece, reach: part.reach, rows: part.rows.clone(), rank: part.rank } }
+
+priv fn are_near(a: [math.Vec3], b: [math.Vec3], reach: f32) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let (low, high) = body_measure.bounds_of(b, reach)
+    for p in a {
+        if p.x < low.x || p.y < low.y || p.z < low.z || p.x > high.x || p.y > high.y || p.z > high.z { continue }
+        for q in b { if p.distance_sq(q) < reach * reach { return true } }
+    }
+    false
+}
+
+// The layers that the fit keeps apart. Two that already lie against each other in the drawing stay as they are.
+priv fn ShapeFitter.choose_pairs(mut fitter: ShapeFitter) {
+    let seen = [fitter.part_skin(part, fitter.body[0]) for part in fitter.parts]
+    let near: Vec<(u32, u32)> = []
+    let pairs: Vec<(u32, u32)> = []
+    for i in 0..fitter.parts.len() { for k in 0..=i { for across in [false, true] {
+        let (a, b) = (fitter.parts[i].layer, if across { fitter.twin_layer(fitter.parts[k].layer) } else { fitter.parts[k].layer })
+        if a == b { continue }
+        let other = if across { [armature.mirror_point(p) for p in seen[k]] } else { seen[k].clone() }
+        let touches = fitter.are_joined(a, fitter.parts[k].layer) && !(across && !fitter.is_middle(fitter.parts[i].bone) && !fitter.is_middle(fitter.parts[k].bone)) || are_near(seen[i], other, LEAST_STEP * 2.0)
+        if touches { near.push((a, b)) } else { pairs.push((a, b)) }
+    } } }
+    fitter.rig.collide = []
+    for (a, b) in pairs {
+        if near.any({ own => own.0 == a && own.1 == b || own.0 == b && own.1 == a }) { continue }
+        fitter.rig.collide.push((a, b))
+        fitter.rig.collide.push((fitter.twin_layer(a), fitter.twin_layer(b)))
+    }
+}
+
+priv fn ShapeFitter.twin_layer(fitter: ShapeFitter, layer: u32) -> u32 {
+    let name = armature.mirrored(fitter.rig.layers[layer.to_u64()])
+    (fitter.rig.layers.find_index({ known => known == name }) ?? layer.to_u64()).to_u32()
+}
+
+priv fn ShapeFitter.fit_parts(mut fitter: ShapeFitter) needs { std.tasks.Tasks } {
+    for i in 0..fitter.turns.len() { if fitter.turns[i] <= fitter.parts.len() { fitter.turns[i] = 0 } }
+    let limbs: Vec<u64> = []
+    for i in 0..fitter.parts.len() { if fitter.parts[i].rank == LIMBS { limbs.push(i) } else { fitter.place(i, fitter.fitted(fitter.parts[i])) } }
+    let found = std.tasks.par_map_dynamic(limbs, 1) { i => fitter.fitted(fitter.parts[i]) }
+    for i in 0..limbs.len() { fitter.place(limbs[i], found[i]) }
+}
+
+priv fn ShapeFitter.place(mut fitter: ShapeFitter, part: u64, found: [body_measure.Tapered]) {
+    if fitter.parts[part].rows.is_empty() { for _ in found {
+        let row = fitter.add_row(fitter.parts[part].bone, fitter.parts[part].layer)
+        fitter.parts[part].rows.push(row)
+        if !fitter.is_middle(fitter.parts[part].bone) {
+            let twin = fitter.add_row(fitter.rig.bones[fitter.parts[part].bone.to_u64()].mirror, fitter.twin_layer(fitter.parts[part].layer))
+            fitter.twins[row] = twin
+        }
+    } }
+    for k in 0..found.len() {
+        let row = fitter.parts[part].rows[k]
+        fitter.turns[row] = part + 1
+        fitter.put(row, found[k])
+    }
+}
+
+priv fn ShapeFitter.add_row(mut fitter: ShapeFitter, bone: u32, layer: u32) -> u64 {
+    fitter.rig.capsules.push(armature.Capsule { bone, layer, a: math.Vec3.ZERO, b: math.Vec3.ZERO, ra: 0.0, rb: 0.0 })
+    fitter.rig.shape_bones.push([bone])
+    fitter.turns.push(0)
+    fitter.twins.push(NO_ROW)
+    fitter.rig.capsules.len() - 1
+}
+
+priv fn ShapeFitter.put(mut fitter: ShapeFitter, row: u64, fit: body_measure.Tapered) {
+    fitter.rig.place_shape(row, fit)
+    let twin = fitter.twins[row]
+    if twin == NO_ROW { return }
+    fitter.turns[twin] = fitter.turns[row]
+    fitter.rig.place_shape(twin, fit.mirrored())
+}
+
+priv fn armature.Skeleton.owners(skeleton: armature.Skeleton, body: body_measure.SkinnedBody) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(body.points.len())
+    let loads = Vec.filled(skeleton.bones.len(), 0.0f32)
+    for i in 0..body.points.len() {
+        for load in mut loads { load = 0.0 }
+        for k in 0..4 { if body.shares[i][k] > 0.0 { skeleton.carry(body.bones[i][k], body.shares[i][k], mut loads) } }
+        let most = 0u64
+        for b in 0..loads.len() { if loads[b] > loads[most] { most = b } }
+        out.push(most.to_u32())
+    }
+    out
+}
+
+priv fn armature.Skeleton.carry(skeleton: armature.Skeleton, bone: u32, share: f32, mut loads: Vec<f32>) {
+    let own: view armature.Bone = skeleton.bones[bone.to_u64()]
+    if own.bend_of != armature.NONE {
+        skeleton.carry(own.bend_of, share * own.share, mut loads)
+        skeleton.carry(own.parent, share * (1.0 - own.share), mut loads)
+    } else if own.twist_of != armature.NONE { skeleton.carry(own.parent, share, mut loads) } else { loads[bone.to_u64()] += share }
+}
+
+// The drawn skin in another pose: each point goes with its bones.
+priv fn posed(body: body_measure.SkinnedBody, rig: armature.Skeleton, pose: armature.Pose) -> body_measure.SkinnedBody {
+    let out = body_measure.SkinnedBody { points: Vec.with_capacity(body.points.len()), bones: body.bones.clone(), shares: body.shares.clone(), triangles: body.triangles.clone() }
+    for i in 0..body.points.len() {
+        let (at, whole) = (math.Vec3.ZERO, 0.0f32)
+        for k in 0..4 { if body.shares[i][k] > 0.0 {
+            let bone = body.bones[i][k].to_u64()
+            at = at.add(pose.global[bone].point(body.points[i].sub(rig.bones[bone].rest)).scale(body.shares[i][k]))
+            whole += body.shares[i][k]
+        } }
+        out.points.push(if whole > 0.0 { at.scale(1.0 / whole) } else { body.points[i] })
+    }
+    out
+}
+
+priv fn ShapeFitter.stand_up(mut fitter: ShapeFitter, body: body_measure.SkinnedBody, move stand: armature.Pose) {
+    fitter.standing_skins = fitter.seen_skins(posed(body, fitter.rig, stand))
+    fitter.stand = move stand
+}
+
+priv fn ShapeFitter.seen_skins(fitter: ShapeFitter, body: body_measure.SkinnedBody) -> Vec<Vec<math.Vec3>> {
+    let samples = body_measure.sample_faces(body, fitter.rig.owners(body), LEAST_STEP * SAMPLES_PER_CELL)
+    let (low, high) = body_measure.bounds_of([p.at for p in samples], MARGIN)
+    let whole: Vec<body_measure.SkinField> = [body_measure.SkinField.new([p.at for p in samples], low, high, BODY_STEP, fitter.finger, [])]
+    let lies_against = [fitter.parts.any({ part => part.is_piece && !fitter.is_middle(part.bone) && (part.bone == own.to_u32() || fitter.rig.bones[part.bone.to_u64()].mirror == own.to_u32()) }) for own in 0..fitter.rig.bones.len()]
+    if !lies_against.any({ own => own }) {
+        let all: Vec<Vec<math.Vec3>> = [[] for _ in 0..fitter.rig.bones.len()]
+        for p in samples { if whole[0].is_seen(p.at) { all[p.bone.to_u64()].push(p.at) } }
+        return all
+    }
+    let (from, to) = body_measure.bounds_of([p.at for p in samples if lies_against[p.bone.to_u64()]], MARGIN)
+    let near = [p.at for p in samples if p.at.min(from) == from && p.at.max(to) == to]
+    let between = body_measure.SkinField.new(move near, from, to, BODY_STEP, fitter.thinnest, whole)
+    let out: Vec<Vec<math.Vec3>> = [[] for _ in 0..fitter.rig.bones.len()]
+    for p in samples { if (if lies_against[p.bone.to_u64()] { between.is_seen(p.at) } else { whole[0].is_seen(p.at) }) { out[p.bone.to_u64()].push(p.at) } }
+    out
+}
+
+priv fn ShapeFitter.to_rest(fitter: ShapeFitter, bone: u32, p: math.Vec3) -> math.Vec3 { fitter.rig.bones[bone.to_u64()].rest.add(fitter.stand.global[bone.to_u64()].inverse().point(p)) }
+
+priv fn ShapeFitter.to_stand(fitter: ShapeFitter, bone: u32, p: math.Vec3) -> math.Vec3 { fitter.stand.global[bone.to_u64()].point(p.sub(fitter.rig.bones[bone.to_u64()].rest)) }
+
+priv fn ShapeFitter.along(fitter: ShapeFitter, bone: u32, p: math.Vec3) -> f32 { p.sub(fitter.rig.bones[bone.to_u64()].rest).dot(fitter.rig.bones[bone.to_u64()].aim) }
+
+priv fn ShapeFitter.is_past_end(fitter: ShapeFitter, bone: u32, p: math.Vec3) -> bool { fitter.along(bone, p) > fitter.along(bone, fitter.rig.bones[bone.to_u64()].rest.add(fitter.rig.bones[bone.to_u64()].end)) }
+
+priv fn ShapeFitter.is_against(fitter: ShapeFitter, part: Part, bone: u32, p: math.Vec3) -> bool {
+    let .Some(other) = part.against else { return false }
+    if !fitter.is_middle(part.bone) { return fitter.along(bone, p) <= part.reach }
+    if fitter.is_past_end(bone, p) { return true }
+    for i in 0..fitter.rig.capsules.len() { if fitter.turns[i] > 0 && fitter.rig.capsules[i].layer == other && fitter.rig.shape_at(i).gap(p) < NEAR { return true } }
+    false
+}
+
+priv fn ShapeFitter.part_points(fitter: ShapeFitter, part: Part, stands: bool) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for bone in part.skin {
+        let mirror = fitter.rig.bones[bone.to_u64()].mirror
+        let points = if stands { [fitter.to_rest(part.bone, p) for p in fitter.standing_skins[bone.to_u64()]] } else { fitter.skins[bone.to_u64()].clone() }
+        if mirror != bone {
+            if stands { for p in fitter.standing_skins[mirror.to_u64()] { points.push(armature.mirror_point(fitter.to_rest(fitter.rig.bones[part.bone.to_u64()].mirror, p))) } } else { for p in fitter.skins[mirror.to_u64()] { points.push(armature.mirror_point(p)) } }
+        }
+        for p in points { if fitter.is_against(part, bone, p) == part.is_piece { out.push(p) } }
+    }
+    out
+}
+
+priv fn ShapeFitter.part_skin(fitter: ShapeFitter, part: Part, field: body_measure.SkinField) -> Vec<math.Vec3> {
+    let is_trunk = part.rank == TRUNK + 1 && !part.is_piece
+    let out: Vec<math.Vec3> = []
+    for stands in [false, true] {
+        let taken = Vec.filled(field.is_outside.len(), false)
+        for p in fitter.part_points(part, stands) {
+            let .Some(cell) = field.cell(p) else { continue }
+            if taken[cell] || !stands && !field.is_seen(p) { continue }
+            taken[cell] = true
+            if is_trunk && fitter.is_held(part.bone, p, 0.0, true, stands) { continue }
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn ShapeFitter.is_held(fitter: ShapeFitter, bone: u32, p: math.Vec3, gap: f32, by_trunk: bool, stands: bool) -> bool {
+    let place = if stands { fitter.to_stand(bone, p) } else { p }
+    for i in 0..fitter.rig.capsules.len() {
+        if fitter.turns[i] == 0 || by_trunk && !fitter.is_trunk(i) { continue }
+        if fitter.rig.shape_at(i).gap(if stands { fitter.to_rest(fitter.rig.capsules[i].bone, place) } else { p }) <= gap { return true }
+    }
+    false
+}
+
+priv fn ShapeFitter.is_trunk(fitter: ShapeFitter, row: u64) -> bool {
+    if fitter.turns[row] == 0 || fitter.turns[row] > fitter.parts.len() { return false }
+    let part: view Part = fitter.parts[fitter.turns[row] - 1]
+    !part.is_piece && (part.rank == TRUNK || part.rank == TRUNK + 1)
+}
+
+priv fn ShapeFitter.touches(fitter: ShapeFitter, shape: body_measure.Tapered, layer: u32) -> bool {
+    for i in 0..fitter.rig.capsules.len() { if fitter.turns[i] > 0 && fitter.rig.collides(fitter.rig.capsules[i].layer, layer) && shape.touch(fitter.rig.shape_at(i)).0 > REST_TOUCH { return true } }
+    false
+}
+
+priv fn ShapeFitter.joints(fitter: ShapeFitter, bone: u32, points: [math.Vec3]) -> Vec<body_measure.JointEnd> {
+    let own: view armature.Bone = fitter.rig.bones[bone.to_u64()]
+    if own.mirror == bone { return [] }
+    let out: Vec<body_measure.JointEnd> = []
+    for (at, way) in [(own.rest, own.aim.neg()), (own.rest.add(own.end), own.aim)] {
+        let (far, near) = (0.0f32, std.f32.INFINITY)
+        for p in points {
+            let long = p.distance(at)
+            near = std.f32.min(near, long)
+            if p.sub(at).dot(way) >= 0.0 { far = std.f32.max(far, long) }
+        }
+        out.push(body_measure.JointEnd { at, out: way, reach: if far > 0.0 { far } else { near } })
+    }
+    out
+}
+
+priv fn ShapeFitter.kept_apart(fitter: ShapeFitter, part: Part, skin: [math.Vec3]) -> Vec<body_measure.Tapered> {
+    let out: Vec<body_measure.Tapered> = []
+    for i in 0..fitter.rig.capsules.len() {
+        if fitter.turns[i] == 0 || !fitter.rig.collides(fitter.rig.capsules[i].layer, part.layer) { continue }
+        let other = fitter.rig.shape_at(i)
+        let gap = std.f32.INFINITY
+        for p in skin { gap = std.f32.min(gap, other.gap(p)) }
+        if gap > NEAR + fitter.finger * 2.0 { continue }
+        let room = std.f32.clamp(gap, 0.0, fitter.finger * 2.0)
+        out.push(body_measure.Tapered { ra: other.ra + room, rb: other.rb + room, ..other })
+    }
+    out
+}
+
+priv fn ShapeFitter.fitted(fitter: ShapeFitter, part: Part) -> Vec<body_measure.Tapered> {
+    let rig: view armature.Skeleton = fitter.rig
+    let own: view armature.Bone = rig.bones[part.bone.to_u64()]
+    let is_hand = rig.hands.any({ hand => rig.under(part.bone, hand.bone) })
+    let fields = if is_hand && fitter.hand.len() > 0 { fitter.hand.view_of() } else { fitter.body.view_of() }
+    let skin = fitter.part_skin(part, fields[0])
+    if skin.is_empty() { return [fitter.rig.shape_at(row) for row in part.rows] }
+    let (low, high) = body_measure.bounds_of(skin, 0.0)
+    let wide = high.sub(low)
+    let foot = rig.feet.find_index({ foot => foot.bone == part.bone && foot.toe != armature.NONE })
+    let is_beside = !fitter.is_middle(part.bone) && part.against.is_some()
+    let innermost = std.f32.NEG_INFINITY
+    for p in skin { innermost = std.f32.max(innermost, p.x) }
+    let stride = std.num.max(1u64, skin.len() / MOST_POINTS)
+    let rules = body_measure.FitRules {
+        points: [skin[i] for i in 0..skin.len() if i % stride == 0], step: std.f32.max(LEAST_STEP, std.f32.max(wide.x, std.f32.max(wide.y, wide.z)) / ROWS_PER_PART)
+        stands_out: if is_hand { HAND_5_DEPTH } else { GATE_14_SHARE * rig.height }, thinnest: fitter.thinnest, ground: rig.ground(), sole: SOLE_GIVES_PER_HEIGHT * rig.height
+        is_even: own.mirror == part.bone, side: if is_beside && part.is_piece { .Some(innermost) } else if is_beside { .Some(std.f32.max(innermost, -fitter.thinnest)) } else { .None }
+        toe_joint: if foot is .Some(at) { .Some(rig.bones[rig.feet[at].toe.to_u64()].rest) } else { .None }, joints: fitter.joints(part.bone, skin)
+        apart: fitter.kept_apart(part, skin)
+    }
+    let axes: Vec<math.Vec3> = [own.aim, own.flex, own.side]
+    if rig.is_foot(part.bone) { for axis in [math.Vec3.Z, math.Vec3.X, math.Vec3.Y] { axes.push(axis) } }
+    if part.rows.is_empty() { rules.enough(fields, axes, GATE_14_SHARE * rig.height) } else { rules.refined(fields, [rig.shape_at(row) for row in part.rows]) }
+}
+
+priv fn ShapeFitter.hold_the_rest(mut fitter: ShapeFitter) {
+    let ground = fitter.rig.ground()
+    let sole = SOLE_GIVES_PER_HEIGHT * fitter.rig.height
+    for stands in [false, true] { for i in 0..fitter.parts.len() {
+        let part = fitter.parts[i].copied()
+        for p in fitter.part_points(part, stands) { fitter.hold_point(part, p, stands, ground, sole) }
+    } }
+}
+
+priv fn ShapeFitter.hold_point(mut fitter: ShapeFitter, part: Part, p: math.Vec3, stands: bool, ground: f32, sole: f32) {
+    let limit = if p.y < ground + sole { sole } else { body_measure.PRECISION }
+    for row in part.rows { if fitter.rig.shape_at(row).gap(p) <= limit { return } }
+    if fitter.is_held(part.bone, p, body_measure.PRECISION, false, stands) || !stands && !(if fitter.hand.len() > 0 && fitter.hand[0].cell(p).is_some() { fitter.hand[0].is_seen(p) } else { fitter.body[0].is_seen(p) }) { return }
+    let least = std.f32.INFINITY
+    let best: Option<(u64, body_measure.Tapered)> = .None
+    for row in part.rows {
+        let was = fitter.rig.shape_at(row)
+        let gap = was.gap(p)
+        let share = was.nearest_share(p)
+        let line = was.b.sub(was.a)
+        let is_middle = fitter.rig.bones[part.bone.to_u64()].mirror == part.bone
+        let way = p.sub(was.a.lerp(was.b, share)).normalize_or_zero()
+        if is_middle { way.x = 0.0 }
+        let by = gap / (1.0 + way.length_sq())
+        let whole = (1.0 - share) * (1.0 - share) + share * share
+        let (from, to) = if is_middle && line.x != 0.0 { (by, by) } else { (by * (1.0 - share) / whole, by * share / whole) }
+        let grown = body_measure.Tapered { a: was.a.add(way.scale(from)), b: was.b.add(way.scale(to)), ra: was.ra + from, rb: was.rb + to }
+        if gap >= std.f32.min(least, fitter.thinnest) || std.f32.min(grown.a.y - grown.ra, grown.b.y - grown.rb) < ground - body_measure.PRECISION || fitter.touches(grown, fitter.rig.capsules[row].layer) { continue }
+        least = gap
+        best = .Some((row, grown))
+    }
+    if best is .Some(found) { fitter.put(found.0, found.1) }
+}
+
+priv fn ShapeFitter.part(mut fitter: ShapeFitter) {
+    for i in 0..fitter.rig.capsules.len() { for k in 0..i {
+        if fitter.turns[i] == 0 || fitter.turns[k] == 0 || !fitter.rig.collides(fitter.rig.capsules[i].layer, fitter.rig.capsules[k].layer) { continue }
+        let (depth, _, _) = fitter.rig.shape_at(i).touch(fitter.rig.shape_at(k))
+        if depth <= 0.0 { continue }
+        let later = if fitter.turns[i] > fitter.turns[k] { i } else { k }
+        let was = fitter.rig.shape_at(later)
+        fitter.rig.place_shape(later, body_measure.Tapered { ra: std.f32.max(was.ra - depth, fitter.thinnest), rb: std.f32.max(was.rb - depth, fitter.thinnest), ..was })
+    } }
+}
+
+priv fn ShapeFitter.wear(mut fitter: ShapeFitter, all: [DrawnGear]) {
+    for gear in all {
+        if gear.points.is_empty() { continue }
+        let own: view armature.Bone = fitter.rig.bones[gear.bone.to_u64()]
+        let axes: Vec<math.Vec3> = [longest_way(gear.points), own.aim, own.flex, own.side]
+        let (low, high) = body_measure.bounds_of(gear.points, HAND_MARGIN)
+        let wide = high.sub(low)
+        let fields = [body_measure.SkinField.new(gear.points.clone(), low, high, GEAR_STEP, fitter.thinnest, [])]
+        let seen = [p for p in gear.points if fields[0].is_seen(p)]
+        let stride = std.num.max(1u64, seen.len() / MOST_POINTS)
+        let rules = body_measure.FitRules {
+            points: [seen[k] for k in 0..seen.len() if k % stride == 0], step: std.f32.max(LEAST_STEP, std.f32.max(wide.x, std.f32.max(wide.y, wide.z)) / ROWS_PER_PART), stands_out: GATE_14_SHARE * fitter.rig.height
+            thinnest: fitter.thinnest, ground: fitter.rig.ground(), sole: 0.0, is_even: false, side: .None, toe_joint: .None, joints: [], apart: []
+        }
+        let layer = layer_of(mut fitter.rig, gear.name)
+        for fit in rules.enough(fields, axes, GATE_14_SHARE * fitter.rig.height) {
+            let row = fitter.add_row(gear.bone, layer)
+            fitter.turns[row] = fitter.parts.len() + 1
+            fitter.rig.place_shape(row, fit)
+        }
+    }
+}
+
+priv fn longest_way(points: [math.Vec3]) -> math.Vec3 {
+    let (from, to) = (points[0], points[0])
+    for p in points { if p.distance_sq(points[0]) > from.distance_sq(points[0]) { from = p } }
+    for p in points { if p.distance_sq(from) > to.distance_sq(from) { to = p } }
+    to.sub(from).normalize_or_zero()
+}
+
+priv fn armature.Skeleton.shape_at(skeleton: armature.Skeleton, shape: u64) -> body_measure.Tapered {
+    let own = skeleton.capsules[shape]
+    let rest = skeleton.bones[own.bone.to_u64()].rest
+    body_measure.Tapered { a: rest.add(own.a), b: rest.add(own.b), ra: own.ra, rb: own.rb }
+}
+
+priv fn armature.Skeleton.place_shape(mut skeleton: armature.Skeleton, shape: u64, fit: body_measure.Tapered) {
+    let was = skeleton.capsules[shape]
+    let own: view armature.Bone = skeleton.bones[was.bone.to_u64()]
+    let turned = fit.along(own.aim)
+    skeleton.capsules[shape] = armature.Capsule { a: turned.a.sub(own.rest), b: turned.b.sub(own.rest), ra: turned.ra, rb: turned.rb, ..was }
+}

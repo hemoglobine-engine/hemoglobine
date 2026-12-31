@@ -1,0 +1,603 @@
+namespace studio
+
+priv const RADIAN: f32 = 180.0 / std.f32.PI
+priv const DEGREE: f32 = std.f32.PI / 180.0
+priv const AGREES: f32 = 1.0e-4 // Plan 28 L2 and L7, radians
+priv const NEAR: f32 = 0.1 // Plan 28 A6, A7 and L3, degrees
+priv const PAST: f32 = 10.0 // Plan 28 L3, degrees past the end of a range
+priv const STEP: f32 = 5.0 // Plan 28 A6, degrees
+priv const REPLAY: f32 = 240.0 // Plan 28 L6, poses a second
+priv const NO_END: f32 = 1000.0 // Degrees. The hips turn without an end.
+
+// The averages of men from 20 to 44 years in the CDC study: docs/animation.md, "Where the joint ranges of the human come from".
+priv struct Source { bone: str, axis: u64, is_high: bool, degrees: f32 }
+priv fn sources() -> Vec<Source> {
+    [
+        Source { bone: "thigh", axis: 0, is_high: false, degrees: -17.4 }
+        Source { bone: "thigh", axis: 0, is_high: true, degrees: 130.4 }
+        Source { bone: "calf", axis: 0, is_high: true, degrees: 137.7 }
+        Source { bone: "foot", axis: 0, is_high: false, degrees: -54.6 }
+        Source { bone: "lowerarm", axis: 0, is_high: true, degrees: 144.6 }
+    ]
+}
+
+@derive(Copy) priv struct RigReport { faults: u64 }
+
+priv fn RigReport.line(mut report: RigReport, is_good: bool, text: str) needs { std.sys.Stdio } {
+    if !is_good { report.faults += 1 }
+    std.sys.Stdio.eprintln("${if is_good { "PASS" } else { "FAIL" }} $text")
+}
+
+priv fn degrees_text(radians: f32) -> str { "${std.f32.round(radians * RADIAN * 10.0) / 10.0}" }
+
+priv fn numbers_text(values: [f32]) -> str { std.text.join(["${value.to_f64()}" for value in values], ", ") }
+
+// The measured shapes, joints and soles of a rig for `tools/animation_editor`, in metres, so that its checks judge the shapes that the engine takes.
+fn write_shapes(rig: armature.Skeleton, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shapes = ["[\"${rig.bones[own.bone.to_u64()].name}\", \"${rig.layers[own.layer.to_u64()]}\", ${numbers_text([own.a.x, own.a.y, own.a.z, own.b.x, own.b.y, own.b.z, own.ra, own.rb])}]" for own in rig.capsules]
+    let joints = ["\"${bone.name}\": [${numbers_text([bone.rest.x, bone.rest.y, bone.rest.z])}]" for bone in rig.bones]
+    let soles: Vec<str> = []
+    for foot in rig.feet { for point in foot.points {
+        let site: view armature.Site = rig.sites[point.to_u64()]
+        soles.push("\"${site.name}\": [\"${rig.bones[site.bone.to_u64()].name}\", ${numbers_text([site.local.p.x, site.local.p.y, site.local.p.z])}]")
+    } }
+    std.sys.write_text(path, "{\"capsules\": [${std.text.join(shapes, ",\n")}],\n\"bones\": {${std.text.join(joints, ",\n")}},\n\"soles\": {${std.text.join(soles, ", ")}}}\n")?
+}
+
+// Prints the measured body, every joint with its ranges and their sources, the ranges beside those of the book, and the proof of the limits.
+fn print_joint_sheet(assets: str, creature: str, shapes: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let path = "$assets/skeletons/$creature.json"
+    let rig = armature.Skeleton.load(path)?
+    if shapes is .Some(file) { return write_shapes(rig, file)? }
+    let is_human = creature == clip_editor.HUMAN
+    if is_human { print_rig_sheet(assets)? }
+    let handles = rig.joint_handles()
+    std.sys.Stdio.eprintln("\nJOINT HANDLES of $creature: ${handles.len()}. Ranges in degrees, the end of each one with its source")
+    for handle in handles { std.sys.Stdio.eprintln("  ${handle.name}: ${handle.kind.name()}${range_texts(rig, handle, is_human)}${chain_text(rig, handle)}") }
+    std.sys.Stdio.eprintln("\nBONES of $creature: ${rig.bones.len()}")
+    for i in 0..rig.bones.len() { std.sys.Stdio.eprintln("  ${bone_text(rig, i, is_human)}") }
+    print_pairs(rig)
+    if is_human { print_range_comparison(rig, handles) }
+    std.sys.Stdio.eprintln("\nPROOF")
+    let report = RigReport { faults: 0 }
+    let data: armature.SkeletonData = data_tables.load(path)?
+    report.check_file(rig, data)
+    report.check_agreement(rig)
+    report.check_handles(rig, handles)
+    report.check_turns(rig, handles)
+    report.check_ends(rig, handles)
+    report.check_splits(rig, handles)
+    report.check_axes(rig, handles)
+    report.check_corners(rig, handles)
+    let built = if is_human { "$assets/animation/built" } else { "$assets/animation/$creature/built" }
+    if std.sys.Fs.exists(built)? { report.check_built(rig, built)? }
+    if report.faults > 0 { fail data_tables.make_error("${report.faults} faults in the rig sheet") }
+}
+
+// The pairs of layers of the body. Skeleton.pair_states of plan 28 (C1) prints here: one line per pair with `collide`, `adjacent` or `overlaps at rest`.
+priv fn pair_word(state: armature.PairKind) -> str { match state { .Collide => "collide", .Adjacent => "adjacent", .OverlapsAtRest => "overlaps at rest", .Missing => "MISSING" } }
+
+priv fn print_pairs(rig: armature.Skeleton) needs { std.sys.Stdio } {
+    let states = rig.pair_states()
+    std.sys.Stdio.eprintln("\nPAIRS of layers: ${states.len()}")
+    for kind in [armature.PairKind.Collide, .Adjacent, .OverlapsAtRest, .Missing] {
+        let own = [pair for pair in states if pair.state == kind]
+        std.sys.Stdio.eprintln("  ${pair_word(kind)}: ${own.len()}")
+        for pair in own {
+            let depth = std.f32.round(pair.depth_at_rest * 10000.0) / 10.0
+            let apart = if std.f32.is_finite(depth) { if depth > 0.0 { ", $depth mm deep at rest" } else { ", ${-depth} mm apart at rest" } } else { "" }
+            std.sys.Stdio.eprintln("    ${rig.layers[pair.a.to_u64()]} and ${rig.layers[pair.b.to_u64()]}$apart")
+        }
+    }
+}
+
+priv const AXIS_NAMES: [str; 3] = ["flex", "side", "twist"]
+
+priv fn axis_of(k: u64) -> armature.Axis { if k == 0 { .Flex } else if k == 1 { .Side } else { .Twist } }
+
+priv fn chain_text(rig: armature.Skeleton, handle: armature.JointHandle) -> str {
+    if handle.bones.len() < 2 { return "" }
+    let names = [rig.bones[bone.to_u64()].name.clone() for bone in handle.bones]
+    ". One handle for ${std.text.join(names, ", ")}. ${rig.bones[handle.bone.to_u64()].name} carries it"
+}
+
+priv fn range_texts(rig: armature.Skeleton, handle: armature.JointHandle, is_human: bool) -> str {
+    let out = ""
+    let rest = rig.rest_angles()
+    for axis in handle.axes(rig) {
+        let range = handle.range(rig, rest, axis)
+        for k in 0..3 { if axis_of(k) == axis {
+            out.push(", ${AXIS_NAMES[k]} ${end_text(rig, handle.bones, k, false, range.lo, is_human)} to ${end_text(rig, handle.bones, k, true, range.hi, is_human)}")
+        } }
+    }
+    out
+}
+
+priv fn end_text(rig: armature.Skeleton, bones: [u32], k: u64, is_high: bool, radians: f32, is_human: bool) -> str {
+    if (radians * RADIAN).abs() > NO_END { return "no end" }
+    "${degrees_text(radians)} (${if is_human && bones.len() == 1 && has_source(rig.bones[bones[0].to_u64()].name, k, is_high, radians * RADIAN) { "CDC" } else { "no source" }})"
+}
+
+priv fn has_source(bone: str, k: u64, is_high: bool, degrees: f32) -> bool {
+    sources().any({ source => (bone == "${source.bone}_l" || bone == "${source.bone}_r") && source.axis == k && source.is_high == is_high && (source.degrees - degrees).abs() < 0.01 })
+}
+
+priv fn bone_text(rig: armature.Skeleton, i: u64, is_human: bool) -> str {
+    let bone: view armature.Bone = rig.bones[i]
+    if bone.twist_of != armature.NONE { return "${bone.name}: ${bone.share} of the twist of ${rig.bones[bone.twist_of.to_u64()].name}" }
+    if bone.bend_of != armature.NONE { return "${bone.name}: ${bone.share} of the bend of ${rig.bones[bone.bend_of.to_u64()].name}" }
+    let out = "${bone.name}: ${rig.joint_kind(i).name()}"
+    for k in 0..3 { if bone.dofs[k] != armature.NONE {
+        let dof = rig.dofs[bone.dofs[k].to_u64()]
+        out.push(", ${AXIS_NAMES[k]} ${end_text(rig, [i.to_u32()], k, false, dof.lo, is_human)} to ${end_text(rig, [i.to_u32()], k, true, dof.hi, is_human)}")
+    } }
+    out
+}
+
+priv const NOTHING: f32 = -1.0
+
+// One end of a range, and what RIG-5 and the CDC study (chapter 04, notes/10-rigs-skinning.md "Joint limit table", S1, men) say about the motion.
+// `handles` may name several joints whose angles add up. `is_from_straight` adds the angle of the arm in the rest pose, because RIG-5 counts from a hanging arm.
+priv struct Motion { handles: str, axis: u64, is_high: bool, what: str, normal: [f32; 2], extreme: f32, cdc: f32, is_from_straight: bool }
+
+priv fn motion(handles: str, axis: u64, is_high: bool, what: str, normal: [f32; 2], extreme: f32, cdc: f32) -> Motion {
+    Motion { handles: handles.clone(), axis, is_high, what: what.clone(), normal, extreme, cdc, is_from_straight: false }
+}
+
+priv fn known_motions() -> Vec<Motion> {
+    let none = NOTHING
+    let out = [
+        motion("spine", 0, true, "trunk forward", [45.0, 50.0], none, none)
+        motion("spine", 0, false, "trunk back", [25.0, 25.0], none, none)
+        motion("spine", 1, true, "trunk to a side", [25.0, 25.0], none, none)
+        motion("spine", 2, true, "trunk turn", [30.0, 30.0], none, none)
+        motion("neck head", 0, true, "neck and head down", [40.0, 40.0], 69.0, none)
+        motion("neck head", 0, false, "neck and head up", [60.0, 60.0], 83.0, none)
+        motion("neck head", 1, true, "neck and head to a side", [35.0, 35.0], none, none)
+        motion("neck head", 2, true, "neck and head turn", [70.0, 70.0], none, none)
+        motion("upperarm_l", 0, true, "arm forward and up", [170.0, 170.0], 192.0, 169.0)
+        motion("upperarm_l", 0, false, "arm back", [50.0, 50.0], none, none)
+        Motion { is_from_straight: true, ..motion("upperarm_l", 1, true, "arm sideways and up, from a hanging arm", [170.0, 170.0], none, none) }
+        Motion { is_from_straight: true, ..motion("upperarm_l", 1, false, "arm across the body, from a hanging arm", [45.0, 45.0], none, none) }
+        motion("upperarm_l", 2, true, "upper arm turn in", [90.0, 90.0], none, none)
+        motion("upperarm_l", 2, false, "upper arm turn out", [90.0, 90.0], none, none)
+        motion("lowerarm_l", 0, true, "elbow flexion", [145.0, 150.0], 166.0, 145.0)
+        motion("lowerarm_l", 0, false, "elbow beyond straight", [0.0, 0.0], 22.0, 0.8)
+        motion("hand_l", 0, true, "wrist to the palm", [60.0, 80.0], none, none)
+        motion("hand_l", 0, false, "wrist to the back", [60.0, 70.0], none, none)
+        motion("hand_l", 1, true, "wrist to the thumb", [20.0, 20.0], none, none)
+        motion("hand_l", 1, false, "wrist to the little finger", [30.0, 30.0], none, none)
+        motion("hand_l", 2, true, "forearm roll, palm down", [80.0, 80.0], 108.0, 77.0)
+        motion("hand_l", 2, false, "forearm roll, palm up", [88.0, 88.0], 131.0, 85.0)
+        motion("thigh_l", 0, true, "hip flexion, knee bent", [130.0, 130.0], 159.0, 130.0)
+        motion("thigh_l", 0, false, "hip extension", [17.0, 17.0], 42.0, 17.0)
+        motion("thigh_l", 1, true, "hip out to the side", [40.0, 40.0], none, none)
+        motion("thigh_l", 1, false, "hip in", [20.0, 20.0], none, none)
+        motion("thigh_l", 2, true, "hip turn in", [40.0, 40.0], none, none)
+        motion("thigh_l", 2, false, "hip turn out", [45.0, 45.0], none, none)
+        motion("calf_l", 0, true, "knee flexion", [138.0, 142.0], 164.0, 138.0)
+        motion("calf_l", 0, false, "knee beyond straight", [0.0, 0.0], 19.0, 1.0)
+        motion("foot_l", 0, true, "ankle, toes up", [13.0, 13.0], 48.0, 13.0)
+        motion("foot_l", 0, false, "ankle, toes down", [55.0, 55.0], 90.0, 55.0)
+        motion("foot_l", 2, true, "foot rolls out", [15.0, 15.0], none, none)
+        motion("foot_l", 2, false, "foot rolls in", [35.0, 35.0], none, none)
+        motion("ball_l", 0, true, "big toe up", [65.0, 110.0], none, none)
+    ]
+    for finger in ["index", "middle", "ring", "pinky"] {
+        out.push(motion("${finger}_01_l", 0, true, "$finger, base joint, closing", [85.0, 85.0], none, none))
+        out.push(motion("${finger}_02_l", 0, true, "$finger, middle joint, closing", [95.0, 95.0], none, none))
+        out.push(motion("${finger}_03_l", 0, true, "$finger, last joint, closing", [83.0, 83.0], none, none))
+    }
+    out
+}
+
+priv fn number(x: f32) -> str { if x < 0.0 { "-" } else { "${std.f32.round(x * 10.0) / 10.0}" } }
+
+// Every range of the engine beside the book. Left and right are the same, so the left side stands for both.
+priv fn print_range_comparison(rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("\nRANGES beside the book, in degrees. RIG-5 of chapter 04, and the CDC study (S1, men from 20 to 44 years)")
+    std.sys.Stdio.eprintln("  joint | motion | engine | RIG-5 normal | RIG-5 extreme | CDC | source of the engine | result")
+    let rest = rig.rest_angles()
+    let motions = known_motions()
+    let arm = rig.find_bone("upperarm_l") ?? return
+    let out = std.f32.acos(std.f32.clamp(rig.bones[arm.to_u64()].direction().dot(math.Vec3.NEG_Y), -1.0, 1.0)) * RADIAN
+    let named: Vec<str> = []
+    for own in motions {
+        let sum: f32 = 0.0
+        let source = false
+        for name in own.handles.split(" ") {
+            let .Some(i) = armature.find_handle(handles, rig, name) else { continue }
+            let range = handles[i].range(rig, rest, axis_of(own.axis))
+            sum += if own.is_high { range.hi } else { -range.lo }
+            source = handles[i].bones.len() == 1 && has_source(handles[i].name, own.axis, own.is_high, (if own.is_high { range.hi } else { range.lo }) * RADIAN)
+            named.push("$name.${own.axis}.${own.is_high}")
+        }
+        let engine = sum * RADIAN + if !own.is_from_straight { 0.0 } else if own.is_high { out } else { -out }
+        let result = if own.extreme >= 0.0 && engine > own.extreme { "past the extreme by ${number(engine - own.extreme)}" }
+            else if engine > own.normal[1] + 0.5 { "past normal by ${number(engine - own.normal[1])}" }
+            else if engine < own.normal[0] - 0.5 { "short of normal by ${number(own.normal[0] - engine)}" } else { "normal" }
+        let normal = if own.normal[0] == own.normal[1] { number(own.normal[0]) } else { "${number(own.normal[0])} to ${number(own.normal[1])}" }
+        std.sys.Stdio.eprintln("  ${own.handles.replace(" ", " + ")} | ${own.what} | ${number(engine)} | $normal | ${number(own.extreme)} | ${number(own.cdc)} | ${if source { "CDC" } else { "no source" }} | $result")
+    }
+    for handle in handles {
+        if handle.name.ends_with("_r") { continue }
+        for axis in handle.axes(rig) { for k in 0..3 { if axis_of(k) == axis { for is_high in [false, true] {
+            // A middle joint goes as far to the right as to the left, so one line has both.
+            if named.contains("${handle.name}.$k.$is_high") || k > 0 && !is_high && named.contains("${handle.name}.$k.true") && !handle.name.ends_with("_l") { continue }
+            let range = handle.range(rig, rest, axis)
+            let end = (if is_high { range.hi } else { range.lo }) * RADIAN
+            std.sys.Stdio.eprintln("  ${handle.name} | ${AXIS_NAMES[k]} ${if is_high { "up to" } else { "down to" }} | ${if end.abs() > NO_END { "no end" } else { "${std.f32.round(end * 10.0) / 10.0}" }} | - | - | - | no source | no row in RIG-5")
+        } } } }
+    }
+    std.sys.Stdio.eprintln("  The upper arm rests ${number(out)} degrees out from a hanging arm. Its forward and back ranges count from there.")
+}
+
+// L2. The numbers of the skeleton in radians are those of its file.
+priv fn RigReport.check_file(mut report: RigReport, rig: armature.Skeleton, data: armature.SkeletonData) needs { std.sys.Stdio } {
+    let (same, all): (u64, u64) = (0, 0)
+    for bone in data.bones {
+        for name in [bone.name.clone(), armature.mirrored(bone.name)] {
+            let i = rig.find_bone(name) ?? continue
+            let ranges: [view Vec<f32>; 3] = [bone.flex, bone.side, bone.twist]
+            for k in 0..3 {
+                let dof = rig.bones[i.to_u64()].dofs[k]
+                if ranges[k].len() != 2 && dof == armature.NONE { continue }
+                all += 2
+                if ranges[k].len() != 2 || dof == armature.NONE { continue }
+                let own = rig.dofs[dof.to_u64()]
+                for pair in [(own.lo, ranges[k][0]), (own.hi, ranges[k][1])] { if (pair.0 * RADIAN - pair.1).abs() <= 1.0e-6 * std.f32.max(1.0, pair.1.abs()) * 4.0 { same += 1 } }
+            }
+            if name == armature.mirrored(name) { break }
+        }
+    }
+    report.line(same == all, "L2: $same of $all ends of ranges are equal to the file")
+}
+
+priv fn angle_between(a: math.Vec3, b: math.Vec3) -> f32 { std.f32.atan2(a.cross(b).length(), a.dot(b)) }
+
+priv fn turn_between(a: math.Quat, b: math.Quat) -> f32 { armature.to_rotation_vector(a.mul(b.conjugate())).length() }
+
+// L2. The limits on angles (pose.blood) and those on rotations (joint_range.blood) give the same rotation.
+priv fn RigReport.check_agreement(mut report: RigReport, rig: armature.Skeleton) needs { std.sys.Stdio } {
+    let (count, past_half, illegal): (u64, u64, u64) = (0, 0, 0)
+    let worst: f32 = 0.0
+    let where = ""
+    for i in 0..rig.bones.len() {
+        if rig.joint_kind(i) == .Fixed { continue }
+        let bone: view armature.Bone = rig.bones[i]
+        let grid: [Vec<f32>; 3] = [[0.0], [0.0], [0.0]]
+        for k in 0..3 { if bone.dofs[k] != armature.NONE {
+            let dof = rig.dofs[bone.dofs[k].to_u64()]
+            // A rotation cannot tell a turn without an end from the same turn a round later.
+            let end = std.f32.PI - DEGREE
+            grid[k] = if dof.hi > std.f32.PI { [-end, 0.0, end] } else { [dof.lo - DEGREE, dof.lo, 0.5 * (dof.lo + dof.hi), dof.hi, dof.hi + DEGREE] }
+        } }
+        let range = rig.bone_range(i)
+        let wish = rig.rest_angles()
+        for f in grid[0] { for s in grid[1] { for t in grid[2] {
+            let values = [f, s, t]
+            for k in 0..3 { if bone.dofs[k] != armature.NONE { wish[bone.dofs[k].to_u64()] = values[k] } }
+            let own = wish.clone()
+            rig.clamp_bone(mut own, i)
+            let limited = range.limited(math.Quat.IDENTITY, bone.turn(wish))
+            count += 1
+            if range.excess(math.Quat.IDENTITY, limited) > AGREES || range.excess(math.Quat.IDENTITY, bone.turn(own)) > AGREES { illegal += 1 }
+            // Such a swing is the same rotation as a shorter one to the other side, so a rotation comes back at the other end of the range.
+            if std.f32.hypot(f, s) >= std.f32.PI {
+                past_half += 1
+                continue
+            }
+            let gap = turn_between(limited, bone.turn(own))
+            if gap > worst {
+                worst = gap
+                where = " at ${bone.name} flex ${degrees_text(f)} side ${degrees_text(s)} twist ${degrees_text(t)}"
+            }
+        } } }
+    }
+    report.line(worst <= AGREES && illegal == 0, "L2: pose.blood and joint_range.blood on $count wishes: largest difference $worst rad$where, $illegal results outside of the range. $past_half wishes swing by more than half a turn, which a rotation cannot say. For them only the range counts")
+}
+
+// A2
+priv fn RigReport.check_handles(mut report: RigReport, rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    let ranged: u64 = 0
+    for bone in rig.bones { if bone.twist_of == armature.NONE && bone.bend_of == armature.NONE && bone.dofs.any({ d => d != armature.NONE }) { ranged += 1 } }
+    let held: u64 = 0
+    let counts: [u64; 4] = [0; 4]
+    let is_good = true
+    for i in 0..handles.len() {
+        held += handles[i].bones.len()
+        match handles[i].kind { .Hinge => { counts[0] += 1 }, .Cone => { counts[1] += 1 }, .ConeTwist => { counts[2] += 1 }, .Fixed => { counts[3] += 1 } }
+        for bone in handles[i].bones { if armature.find_handle(handles, rig, rig.bones[bone.to_u64()].name) != .Some(i) { is_good = false } }
+        if armature.find_handle(handles, rig, handles[i].name) != .Some(i) { is_good = false }
+    }
+    report.line(is_good && held == ranged && counts[3] == 0, "A2: ${handles.len()} handles hold $held of $ranged bones with a range: ${counts[0]} hinges, ${counts[1]} cones, ${counts[2]} cones with twist")
+}
+
+// All joints at a share of their upper end, inside of their cones. The hips stand.
+priv fn posed(rig: armature.Skeleton, share: f32) -> Vec<f32> {
+    let angles = rig.rest_angles()
+    for d in 3..rig.dofs.len() { if rig.dofs[d].bone != 0 { angles[d] = share * rig.dofs[d].hi } }
+    rig.clamp(mut angles)
+    angles
+}
+
+// What the pose shows, not what the angles say.
+priv fn shown_angles(rig: armature.Skeleton, angles: [f32]) -> Vec<f32> {
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    rig.angles_of(pose)
+}
+
+// A6. A turn of 5 degrees about one axis of the joint, from the middle of its range.
+priv fn RigReport.check_turns(mut report: RigReport, rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    let (count, short): (u64, u64) = (0, 0)
+    let (own, other): (f32, f32) = (0.0, 0.0)
+    for share in [0.0f32, 0.3] { for handle in handles { for axis in handle.axes(rig) { for by in [STEP, -STEP] {
+        let start = posed(rig, share)
+        let open = handle.range(rig, start, axis)
+        let to_middle = (if open.hi * RADIAN > NO_END { 0.0 } else { 0.5 * (open.lo + open.hi) }) - handle.value(rig, start, axis)
+        handle.turn(rig, mut start, axis, to_middle)
+        let angles = start.clone()
+        handle.turn(rig, mut angles, axis, by * DEGREE)
+        let (before, after) = (shown_angles(rig, start), shown_angles(rig, angles))
+        let half = 0.5 * (open.hi - open.lo) * RADIAN
+        let wish = std.f32.min(STEP, half) * std.f32.copysign(1.0, by)
+        count += 1
+        if half < STEP { short += 1 }
+        for k in handle.axes(rig) {
+            let change = (handle.value(rig, after, k) - handle.value(rig, before, k)) * RADIAN
+            if k == axis { own = std.f32.max(own, (change - wish).abs()) } else { other = std.f32.max(other, change.abs()) }
+        }
+    } } } }
+    report.line(own <= NEAR && other <= NEAR, "A6: $count turns by 5 degrees: the axis is off by $own degrees at most, the other axes of the joint by $other. $short of them end at a range that is narrower")
+}
+
+// L3 and L4
+priv fn RigReport.check_ends(mut report: RigReport, rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    let (count, cones): (u64, u64) = (0, 0)
+    let (worst, share): (f32, f32) = (0.0, 0.0)
+    for handle in handles { for axis in handle.axes(rig) { for is_high in [true, false] {
+        let angles = rig.rest_angles()
+        let open = handle.range(rig, angles, axis)
+        let end = if is_high { open.hi } else { open.lo }
+        if (end * RADIAN).abs() > NO_END { continue }
+        let past = end - handle.value(rig, angles, axis) + PAST * DEGREE * if is_high { 1.0 } else { -1.0 }
+        handle.turn(rig, mut angles, axis, past)
+        let seen = handle.value(rig, shown_angles(rig, angles), axis)
+        count += 1
+        worst = std.f32.max(worst, (seen - end).abs() * RADIAN)
+        if axis == .Twist || handle.kind != .Cone && handle.kind != .ConeTwist { continue }
+        let across: armature.Axis = if axis == .Flex { .Side } else { .Flex }
+        for part in [0.5f32, 1.0] { for by in [-1.0f32, 1.0] {
+            let angles = rig.rest_angles()
+            let first = handle.range(rig, angles, across)
+            handle.turn(rig, mut angles, across, part * if by > 0.0 { first.hi } else { first.lo })
+            handle.turn(rig, mut angles, axis, 2.0 * end)
+            let seen = shown_angles(rig, angles)
+            cones += 1
+            for bone in handle.bones { share = std.f32.max(share, std.f32.max(rig.swing_share(angles, rig.bones[bone.to_u64()]), rig.swing_share(seen, rig.bones[bone.to_u64()]))) }
+        } }
+    } } }
+    report.line(worst <= NEAR, "L3: $count turns to 10 degrees past an end stop $worst degrees from the end at most")
+    report.line(share <= 1.0 + 1.0e-5, "L4: $cones drives of both axes to their ends: (flex/limit)² + (side/limit)² reaches ${share * share}")
+    for name in ["foot_l", "calf_l", "lowerarm_l", "spine"] {
+        let .Some(i) = armature.find_handle(handles, rig, name) else { continue }
+        let found: Vec<str> = []
+        for axis in handles[i].axes(rig) { for by in [-1.0f32, 1.0] {
+            let angles = rig.rest_angles()
+            handles[i].turn(rig, mut angles, axis, by * std.f32.PI)
+            found.push(degrees_text(handles[i].value(rig, shown_angles(rig, angles), axis)))
+        } }
+        std.sys.Stdio.eprintln("     ${handles[i].name} stops at ${std.text.join(found, ", ")}")
+    }
+}
+
+// A bone of the handle is at the end of a range or on the edge of its cone.
+priv fn is_at_end(handle: armature.JointHandle, rig: armature.Skeleton, angles: [f32]) -> bool {
+    for index in handle.bones {
+        let bone: view armature.Bone = rig.bones[index.to_u64()]
+        if rig.swing_share(angles, bone) >= 1.0 - AGREES { return true }
+        for d in bone.dofs { if d != armature.NONE {
+            let (dof, x) = (rig.dofs[d.to_u64()], angles[d.to_u64()])
+            if x >= dof.hi - AGREES || x <= dof.lo + AGREES { return true }
+        } }
+    }
+    false
+}
+
+priv fn last_bone(handle: armature.JointHandle) -> u64 { handle.bones[handle.bones.len() - 1].to_u64() }
+
+// A7. Turns by 5 degrees about the axes of the world from a bent body, then turns that go far past every range.
+priv fn RigReport.check_splits(mut report: RigReport, rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    let (balls, hinges, cones, far, stopped): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let is_early = false
+    let (ball, hinge, named, share, excess): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    let start = posed(rig, 0.2)
+    let pose = rig.rest_pose()
+    rig.apply(start, mut pose)
+    let next = pose.clone()
+    for handle in handles { for line in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        for by in [STEP, -STEP] {
+            let split = handle.split_turn(rig, pose, line, by * DEGREE)
+            let angles = start.clone()
+            handle.turn_split(rig, mut angles, split)
+            rig.apply(angles, mut next)
+            let last = last_bone(handle)
+            let made = armature.to_rotation_vector(next.global[last].q.mul(pose.global[last].q.conjugate()))
+            let wish = line.scale(by * DEGREE)
+            let left = turn_between(math.Quat.from_axis_angle(line, by * DEGREE).mul(pose.global[last].q), next.global[last].q)
+            if handle.axes(rig).len() == 3 {
+                balls += 1
+                if split.rest.abs() * RADIAN <= NEAR { ball = std.f32.max(ball, made.distance(wish) * RADIAN) } else {
+                    stopped += 1
+                    if !is_at_end(handle, rig, angles) { is_early = true }
+                }
+            } else if handle.kind == .Hinge {
+                hinges += 1
+                let own = handle.axis_in_world(rig, pose, handle.axes(rig)[0])
+                let (axis, now) = (handle.axes(rig)[0], handle.value(rig, start, handle.axes(rig)[0]))
+                let open = handle.range(rig, start, axis)
+                hinge = std.f32.max(hinge, made.distance(own.scale(std.f32.clamp(now + own.dot(wish), open.lo, open.hi) - now)) * RADIAN)
+            } else { cones += 1 }
+            named = std.f32.max(named, (split.rest.abs() - left).abs() * RADIAN)
+        }
+        if handle.bone == 0 { continue }
+        for by in [300.0f32, -300.0] {
+            let angles = start.clone()
+            handle.turn_split(rig, mut angles, handle.split_turn(rig, pose, line, by * DEGREE))
+            far += 1
+            for bone in handle.bones { share = std.f32.max(share, rig.swing_share(angles, rig.bones[bone.to_u64()])) }
+            for d in 3..rig.dofs.len() { excess = std.f32.max(excess, std.f32.max(angles[d] - rig.dofs[d].hi, rig.dofs[d].lo - angles[d]) * RADIAN) }
+        }
+    } }
+    report.line(ball <= NEAR && !is_early, "A7: $balls turns of balls by 5 degrees about X, Y and Z of the world: off by $ball degrees at most. $stopped of them end at a range${if is_early { ", and one stops before it" } else { "" }}")
+    report.line(hinge <= NEAR, "A7: $hinges turns of hinges make only the part about their own axis: off by $hinge degrees at most")
+    report.line(named <= NEAR, "A7: the rest that the split names differs from the turn that is missing by $named degrees at most, also for $cones turns of joints with two axes")
+    report.line(excess <= 1.0e-3 && share <= 1.0 + 1.0e-5, "A7: $far turns by 300 degrees stay in the ranges: $excess degrees outside, ${share * share} of the cone")
+}
+
+// The axes of the rings against the turn that the pose really makes, a hundredth of a degree to each side.
+priv fn RigReport.check_axes(mut report: RigReport, rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    let count: u64 = 0
+    let (exact, at_rest, bent, chain): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let against: Vec<str> = []
+    let (low, high) = (rig.rest_pose(), rig.rest_pose())
+    for share in [0.0f32, 0.3, 0.6] {
+        let start = posed(rig, share)
+        let pose = rig.rest_pose()
+        rig.apply(start, mut pose)
+        for handle in handles {
+            let frame = handle.frame(rig, pose)
+            for axis in handle.axes(rig) {
+                let step = 0.5 * DEGREE
+                let (a, b) = (start.clone(), start.clone())
+                handle.turn(rig, mut a, axis, -step)
+                handle.turn(rig, mut b, axis, step)
+                rig.apply(a, mut low)
+                rig.apply(b, mut high)
+                let last = last_bone(handle)
+                let turned = armature.to_rotation_vector(high.global[last].q.mul(low.global[last].q.conjugate()))
+                let own = handle.axis_in_world(rig, pose, axis)
+                count += 1
+                if turned.length() > 0.2 * step { exact = std.f32.max(exact, angle_between(own, turned) * RADIAN) }
+                let drawn = frame.turn(if axis == .Flex { math.Vec3.X } else if axis == .Side { math.Vec3.Y } else { math.Vec3.Z })
+                if share == 0.0 && axis == .Twist && drawn.dot(own) < 0.0 {
+                    against.push(handle.name.clone())
+                    drawn = drawn.neg()
+                }
+                let off = angle_between(drawn, own) * RADIAN
+                if handle.kind == .Hinge { bent = std.f32.max(bent, off) }
+                if share == 0.0 { if handle.bones.len() == 1 { at_rest = std.f32.max(at_rest, off) } else { chain = std.f32.max(chain, off) } }
+            }
+        }
+    }
+    report.line(exact <= NEAR, "A6: $count axes of axis_in_world are off from the measured turn by $exact degrees at most")
+    report.line(at_rest <= NEAR && bent <= NEAR, "A6: the frame is off from them by $at_rest degrees at rest, by $bent for the hinges of a bent body, and by $chain for the chains at rest, whose bones do not lie in one line. Z points against the twist at ${if against.len() == 0 { "no joint" } else { std.text.join(against, ", ") }}")
+}
+
+// How far a pose is outside of the ranges, in radians. The hips are free in the world, so they do not count.
+priv fn pose_excess(rig: armature.Skeleton, pose: armature.Pose) -> f32 {
+    let worst: f32 = 0.0
+    for i in 1..rig.bones.len() { if rig.joint_kind(i) != .Fixed { worst = std.f32.max(worst, rig.bone_range(i).excess(math.Quat.IDENTITY, pose.local[i])) } }
+    worst
+}
+
+priv fn pose_gap(a: armature.Pose, b: armature.Pose) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..a.global.len() { worst = std.f32.max(worst, turn_between(a.global[i].q, b.global[i].q)) }
+    worst
+}
+
+// L6 and L7. Clips of two keys at opposite corners of the cone of every joint: legal ones, then the same ones a third too large.
+priv fn RigReport.check_corners(mut report: RigReport, rig: armature.Skeleton, handles: [armature.JointHandle]) needs { std.sys.Stdio } {
+    let pose = rig.rest_pose()
+    let game = rig.rest_pose()
+    let raw_pose = rig.rest_pose()
+    let raw = rig.rest_angles()
+    for scale in [1.0f32, 1.3] {
+        let (count, times): (u64, u64) = (0, 0)
+        let (untreated, shown, gap): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        for handle in handles {
+            if handle.axes(rig).len() < 2 || handle.bone == 0 { continue }
+            let corner = std.f32.sqrt(0.5) * scale
+            for way in [1.0f32, -1.0] {
+                let keys = [rig.rest_angles(), rig.rest_angles()]
+                for n in 0..2 { for bone in handle.bones { for k in 0..3 { if rig.bones[bone.to_u64()].dofs[k] != armature.NONE {
+                    let d = rig.bones[bone.to_u64()].dofs[k].to_u64()
+                    let is_high = (n == 0) != (k == 1 && way < 0.0)
+                    keys[n][d] = (if is_high { rig.dofs[d].hi } else { rig.dofs[d].lo }) * if k == 2 { scale } else { corner }
+                } } } }
+                if scale == 1.0 { for n in 0..2 { rig.clamp(mut keys[n]) } }
+                let clip = two_keys(rig, keys[0], keys[1])
+                count += 1
+                for i in 0..241 {
+                    let time = i.to_f32() / REPLAY
+                    clip.pose_at(rig, time, mut pose)
+                    clip.sample(time, mut raw)
+                    rig.apply(raw, mut raw_pose)
+                    untreated = std.f32.max(untreated, pose_excess(rig, raw_pose))
+                    shown = std.f32.max(shown, pose_excess(rig, pose))
+                    times += 1
+                }
+                for i in 0..100 {
+                    let time = i.to_f32() / 99.0
+                    clip.pose_at(rig, time, mut pose)
+                    clip.local_pose(rig, time, 1.0, mut game)
+                    gap = std.f32.max(gap, pose_gap(pose, game))
+                }
+            }
+        }
+        let what = if scale == 1.0 { "legal keys at opposite corners" } else { "keys 30 percent past opposite corners" }
+        report.line(shown <= AGREES, "L6: $count clips of two $what, $times poses at 240 a second: $shown rad outside. The raw data is $untreated rad outside")
+        report.line(gap <= AGREES, "L7: the preview and the game differ by $gap rad at most at 100 times of each of these clips")
+    }
+}
+
+priv fn two_keys(rig: armature.Skeleton, a: [f32], b: [f32]) -> animation.Clip {
+    let angles: Vec<f32> = []
+    for list in [a, b] { for x in list { angles.push(x) } }
+    animation.Clip { name: "corners", skeleton: rig.name.clone(), loops: false, step: 1.0, width: rig.dofs.len(), count: 2, angles: move angles, roots: [animation.Root {}, animation.Root {}], events: [], contacts: [], held: [] }
+}
+
+// L6, L7 and R6. The limits change no bit of a built clip that is legal.
+priv fn RigReport.check_built(mut report: RigReport, rig: armature.Skeleton, folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let (clips, poses, touched): (u64, u64, u64) = (0, 0, 0)
+    let (moved, outside, gap): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let where = ""
+    let pose = rig.rest_pose()
+    let game = rig.rest_pose()
+    let raw = rig.rest_angles()
+    let limited = rig.rest_angles()
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(".clip") { continue }
+        let clip = clip_editor.load_built_clip("$folder/${entry.name}")?
+        if clip.width != rig.dofs.len() { continue }
+        clips += 1
+        for i in 0..std.f32.floor(clip.duration() * REPLAY).to_u64() + 1 {
+            let time = i.to_f32() / REPLAY
+            clip.sample(time, mut raw)
+            clip.local_angles(rig, time, 1.0, mut limited)
+            poses += 1
+            let change: f32 = 0.0
+            let same = true
+            for d in 0..raw.len() {
+                if std.f32.to_bits(raw[d]) != std.f32.to_bits(limited[d]) { same = false }
+                change = std.f32.max(change, (raw[d] - limited[d]).abs())
+            }
+            if !same { touched += 1 }
+            if change > moved {
+                moved = change
+                where = " in ${entry.name}"
+            }
+        }
+        for i in 0..100 {
+            let time = clip.duration() * i.to_f32() / 99.0
+            clip.pose_with_root(rig, time, animation.Root {}, mut pose)
+            clip.local_pose(rig, time, 1.0, mut game)
+            gap = std.f32.max(gap, pose_gap(pose, game))
+            outside = std.f32.max(outside, pose_excess(rig, pose))
+        }
+    }
+    report.line(outside <= AGREES && gap <= AGREES, "L7: $clips built clips at 100 times each: the preview and the game differ by $gap rad at most, and $outside rad are outside of a range")
+    std.sys.Stdio.eprintln("     The limits touch $touched of $poses poses at 240 a second, by $moved rad at most$where")
+}
