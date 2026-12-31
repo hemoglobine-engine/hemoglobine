@@ -25,6 +25,12 @@ float4 cut_glass_fs(GlassV in) : SV_Target { return cut_light(glass_fs(in), cuto
 float4 cut_material_light_fs(MaterialLightVertex in, bool is_behind : SV_IsFrontFace) : SV_Target { return cut_light(material_light_fs(in, is_behind), cutout_share(in.at, in.flags)); }
 
 [shader("fragment")]
+float4 cut_glow_alone_fs(EmissionVertex in) : SV_Target { return cut_light(glow_alone_fs(in), cutout_share(in.at, in.flags)); }
+
+[shader("fragment")]
+float4 cut_material_glow_alone_fs(MaterialLightVertex in) : SV_Target { return cut_light(material_glow_alone_fs(in), cutout_share(in.at, in.flags)); }
+
+[shader("fragment")]
 float4 cut_blended_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV_Target { return cut_light(blended_material_fs(in, is_behind), cutout_share(in.at, in.flags)); }
 
 [shader("fragment")]

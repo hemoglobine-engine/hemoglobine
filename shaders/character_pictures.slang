@@ -68,3 +68,14 @@ SurfaceOutput character_picture_fs(PictureVertex in) {
     if (is_cut_out(color.a)) discard;
     return out;
 }
+
+// Same lighting and output range as character_lit_fs. Keep the skin vertex
+// shader and its palette, UV selection and material bindings on both paths.
+[shader("fragment")]
+float4 character_picture_lit_fs(PictureVertex in) : SV_Target {
+    float4 color = base_color(in.uv, in.color);
+    float sun = saturate(dot(normalize(in.normal), view.sun.xyz));
+    float3 lit = saturate(color.rgb * lerp(skin_light.x, 1.0, sun) + in.glow * emission_of(in.uv));
+    if (is_cut_out(color.a)) discard;
+    return float4(skin_light.y > 0 ? lit * skin_light.y : to_srgb(lit), 1);
+}

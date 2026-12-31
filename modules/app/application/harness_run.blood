@@ -14,7 +14,10 @@ priv const ANSWERED_WITH_FACTS: [str; 6] = ["describe", "find", "pick", "texts",
 
 priv struct CheckJob { ticket: harness.Ticket, checks: Vec<inspection.Check>, seen: Vec<Option<inspection.CheckResult>> }
 
-priv struct RunJob { ticket: harness.Ticket, left: u64, played: u64 = 0, until: Vec<inspection.Check> = [], is_fast: bool = false, holds_after: bool = false, started: u64 }
+priv struct RunJob {
+    ticket: harness.Ticket, left: u64 = 0, played: u64 = 0, until: Vec<inspection.Check> = [], is_fast: bool = false, holds_after: bool = false, started: u64
+    steps_left: Option<u64> = .None, skipped_steps: bool = false
+}
 
 priv struct ScriptJob { ticket: harness.Ticket, script: replay.Script, answer: str }
 
@@ -211,6 +214,17 @@ priv fn HarnessRun.has_work(run: HarnessRun) -> bool {
 
 priv fn App.set_pace(mut app: App, run: HarnessRun) {
     let step = app.step_clock.step_nanoseconds()
+    app.link.fixed_steps = .None
+    for job in run.runs {
+        if job.steps_left is .Some(left) {
+            let limit = app.link.fixed_steps ?? std.num.min(FAST_STEPS, app.step_clock.max_steps)
+            app.link.fixed_steps = .Some(std.num.min(left, limit))
+        }
+    }
+    if app.link.fixed_steps is .Some(count) {
+        app.link.pace = .Exact(count * step)
+        return
+    }
     if run.runs.any({ job => job.is_fast }) {
         let time = step * FAST_STEPS
         for job in run.runs { time = std.num.min(time, std.num.max(job.left, step)) }
@@ -286,8 +300,15 @@ priv fn App.start_command(mut app: App, mut run: HarnessRun, move command: harne
         }
         "step" => match command.decode<StepArguments>() {
             .Ok(arguments) => {
-                run.runs.push(RunJob { ticket, left: arguments.steps * app.step_clock.step_nanoseconds(), is_fast: true, holds_after: true, started: now })
-                return
+                if arguments.steps == 0 {
+                    run.is_held = true
+                    .Ok(std.json.encode(RunAnswer { reached: true, game_seconds: 0.0, real_seconds: 0.0, results: [] }))
+                } else if app.step_clock.max_steps == 0 || arguments.steps > (std.u64.MAX - app.link.clock_time()) / app.step_clock.step_nanoseconds() {
+                    .Err("The clock cannot advance that many fixed steps.")
+                } else {
+                    run.runs.push(RunJob { ticket, steps_left: .Some(arguments.steps), holds_after: true, started: now })
+                    return
+                }
             }
             .Err(reason) => .Err(reason)
         }
@@ -579,16 +600,22 @@ priv fn App.finish_runs(mut app: App, mut run: HarnessRun, facts: inspection.Che
     let waiting: Vec<RunJob> = []
     let jobs = std.mem.take(mut run.runs)
     for job in move jobs {
-        job.left -= std.num.min(app.link.last_delta, job.left)
+        if job.steps_left is .Some(left) {
+            // Paused menus still receive the requested frame time. Report
+            // any suppressed simulation ticks instead of waiting forever.
+            let sent = app.link.fixed_steps ?? 0
+            if app.steps.count < sent { job.skipped_steps = true }
+            job.steps_left = .Some(left - sent)
+        } else { job.left -= std.num.min(app.link.last_delta, job.left) }
         job.played += app.link.last_delta
         let results: Vec<NamedCheckResult> = [named_result(check.evaluate(app.renderer, app.link.labels, facts)) for check in job.until]
         let is_reached = results.len() > 0 && !results.any({ result => !result.passed })
-        if !is_reached && job.left > 0 {
+        if !is_reached && (job.left > 0 || (job.steps_left ?? 0) > 0) {
             waiting.push(move job)
             continue
         }
         run.is_held = job.holds_after
-        let answer = RunAnswer { reached: is_reached || results.len() == 0, game_seconds: job.played.to_f64() * 1.0e-9, real_seconds: (now - job.started).to_f64() * 1.0e-9, results: results.clone() }
+        let answer = RunAnswer { reached: !job.skipped_steps && (is_reached || results.len() == 0), game_seconds: job.played.to_f64() * 1.0e-9, real_seconds: (now - job.started).to_f64() * 1.0e-9, results: results.clone() }
         run.server.answer(job.ticket, std.json.encode(answer))
     }
     run.runs = move waiting

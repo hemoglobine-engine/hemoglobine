@@ -53,7 +53,7 @@ static const float GLOW_SHARE_SHOWN = 0.25;
     float3 glow = glow_picture[place].rgb;
     if (is_sky) return kind == DEBUG_VIEW_GLOW ? to_srgb(glow * GLOW_SHARE_SHOWN) : float3(kind == DEBUG_VIEW_SUN_SHADOW ? 1.0 : 0.0);
     SurfacePoint surface = read_surface(float2(place) + 0.5, depth);
-    if (kind == DEBUG_VIEW_GLOW) return to_srgb((glow + surface.color * surface.glow * settings.glow_strength) * GLOW_SHARE_SHOWN);
+    if (kind == DEBUG_VIEW_GLOW) return to_srgb((glow + (surface.color * surface.glow + surface.emission) * settings.glow_strength) * GLOW_SHARE_SHOWN);
     if (kind == DEBUG_VIEW_DIRECTION) return surface.normal * 0.5 + 0.5;
     if (kind == DEBUG_VIEW_BASE_COLOR) return to_srgb(surface.color);
     if (kind == DEBUG_VIEW_METAL) return float3(surface.metallic);

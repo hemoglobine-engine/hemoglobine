@@ -30,7 +30,7 @@ struct Geometry { vertices: platform.Buffer, indices: platform.Buffer }
 priv struct PicturedSkin { set: model_renderer.MaterialSet, plain_count: u64, ranges: Vec<PictureRange> }
 
 // A released model has no geometry, and nothing draws it.
-struct Model { geometry: Option<Geometry>, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], pictured: Vec<PicturedSkin> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64, layers: Vec<SkinLayer> = [] }
+struct Model { generation: u64 = 1, geometry: Option<Geometry>, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], pictured: Vec<PicturedSkin> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64, layers: Vec<SkinLayer> = [] }
 
 @derive(Copy) priv struct CullEntry { lod_key: u32, min: math.Vec3, max: math.Vec3, distance: f32, hidden_parts: u32, is_visible: bool, casts_shadow: bool, is_moving: bool, owner_id: u32 }
 
@@ -179,6 +179,7 @@ priv fn Renderer.place_skin(mut renderer: Renderer, gpu: platform.Gpu, skin: cha
 fn Renderer.place_model(mut renderer: Renderer, move model: Model, replace: Option<u64>) -> u64 needs { platform.Rt } {
     let place: Option<u64> = if replace is .Some(i) { .Some(i) } else { renderer.spare.try_pop() }
     if place is .Some(i) {
+        model.generation = renderer.models[i].generation + 1
         renderer.models[i].free()
         renderer.models[i] = move model
         return i
@@ -193,8 +194,16 @@ pub fn Renderer.add(mut renderer: Renderer, gpu: platform.Gpu, made: character_m
 }
 
 pub fn Renderer.replace(mut renderer: Renderer, gpu: platform.Gpu, model: u64, made: character_mesh.Character) needs { platform.Rt } {
+    let generation = renderer.models[model].generation + 1
     renderer.models[model].free()
     renderer.models[model] = Model.new(gpu, made)
+    renderer.models[model].generation = generation
+}
+
+// A captured pose can only be drawn with the geometry and maps it was made for.
+pub fn Renderer.generation(renderer: Renderer, model: u64) -> u64 {
+    if model >= renderer.models.len() || renderer.models[model].geometry.is_none() { return 0 }
+    renderer.models[model].generation
 }
 
 // The next import can take the place of the model, so no instance may name it any more.
@@ -417,7 +426,10 @@ pub fn Renderer.upload(mut renderer: Renderer) needs { platform.Rt } {
 }
 
 // For `draw_lit` into a picture of this format.
-pub fn lit_pipeline(gpu: platform.Gpu, shaders: shader_library.Shaders, format: platform.PixelFormat) -> platform.Pipeline needs { platform.Rt } fails { platform.GpuError } {
+pub fn lit_pipeline(gpu: platform.Gpu, shaders: shader_library.Shaders, format: platform.PixelFormat, pictured: bool = false) -> platform.Pipeline needs { platform.Rt } fails { platform.GpuError } {
+    if pictured {
+        return gpu.create_pipeline(shaders.library("character_pictures")?, platform.PipelineDescriptor { vertex_function: "character_picture_vs", fragment_function: "character_picture_lit_fs", color_formats: [format], depth_format: .Some(.Depth32F) })?
+    }
     gpu.create_pipeline(shaders.library("character_renderer")?, platform.PipelineDescriptor { vertex_function: "character_vs", fragment_function: "character_lit_fs", color_formats: [format], depth_format: .Some(.Depth32F) })?
 }
 
@@ -428,14 +440,19 @@ pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera
 }
 
 // The finished colours in one step. The caller has bound the view and the light for the fragment shader.
-pub fn Renderer.draw_lit(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline) needs { platform.Rt } { renderer.draw_with(pass, view, list, pipeline, .Back, true) }
+pub fn Renderer.draw_lit(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, pictured: Option<platform.Pipeline> = .None) needs { platform.Rt } {
+    renderer.draw_with(pass, view, list, pipeline, .Back, true, false, pictured)
+}
 
-priv fn Renderer.draw_with(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, cull_mode: platform.CullMode, all_models: bool, materials: bool = false) needs { platform.Rt } {
+@derive(Copy) struct PicturePass { plain: platform.Pipeline, pictured: platform.Pipeline }
+
+priv fn Renderer.draw_with(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, cull_mode: platform.CullMode, all_models: bool, materials: bool = false, pictured: Option<platform.Pipeline> = .None) needs { platform.Rt } {
     if renderer.is_empty_list(list) { return }
     pass.set_pipeline(pipeline)
     pass.set_depth_state(renderer.depth_state)
     pass.set_cull_mode(cull_mode)
-    renderer.draw_list(pass, view, list, all_models, materials)
+    let pictures: Option<PicturePass> = if materials || pictured.is_some() { .Some(PicturePass { plain: pipeline, pictured: pictured ?? renderer.picture_pipeline }) } else { .None }
+    renderer.draw_list(pass, view, list, all_models, materials, pictures)
 }
 
 // One of the two mask passes of a scan. The caller has bound the depth of the scene to the texture slot 0 and, for the shapes, the fronts to slot 1. `output_size` is the size of the targets in pixels and 1 divided by each.
@@ -454,7 +471,7 @@ fn Renderer.first_draw_call(renderer: Renderer, list: u64) -> u64 { if list > 0 
 
 priv fn Renderer.is_empty_list(renderer: Renderer, list: u64) -> bool { renderer.first_draw_call(list) == renderer.list_ends[list] }
 
-priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, all_models: bool, materials: bool = false) needs { platform.Rt } {
+priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, all_models: bool, materials: bool = false, pictures: Option<PicturePass> = .None) needs { platform.Rt } {
     pass.set_vertex_data(0, view.constants)
     pass.set_vertex_buffer(INSTANCE_SLOT, renderer.instance_buffers.current_buffer(), 0)
     pass.set_vertex_buffer(COLOR_SLOT, renderer.color_buffers.current_buffer(), 0)
@@ -466,21 +483,21 @@ priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: 
         let .Some(geometry) = renderer.models[model].geometry else { continue }
         pass.set_vertex_buffer(VERTEX_SLOT, geometry.vertices, call.vertex_offset)
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), call.first_instance * 4)
-        if !materials || renderer.models[model].pictured.is_empty() { pass.draw_indexed(geometry.indices, call.first_index, call.index_count, call.instance_count) }
-        else { renderer.draw_pictured(pass, view, model, geometry.indices, call.instance_count) }
+        if pictures is .Some(pipelines) && !renderer.models[model].pictured.is_empty() { renderer.draw_pictured(pass, view, model, geometry.indices, call.instance_count, pipelines) }
+        else { pass.draw_indexed(geometry.indices, call.first_index, call.index_count, call.instance_count) }
     }
 }
 
 // An imported skin is one part in one level, so its ranges cover the whole draw. The points and bones are bound already, and the pipeline afterwards is the one from before.
-priv fn Renderer.draw_pictured(renderer: Renderer, pass: platform.RenderPass, view: camera.View, model: u64, indices: platform.Buffer, instance_count: u64) needs { platform.Rt } {
+priv fn Renderer.draw_pictured(renderer: Renderer, pass: platform.RenderPass, view: camera.View, model: u64, indices: platform.Buffer, instance_count: u64, pipelines: PicturePass) needs { platform.Rt } {
     let own: view PicturedSkin = renderer.models[model].pictured[0]
     if own.plain_count > 0 { pass.draw_indexed(indices, 0, own.plain_count, instance_count) }
-    pass.set_pipeline(renderer.picture_pipeline)
+    pass.set_pipeline(pipelines.pictured)
     pass.set_fragment_data(0, view.constants)
     own.set.bind_points(pass)
     for range in own.ranges {
         own.set.bind(renderer.kit, pass, range.material)
         pass.draw_indexed(indices, range.first_index, range.index_count, instance_count)
     }
-    pass.set_pipeline(renderer.material_pipeline)
+    pass.set_pipeline(pipelines.plain)
 }

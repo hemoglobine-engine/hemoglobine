@@ -34,6 +34,7 @@ pub struct SongPlayer {
     priv is_second_try: bool = false
     // The frame of the clock of the sound in which the song was started.
     priv start_frame: u64 = 0
+    priv last_motion_frame: u64 = 0
     priv next_seek: f64 = 0.0
     priv seeks: u64 = 0
 }
@@ -45,12 +46,14 @@ pub fn SongPlayer.report(song: SongPlayer) -> SongReport {
     SongReport { state: song.state, path: song.path.clone(), seconds: song.seconds, position: song.position, duration: song.duration, volume: song.volume, seeks: song.seeks }
 }
 
-// After a file reload a song that could not play gets another chance.
-pub fn SongPlayer.retry(mut song: SongPlayer) { if song.state == .Failed { song.path = "" } }
+// Invalidate the file on replacement, including a cached duration after EOF.
+// The next follow closes the old voice and opens the file at the current time.
+pub fn SongPlayer.retry(mut song: SongPlayer) { song.path = "" }
 
 // Call it once in each frame, with nothing when no song plays. It writes a file that cannot play into the log once.
 pub fn App.follow_song(mut app: App, mut song: SongPlayer, cue: Option<SongCue>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let is_missing = if cue is .Some(wanted) { wanted.path != song.path && !((try { std.sys.Fs.exists(wanted.path)? }).ok() ?? false) } else { false }
+    let changed = if cue is .Some(wanted) { wanted.path != song.path } else { false }
+    let is_missing = if changed && cue is .Some(wanted) { !((try { std.sys.Fs.exists(wanted.path)? }).ok() ?? false) } else { false }
     let is_paused = app.is_paused()
     let now = app.frame_time.total_seconds
     let can_play = !is_missing
@@ -68,9 +71,13 @@ pub fn App.follow_song(mut app: App, mut song: SongPlayer, cue: Option<SongCue>)
     }
     if is_missing {
         song.path = wanted.path.clone()
+        song.repeats = wanted.repeats
         song.state = .Failed
     }
-    if app.audio.is_none() { song.path = wanted.path.clone() }
+    if app.audio.is_none() && changed && !is_missing {
+        song.path = wanted.path.clone()
+        song.state = .Silent
+    }
     if !can_play { app.log.write(.Error, if is_missing { "The song ${wanted.path} is missing" } else { "Cannot play the song ${wanted.path}" }) }
 }
 
@@ -84,7 +91,7 @@ priv fn SongPlayer.stop(mut song: SongPlayer, mut player: game_audio.Player) {
 }
 
 priv fn SongPlayer.open(mut song: SongPlayer, mut player: game_audio.Player, place: f64) {
-    player.hold_stream(song.stream, song.path, place, song.repeats)
+    player.hold_stream(song.stream, song.path, place, song.repeats, true)
     song.position = place
     song.state = .Opening
 }
@@ -102,14 +109,17 @@ pub fn SongPlayer.follow(mut song: SongPlayer, mut player: game_audio.Player, cu
         song.stop(mut player)
         return true
     }
+    let frame = player.sound_frame()
     if wanted.path != song.path || wanted.repeats != song.repeats {
         song.stop(mut player)
         song.path = wanted.path.clone()
         song.repeats = wanted.repeats
         song.seconds = wanted.seconds
+        song.last_motion_frame = frame
     }
     if song.state == .Failed { return true }
     let stands = wanted.seconds == song.seconds
+    if !stands { song.last_motion_frame = frame }
     let has_jumped = wanted.seconds < song.seconds || wanted.seconds > song.seconds + 2.0 * SYNC_LIMIT
     song.seconds = wanted.seconds
     song.volume = std.f32.clamp(wanted.volume, 0.0, 1.0)
@@ -123,23 +133,23 @@ pub fn SongPlayer.follow(mut song: SongPlayer, mut player: game_audio.Player, cu
     if status.duration > 0.0 { song.duration = status.duration }
     let place = std.f64.max(wanted.seconds, 0.0)
     if song.repeats && song.duration > 0.0 { place -= std.f64.floor(place / song.duration) * song.duration }
-    // The song may come to its end a little before the clock, and must not begin again for the rest.
-    let is_over = !song.repeats && song.duration > 0.0 && place > song.duration - std.f64.min(2.0 * SYNC_LIMIT, 0.5 * song.duration)
+    let is_over = !song.repeats && song.duration > 0.0 && place >= song.duration
+    // Never restart a naturally finished voice for a few remaining frames.
+    // A fresh start or a rewind into the tail still plays the requested audio.
+    let ended_early = status.state == .Finished && !song.repeats && !has_jumped &&
+        place > song.duration - std.f64.min(2.0 * SYNC_LIMIT, 0.5 * song.duration)
+    if is_over || ended_early {
+        if status.state == .Playing || status.state == .Opening { player.stop_stream(song.stream) }
+        song.state = .Finished
+        song.position = song.duration
+        return true
+    }
     match status.state {
         .Idle | .Finished | .Failed => {
-            if is_over {
-                song.state = .Finished
-                song.position = song.duration
-            } else { song.open(mut player, place) }
+            song.open(mut player, place)
         }
         .Opening => {
             if !player.is_stream_ready(song.stream) { return true }
-            if is_over {
-                player.stop_stream(song.stream)
-                song.state = .Finished
-                song.position = song.duration
-                return true
-            }
             let lead = song.distance(status.position, place)
             // Without its duration a song that repeats opened at the wrong place, and a save can come while the file opens.
             if lead < -SYNC_LIMIT || lead > LONGEST_LEAD && !song.is_second_try {
@@ -152,7 +162,7 @@ pub fn SongPlayer.follow(mut song: SongPlayer, mut player: game_audio.Player, cu
                 song.state = .Paused
                 return true
             }
-            song.start_frame = player.sound_frame()
+            song.start_frame = frame
             if player.start_stream_from(song.stream, status.position + lead) {
                 song.state = .Playing
                 song.is_second_try = false
@@ -160,9 +170,12 @@ pub fn SongPlayer.follow(mut song: SongPlayer, mut player: game_audio.Player, cu
         }
         .Playing => {
             // Until the mixer has made a block, the place is still that of the opened file.
-            let has_begun = player.sound_frame() > song.start_frame
+            let has_begun = frame > song.start_frame
             let now_at = player.stream_place(song.stream)
-            let is_off = has_begun && !is_over && std.f64.abs(song.distance(now_at, place)) > SYNC_LIMIT
+            // The shortest distance around a short loop may never exceed the
+            // drift limit. The mixer still advances while the harness holds time.
+            let held = stands && !is_paused && frame >= song.last_motion_frame + (SYNC_LIMIT * game_audio.SAMPLE_RATE.to_f64()).to_u64()
+            let is_off = has_begun && (std.f64.abs(song.distance(now_at, place)) > SYNC_LIMIT || held && song.state != .Paused)
             let rests = is_paused || stands && (song.state == .Paused || is_off)
             if rests {
                 // An order before the first block finds no voice, so it comes again until the place stays.

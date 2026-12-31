@@ -83,7 +83,7 @@ If a running game stops answering after an edit was sent, the JSON refusal repor
 - **Any number at once.** Many agents and the editor use one game, and one agent uses many games.
 - **A look is not seen by the player.** It is an extra frame without time in it, with a camera of its own.
 - **An answer is measured.** `check` counts the pixels of an object that are really visible, by drawing it alone and comparing the depth with the scene.
-- **Time is free.** `run` plays a minute of a small game in about two seconds. The rules of the game take the same fixed steps as in play.
+- **Time is free.** `run` plays a minute of a small game in about two seconds. The rules of the game take the same fixed steps as in play. The `step` command counts fixed ticks directly, including during slow motion and hit stop, then holds the clock. Zero ticks just holds. A paused menu still receives the requested time and the reply reports `reached=false` if gameplay ticks were suppressed.
 
 ## The editor
 
@@ -359,7 +359,7 @@ The `weather` reply includes `gust_active` throughout the crossing and `gust_m_s
 
 ### Look of the water
 
-Send `water_look` to a game with water to read the style and every value that all its water shares. Send `set_water_look` with `{"style":"Realistic"}` to choose a whole set, and with single values such as `{"darkening":2}` to change the present one. Both in one call start from the style. The reply is the whole new look. A value outside of its range, an unknown field or an unknown style refuses the command, and the water stays as it is. An empty object returns to the saved look. The change is for the picture only: a person keeps a look under **All water** when **Water** is chosen in **Terrain**. See [Water styles](guide/water.md#water-styles) for the values.
+Send `water_look` to a game with water to read the style and every value that all its water shares. Send `set_water_look` with `{"style":"Realistic"}` to choose a whole set, and with single values such as `{"darkening":2}` to change the present one. Both in one call start from the style. The reply is the whole new look. A value outside of its range, an unknown field or an unknown style refuses the command, and the water stays as it is. An empty object returns to the saved look. A successful file reload or level switch also resets this override. An active Terrain panel draft keeps control of its preview. The change is for the picture only: a person keeps a look under **All water** when **Water** is chosen in **Terrain**. See [Water styles](guide/water.md#water-styles) for the values.
 
 ## Claude Code or Codex in Terminal
 

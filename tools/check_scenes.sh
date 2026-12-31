@@ -15,8 +15,7 @@ is_hook=
 for argument in "$@"; do [ "$argument" = --hook ] && is_hook=1; done
 if [ -n "$is_hook" ]; then
 	input=$(</dev/stdin)
-	# Most edits have nothing to do with levels, and they should not wait for a build.
-	case $input in *.json* | *.prefab* | *.body* | *Stop* | *SubagentHandback*) ;; *) exit 0 ;; esac
+	# Let the native hook inspect the parsed file path, including linked assets.
 fi
 
 give_up() {

@@ -246,6 +246,7 @@ let _ = app.begin_scene(scene_view.camera)
 - `return_duration` blends back to the camera of the game at the end. With 0 it is a cut.
 - The game draws the darkness and the bars. `bar_height` is a part of the height of the picture.
 - `skip` gives all events that are left, in their order, with `is_skipped`. Change the world for each event, but show texts and play sounds only when it is not skipped.
+- `restore` returns to the saved time and event cursor. It discards any events still waiting in the player. Apply events with `take_events` before saving if the game state must include their effects.
 - At each of `confirm_times` the time stands still until `confirm`. A camera that moves at that moment stops too, so end the shot before it.
 - Shots, fades, events and confirm times stand in the order of time and within `duration`. The program stops in `play` when they do not.
 - `aim_item` and `aim_offset` of a viewpoint follow an item of the level. Pass its present place in the `targets` of `Player.view`. Without it the camera aims at `target`.
