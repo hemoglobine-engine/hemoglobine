@@ -5,7 +5,9 @@ pub struct ChoiceText { pub text: str, pub skill: str = "", pub difficulty: u64 
 @derive(Eq) pub struct Action { pub name: str, pub args: Vec<str> = [] }
 pub enum FlagChange { Set(str, f64), Add(str, f64), Call(Action) }
 pub struct ChoiceOption { pub choice_index: u64, pub text: str, pub skill: str, pub difficulty: u64 }
-@derive(Copy) pub struct CheckResult { pub roll: u64, pub bonus: i64, pub difficulty: u64, pub succeeded: bool }
+@derive(Copy) pub struct CheckResult { pub roll: u64, pub dice: (u64, u64), pub bonus: i64, pub difficulty: u64, pub succeeded: bool }
+// Where a spoken line stands: a node of the running conversation, or one of `Story.interjections`.
+@derive(Copy, Eq) pub enum LineSource { Node(u64), Interjection(u64) }
 pub struct ValueChange { pub name: str, pub old_value: f64, pub new_value: f64 }
 pub enum StoryEvent { Line(SpokenLine), ValueChanged(ValueChange), Choices(Vec<ChoiceOption>), Ended }
 
@@ -21,7 +23,10 @@ pub struct Story {
     priv calls: Vec<Action> = []
     pub memory: Memory
     pub player: u64 = 0
-    priv conversation_index: u64 = 0
+    // A line that offers no choice stops the story too. `next_event` then gives `Choices` with an empty list until `skip_choices`.
+    pub waits_after_lines: bool = false
+    pub conversation_index: u64 = 0
+    pub last_line: Option<LineSource> = .None
     priv session: Option<Session> = .None
     priv pending_changes: Vec<FlagChange> = []
     priv pending_line: Option<SpokenLine> = .None
@@ -137,13 +142,14 @@ pub fn check_aside(text: str, id: str) -> Option<str> {
 // Games using next_event take the calls in file order after each event, including Ended.
 pub fn Story.take_actions(mut story: Story) -> Vec<Action> { std.mem.take(mut story.calls) }
 
-priv fn Memory.current_value<V: interfaces.ValueSource<str>>(memory: Memory, name: str, player: u64, game_values: V) -> f64 { game_values.find_value(player, name) ?? memory.flag(name) }
+pub fn Memory.current_value<V: interfaces.ValueSource<str>>(memory: Memory, name: str, player: u64, game_values: V) -> f64 { game_values.find_value(player, name) ?? memory.flag(name) }
 
 pub fn Story.start<V: interfaces.ValueSource<str>>(mut story: Story, id: str, game_values: V) -> bool {
     for i in 0..story.conversations.len() {
         if story.conversations[i].id != id { continue }
         story.conversation_index = i
         story.pending_line = .None
+        story.last_line = .None
         story.session = .Some(story.conversations[i].start { name => story.memory.current_value(name, story.player, game_values) })
         story.memory.record_start(id)
         return true
@@ -151,7 +157,8 @@ pub fn Story.start<V: interfaces.ValueSource<str>>(mut story: Story, id: str, ga
     false
 }
 
-priv fn Story.apply_pending_change<V: interfaces.ValueSource<str>>(mut story: Story, game_values: V) -> Option<ValueChange> {
+// `next_event` applies the changes itself. A game that must act on the calls of a choice before the next line applies them first.
+pub fn Story.apply_pending_change<V: interfaces.ValueSource<str>>(mut story: Story, game_values: V) -> Option<ValueChange> {
     while story.pending_changes.len() > 0 {
         let change = story.pending_changes.remove(0) catch { std.NotFound { .. } => return .None }
         let (name, amount, is_added) = match move change {
@@ -179,10 +186,12 @@ pub fn Story.next_event<V: interfaces.ValueSource<str>>(mut story: Story, game_v
         let turn = run.advance(story.conversations[story.conversation_index], story.interjections, { name => story.memory.current_value(name, story.player, game_values) })
         match turn {
             .Line(i) => {
+                story.last_line = .Some(.Node(i))
                 story.pending_line = .Some(story.conversations[story.conversation_index].nodes[i].line.clone())
                 story.pending_changes = story.conversations[story.conversation_index].nodes[i].actions.clone()
             }
             .Interjection(k) => {
+                story.last_line = .Some(.Interjection(k))
                 story.pending_line = .Some(story.interjections[k].line.clone())
                 story.pending_changes = story.interjections[k].actions.clone()
             }
@@ -195,7 +204,7 @@ pub fn Story.next_event<V: interfaces.ValueSource<str>>(mut story: Story, game_v
                     let pick = story.conversations[story.conversation_index].nodes[run.node].choices[i].content.clone()
                     offers.push(ChoiceOption { choice_index: i, text: pick.text, skill: pick.skill, difficulty: pick.difficulty })
                 }
-                if offers.len() > 0 {
+                if offers.len() > 0 || story.waits_after_lines {
                     story.session = .Some(move run)
                     return .Choices(move offers)
                 }
@@ -215,11 +224,12 @@ pub fn Story.choose<V: interfaces.ValueSource<str>>(mut story: Story, i: u64, ga
     if says.difficulty > 0 {
         let check = "${story.conversations[story.conversation_index].id}/${story.conversations[story.conversation_index].nodes[run.node].id}/$i"
         let stream = story.memory.check_rng(check)
-        let dice = 2 + (stream.next() * 6.0).to_u64() + (stream.next() * 6.0).to_u64()
+        let dice = (1 + (stream.next() * 6.0).to_u64(), 1 + (stream.next() * 6.0).to_u64())
+        let roll = dice.0 + dice.1
         let bonus = story.memory.current_value(says.skill, story.player, game_values).to_i64()
-        won = dice.to_i64() + bonus >= says.difficulty.to_i64()
+        won = roll.to_i64() + bonus >= says.difficulty.to_i64()
         story.memory.record_check(check, won)
-        out = .Some(CheckResult { roll: dice, bonus, difficulty: says.difficulty, succeeded: won })
+        out = .Some(CheckResult { roll, dice, bonus, difficulty: says.difficulty, succeeded: won })
     }
     if won { story.pending_changes = story.conversations[story.conversation_index].nodes[run.node].choices[i].actions.clone() }
     else if story.conversations[story.conversation_index].nodes[run.node].choices[i].on_fail is .Some(loss) { story.pending_changes = loss.actions.clone() }
@@ -227,3 +237,12 @@ pub fn Story.choose<V: interfaces.ValueSource<str>>(mut story: Story, i: u64, ga
     story.session = .Some(move run)
     out
 }
+
+pub fn Story.skip_choices<V: interfaces.ValueSource<str>>(mut story: Story, game_values: V) {
+    let .Some(run) = story.session.take() else { return }
+    run.skip_choices(story.conversations[story.conversation_index]) { name => story.memory.current_value(name, story.player, game_values) }
+    story.session = .Some(move run)
+}
+
+// True when the line has choices or leads nowhere, so that no plain line follows it.
+pub fn Story.is_last_line(story: Story) -> bool { if story.session is .Some(run) { run.is_last_node(story.conversations[story.conversation_index]) } else { true } }
