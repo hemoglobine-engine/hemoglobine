@@ -1303,7 +1303,7 @@ These budgets are starting values with no measured performance guarantee. A new 
 
 ```blood
 let graphics = settings.GraphicsOptions { first_id: own.len(), offered: [.FullScreen, .FullScreenHeight, .WindowHeight, .RenderScale, .Quality, .Shadows, .Antialiasing] }
-for definition in graphics.definitions(settings.Graphics { full_screen: true }) { own.push(definition) }
+graphics.add_definitions(mut own, settings.Graphics { full_screen: true })
 let player = settings.Settings.new(move own)
 ```
 
