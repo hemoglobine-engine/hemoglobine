@@ -1326,7 +1326,7 @@ The render scale is the smaller one of the player's scale and the scale in the b
 
 `menus.graphics_rows` makes the rows for an `OptionsMenu`. The game draws them and names them. Give a `.Stepped` event to `menus.step_graphics`, and show `menus.graphics_words` in a stepper.
 
-A game with a renderer of its own calls `app.apply_graphics` too, and reads the values: `app.render_scale()` for its view, and from `let quality = app.renderer.graphics_quality()` the step of a channel with `quality.resolve(quality.fog)` and `quality.shadow_step()`, its numbers with `.budget()`, and `quality.texture_bias()`. `FocusedSun.resize` and `LampAtlas.resize` take the new side of the shadow maps.
+A game with a renderer of its own calls `app.apply_graphics` too, and reads the values: `app.render_scale()` for its view, and from `let quality = app.renderer.graphics_quality()` the step of a channel with `quality.resolve(quality.fog)` and `quality.shadow_step()`, its numbers with `.budget()`, and `quality.texture_bias()`. `FocusedSun.resize` takes the new side of the sun maps, and `LampAtlas.set_budget` that of the lamps, how many of them cast shadows and the comparisons for the edge. A budget also holds `particle_share`, `lamp_share` and `lamp_samples` for the weather and the lamps of such a game. They have no source.
 
 Its picture gets every kind of antialiasing from `flat_renderer.PictureSmoothing`. Make it with `PictureSmoothing.new(gpu, app.shaders.library("flat_renderer"), .Bgra8)`, call `begin_frame` with `quality.antialiasing` before the view goes into a pass, and `end_frame` after the last pass.
 

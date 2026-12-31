@@ -25,11 +25,12 @@
     constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
     float2 cell_position = float2(fmod(cell, LIGHT_SHADOW_CELLS.x), floor(cell / LIGHT_SHADOW_CELLS.x));
     float step = max(lamps.uv_texel, 0.018 / (distance * light.shadow_tan_half)), visibility = 0;
-    for (int i = 0; i < 16; i++) {
-        float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step;
+    int along = int(lamps.samples_along);
+    for (int i = 0; i < along * along; i++) {
+        float2 sample_offset = (float2(i % along, i / along) - 0.5 * (along - 1)) * (step * 4 / along);
         visibility += shadow_map.sample_compare(shadow_sampler, (cell_position + clamp(uv + sample_offset, lamps.uv_texel, 1 - lamps.uv_texel)) / LIGHT_SHADOW_CELLS, reference_depth);
     }
-    return visibility / 16;
+    return visibility / (along * along);
 }
 
 static inline float lamp_attenuation(constant LightData& light, float3 from_light, float distance) {
