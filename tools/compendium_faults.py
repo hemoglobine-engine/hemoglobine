@@ -154,14 +154,18 @@ def plant_clip(source, skeleton, out, capsules, studio):
         copy = plant.copy_of(clean)
         kind, names, at, value = fault(copy)
         path = plant.write(copy, out, f"plan28_{case}")
-        planted[path] = (case, kind, names, at)
         # GATE-14 lets the body parts of a clip without a source overlap by 0.01 of the height, so a shallower crossing cannot be a fault of it.
         shallow = kind == "crossing" and value <= 0.01 * rig.height
         weak += shallow
+        if shallow:
+            print(f"NOT PLANTED {case}: the deepest legal pose that the search finds is {value * 1000:.1f} mm, and a clip without a source may have {10 * rig.height:.1f}", flush=True)
+            path.unlink()
+            continue
+        planted[path] = (case, kind, names, at)
         if not studio:
-            print(f"{path} the gate must say {kind} {' '.join(names)} at {at:.3f} s, planted {value:.4g}{', LESS THAN THE LIMIT OF GATE-14' if shallow else ''}", flush=True)
+            print(f"{path} the gate must say {kind} {' '.join(names)} at {at:.3f} s, planted {value:.4g}", flush=True)
     if not studio:
-        return 1 if weak else 0
+        return 0
     found, missed = judged(studio, [control, *planted]), 0
     if found[control.stem]:
         raise ValueError(f"{source} is no clean control: {found[control.stem][0][-1]}")
@@ -172,7 +176,7 @@ def plant_clip(source, skeleton, out, capsules, studio):
         missed += not hits
         said = hits[0][-1] if hits else "; ".join(own[-1] for own in found[path.stem][:3]) or "nothing"
         print(f"{'CAUGHT' if hits else 'MISSED'} {case}: wanted {kind} {' '.join(names)}, the gate says {said[:260]}", flush=True)
-    print(f"{len(planted) - missed} of {len(planted)} planted faults are caught, the control is clean")
+    print(f"{len(planted) - missed} of {len(planted)} planted faults are caught, {weak} pairs cannot be planted, the control is clean")
     return 1 if missed else 0
 
 

@@ -325,7 +325,7 @@ def while_it_solves(bench):
             if state["status"] != "Checking":
                 break
             if not publish:
-                bench.do("animation_time", name, str(state["key_times"][2]))
+                bench.do("animation_key", name, "3")  # a time is refused until the solve ends, a key is not
                 publish.append(bench.editor.refusal("animation_publish", name))
             seen.append((state["can_publish"], [f for f in state["faults"] if f["kind"] == "crossing"], state["waits_for_game"]))
         time.sleep(0.02)
@@ -524,11 +524,11 @@ def book_gates(bench, name, wanted=("GATE-10", "GATE-11", "GATE-41")):
     return " ".join(f"{gate} {verdict}" for gate, verdict in own.items())
 
 
-def fixtures(bench):
+def fixtures(bench, row_name):
     """A few clips of different kinds, made with actions: at rest, an arm that moves, a deep bend, a step."""
     made = {}
     for tag, texts in (("rest", ()), ("arm", ("upperarm_l.side=40", "lowerarm_l.flex=80")), ("bend", ("spine.flex=12", "spine.twist=9"))):
-        name = bench.add(tag)
+        name = bench.add(row_name + tag)
         for text in texts:
             bench.do("animation_joint", name, text)
             bench.settle()
@@ -539,7 +539,7 @@ def fixtures(bench):
 @row("C8", "contact", MIXED)
 def slides(bench):
     rig, told, bad = bench.rig(), [], []
-    made = fixtures(bench)
+    made = fixtures(bench, "c8")
     clips = {tag: bench.solved(name) for tag, name in made.items()}
     for tag, clip in clips.items():
         own = Replay(rig, clip).slides()
@@ -602,7 +602,7 @@ def twists(bench):
 @row("C10", "contact", MIXED)
 def a_frozen_arm(bench):
     rig = bench.rig()
-    made = fixtures(bench)
+    made = fixtures(bench, "c10")
     ranges, bad = [], []
     for tag, name in made.items():
         clip = bench.solved(name)

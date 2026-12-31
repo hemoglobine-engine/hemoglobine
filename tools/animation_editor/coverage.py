@@ -83,13 +83,14 @@ def every_gate_sees_its_fault(bench):
     else:
         raise Broken("no capsules for this body, so no crossing can be planted. Give the table of the preview program with --capsules")
     limits = {"crossing": 0.01 * rig.height}
-    bad, told = [], []
+    bad, told, absent = [], [], []
     own_cases = bench.mine(cases.items())
     for number, (case, fault) in enumerate(own_cases):
         copy = plant.copy_of(clean)
         kind, names, at, value = fault(copy)
         if kind == "crossing" and value <= limits[kind]:
-            bad.append(f"{case}: the driver finds only {value * 1000:.1f} mm, under the limit of the book")
+            absent.append(case)
+            bench.note(f"{case}: not planted. The deepest legal pose that the search finds is {value * 1000:.1f} mm, and a clip without a source may have {limits[kind] * 1000:.1f} (GATE-14)")
             continue
         state = bench.judge(copy, f"p3x{number}")
         when = at if kind in ("limit", "flip", "crossing", "knee") else None
@@ -101,7 +102,7 @@ def every_gate_sees_its_fault(bench):
             bad.append(f"{case}: wanted {kind} {' '.join(names)}, the gate says {brief(state['faults'])}")
     if bad:
         raise Wrong(f"{len(bad)} of {len(own_cases)} are missed. " + " | ".join(bad))
-    return f"{len(told)} of {len(own_cases)} in this part, {len(cases)} in all: " + ", ".join(told), "each fault is a FAIL that names it"
+    return f"{len(told)} of {len(own_cases)} in this part, {len(cases)} in all, {len(absent)} pairs that no legal pose crosses{' (' + ', '.join(absent) + ')' if absent else ''}: " + ", ".join(told), "each fault is a FAIL that names it"
 
 
 @row("P4", "pictures", "PICTURE")
