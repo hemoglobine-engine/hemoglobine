@@ -42,13 +42,27 @@ pub struct FocusedSun {
     priv data: FocusedSunData
 }
 
-priv fn focused_depth(gpu: platform.Gpu) -> platform.Texture needs { platform.Rt } {
-    gpu.create_texture(.Depth32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, true, false, .Private)
+priv fn focused_depth(gpu: platform.Gpu, pixels: u64) -> platform.Texture needs { platform.Rt } {
+    gpu.create_texture(.Depth32F, pixels, pixels, true, false, .Private)
+}
+
+priv fn FocusedSun.side(sun_shadows: FocusedSun) -> f32 { sun_shadows.static_map.w.to_f32() }
+
+// Call it before the views of a frame are set. The next frame draws every map anew.
+pub fn FocusedSun.resize(mut sun_shadows: FocusedSun, gpu: platform.Gpu, pixels: u64) needs { platform.Rt } {
+    if sun_shadows.static_map.w == pixels { return }
+    assert pixels >= 512 && pixels <= 4096
+    sun_shadows.static_map.replace(focused_depth(gpu, pixels))
+    sun_shadows.dynamic_map.replace(focused_depth(gpu, pixels))
+    if sun_shadows.far_map.take() is .Some(far) { far.free() }
+    sun_shadows.has_far = false
+    sun_shadows.data.uv_texel = 1.0 / pixels.to_f32()
+    sun_shadows.invalidate()
 }
 
 pub fn FocusedSun.new(gpu: platform.Gpu) -> FocusedSun needs { platform.Rt } {
     FocusedSun {
-        static_map: focused_depth(gpu), dynamic_map: focused_depth(gpu),
+        static_map: focused_depth(gpu, SHADOW_MAP_SIZE), dynamic_map: focused_depth(gpu, SHADOW_MAP_SIZE),
         moving_view: camera.View.new(), data: FocusedSunData {
             static_matrix: NO_MATRIX, static_texel: 0.0, static_bias: 0.0, static_range: 0.0, uv_texel: 1.0 / SHADOW_MAP_SIZE.to_f32(),
             dynamic_matrix: NO_MATRIX, dynamic_texel: 0.0, dynamic_depth: 0.0, dynamic_bias: 0.0, has_dynamic: 0.0
@@ -67,7 +81,7 @@ pub fn FocusedSun.begin_far_pass(mut sun_shadows: FocusedSun, gpu: platform.Gpu,
 // The parts of `begin_far_pass`, for a caller that records its passes itself. From this call on `bind` shows the far map until the next `update_static_view`.
 // The frame first copies the static map with `copy_static_map` and then draws the distant movers into the far map without a clear.
 pub fn FocusedSun.use_far_map(mut sun_shadows: FocusedSun, gpu: platform.Gpu) -> platform.TextureRef needs { platform.Rt } {
-    let depth = sun_shadows.far_map.take() ?? focused_depth(gpu)
+    let depth = sun_shadows.far_map.take() ?? focused_depth(gpu, sun_shadows.static_map.w)
     let far = depth.as_ref()
     sun_shadows.far_map = .Some(move depth)
     sun_shadows.has_far = true
@@ -112,7 +126,7 @@ pub fn FocusedSun.update_static_view(mut sun_shadows: FocusedSun, mut out: camer
     if heights is .Some(range) {
         let low = std.f32.clamp(range.min - focus.y, -radius, 0.0) * up.y
         let high = std.f32.clamp(range.max - focus.y, 0.0, radius) * up.y
-        let center_step = CENTER_STEP_TEXELS / SHADOW_MAP_SIZE.to_f32()
+        let center_step = CENTER_STEP_TEXELS / sun_shadows.side()
         let needed_half = (radius * std.f32.abs(sun.y) + (high - low) * 0.5) / (1.0 - center_step)
         let vertical_half = std.f32.min(round_up_size(needed_half), half)
         let vertical_step = 2.0 * vertical_half * center_step
@@ -121,10 +135,10 @@ pub fn FocusedSun.update_static_view(mut sun_shadows: FocusedSun, mut out: camer
     }
     let room = radius * 2.0 + 60.0
     let cz = (focus.dot(back) / step).round() * step
-    let texel = 2.0 * half / SHADOW_MAP_SIZE.to_f32()
+    let texel = 2.0 * half / sun_shadows.side()
     out.cam = view.cam
-    out.w = SHADOW_MAP_SIZE.to_f32()
-    out.h = SHADOW_MAP_SIZE.to_f32()
+    out.w = sun_shadows.side()
+    out.h = sun_shadows.side()
     sun_shadows.data.static_matrix = shadow_map_matrix(out.set_orthographic(view, camera.OrthographicVolume {
         right, up: up.scale(stretch), back, center: math.Vec2.new(cx, cy * stretch), half_size: half, depth: 2.0 * room, depth_offset: 0.5 - cz / (2.0 * room)
     }))
@@ -139,8 +153,8 @@ pub fn FocusedSun.texel_size(sun_shadows: FocusedSun) -> f32 { sun_shadows.data.
 pub fn FocusedSun.update_moving_view(mut sun_shadows: FocusedSun, mut dynamic_casters: DynamicCasters, view: camera.View, light: camera.View, sun: math.Vec3) {
     sun_shadows.max_depth = -1.0e9
     sun_shadows.moving_view.cam = view.cam
-    sun_shadows.moving_view.w = SHADOW_MAP_SIZE.to_f32()
-    sun_shadows.moving_view.h = SHADOW_MAP_SIZE.to_f32()
+    sun_shadows.moving_view.w = sun_shadows.side()
+    sun_shadows.moving_view.h = sun_shadows.side()
     sun_shadows.data.has_dynamic = 0.0
     if dynamic_casters.spheres.len() == 0 || sun.y <= 0.0 { return }
     dynamic_casters.spheres.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
@@ -149,8 +163,8 @@ pub fn FocusedSun.update_moving_view(mut sun_shadows: FocusedSun, mut dynamic_ca
     let lo = math.Vec3.new(1.0e9, 1.0e9, 1.0e9)
     let hi = lo.scale(-1.0)
     let half: f32 = 0.0
-    let free = 1.0 - 2.0 * FOCUSED_EDGE_TEXELS / SHADOW_MAP_SIZE.to_f32()
-    let most = std.f32.max(0.01, 1.0 / view.pixels_per_meter(std.f32.max(dynamic_casters.spheres[0].0, 0.5))) * SHADOW_MAP_SIZE.to_f32() * 0.5
+    let free = 1.0 - 2.0 * FOCUSED_EDGE_TEXELS / sun_shadows.side()
+    let most = std.f32.max(0.01, 1.0 / view.pixels_per_meter(std.f32.max(dynamic_casters.spheres[0].0, 0.5))) * sun_shadows.side() * 0.5
     for i in 0..dynamic_casters.spheres.len() {
         let (depth, b) = dynamic_casters.spheres[i]
         let c = math.Vec3.new(b.x, b.y, b.z)
@@ -167,7 +181,7 @@ pub fn FocusedSun.update_moving_view(mut sun_shadows: FocusedSun, mut dynamic_ca
         sun_shadows.max_depth = depth
     }
     half = std.f32.exp((std.f32.ln(half) / 0.1735).ceil() * 0.1735)
-    let texel = 2.0 * half / SHADOW_MAP_SIZE.to_f32()
+    let texel = 2.0 * half / sun_shadows.side()
     let cx = ((lo.x + hi.x) * 0.5 / texel).round() * texel
     let cy = ((lo.y + hi.y) * 0.5 / texel).round() * texel
     let depth = hi.z - lo.z
