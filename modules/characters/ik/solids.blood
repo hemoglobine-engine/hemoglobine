@@ -6,7 +6,103 @@ namespace ik
 // `thing` is the number of the thing in the list of its owner. `at` is the place of the shape in the world.
 @derive(Copy) pub struct Solid { pub thing: u32 = NONE, pub at: armature.Transform, pub shape: SolidShape }
 
+// 2^-24 of the length of a capsule is less than the precision of its place.
+const HALVINGS: u64 = 24
+priv const PARALLEL: f32 = 1.0e-6
+
 // The deepest touch of a capsule of the body with a solid. The normal points out of the solid, to the body.
+// When the two are apart, the depth is their true distance below zero. `at_a` lies on the axis of the capsule, `at_b` on the axis of the stick or on the box.
 pub fn touch_solid(own: armature.Capsule, solid: Solid, pose: armature.Pose) -> Touch {
-    Touch { depth: -1.0, normal: math.Vec3.Y, at_a: pose.global[own.bone.to_u64()].point(own.a), at_b: solid.at.p }
+    let bone = pose.global[own.bone.to_u64()]
+    let back = solid.at.inverse()
+    let (a, b) = (back.point(bone.point(own.a)), back.point(bone.point(own.b)))
+    let touch = match solid.shape {
+        .Box(half) if crosses_box(a, b, half) => way_out(a, b, own.ra, own.rb, half)
+        _ => nearest(a, b, own.ra, own.rb, solid.shape)
+    }
+    Touch { depth: touch.depth, normal: solid.at.turn(touch.normal), at_a: solid.at.point(touch.at_a), at_b: solid.at.point(touch.at_b) }
+}
+
+priv fn crosses_box(a: math.Vec3, b: math.Vec3, half: math.Vec3) -> bool {
+    let way = b.sub(a)
+    let (first, last) = (0.0f32, 1.0f32)
+    for k in 0..3 {
+        let (at, along, wide) = (part(a, k), part(way, k), part(half, k))
+        if std.f32.abs(along) < PARALLEL {
+            if std.f32.abs(at) > wide { return false }
+            continue
+        }
+        let (one, other) = ((-wide - at) / along, (wide - at) / along)
+        first = std.f32.max(first, std.f32.min(one, other))
+        last = std.f32.min(last, std.f32.max(one, other))
+    }
+    first <= last
+}
+
+// The way to a point from the axis of a stick or from a box.
+priv fn SolidShape.way_to(shape: SolidShape, p: math.Vec3) -> math.Vec3 {
+    match shape {
+        .Stick { a, b, .. } => {
+            let line = b.sub(a)
+            p.sub(a.add(line.scale(std.f32.clamp(p.sub(a).dot(line) / std.f32.max(line.length_sq(), 1.0e-12), 0.0, 1.0))))
+        }
+        .Box(half) => p.sub(p.clamp(half.neg(), half))
+    }
+}
+
+// The depth along the axis has one peak, because the distance to a stick or a box is convex. So halving finds the peak, also of a capsule with a thick and a thin end.
+priv fn nearest(a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, shape: SolidShape) -> Touch {
+    let way = b.sub(a)
+    let (low, high) = (0.0f32, 1.0f32)
+    for _ in 0..HALVINGS {
+        let share = (low + high) * 0.5
+        let off = shape.way_to(a.lerp(b, share))
+        if (rb - ra) * off.length() > off.dot(way) { low = share } else { high = share }
+    }
+    let share = (low + high) * 0.5
+    let at = a.lerp(b, share)
+    let off = shape.way_to(at)
+    let long = off.length()
+    let radius = std.f32.lerp(ra, rb, share)
+    let normal = if long >= PARALLEL { off.scale(1.0 / long) } else { match shape {
+        // On the skin of a box the way has no direction.
+        .Box(half) => return way_out(a, b, ra, rb, half)
+        // Two axes that cross part square to both.
+        .Stick { a: from, b: to, .. } => to.sub(from).cross(way).try_normalize() ?? math.Vec3.Y
+    } }
+    if shape is .Stick { radius: thick, .. } { radius += thick }
+    Touch { depth: radius - long, normal, at_a: at, at_b: at.sub(off) }
+}
+
+// The shortest way that takes a capsule out of a box when its axis goes through the box. It is square to a face, or to an edge and the skin of the capsule.
+priv fn way_out(a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, half: math.Vec3) -> Touch {
+    let best = Touch { depth: std.f32.INFINITY, normal: math.Vec3.Y, at_a: a, at_b: a }
+    for k in 0..3 { for side in [1.0f32, -1.0] {
+        let face = axis_of(k)
+        best = best.shorter(a, b, ra, rb, half, face.scale(side), .None)
+        // The skin is square to a way that is as far from both balls at the ends.
+        let across = b.sub(a).sub(face.scale(b.sub(a).dot(face)))
+        let long = across.length()
+        if long <= std.f32.max(std.f32.abs(rb - ra), PARALLEL) { continue }
+        let lean = (rb - ra) / long
+        let out = across.scale(lean / long).add(face.cross(across).scale(side * std.f32.sqrt(1.0 - lean * lean) / long))
+        best = best.shorter(a, b, ra, rb, half, out, .Some(k))
+    } }
+    best
+}
+
+priv fn Touch.shorter(best: Touch, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, half: math.Vec3, out: math.Vec3, edge: Option<u64>) -> Touch {
+    let skin = half.dot(out.abs())
+    let (from_a, from_b) = (ra - a.dot(out), rb - b.dot(out))
+    let depth = skin + std.f32.max(from_a, from_b)
+    if depth >= best.depth { return best }
+    let share = if from_a >= from_b { 0.0f32 } else { 1.0 }
+    if edge is .Some(k) {
+        let line = axis_of(k).scale(part(half, k))
+        let corner = math.Vec3.new(half.x * std.f32.signum(out.x), half.y * std.f32.signum(out.y), half.z * std.f32.signum(out.z))
+        let middle = corner.sub(axis_of(k).scale(part(corner, k)))
+        share = body_measure.closest_shares(a, b, middle.sub(line), middle.add(line)).0
+    }
+    let at = a.lerp(b, share)
+    Touch { depth, normal: out, at_a: at, at_b: at.add(out.scale(skin - at.dot(out))) }
 }
