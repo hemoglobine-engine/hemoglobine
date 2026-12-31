@@ -339,6 +339,8 @@ def main():
     if options.baseline:
         return make_baseline(options)
     rows = chosen_rows(options.rows)
+    if options.part != "1/1" and not options.group:
+        parser.error("--part needs --group, since each group has parts of its own. --list shows both")
     if options.group:
         results = run_group(options, [name for name in rows if name in ROWS and ROWS[name]["group"] == options.group])
         return 1 if any(own["verdict"] == "FAIL" for own in results) else 0
