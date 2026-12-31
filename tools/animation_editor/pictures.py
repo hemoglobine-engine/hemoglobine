@@ -6,11 +6,13 @@ from .session import Broken, Refused
 LEFT = ("files", "objects", "level", "dialogue", "timeline", "viewer")
 RIGHT = ("object", "light", "weather", "water", "fog", "layer", "puddles", "terrain", "material", "particles", "assets", "accessibility", "commands")
 DRAWER = ("log", "problems", "goals", "speed", "values", "saves", "status_effects", "memory")
-# The shell of the person draws its prompt with the time and the branch, so this picture differs between two runs of one program. It comes last,
-# because the drawer stays open below the pages that follow.
-NEVER_STILL = ("drawer-terminal",)
+# The page of the particles plays its sparks. The shell of the person draws its prompt with the time and the branch, so this picture differs between two runs of one program. It comes last,
+# because the drawer stays open below the pages that follow, and the sheet for the export stands above it.
+NEVER_STILL = ("drawer-terminal", "other-export", "right-particles")
 MENUS = ("menu_project", "menu_run", "menu_undo", "menu_new", "menu_insert", "menu_object", "menu_snap", "menu_view")
-OTHERS = ("agents", "requests", "build", "export", "history")
+OTHERS = ("history", "agents", "requests")
+# Nothing that an agent can do closes this sheet, so it comes after everything else.
+SHEETS = ("export",)
 SETTLE_SECONDS = 0.6  # no source, the window draws ten times a second and a panel asks once a second
 CLIPS = ("idle", "walk_f", "dig")
 
@@ -27,7 +29,7 @@ def shown(editor, name, text=""):
 def pages(editor, folder, told=print):
     """Rows R1: every page that `show` knows, one picture each."""
     refused = {}
-    for group, names in (("left", LEFT), ("right", RIGHT), ("drawer", DRAWER), ("other", OTHERS), ("menu", MENUS)):
+    for group, names in (("left", LEFT), ("right", RIGHT), ("drawer", DRAWER), ("menu", MENUS), ("other", OTHERS)):
         for name in names:
             editor.ask("do", action="show", name="menu_close", text="")
             editor.ask("do", action="show", name="objects", text="")
@@ -37,8 +39,6 @@ def pages(editor, folder, told=print):
                 continue
             editor.look(folder / f"{group}-{name}.png")
             told(f"{group}-{name}")
-            if name == "export":
-                editor.ask("do", action="show", name="objects", text="")
     editor.ask("do", action="show", name="menu_close", text="")
     shown(editor, "find", "animation")
     editor.look(folder / "other-find.png")
@@ -50,6 +50,9 @@ def pages(editor, folder, told=print):
     editor.ask("do", action="show", name="objects", text="")
     refused["terminal"] = shown(editor, "terminal")
     editor.look(folder / "drawer-terminal.png")
+    for name in SHEETS:
+        refused[name] = shown(editor, name)
+        editor.look(folder / f"other-{name}.png")
     return {name: reason for name, reason in refused.items() if reason}
 
 

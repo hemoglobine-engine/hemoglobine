@@ -198,9 +198,16 @@ def make_baseline(options):
     told = lambda *words: print(*words, flush=True)
     wanted = set((options.only or "pictures,states,verdicts").split(","))
     if "pictures" in wanted:
-        # The sample as it is, so the Animation tab shows the library of the engine.
+        # The sample as it is, so the Animation tab shows the library of the engine and the list of files is its own.
+        if Stage(options.root).users.is_dir():
+            print("the sample holds a staged library, so its pictures would show that one. Wait for the other run or take it away", file=sys.stderr)
+            return 1
+        for path in (out / "pictures").glob("*.png"):
+            path.unlink()
         with Editor(options.editor, options.root, out, engine=options.shaders, project="hello", name="pictures") as editor:
             refused = pictures.pages(editor, out / "pictures", told)
+        # An editor of its own: a page or a sheet that is still open would lie over the body.
+        with Editor(options.editor, options.root, out, engine=options.shaders, project="hello", name="pictures-animation") as editor:
             pictures.stage(editor, out / "pictures", told)
         (out / "pictures/refused.json").write_text(json.dumps(refused, indent=1))
     if "states" in wanted:
@@ -256,7 +263,7 @@ def compare(options):
         print(f"{len(lines) - len(other)} of {len(lines)} pictures are identical")
         for line in other:
             still = not line.startswith(pictures.NEVER_STILL)
-            print("  " + line + ("" if still else " (never still: the prompt of the shell)"))
+            print("  " + line + ("" if still else " (never still, see NEVER_STILL in pictures.py)"))
             bad += still
     for path in sorted((old / "states").glob("*.json")):
         if not (new / "states" / path.name).exists():
