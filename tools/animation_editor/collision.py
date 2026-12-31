@@ -10,7 +10,7 @@ import re
 import subprocess
 import time
 
-from . import plant, shapes
+from . import pictures, plant, shapes
 from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
 from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay
 from .rig import Clip, Skeleton, add, back, cross, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
@@ -180,6 +180,9 @@ def way_in(rig, pair, frame, apart):
             if any(deep > -apart[other] + 0.0005 for deep, other in depths if other != pair):
                 break
             if next(deep for deep, other in depths if other == pair) < -BACK:
+                # The joint must be free to go on well into the other shape, or it ends at its limit just before the touch.
+                if pair_depth(rig, turned_frame(rig, start, dofs, by + sign * math.radians(8.0)), pair) < 0.005:
+                    break
                 return {"start": start, "handle": handle, "axis": axis, "degrees": math.degrees(by) + sign * ON}
     return None
 
@@ -891,28 +894,42 @@ def things_of_the_scene(bench):
 BAR = {"from": [-0.15, 0.0, 0.0], "to": [0.15, 0.0, 0.0], "radius": 0.016}
 BOX = {"from": [0.0, 0.0, 0.05], "to": [0.0, 0.0, -0.05], "radius": 0.1, "flat": [0.0, 0.1, 0.0]}  # 0.2 m wide and high, 0.1 m deep
 ROUND = {"name": "hold", "at": [0.0, 0.0, 0.0], "along": [1.0, 0.0, 0.0], "thickness": 0.032}
-STOPS = [{"name": "over", "at": [0.0, 0.10, 0.12]}, {"name": "back", "at": [0.05, -0.05, 0.25]}]
+SIDE, TOP = {"name": "hold", "at": [0.0, 0.0, 0.05], "out": [0.0, 0.0, 1.0]}, {"name": "hold", "at": [0.0, 0.1, 0.0], "out": [0.0, 1.0, 0.0]}
+# Case: the thing, its shape, its points, its place, and the keys of the right hand: a time and a point, or nothing for a free hand. The body passes the
+# points beside the thing on the way there and back, and holds `hold`.
 HOLDS = {
-    "bar": ("bar", BAR, [ROUND], (0.25, 1.1, -0.42)),
-    "bar_stops": ("bar", BAR, [ROUND, *STOPS], (0.25, 1.1, -0.42)),
-    "box_side": ("box", BOX, [{"name": "hold", "at": [0.0, 0.0, 0.05], "out": [0.0, 0.0, 1.0]}], (0.25, 1.2, -0.55)),
-    "box_top": ("box", BOX, [{"name": "hold", "at": [0.0, 0.1, 0.0], "out": [0.0, 1.0, 0.0]}], (0.25, 1.0, -0.45)),
+    "bar": ("bar", BAR, [ROUND], (0.25, 1.1, -0.42), ((0.0, ""), (0.8, "hold"), (1.4, "hold"), (2.2, ""))),
+    "bar_stops": ("bar", BAR, [ROUND, {"name": "over", "at": [0.0, 0.10, 0.12]}, {"name": "back", "at": [0.05, -0.05, 0.25]}], (0.25, 1.1, -0.42),
+                  ((0.0, ""), (0.8, "back"), (1.3, "over"), (1.9, "hold"), (2.5, "hold"), (3.1, "over"), (3.6, "back"), (4.4, ""))),
+    "box_side": ("box", BOX, [SIDE, {"name": "front", "at": [0.05, -0.15, 0.3]}], (0.25, 1.2, -0.55), ((0.0, ""), (1.1, "front"), (1.8, "hold"), (2.4, "hold"), (3.1, "front"), (4.2, ""))),
+    "box_top": ("box", BOX, [TOP, {"name": "front", "at": [0.0, 0.1, 0.3]}, {"name": "over", "at": [0.0, 0.24, 0.08]}], (0.25, 0.95, -0.42),
+                ((0.0, ""), (0.8, "front"), (1.3, "over"), (1.9, "hold"), (2.5, "hold"), (3.1, "over"), (3.6, "front"), (4.4, ""))),
 }
 
 
 FINGER_IN_THING = 0.002  # metres, GATE-34
 
 
-def keys_of_a_hold(case, thing):
+def keys_of_a_hold(thing, way):
     """The keys of the clip, and from when to when the hand holds the thing."""
-    free = [{"hand": "r", "free": True}, {"hand": "l", "free": True}]
-    to = lambda point: [{"hand": "r", "to": f"{thing}.{point}", "elbow": [0.6, -0.8, 0.2]}, {"hand": "l", "free": True}]
-    if case != "bar_stops":
-        hold = [{"hand": "r", "to": f"{thing}.hold"}]
-        return [{"time": 0.0}, {"time": 0.8, "hands": hold}, {"time": 1.4, "hands": hold}, {"time": 2.2, "hands": free[:1]}], 0.8, 1.4
-    # Two stops lead the fingers around the bar on the way there and on the way back.
-    stops = [(0.8, "back", True), (1.3, "over", True), (1.9, "hold", False), (2.5, "hold", False), (3.1, "over", True), (3.6, "back", True)]
-    return [{"time": 0.0, "hands": free}, *({"time": time, "hands": to(point), **({"pass": True} if passes else {})} for time, point, passes in stops), {"time": 4.4, "hands": free}], 1.9, 2.5
+    keys = []
+    for moment, point in way:
+        right = {"hand": "r", "to": f"{thing}.{point}", "elbow": [0.6, -0.8, 0.2]} if point else {"hand": "r", "free": True}
+        keys.append({"time": moment, "hands": [right, {"hand": "l", "free": True}], **({"pass": True} if point not in ("", "hold") else {})})
+    held = [moment for moment, point in way if point == "hold"]
+    return keys, held[0], held[-1]
+
+
+def picture_of_a_hold(bench, name, case, time):
+    """The right hand on its thing from its own side, with the shapes of the body, for the eye of a person."""
+    bench.do("animation_view", name, "hand_r")
+    bench.do("animation_time", name, f"{time:g}")
+    if not bench.editor.animation().get("shows_body_shapes"):
+        bench.do("animation_wall_shapes", name, "body")
+    pictures.ready(bench.editor)
+    file = (bench.out / f"c6-hold-{case}.png").resolve()
+    bench.editor.look(file)
+    bench.note(f"PICTURE {case} at {time:g} s: {file}")
 
 
 def hand_on_a_thing(bench):
@@ -921,9 +938,9 @@ def hand_on_a_thing(bench):
     A hand that goes straight at a bar goes through it, so that clip has to stay open, with a fault that names both."""
     body, bad, told = bench.rig(), [], []
     own_hand = {"hand_r", "fingers_r", "thumb_r"}
-    for case, (thing, shape, points, at) in HOLDS.items():
+    for case, (thing, shape, points, at, way) in HOLDS.items():
         name = bench.add(f"c6hold{case}")
-        keys, begin, end = keys_of_a_hold(case, thing)
+        keys, begin, end = keys_of_a_hold(thing, way)
         bench.rewrite(name, lambda data: data.update(scene=[{"name": thing, "at": list(at), "points": points, "shapes": [shape]}], keys=keys))
         state, clip = bench.settle(), pose_clip(bench, name)
         named = [own for own in state["faults"] if own["kind"] == "crossing" and thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]
@@ -936,6 +953,7 @@ def hand_on_a_thing(bench):
         if not clip:
             bad.append(f"{case}: the clip is open: {'; '.join([f['text'] for f in state['faults']][:3] or state['issues'][:3] or [state['error'] or 'without a word'])}")
             continue
+        picture_of_a_hold(bench, name, case, (begin + end) / 2)
         rig = with_shapes(body, [scene_shapes(body, thing, shape, at, hangs=False)], [*body.collide, *((thing, layer) for layer in body.layers)], [thing])
         found = Replay(rig, clip).crossings(rig.collide, SOLVED)
         touch = [own for own in found if thing in (own["what"], own["with"]) and {own["what"], own["with"]} & own_hand]

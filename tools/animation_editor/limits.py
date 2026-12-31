@@ -107,6 +107,9 @@ def is_touching(bench, name, slack=0.006):
     pose = rig.pose(*clip.at(state["seconds"]))
     ends = [(c.layer, c, shapes.ends(rig, c, pose)) for c in rig.capsules]
     pairs = {frozenset(pair) for pair in rig.collide}
+    # The ground is no row of the matrix. A foot that turns at its ankle meets it before anything else.
+    if re.search(r"\bground\b", state["blocked_reason"]) and min(min(p[1] - r for p, r in zip(own, (c.ra, c.rb))) for _, c, own in ends) < slack:
+        return True
     return any(shapes.depth(a[1], a[2], b[1], b[2]) > -slack for i, a in enumerate(ends) for b in ends[:i] if a[0] != b[0] and frozenset((a[0], b[0])) in pairs)
 
 
