@@ -1,22 +1,198 @@
 namespace rig_clips
 
+// The frame that a person changes with the handles, and the clip before that.
+pub struct JointDrag {
+    pub is_on: bool = false
+    pub has_moved: bool = false
+    priv frame: u64 = 0
+    priv before: Option<JointSource> = .None
+    priv start: Vec<f32> = []
+    priv stop: Option<clip_editor.ContactStop> = .None
+    priv was_dirty: bool = false
+    priv was_installed: bool = false
+}
+
+// The last digit of the angles in degrees and of the places in metres that a drag still looks for: those of `clip_editor`.
+priv const TURN_STEP: f32 = 0.1
+priv const PLACE_STEP: f32 = 0.001
+
 // The same calls as those of `clip_editor.ClipEditor`, for a clip whose keys hold the joints themselves.
-pub fn Library.select_joint(mut library: Library, name: str) -> bool { false }
+pub fn Library.select_joint(mut library: Library, name: str) -> bool {
+    let joint = armature.find_handle(library.joints, library.rig, name) ?? return false
+    if library.selection.joint != .Some(joint) { library.selection.last = clip_editor.HandleResult {} }
+    library.selection.joint = .Some(joint)
+    true
+}
 
-pub fn Library.clear_joint(mut library: Library) { library.selection.joint = .None }
+pub fn Library.clear_joint(mut library: Library) {
+    library.selection.joint = .None
+    library.selection.last = clip_editor.HandleResult {}
+}
 
-pub fn Library.selected_name(library: Library) -> str { "" }
+pub fn Library.selected_name(library: Library) -> str { library.selection.name(library.joints) }
 
-pub fn Library.joint_values(library: Library) -> Vec<clip_editor.JointValue> { [] }
+pub fn Library.joint_values(library: Library) -> Vec<clip_editor.JointValue> { if library.selection.joint is .Some(i) { clip_editor.joint_values(library.rig, library.joints[i], library.pose) } else { [] } }
 
-pub fn Library.handle_refusal(library: Library, mode: clip_editor.HandleMode) -> str { "" }
+// The joints of another skeleton have other numbers, so the choice goes by its name.
+fn Library.find_joints(mut library: Library) {
+    let name = library.selected_name()
+    library.joints = library.rig.joint_handles()
+    library.selection.joint = armature.find_handle(library.joints, library.rig, name)
+}
 
-pub fn Library.handle_frame(library: Library) -> Option<armature.Transform> { .None }
+pub fn Library.handle_refusal(library: Library, mode: clip_editor.HandleMode) -> str {
+    let .Some(i) = library.selection.joint else { return "Choose a joint first" }
+    if mode == .Move && library.joints[i].bone != 0 { return clip_editor.only_turns(library.joints[i].name) }
+    if library.shows_bind || library.source.is_none() && library.clip.is_none() { return "" }
+    if library.source.is_none() { return "This clip has no keyframes to change" }
+    ""
+}
 
-pub fn Library.begin_joint_drag(mut library: Library) -> bool { false }
+pub fn Library.handle_frame(library: Library) -> Option<armature.Transform> {
+    let .Some(i) = library.selection.joint else { return .None }
+    let handle: view armature.JointHandle = library.joints[i]
+    let frame = if library.selection.mode == .Move { library.pose.global[handle.bone.to_u64()] } else { handle.frame(library.rig, library.pose) }
+    .Some(if library.selection.space == .Local { frame } else { armature.Transform { p: frame.p, q: math.Quat.IDENTITY } })
+}
 
-pub fn Library.move_joint(mut library: Library, offset: math.Vec3) {}
+priv fn Library.refuse_drag(mut library: Library, why: str) {
+    library.message = why.clone()
+    library.selection.last = clip_editor.HandleResult { reason: why.clone() }
+}
 
-pub fn Library.turn_joint(mut library: Library, axis: clip_editor.TurnAxis, degrees: f32) {}
+pub fn Library.begin_joint_drag(mut library: Library) -> bool {
+    library.end_joint_drag()
+    library.selection.last = clip_editor.HandleResult {}
+    let refusal = library.handle_refusal(.Turn)
+    if refusal == "" && library.source.is_none() { refusal = "Begin an animation first. The body stands in its starting pose." }
+    if refusal != "" {
+        library.refuse_drag(refusal)
+        return false
+    }
+    let .Some(source) = library.source.clone() else { return false }
+    let frame = library.frame()
+    library.shows_game = false
+    library.seek(frame.to_f32() / source.rate)
+    let start = source.sample(frame.to_f32())
+    library.rig.clamp(mut start)
+    let stop = clip_editor.ContactStop.new(library.rig, around_of(library.rig), library.time, start)
+    library.drag = JointDrag { is_on: true, frame, before: .Some(move source), start: move start, stop: .Some(move stop), was_dirty: library.dirty, was_installed: library.installed }
+    library.update_pose()
+    true
+}
 
-pub fn Library.end_joint_drag(mut library: Library) {}
+pub fn Library.move_joint(mut library: Library, offset: math.Vec3) {
+    if !library.drag.is_on { return }
+    let refusal = library.handle_refusal(.Move)
+    if refusal != "" { return library.refuse_drag(refusal) }
+    let steps = std.f32.ceil(offset.length() / PLACE_STEP).to_u64()
+    let start = library.drag.start.clone()
+    let (share, touch) = library.largest_share(steps, { share => moved_pose(start, offset, share) })
+    let angles = moved_pose(start, offset, share)
+    let result = clip_editor.HandleResult { applied: math.Vec3.new(angles[0] - start[0], angles[1] - start[1], angles[2] - start[2]) }
+    if touch is .Some(own) {
+        result.blocked = .Contact
+        result.reason = library.touch_text(own, 0)
+        result.touch = .Some(own.clone())
+    }
+    library.finish_step(result, angles, PLACE_STEP)
+}
+
+pub fn Library.turn_joint(mut library: Library, axis: clip_editor.TurnAxis, degrees: f32) {
+    let .Some(i) = library.selection.joint else { return }
+    if !library.drag.is_on { return }
+    let rig: view armature.Skeleton = library.rig
+    let handle: view armature.JointHandle = library.joints[i]
+    let start = library.drag.start.clone()
+    let pose = rig.rest_pose()
+    rig.apply(start, mut pose)
+    let wish = clip_editor.wish_turn(rig, handle, pose, axis, degrees, 1.0)
+    let (share, touch) = library.largest_share(std.f32.ceil(std.f32.abs(degrees) / TURN_STEP).to_u64(), { share => turned_pose(rig, handle, start, pose, axis, degrees, share) })
+    let angles = if share == 0.0 { start.clone() } else { turned_pose(rig, handle, start, pose, axis, degrees, share) }
+    let result = clip_editor.HandleResult { applied: clip_editor.turned_by(rig, handle, start, angles), blocked: wish.blocked, reason: wish.reason.clone() }
+    if touch is .Some(own) {
+        result.blocked = .Contact
+        result.reason = library.touch_text(own, handle.bones[0])
+        result.touch = .Some(own.clone())
+    }
+    library.finish_step(result, angles, TURN_STEP)
+}
+
+// A joint that is stopped already changes nothing by its last digits.
+priv fn Library.finish_step(mut library: Library, move result: clip_editor.HandleResult, move angles: Vec<f32>, least: f32) {
+    if result.blocked != .None && result.applied.length() < least {
+        result.applied = math.Vec3.ZERO
+        angles = library.drag.start.clone()
+    }
+    library.selection.last = move result
+    library.write_pose(angles)
+}
+
+priv fn moved_pose(start: [f32], offset: math.Vec3, share: f32) -> Vec<f32> {
+    let angles = [x for x in start]
+    angles[0] += offset.x * share
+    angles[1] += offset.y * share
+    angles[2] += offset.z * share
+    angles
+}
+
+priv fn turned_pose(rig: armature.Skeleton, handle: armature.JointHandle, start: [f32], pose: armature.Pose, axis: clip_editor.TurnAxis, degrees: f32, share: f32) -> Vec<f32> {
+    let angles = [x for x in start]
+    let own = clip_editor.wish_turn(rig, handle, pose, axis, degrees, share).turn
+    let turn = std.f32.PI / 180.0
+    handle.turn_split(rig, mut angles, armature.JointSplit { flex: own.flex * turn, side: own.side * turn, twist: own.twist * turn })
+    angles
+}
+
+priv fn Library.touch_text(library: Library, touch: animation_check.PoseTouch, moved: u32) -> str { if library.drag.stop is .Some(stop) { stop.text(library.rig, touch, moved) } else { "" } }
+
+// The largest part of a step that adds no depth, and what is in the way of the rest.
+priv fn Library.largest_share(library: Library, steps: u64, angles_at: (f32) -> Vec<f32>) -> (f32, Option<animation_check.PoseTouch>) {
+    let .Some(stop) = library.drag.stop else { return (0.0, .None) }
+    if steps == 0 { return (0.0, .None) }
+    let touch = stop.blocker(library.rig, angles_at(1.0))
+    if touch.is_none() { return (1.0, .None) }
+    let (low, high) = (0u64, steps)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        let found = stop.blocker(library.rig, angles_at(middle.to_f32() / steps.to_f32()))
+        if found.is_some() {
+            high = middle
+            touch = move found
+        } else { low = middle }
+    }
+    (low.to_f32() / steps.to_f32(), move touch)
+}
+
+// Writes the pose into the key of the drag. The pose at the beginning brings the clip back as it was, without a new key.
+priv fn Library.write_pose(mut library: Library, angles: [f32]) {
+    let .Some(source) = library.drag.before.clone() else { return }
+    let differs = false
+    for d in 0..angles.len() { differs = differs || angles[d] != library.drag.start[d] }
+    if differs { source.set_pose(library.rig, library.drag.frame, angles) } else if !library.drag.has_moved { return }
+    library.drag.has_moved = true
+    library.source = .Some(move source)
+    library.installed = if differs { false } else { library.drag.was_installed }
+    library.dirty = differs || library.drag.was_dirty
+    library.changed = library.now
+    library.update_pose()
+}
+
+// One step for the undo, or none when nothing has changed.
+pub fn Library.end_joint_drag(mut library: Library) {
+    if library.drag.has_moved && !library.installed && library.dirty { if library.drag.before.clone() is .Some(before) { if library.source is .Some(own) { if std.json.encode(own) != std.json.encode(before) {
+        library.remember(before)
+        library.last_change = .None
+        library.faults_are_old = true
+    } } } }
+    library.drag = JointDrag {}
+}
+
+// Escape in a drag: everything is as it was before.
+pub fn Library.cancel_drag(mut library: Library) {
+    if library.drag.is_on {
+        let start = library.drag.start.clone()
+        library.write_pose(start)
+    }
+    library.end_joint_drag()
+}
