@@ -13,13 +13,15 @@ pub struct CharacterInstance {
     pub owner_id: u32 = 0
     // The largest scale inside of `matrices`, so that a large body is not culled too early.
     pub size: f32 = 1.0
+    // The middle and the radius of a ball around the character in the world. Without it the first of `matrices` places the ball of the model. A skin of `add_own_skin` needs it.
+    pub ball: Option<(math.Vec3, f32)> = .None
     // As for a `model_renderer.ModelInstance`. A held model with the same `owner_id` counts as a part of the character.
     pub scan: Option<model_renderer.Scan> = .None
 }
 
-@derive(Copy) priv struct PartRange { first_index: u64, index_count: u64, mark: u32 }
+@derive(Copy) struct PartRange { first_index: u64, index_count: u64, mark: u32 }
 
-priv struct Geometry { vertices: platform.Buffer, indices: platform.Buffer }
+struct Geometry { vertices: platform.Buffer, indices: platform.Buffer }
 
 // The triangles of one material with pictures.
 @derive(Copy) priv struct PictureRange { material: u64, first_index: u64, index_count: u64 }
@@ -28,7 +30,7 @@ priv struct Geometry { vertices: platform.Buffer, indices: platform.Buffer }
 priv struct PicturedSkin { set: model_renderer.MaterialSet, plain_count: u64, ranges: Vec<PictureRange> }
 
 // A released model has no geometry, and nothing draws it.
-priv struct Model { geometry: Option<Geometry>, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], pictured: Vec<PicturedSkin> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64 }
+struct Model { geometry: Option<Geometry>, vertex_offsets: Vec<u64>, parts: Vec<Vec<PartRange>>, colors: Vec<u32>, materials: Vec<character_mesh.MaterialValues> = [], pictured: Vec<PicturedSkin> = [], center: math.Vec3, radius: f32, height: f32, bone_count: u64, layers: Vec<SkinLayer> = [] }
 
 @derive(Copy) priv struct CullEntry { lod_key: u32, min: math.Vec3, max: math.Vec3, distance: f32, hidden_parts: u32, is_visible: bool, casts_shadow: bool, is_moving: bool, owner_id: u32 }
 
@@ -85,9 +87,15 @@ pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Rende
     let shadow = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_cast_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
     let scan_front = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_scan_vs", fragment_function: "character_scan_front_fs", color_formats: [model_renderer.SCAN_FRONT_FORMAT], depth_format: .Some(.Depth32F) })?
     let scan_shape = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "character_scan_vs", fragment_function: "character_scan_shape_fs", color_formats: [model_renderer.SCAN_SHAPE_FORMAT], depth_format: .Some(.Depth32F) })?
+    Renderer.from_pipelines(gpu, RendererPipelines { surface, materials, pictures, shadow, scan_front, scan_shape })
+}
+
+@derive(Copy) struct RendererPipelines { surface: platform.Pipeline, materials: platform.Pipeline, pictures: platform.Pipeline, shadow: platform.Pipeline, scan_front: platform.Pipeline, scan_shape: platform.Pipeline }
+
+fn Renderer.from_pipelines(gpu: platform.Gpu, pipelines: RendererPipelines) -> Renderer needs { platform.Rt } {
     let room: u64 = 4096
     Renderer {
-        surface_pipeline: surface, material_pipeline: materials, picture_pipeline: pictures, kit: model_renderer.MaterialKit.new(gpu), shadow_pipeline: shadow, scan_front_pipeline: scan_front, scan_shape_pipeline: scan_shape, depth_state: gpu.create_depth_state(.Greater, true), models: [], instance_rows: [], bone_rows: [], color_rows: [], cull_entries: [], sorted_instances: [], visible_instances: [], draw_calls: [], list_ends: [], shows_materials: false,
+        surface_pipeline: pipelines.surface, material_pipeline: pipelines.materials, picture_pipeline: pipelines.pictures, kit: model_renderer.MaterialKit.new(gpu), shadow_pipeline: pipelines.shadow, scan_front_pipeline: pipelines.scan_front, scan_shape_pipeline: pipelines.scan_shape, depth_state: gpu.create_depth_state(.Greater, true), models: [], instance_rows: [], bone_rows: [], color_rows: [], cull_entries: [], sorted_instances: [], visible_instances: [], draw_calls: [], list_ends: [], shows_materials: false,
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), color_buffers: gpu.create_ring_buffer(room), scan_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
     }
 }
@@ -163,6 +171,10 @@ priv fn Renderer.place_skin(mut renderer: Renderer, gpu: platform.Gpu, skin: cha
         vertex_offsets: [0], parts: [[PartRange { first_index: 0, index_count: indices.len(), mark: 0 }]],
         colors: skin.colors.clone(), materials: skin.dress().values(), pictured: move pictured, center: math.Vec3.Y, radius: size.length(), height: std.f32.max(size.y, std.f32.max(size.x, size.z)), bone_count: skin.palette_size()
     }
+    renderer.place_model(move model, replace)
+}
+
+fn Renderer.place_model(mut renderer: Renderer, move model: Model, replace: Option<u64>) -> u64 needs { platform.Rt } {
     let place: Option<u64> = if replace is .Some(i) { .Some(i) } else { renderer.spare.try_pop() }
     if place is .Some(i) {
         renderer.models[i].free()
@@ -225,13 +237,14 @@ pub fn Renderer.begin_frame(mut renderer: Renderer, characters: [CharacterInstan
         let character: view CharacterInstance = characters[i]
         let m = character.model
         let whole = renderer.models[m].geometry.is_some() && character.matrices.len() >= renderer.models[m].bone_count * 12
-        let at = if whole { moved(character.matrices, renderer.models[m].center) } else { math.Vec3.ZERO }
-        let radius = renderer.models[m].radius * character.size
+        let is_own = !renderer.models[m].layers.is_empty()
+        let (at, radius) = if character.ball is .Some(ball) { ball } else { (if whole { moved(character.matrices, renderer.models[m].center) } else { math.Vec3.ZERO }, renderer.models[m].radius * character.size) }
         let lo = at.sub(math.Vec3.splat(radius))
         let hi = at.add(math.Vec3.splat(radius))
         let far = view.cam.eye.sub(view.cam.eye.max(lo).min(hi)).length()
         let px = renderer.models[m].height * character.size * view.pixels_per_meter(view.cam.eye.distance(at))
-        let key = if whole && px >= MIN_PIXELS && (character.is_visible || character.casts_shadow) { m.to_u32() * MAX_LODS + renderer.models[m].find_lod(px).to_u32() } else { NOT_DRAWN }
+        let key = if whole && (px >= MIN_PIXELS || is_own) && (character.is_visible || character.casts_shadow) { m.to_u32() * MAX_LODS + renderer.models[m].find_lod(px).to_u32() } else { NOT_DRAWN }
+        if is_own { while renderer.bone_rows.len() % OWN_PALETTE_FLOATS != 0 { renderer.bone_rows.push(0.0) } }
         renderer.instance_rows.push((renderer.bone_rows.len() / 4).to_u32())
         // The simple path draws both kinds in one pass. The high bit
         // tells character_vs which palette has three words per entry.
@@ -433,7 +446,7 @@ pub fn Renderer.draw_scans(renderer: Renderer, pass: platform.RenderPass, view: 
     renderer.draw_list(pass, view, list, true)
 }
 
-priv fn Renderer.first_draw_call(renderer: Renderer, list: u64) -> u64 { if list > 0 { renderer.list_ends[list - 1] } else { 0 } }
+fn Renderer.first_draw_call(renderer: Renderer, list: u64) -> u64 { if list > 0 { renderer.list_ends[list - 1] } else { 0 } }
 
 priv fn Renderer.is_empty_list(renderer: Renderer, list: u64) -> bool { renderer.first_draw_call(list) == renderer.list_ends[list] }
 
