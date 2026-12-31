@@ -46,6 +46,7 @@ Level and prefab files allow remarks. Outside a quoted string, `#` starts a rema
 - A save of the game keeps a `levels.ItemId`, never the index of an object. The index changes when somebody deletes an object before it.
 - `require_point`, `require_area` and `require_path` take an enum of the game. A name that the level lacks gives an error at the start, and not in the middle of the game.
 - An id of `take_changed_ids` that `level.find_object` does not find belongs to a deleted object, or to a point, an area or a path.
+- A point, an area and a path can carry a `kind` and `data` too. `{"id": 9, "kind": "road", "name": "MillRoad", "points": [[0, 0, 0], [40, 0, 6]], "data": {"width": 6}}` is a road of the game, 6 m wide. The kind is a word of the game and needs no row in `kinds.json`. The editor shows each key of the data beside the name, and `point.kind`, `area.data` and `path.data` give them to the game, the data as the text of a JSON table. Without the two keys a row stays as it was.
 - The editor changes only the level. Make the solids and the paths of the game again when the player goes back to play, and call `screen.close(mut editor)` before.
 - Pause the rules with `app.set_paused(true)` while the editor is open. Open it with a key only when `AppConfig.is_development` is on, so the players never see it.
 - The marks need `line_renderer` in `AppConfig.shader_files` and `line_renderer.shader_header()` in `AppConfig.shader_headers`. Take the colours from `level_editor_view.line_style()`.
