@@ -35,7 +35,7 @@ def baseline(bench, script):
 def replayed(bench, scripts):
     if bench.is_dwar:
         raise Broken("the baseline is made with the sample hello, so this row runs there")
-    bad, count = [], 0
+    bad, count, meant = [], 0, {}
     for script in scripts:
         before = baseline(bench, script)
         name = f"plan28_{script}"
@@ -61,6 +61,7 @@ def replayed(bench, scripts):
             if not reason and ": state issues " in line and verdicts == ["Not solved", "Not solved"] and old["sources"] == new["sources"] and holds_of(new) <= holds_of(old):
                 reason = "the same clip stays open with no new hold, its numbers come from the true distance of row C2"
             if reason:
+                meant[reason] = meant.get(reason, 0) + 1
                 bench.note(f"meant, {reason}: {script} {line}"[:300])
             else:
                 bad.append(f"{script} {line}")
@@ -75,9 +76,10 @@ def replayed(bench, scripts):
                     copy(bench.stage.engine / own, path)
         bench.editor.quit()
         bench.editor.start()
+    told = "; ".join(f"{often} x {reason}" for reason, often in sorted(meant.items(), key=lambda own: -own[1]))
     if bad:
-        raise Wrong(f"{len(bad)} differences in {count} steps. " + " | ".join(own[:260] for own in bad[:6]))
-    return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {len(bench.notes)} meant differences", "equal"
+        raise Wrong(f"{len(bad)} differences in {count} steps. " + " | ".join(own[:260] for own in bad[:6]) + f". Meant: {told}")
+    return f"{count} steps of {', '.join(scripts)} give the state and the bytes of the baseline, {sum(meant.values())} meant differences: {told or 'none'}", "equal"
 
 
 def holds_of(step):
