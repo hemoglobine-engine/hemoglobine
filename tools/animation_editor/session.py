@@ -272,8 +272,10 @@ class Editor:
         """Ends the editor by its own command, and else by the id of the process that this program started."""
         if self.child is None:
             return
-        with contextlib.suppress(Exception):
-            self.ask("quit")
+        # With a file that could not be written the first `quit` answers with a refusal, on purpose. The second one ends the editor all the same.
+        for _ in range(2):
+            with contextlib.suppress(Exception):
+                self.ask("quit")
         for stop in (None, signal.SIGTERM, signal.SIGKILL):
             if stop is not None and self.child.poll() is None:
                 self.child.send_signal(stop)

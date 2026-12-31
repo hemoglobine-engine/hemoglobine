@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from . import plant, shapes
-from .bench import EDITOR, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
+from .bench import EDITOR, HUMAN, INDEPENDENT, MIXED, Wrong, brief, fault_named, python, row
 from .replay import BOOK_BODY, SLIDE, SOLVED, TWIST, YAW_DRIFT, Prop, Replay, box_sticks
 from .rig import Clip, Skeleton, add, back, length, lerp, mirrored, scale, sub, turned, turned_frame, unit
 from .session import ROOT, Broken, Refused
@@ -434,8 +434,18 @@ def standing_pull(bench, pair):
         reply = bench.do("animation_move", name, "xyz=" + ",".join(f"{x:.4f}" for x in offset))
     except Refused as problem:
         return "", f"{control}: {problem}"
+    try:
+        state = bench.settle()
+    except Broken as problem:
+        # The pull is answered, and the solver still looks for a pose of the whole body. The editor starts again, or every pair after this one would wait.
+        while bench.editor.animation()["undo_steps"] > base:
+            bench.do("animation_undo", name)
+        bench.editor.wait(lambda s: not s["unsaved"], "writing of the undone clip", 60.0)
+        bench.editor.quit()
+        bench.editor.start()
+        bench.editor.open_animation(HUMAN)
+        return "", f"{control} {length(reply['applied']) * 100:.0f} of {length(offset) * 100:.0f} cm, {reply['blocked_by'] or 'free'} {reply['blocked_reason']}. NO SOLVED CLIP: {problem}"
     after = pose_clip(bench, name)
-    state = bench.settle()
     said = f"{control} {length(reply['applied']) * 100:.0f} of {length(offset) * 100:.0f} cm, {reply['blocked_by'] or 'free'} {reply['blocked_reason']}"
     wrong = ""
     if after:
