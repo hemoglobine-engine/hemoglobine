@@ -10,7 +10,7 @@ priv const SETTLING_FRAMES: u64 = 16
 const BODY_FRAME: i64 = 16
 
 // What the mouse holds on the body. `from` is the place where it took hold.
-@derive(Copy) struct BodyDrag { x: f32 = 0.0, y: f32 = 0.0, is_down: bool = false, pans: bool = false, control: Option<clip_editor.BodyControl> = .None, from: math.Vec3 = math.Vec3.ZERO, start_x: f32 = 0.0, start_y: f32 = 0.0, starts_clip: bool = false }
+@derive(Copy) struct BodyDrag { x: f32 = 0.0, y: f32 = 0.0, is_down: bool = false, pans: bool = false, control: Option<clip_editor.BodyControl> = .None, from: math.Vec3 = math.Vec3.ZERO, start_x: f32 = 0.0, start_y: f32 = 0.0, starts_clip: bool = false, holds_dot: bool = false }
 
 // The clips of the project or of the engine, the clip that the person works on, and how the body looks on the stage.
 struct AnimationPanel {
@@ -28,6 +28,8 @@ struct AnimationPanel {
     rigs: Vec<rig_clips.Library> = []
     axis: u64 = 0
     focus_height: f32 = 0.0
+    // How far the camera of a sheet stands from the whole body.
+    body_distance: f32 = BODY_DISTANCE
     // The row for the name of a new clip stands over the list.
     is_naming: bool = false
     new_clip_name: str = ""
@@ -51,8 +53,20 @@ struct AnimationPanel {
     hides_controls: bool = false
     hides_partner: bool = false
     shows_wall_shapes: bool = false
+    shows_body_shapes: bool = false
     pointer: BodyDrag = BodyDrag {}
-    hovered: Option<clip_editor.BodyControl> = .None
+    // The joint whose dot is under the mouse, or the grip of the handles there.
+    hovered: str = ""
+    hovered_grip: Option<Grip> = .None
+    held: Option<HeldGrip> = .None
+    // The rings of the joint as they stood when the drag began.
+    held_rings: Vec<JointRing> = []
+    // The number that the person types into the drag.
+    typed: str = ""
+    slider: Option<SliderDrag> = .None
+    // The mouse, a typed number or a slider has gone on, and the body has not followed yet.
+    is_pulled: bool = false
+    sheet: SheetWork = SheetWork {}
     // The time of the key when the drag on the timeline took it.
     held_key: Option<f32> = .None
     drawn: Option<DrawnBody> = .None
@@ -70,7 +84,11 @@ enum AnimationMsg {
     Frame, GaitSpeed(f32), Search(str), Choose(u64), NextClip(bool), Play, Reverse, Bind, GamePose(str), Speed(f32), Frames(f32), Time(f32), Key(u64), NextKey(bool), Lanes(ui.DragEvent)
     Value { number: authoring.Number, value: f32 }, PassThrough, Loop(bool), Extend, InsertKey, DeleteKey, ClearKey, Undo, Redo, Approve, GiveToGame, RebuildPlan, DiscardPlan, MotionGoal { index: u64, value: f64 }
     Targets(clip_editor.TargetEdit)
-    View(BodyView), Clothes, Controls, Partner, WallShapes, FallMarks, Pointer(ui.InputEvent)
+    View(BodyView), Clothes, Controls, Partner, WallShapes, BodyShapes, FallMarks, Pointer(ui.InputEvent), LookFrom(CameraWish)
+    // The chosen joint and its handles. `Escape` leaves the drag, then the joint, then the keyframe.
+    SelectJoint(str), Handle(clip_editor.HandleMode), Space(clip_editor.HandleSpace), SwitchSpace, PickAxis(u64), Escape
+    MoveJoint(math.Vec3), TurnJoint { axis: clip_editor.TurnAxis, degrees: f32 }, SlideJoint { axis: armature.Axis, value: f32 }, SetJoint { name: str, axis: armature.Axis, value: f32 }
+    CheckNow, Export { hands: bool, file: str }, Sheet { view: BodyView, file: str }
     NameClip, NewClipName(str), UseAction(str), AddNamedClip(str), AddClip, OpenEngineLibrary, Body(str), Axis(u64), Joint(rig_clips.Change)
     Channel(str), ApplyCorrection, AddNamedEdit(str), AddEdit, ChooseEdit(u64), EditDegrees(f32), EditFrame { which: clip_corrections.EditFrame, value: f32 }, DeleteEdit, KeepCorrection, RemoveCorrection
 }
@@ -85,6 +103,7 @@ fn Editor.shows_body(editor: Editor) -> bool { editor.open_left == ANIMATION && 
 // True while the picture of the body changes, so the window needs a frame of its own.
 fn Editor.moves_body(editor: Editor) -> bool {
     if !editor.shows_body() { return false }
+    if editor.panels.animation.sheet.is_drawing() || editor.panels.animation.is_pulled { return true }
     if !editor.panels.animation.rigs.is_empty() {
         let panel: view AnimationPanel = editor.panels.animation
         if !panel.gait.is_empty() && (panel.gait[0].is_solving || !panel.gait[0].is_saved) { return true }
@@ -97,9 +116,14 @@ fn Editor.moves_body(editor: Editor) -> bool {
 
 fn Editor.receive_animation(mut editor: Editor, move msg: AnimationMsg) needs { std.sys.Fs } {
     let is_frame = msg is .Frame
+    // Any other change comes after the whole change of the slider.
+    if editor.panels.animation.slider.is_some() && !(msg is .Frame | .SlideJoint { .. } | .Pointer(_)) {
+        editor.panels.animation.follow_pull()
+        editor.panels.animation.leave_drag()
+    }
     let was_filtered = editor.panels.animation.search != ""
     match move msg {
-        .Frame => ()
+        .Frame => editor.panels.animation.follow_pull()
         .Search(text) => {
             editor.panels.animation.search = move text
             editor.panels.animation.list.reveals = true
@@ -126,7 +150,31 @@ fn Editor.receive_animation(mut editor: Editor, move msg: AnimationMsg) needs { 
         }
         .Axis(i) => { editor.panels.animation.axis = i }
         .FallMarks => editor.panels.animation.toggle_fall_marks()
-        .View(view) => { if view.available(editor.panels.animation.body) { editor.panels.animation.view.turn_to(view) } }
+        .View(view) => editor.panels.animation.show_view(view)
+        .LookFrom(wish) => editor.panels.animation.look_from(wish)
+        .BodyShapes => { editor.panels.animation.shows_body_shapes = !editor.panels.animation.shows_body_shapes }
+        .SelectJoint(name) => editor.panels.animation.select_or_clear(name)
+        .Handle(mode) => {
+            editor.panels.animation.leave_drag()
+            editor.panels.animation.set_handle(mode)
+        }
+        .Space(space) => {
+            editor.panels.animation.leave_drag()
+            editor.panels.animation.set_space(space)
+        }
+        .SwitchSpace => {
+            editor.panels.animation.leave_drag()
+            if editor.panels.animation.has_body() { editor.panels.animation.set_space(if editor.panels.animation.choice().space == .World { .Local } else { .World }) }
+        }
+        .PickAxis(ring) => editor.panels.animation.pick_axis(ring)
+        .Escape => editor.panels.animation.escape()
+        .MoveJoint(offset) => editor.panels.animation.change_joint(.Move, .World(0), offset, 0.0)
+        .TurnJoint { axis, degrees } => editor.panels.animation.change_joint(.Turn, axis, math.Vec3.ZERO, degrees)
+        .SlideJoint { axis, value } => editor.panels.animation.slide_joint(axis, value)
+        .SetJoint { name, axis, value } => editor.panels.animation.set_joint(name, axis, value)
+        .CheckNow => editor.panels.animation.check_now()
+        .Export { hands, file } => if editor.panels.animation.export_frames(hands, file) is .Some(problem) { editor.refuse(problem) }
+        .Sheet { view, file } => if editor.panels.animation.order_sheet(view, file) is .Some(problem) { editor.refuse(problem) }
         .Clothes => { editor.panels.animation.is_bare = !editor.panels.animation.is_bare }
         .Controls => { editor.panels.animation.hides_controls = !editor.panels.animation.hides_controls }
         .Partner => { editor.panels.animation.hides_partner = !editor.panels.animation.hides_partner }
@@ -282,7 +330,8 @@ priv fn AnimationPanel.has_clip(panel: AnimationPanel, name: str) -> bool needs 
 }
 
 // A pull on the body in its starting pose begins a clip from this pose.
-fn AnimationPanel.start_clip(mut panel: AnimationPanel, control: clip_editor.BodyControl) -> bool needs { std.sys.Fs } {
+// Without a control the arrows or rings of the chosen joint go on with the drag.
+fn AnimationPanel.start_clip(mut panel: AnimationPanel, control: Option<clip_editor.BodyControl>) -> bool needs { std.sys.Fs } {
     if panel.project == "" || panel.uses_engine_library {
         panel.clips[0].message = "Open a project of your own to begin an animation."
         return false
@@ -301,7 +350,8 @@ fn AnimationPanel.start_clip(mut panel: AnimationPanel, control: clip_editor.Bod
         }
         let source = panel.clips[0].source_from_pose(name)?
         if !panel.save_new_clip(source) { return false }
-        panel.clips[0].begin_first_drag(control)?
+        let .Some(own) = control else { return panel.clips[0].begin_first_joint_drag()? }
+        panel.clips[0].begin_first_drag(own)?
     } catch {
         std.sys.IoError { path, kind, .. } => {
             panel.clips[0].message = "$path: ${kind.message()}"
@@ -366,7 +416,7 @@ priv fn Editor.open_clips(mut editor: Editor, mut bench: workbench.Workbench, wo
         editor.panels.animation.bodies.clear()
         editor.panels.animation.creatures.clear()
     }
-    editor.panels.animation.close_clips()
+    if !editor.panels.animation.close_clips() { return }
     editor.panels.animation.project = project.clone()
     editor.panels.animation.offers_engine_library = offers && !uses_engine
     editor.panels.animation.uses_engine_library = uses_engine
@@ -386,6 +436,8 @@ priv fn Editor.open_clips(mut editor: Editor, mut bench: workbench.Workbench, wo
 
 // Nothing that a person has changed may stay behind.
 fn AnimationPanel.flush_clips(mut panel: AnimationPanel) -> bool needs { std.sys.Fs } {
+    panel.follow_pull()
+    panel.leave_drag()
     if !panel.gait.is_empty() {
         panel.gait[0].save(true)
         if !panel.gait[0].is_saved { return false }
@@ -403,8 +455,9 @@ fn AnimationPanel.flush_clips(mut panel: AnimationPanel) -> bool needs { std.sys
     !panel.desk.has_changes()
 }
 
-fn AnimationPanel.close_clips(mut panel: AnimationPanel) needs { std.sys.Fs } {
-    let _ = panel.flush_clips()
+// False when a file refuses the edits. They stay in memory then.
+fn AnimationPanel.close_clips(mut panel: AnimationPanel) -> bool needs { std.sys.Fs } {
+    if !panel.flush_clips() { return false }
     panel.gait.clear()
     panel.gait_clip = ""
     panel.shown_gait = 0
@@ -415,7 +468,13 @@ fn AnimationPanel.close_clips(mut panel: AnimationPanel) needs { std.sys.Fs } {
     panel.is_bare = false
     panel.hides_partner = false
     panel.held_key = .None
-    panel.hovered = .None
+    panel.hovered = ""
+    panel.hovered_grip = .None
+    panel.held = .None
+    panel.typed = ""
+    panel.slider = .None
+    panel.sheet.orders.clear()
+    panel.body_distance = BODY_DISTANCE
     panel.pointer = BodyDrag {}
     panel.drawn = .None
     panel.view = BodyCamera {}
@@ -426,6 +485,7 @@ fn AnimationPanel.close_clips(mut panel: AnimationPanel) needs { std.sys.Fs } {
     panel.channel = ""
     panel.clips.clear()
     panel.pairs.clear()
+    true
 }
 
 priv fn AnimationPanel.update_correction(mut panel: AnimationPanel, reopens: bool, received: bool) -> bool needs { std.sys.Fs } {
@@ -453,7 +513,7 @@ fn Editor.update_animation(mut editor: Editor, mut bench: workbench.Workbench, w
     if editor.panels.animation.project != "" && owner != editor.panels.animation.project {
         if !editor.panels.animation.flush_clips() { return }
         if editor.panels.animation.preparing != 0 { bench.stop_job(editor.panels.animation.preparing) }
-        editor.close_animation()
+        let _ = editor.close_animation()
         let generation = editor.panels.animation.batch + 1
         editor.panels.animation = AnimationPanel { batch: generation }
         let _ = worker.folders.send(ClipFolder { assets: "", body: "", batch: generation })
@@ -489,6 +549,7 @@ fn Editor.update_animation(mut editor: Editor, mut bench: workbench.Workbench, w
         }
     }
     editor.show_new_body(worker, mut runner)
+    if editor.panels.animation.follow_sheet(worker) { runner.invalidate(.Main) }
     editor.follow_clip_list(mut runner)
     if !editor.panels.animation.rigs.is_empty() {
         let changes = editor.panels.animation.refresh_rig(std.sys.Clock.now().to_f64() * 1.0e-9)
@@ -498,6 +559,7 @@ fn Editor.update_animation(mut editor: Editor, mut bench: workbench.Workbench, w
         return
     }
     if editor.panels.animation.clips.len() == 0 { return }
+    editor.panels.animation.rest_slider()
     let has_news = false
     while worker.results.try_recv() is .Ok(result) {
         editor.panels.animation.clips[0].receive(move result)
@@ -547,7 +609,7 @@ fn Editor.update_animation(mut editor: Editor, mut bench: workbench.Workbench, w
         editor.panels.animation.still_frames = 0
         runner.invalidate(.Main)
     }
-    if editor.moves_body() && !editor.panels.animation.is_drawing { editor.ask_for_body(worker) }
+    if editor.moves_body() && !editor.panels.animation.is_drawing && !editor.panels.animation.sheet.is_drawing() { editor.ask_for_body(worker) }
 }
 
 // The lanes and the drawer change the size of the stage while the clip stands still. The body then needs a new picture.
@@ -583,17 +645,17 @@ priv fn Editor.ask_for_body(mut editor: Editor, worker: AnimationWorker) {
     let shows = !empty && !clips.shows_bind && !editor.panels.animation.hides_partner
     let props = clips.held_props()
     let partner_props = if shows { editor.panels.animation.partner_props() } else { [] }
-    let wall_shapes = if !clips.shows_bind && editor.panels.animation.shows_wall_shapes { find_wall_shapes(clips) } else { [] }
+    let marks = editor.panels.animation.body_marks(clips.kit.rig, clips.pose, target)
+    if !clips.shows_bind && editor.panels.animation.shows_wall_shapes { marks.wall_shapes = find_wall_shapes(clips) }
     let picture = BodyPicture {
         route: if clips.shows_game { clips.route.clone() } else { "" }, game_pose: clips.shows_game, duration: clips.playback_duration(), clip: if empty { "" } else { clips.entry().name.clone() }, seconds: clips.visible_time(), engine: worker.engine.clone(), assets: clips.assets.clone(), body: clips.kit.rig.name.clone(), generation: editor.panels.animation.batch, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, focus: target
-        cam: framing.camera(target, eye), pose: clips.pose.clone(), props: move props, partner_props: move partner_props, eye: eye.p
+        cam: framing.camera(framing.center(target, clips.kit.rig, clips.pose), eye), pose: clips.pose.clone(), props: move props, partner_props: move partner_props, eye: eye.p
         partner: if shows { editor.panels.animation.partner_pose() } else { .None }
-        points: clip_editor.body_control_positions(clips.kit.rig, clips.pose)
-        wall_shapes: move wall_shapes
+        marks: move marks
         is_bare: editor.panels.animation.is_bare, is_first_person: editor.panels.animation.view.view == .Eye
     }
     editor.panels.animation.still_frames += 1
-    editor.panels.animation.is_drawing = worker.pictures.try_send(move picture).is_ok()
+    editor.panels.animation.is_drawing = worker.pictures.try_send(.Body(move picture)).is_ok()
 }
 
 // Puts the newest picture of the body into the window. The worker and the window share its memory.
@@ -624,10 +686,11 @@ priv fn Editor.show_new_body(mut editor: Editor, worker: AnimationWorker, mut ru
     for surface in move old { surface.free() }
 }
 
-// The window closes. What the person has changed goes into its files.
-fn Editor.close_animation(mut editor: Editor) needs { platform.Rt, std.sys.Fs } {
-    editor.panels.animation.close_clips()
+// The window closes. What the person has changed goes into its files. False when a file has refused it.
+fn Editor.close_animation(mut editor: Editor) -> bool needs { platform.Rt, std.sys.Fs } {
+    let is_saved = editor.panels.animation.close_clips()
     for surface in std.mem.take(mut editor.panels.animation.surface) { surface.free() }
+    is_saved
 }
 
 fn AnimationPanel.find(panel: AnimationPanel, name: str) -> Option<u64> { if !panel.rigs.is_empty() { return panel.rigs[0].names.find_index({ own => own == name }) }
@@ -642,7 +705,7 @@ fn Editor.animation_state(editor: Editor) -> Option<AnimationState> {
     if panel.drawn is .Some(drawn) && drawn.creature == panel.body {
         state.body = drawn.body.clone()
         state.bodies_drawn = drawn.bodies
-        for shape in drawn.wall_shapes { state.wall_shapes.push([shape.from.x, shape.from.y, shape.from.z, shape.to.x, shape.to.y, shape.to.z, shape.radius]) }
+        for shape in drawn.marks.wall_shapes { state.wall_shapes.push([shape.from.x, shape.from.y, shape.from.z, shape.to.x, shape.to.y, shape.to.z, shape.radius]) }
     }
     if !panel.rigs.is_empty() || !panel.clips.is_empty() { state.lanes = foot_lanes(panel.lane_rig()) }
     for (at, radius) in panel.fall_marks() { state.fall_marks.push([at.x, at.y, at.z, radius]) }
