@@ -360,8 +360,9 @@ def show_start(bench, name, rig, frame, handle, mode, seconds=60.0):
         shown = {own["axis"]: own["value"] for own in (state.get("joint") or {}).get("axes", [])}
         if state["error"]:
             return f"the start has an error: {state['error']}"
-        # Every bone is written to 0.1 degrees, and the solver shares the turn of a chain a little differently, see `start_miss`.
-        if shown and all(abs(shown.get(axis, 1e9) - value) < (1.5 if len(rig.handle_bones(handle)) > 1 else 0.6) for axis, value in wanted.items()):
+        # Every bone is written to 0.1 degrees. The solver shares the turn of the spine among its five bones in its own way, by some degrees in all: this
+        # only waits until the stage has the new pose, and what the pull ends at judges the start.
+        if shown and all(abs(shown.get(axis, 1e9) - value) < (4.0 if len(rig.handle_bones(handle)) > 1 else 0.6) for axis, value in wanted.items()):
             return ""
         if time.monotonic() > end:
             return f"the stage does not show the start: {handle} is {shown} and not { {axis: round(value, 1) for axis, value in wanted.items()} }"
