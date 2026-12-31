@@ -57,6 +57,10 @@ def locked(path):
         yield
 
 
+# Samples without a library. An editor solves every clip of its library again when a file changes, so editors that run at the same time get one each.
+HOSTS = ("hello", "crates", "tunes")
+
+
 class Stage:
     """The sample `hello` has no clips of its own, and the editor changes only a library that belongs to the project.
     So the sample gets copies of the rig, the props and the style of the engine and an empty folder for clips, all of it
@@ -81,6 +85,8 @@ class Stage:
 
     def take(self):
         with locked(self.lock):
+            if self.users.is_dir() and not self.owners():
+                self.clear()  # a run that was killed has left its library behind
             if not self.users.is_dir():
                 foreign = [name for name in (*SHARED, "animation", "animation_pairs.json", "clip_corrections") if (self.assets / name).exists()]
                 if foreign:
@@ -102,15 +108,19 @@ class Stage:
             if not self.users.is_dir():
                 return
             (self.users / str(os.getpid())).unlink(missing_ok=True)
-            if self.owners():
-                return
-            for name in (*SHARED, "animation", "animation_pairs.json", "clip_corrections"):
-                path = self.assets / name
-                if path.is_dir() and not path.is_symlink():
-                    remove_tree(path)
-                else:
-                    path.unlink(missing_ok=True)
-            shutil.rmtree(self.users)
+            if not self.owners():
+                self.clear()
+
+    def clear(self):
+        for name in (*SHARED, "animation", "animation_pairs.json", "clip_corrections"):
+            path = self.assets / name
+            if path.is_dir() and not path.is_symlink():
+                remove_tree(path)
+            else:
+                path.unlink(missing_ok=True)
+        shutil.rmtree(self.users)
+        with contextlib.suppress(OSError):
+            self.assets.rmdir()  # only a sample without a folder of assets is left with an empty one
 
 
 def copy(source, target):
@@ -172,6 +182,7 @@ class Editor:
         except OSError:
             client.close()
             raise
+        self.address = address
         self.connection, self.stream = client, client.makefile("rb")
 
     def ask(self, command, **arguments):

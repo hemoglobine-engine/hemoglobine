@@ -172,7 +172,7 @@ def limb_dofs(rig, layer):
     return [d for i in reversed(chain) for d in rig.bones[i].dofs if d >= 0]
 
 
-def cross_pose(rig, frame, pair, deep=DEEP, seed=1, tries=6):
+def cross_pose(rig, frame, pair, deep=DEEP, seed=1, tries=6, spine_turns=True):
     """A legal pose near `frame` in which the two layers lie `deep` in each other, or the nearest that was found, and its depth.
 
     It turns the joints of both layers one after the other by smaller and smaller steps, and starts again from other angles when that ends too early."""
@@ -183,9 +183,9 @@ def cross_pose(rig, frame, pair, deep=DEEP, seed=1, tries=6):
     all_a, all_b, a, b = a, b, few(a), few(b)
     dofs = list(dict.fromkeys(limb_dofs(rig, pair[0]) + limb_dofs(rig, pair[1])))
     spine = [d for bone in rig.bones if bone.group == "spine" for d in bone.dofs[:1] if d >= 0]
-    if any("calf" in name or "foot" in name or "thigh" in name for name in pair):
+    if spine_turns and any("calf" in name or "foot" in name or "thigh" in name for name in pair):
         dofs += spine
-    if not dofs:  # the trunk against a thing of the world: only the spine moves
+    if not dofs and spine_turns:  # the trunk against a thing of the world: only the spine moves
         dofs = [d for bone in rig.bones if bone.group == "spine" for d in bone.dofs if d >= 0]
     choice = random.Random(f"{seed}{pair}")
     carriers = rig.above({c.bone for c in all_a + all_b})

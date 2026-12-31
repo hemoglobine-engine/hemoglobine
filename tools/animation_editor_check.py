@@ -30,7 +30,7 @@ import time
 
 from animation_editor import agent, axes, collision, coverage, dwar, engine, history, limits, pictures, pointer, regression  # noqa: F401, each file adds its rows
 from animation_editor.bench import ROWS, Bench, run_row
-from animation_editor.session import ROOT, Broken, Editor, Refused, Stage
+from animation_editor.session import HOSTS, ROOT, Broken, Editor, Refused, Stage
 
 AT_ONCE = 3  # plan 28, contract: never more than three at the same time
 
@@ -44,7 +44,7 @@ def stop(number, _):
 
 
 def order(name):
-    return "ALCPUDRM".index(name[0]), int(name[1:])
+    return "ALCPUDRMX".index(name[0]), int(name[1:])
 
 
 def every_row():
@@ -82,7 +82,7 @@ def run_group(options, rows):
     group, part = ROWS[rows[0]]["group"], tuple(map(int, options.part.split("/")))
     out = Path(options.out)
     out.mkdir(parents=True, exist_ok=True)
-    editor = Editor(options.editor, options.root, out, engine=options.shaders, project="" if options.project == "dwar" else options.project, name=f"editor-{group}-{part[0]}")
+    editor = Editor(options.editor, options.root, out, engine=options.shaders, project="" if options.project == "dwar" else options.host, name=f"editor-{group}-{part[0]}")
     bench, results = Bench(editor, options, group, part), []
     if options.first_pairs and group == "drags":
         rig = bench.rig
@@ -143,14 +143,16 @@ def run_all(options, rows):
             base += [f"--{name.replace('_', '-')}", str(value)]
     if options.first_pairs:
         base += ["--first-pairs", str(options.first_pairs)]
+    if options.without_legs:
+        base += ["--without-legs"]
 
-    def work():
+    def work(host):
         while True:
             with lock:
                 if not waiting:
                     return
                 group, names, part = waiting.pop(0)
-            child = subprocess.Popen([*base, "--group", group, "--rows", ",".join(names), "--part", part], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            child = subprocess.Popen([*base, "--host", host, "--group", group, "--rows", ",".join(names), "--part", part], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
             with lock:
                 running.append(child)
             seen = []
@@ -169,7 +171,7 @@ def run_all(options, rows):
                     print(own, flush=True)
 
     def workers(count):
-        threads = [threading.Thread(target=work, daemon=True) for _ in range(count)]
+        threads = [threading.Thread(target=work, args=(HOSTS[i],), daemon=True) for i in range(count)]
         for own in threads:
             own.start()
         for own in threads:
@@ -260,11 +262,17 @@ def compare(options):
             return 1
         lines = done.stdout.splitlines()
         other = [line for line in lines if "largest 0," not in line]
+        places = subprocess.run([ROOT / "tools/animation_editor/picture_places.py", old / "pictures", new / "pictures"], capture_output=True, text=True).stdout.splitlines()
+        where = {line.split(":")[0]: line.split(":", 1)[1].strip() for line in places}
         print(f"{len(lines) - len(other)} of {len(lines)} pictures are identical")
-        for line in other:
-            still = not line.startswith(pictures.NEVER_STILL)
-            print("  " + line + ("" if still else " (never still, see NEVER_STILL in pictures.py)"))
-            bad += still
+        for group, wanted in (("outside of the Animation tab", False), ("of the Animation tab", True)):
+            own = [line for line in other if line.startswith("animation-") == wanted]
+            print(f"{len(own)} pictures {group} differ")
+            for line in own:
+                name = line.split(":")[0]
+                still = not line.startswith(pictures.NEVER_STILL)
+                print(f"  {name}: {where.get(name, line)}" + ("" if still else " (never still, see NEVER_STILL in pictures.py)"))
+                bad += still and not wanted
     for path in sorted((old / "states").glob("*.json")):
         if not (new / "states" / path.name).exists():
             print(f"FAIL {path.stem}: no file on the other side")
@@ -287,6 +295,7 @@ def compare(options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", default="hello", help="hello or dwar")
+    parser.add_argument("--host", default="hello", choices=HOSTS, help="the sample that lends its folder for the library of --project hello")
     parser.add_argument("--rows", default="all")
     parser.add_argument("--out", default="out/plan-28/run")
     parser.add_argument("--root", default=str(ROOT), help="the workspace that the editor opens")
@@ -305,6 +314,7 @@ def main():
     parser.add_argument("--turn", default="/Users/alex/projects/hemoglobine-wt/plan-28/out/plan-28/turn.sh", help="the turnstile for the compiler")
     parser.add_argument("--app", default="", help="the program inside of the packed app, for row R8")
     parser.add_argument("--first-pairs", type=int, default=0, help="only so many pairs of C2")
+    parser.add_argument("--without-legs", action="store_true", help="C2 without the pairs that have a thigh, a shin or a foot")
     parser.add_argument("--baseline", default="")
     parser.add_argument("--only", default="", help="for --baseline: pictures, states, verdicts")
     parser.add_argument("--scripts", default="", help="for --baseline: some of the scripts")

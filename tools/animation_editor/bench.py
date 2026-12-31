@@ -35,8 +35,8 @@ class Bench:
         self.editor, self.options, self.group, self.part = editor, options, group, part
         self.root, self.out = Path(options.root), Path(options.out)
         self.is_dwar = options.project == "dwar"
-        self.assets = self.root / "assets" if self.is_dwar else self.root / "samples" / options.project / "assets"
-        self.stage = None if self.is_dwar else Stage(self.root, options.project)
+        self.assets = self.root / "assets" if self.is_dwar else self.root / "samples" / options.host / "assets"
+        self.stage = None if self.is_dwar else Stage(self.root, options.host)
         self.cache = ROOT / "out/plan-28/cache"
         self.names, self.made = [], []
         self.notes = []
@@ -174,6 +174,8 @@ class Bench:
 
     def solved(self, name, body=HUMAN):
         """The clip as the game gets it, from the file that the editor writes for it."""
+        if self.editor.animation()["clip"] != name:
+            self.do("animation", name)
         state = self.settle()
         path = self.built(name, body)
         # The file of an earlier version stays in the folder, so only a clip that is solved as it stands now has a file that counts.

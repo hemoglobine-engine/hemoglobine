@@ -125,7 +125,17 @@ def move_grid(bench, local):
             done += 1
             told = reply["applied"]
             miss = ""
-            if reply["blocked_by"]:
+            now = None
+            if kind in ("hand", "elbow"):
+                now = sub(limb_place(bench, name, kind, moment)[0], place[0])
+            reach = farthest_elbow(rig, clip.at(moment)[0], wanted) if kind == "elbow" else wanted
+            if kind == "elbow" and off(reach, wanted) > FIELD:
+                # Decision of the coordinator, 2026-12-31: a place that no pose of the arm reaches gives the farthest one on the axis, and the pull says why it stops.
+                if off(now, reach) > ARM_SLACK or off(told, now) > ARM_SLACK or not reply["blocked_by"] or not reply["blocked_reason"]:
+                    miss = f"out of reach: the bones allow {millimetres(reach)} mm of {millimetres(wanted)} on this axis, the clip goes {millimetres(now)}, the reply says {millimetres(told)}, blocked by '{reply['blocked_by']}' {reply['blocked_reason']}"
+                else:
+                    bench.note(f"{kind} {axis}: {millimetres(reach)} of {millimetres(wanted)} mm is as far as the bones allow: '{reply['blocked_reason']}'")
+            elif reply["blocked_by"]:
                 miss = f"blocked by {reply['blocked_by']} after {[round(x * 100, 1) for x in told]} of {[round(x * 100, 1) for x in wanted]} cm: {reply['blocked_reason']}"
             elif kind == "look":
                 miss = look_miss(place[0], old, key_goal(bench.source(name), kind, posture), wanted)
@@ -136,17 +146,10 @@ def move_grid(bench, local):
                     miss = f"feet.at and lift changed by {millimetres(moved)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}"
             elif kind == "hips":
                 miss = hips_miss(bench, name, old, key_goal(bench.source(name), kind, posture), posture, wanted, told)
-                now = sub(limb_place(bench, name, kind, moment)[0], place[0]) if bench.settle()["status"] == "Solved" else None
-                bench.note(f"hips {axis}: the goal is {millimetres(wanted)} mm, the solved clip moves the hips by {millimetres(now) if now else 'nothing, it is open'}")
-            else:
-                slack = ARM_SLACK
-                now = sub(limb_place(bench, name, kind, moment)[0], place[0])
-                reach = nearest_elbow(rig, clip.at(moment)[0], wanted) if kind == "elbow" else wanted
-                # What the bones cannot reach nobody can ask for: then the end of the pull counts by its distance, and not by its axis.
-                if off(told, now) > slack or off(reach, wanted) <= slack and off(now, wanted) > slack or length(sub(now, wanted)) > length(sub(reach, wanted)) + slack:
-                    miss = f"the clip moves it by {millimetres(now)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}, the bones allow {millimetres(reach)}, slack {slack * 1000:.1f}"
-                elif off(reach, wanted) > slack:
-                    bench.note(f"{kind} {axis}: {millimetres(wanted)} mm is out of reach by {length(sub(reach, wanted)) * 1000:.0f}, the clip goes {millimetres(now)}")
+                after = sub(limb_place(bench, name, kind, moment)[0], place[0]) if bench.settle()["status"] == "Solved" else None
+                bench.note(f"hips {axis}: the goal is {millimetres(wanted)} mm, the solved clip moves the hips by {millimetres(after) if after else 'nothing, it is open'}")
+            elif off(told, now) > ARM_SLACK or off(now, wanted) > ARM_SLACK:
+                miss = f"the clip moves it by {millimetres(now)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}, slack {ARM_SLACK * 1000:.1f}"
             if miss:
                 bad.append(f"{kind} {axis}: {miss}")
             if reply["undo_steps"]:
@@ -156,24 +159,36 @@ def move_grid(bench, local):
     return f"{done} of {len(CONTROLS) * 3} moves of {STEP * 100:.0f} cm change that axis only", "every control and axis, to the resolution of its field"
 
 
-def nearest_elbow(rig, frame, wanted):
-    """How far the left elbow can follow a pull: the collarbone and the shoulder are turned inside of their ranges until nothing brings it nearer."""
+def nearest_elbow(rig, frame, goal):
+    """How near the left elbow comes to a place: the collarbone and the shoulder are turned inside of their ranges until nothing brings it nearer."""
     bones, elbow = rig.above(["lowerarm_l"]), rig.index["lowerarm_l"]
-    at = lambda own: rig.part_pose(own, bones)[0][elbow]
-    start = at(frame)
-    goal, dofs = add(start, wanted), [rig.dof[own] for own in ("clavicle_l.flex", "clavicle_l.side", "upperarm_l.flex", "upperarm_l.side")]
-    best, step = length(sub(at(frame), goal)), math.radians(10.0)
+    far_from = lambda own: length(sub(rig.part_pose(own, bones)[0][elbow], goal))
+    dofs = [rig.dof[own] for own in ("clavicle_l.flex", "clavicle_l.side", "upperarm_l.flex", "upperarm_l.side")]
+    best, step = far_from(frame), math.radians(10.0)
     while step > 1e-5:
         better = False
         for d in dofs:
             for way in (step, -step):
                 moved = turned_frame(rig, frame, (d,), way)
-                far = length(sub(at(moved), goal))
+                far = far_from(moved)
                 if far < best - 1e-9:
                     frame, best, better = moved, far, True
         if not better:
             step /= 2
-    return sub(at(frame), start)
+    return best
+
+
+def farthest_elbow(rig, frame, wanted):
+    """The farthest place on the way of a pull that a pose of the arm reaches, to the write resolution of a place."""
+    start = rig.part_pose(frame, rig.above(["lowerarm_l"]))[0][rig.index["lowerarm_l"]]
+    reaches = lambda share: nearest_elbow(rig, frame, add(start, scale(wanted, share))) < FIELD / 2
+    if reaches(1.0):
+        return wanted
+    low, high = 0.0, 1.0
+    while (high - low) * length(wanted) > FIELD / 2:
+        middle = (low + high) / 2
+        low, high = (middle, high) if reaches(middle) else (low, middle)
+    return scale(wanted, low)
 
 
 def leg_travel(rig):
@@ -195,8 +210,10 @@ def hips_miss(bench, name, old, new, posture, wanted, told):
     down = -(new.get("crouch", 0.0) - old.get("crouch", 0.0)) * travel
     across = (new.get("weight", 0.0) - old.get("weight", 0.0)) * half
     along = scale(unit(line), across)
-    moved = (along[0], down, along[2])
-    others = {key for key in new if new.get(key) != old.get(key)} - {"crouch", "weight"}
+    # `body.forward` is the way of the hips along world Z, in metres to the front (plan 28, round 2).
+    ahead = new.get("forward", 0.0) - old.get("forward", 0.0)
+    moved = (along[0], down, along[2] - ahead)
+    others = {key for key in new if new.get(key) != old.get(key)} - {"crouch", "weight", "forward"}
     slack = max(0.0005 * travel, 0.005 * half) + FIELD  # crouch is written to 0.001 and weight to 0.01
     if off(moved, wanted) > slack:
         return f"crouch and weight move the goal by {millimetres(moved)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}" + (f", {sorted(others)} changed too" if others else "")
@@ -212,16 +229,21 @@ def millimetres(way):
 
 
 def look_miss(eye, old, goal, wanted):
-    """The look target keeps its distance. The pull turns the way of the eyes, as if it held a stick of `LOOK_LEVER` in front of them, so what counts
-    is how far the end of that stick goes along the axis and beside it."""
+    """The part of a pull across the gaze turns the way of the eyes, as if it held a stick of `LOOK_LEVER` in front of them. The part along the gaze moves
+    the target nearer or farther by its amount (decision of the coordinator, 2026-12-31)."""
     if not old or not goal:
         return "the key names no look target"
-    before, after = (scale(unit(sub([own[c] for c in "xyz"], eye)), LOOK_LEVER) for own in (old, goal))
-    reached = scale(unit(add(before, wanted)), LOOK_LEVER)
-    miss = length(sub(after, reached))
+    before, after = (sub([own[c] for c in "xyz"], eye) for own in (old, goal))
+    gaze = unit(before)
+    along = dot(wanted, gaze)
+    across = sub(wanted, scale(gaze, along))
+    end = scale(unit(add(scale(gaze, LOOK_LEVER), across)), LOOK_LEVER)
+    turn = length(sub(scale(unit(after), LOOK_LEVER), end))
     # The target is written to 1 cm at some metres, and the head follows the eyes while the clip is solved, which moves the eye by a few millimetres.
-    slack = 0.003  # no source
-    return "" if miss <= slack else f"the end of the look lies {miss * 1000:.1f} mm beside its place, for a pull of {length(wanted) * 100:.0f} cm"
+    farther = length(after) - length(before) - along
+    if turn > 0.003 or abs(farther) > 0.015:  # no source: 1 cm of the field and half of it again
+        return f"the end of the look lies {turn * 1000:.1f} mm beside its place, and the target went {(length(after) - length(before)) * 100:.1f} cm away for {along * 100:.1f}"
+    return ""
 
 
 @row("A3", "axes", INDEPENDENT)

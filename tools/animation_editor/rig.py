@@ -307,6 +307,13 @@ class Skeleton:
         found = [self.dofs[self.bones[i].dofs[k]] for i in self.handle_bones(name) if self.bones[i].dofs[k] >= 0]
         return (math.degrees(sum(d[2] for d in found)), math.degrees(sum(d[3] for d in found))) if found else None
 
+    def chain_shares(self, name, axis):
+        """The joint angles that turn with a handle, each with its part of the turn: the spine shares it as the couplings of the file say."""
+        k, couplings = AXES.index(axis), {own["dof"]: own for own in self.data.get("couplings", [])}
+        own = [(self.bones[i].dofs[k], couplings.get(f"{self.bones[i].name}.{axis}", {}).get("share", 1.0)) for i in self.handle_bones(name) if self.bones[i].dofs[k] >= 0]
+        whole = sum(share for _, share in own) if len(own) > 1 else 1.0
+        return [(d, share / whole if len(own) > 1 else 1.0) for d, share in own]
+
     def handle_axes(self, name):
         return [axis for axis in AXES if self.handle_range(name, axis)]
 
@@ -342,10 +349,11 @@ class Skeleton:
 
 
 def turned_frame(rig, frame, dofs, by):
-    """The frame with some joint angles turned, inside of the ranges and the cones."""
+    """The frame with some joint angles turned, inside of the ranges and the cones. A joint angle can stand with its share of the turn."""
     out = list(frame)
-    for d in dofs:
-        out[d] = min(max(out[d] + by, rig.dofs[d][2]), rig.dofs[d][3])
+    for own in dofs:
+        d, share = own if isinstance(own, tuple) else (own, 1.0)
+        out[d] = min(max(out[d] + by * share, rig.dofs[d][2]), rig.dofs[d][3])
         bone = rig.bones[rig.dofs[d][0]]
         share = rig.swing_share(bone, out)
         if share > 1.0:

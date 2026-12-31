@@ -16,13 +16,42 @@ REST_TOUCH = 1e-5  # metres, armature/measure.blood
 
 
 class Capsule:
-    __slots__ = ("bone", "layer", "a", "b", "ra", "rb", "number")
+    __slots__ = ("bone", "layer", "a", "b", "ra", "rb", "number", "family", "cut")
 
     def __init__(self, bone, layer, a=(0, 0, 0), b=(0, 0, 0), ra=0.0, rb=0.0, number=0):
         self.bone, self.layer, self.a, self.b, self.ra, self.rb, self.number = bone, layer, tuple(a), tuple(b), ra, rb, number
+        self.family, self.cut = None, None
 
     def row(self):
         return [self.bone, self.layer, *self.a, *self.b, self.ra, self.rb]
+
+
+def mark_joint(rig, capsule):
+    """Where the axis of a capsule goes through the plane that stands square to its bone in its joint, as a share of its length, and which end lies behind
+    it. Two bones that hang on the same bone, such as the thighs, turn about joints close to each other. What sits behind these joints is one body: it
+    swings inwards when the legs open and meets nobody, so for two such shapes only the parts beyond their joints count."""
+    bone = rig.bones[rig.index[capsule.bone]]
+    # The way to the end of the bone: `aim` is an axis of turning, and that of a right bone points the other way.
+    at_a, at_b = dot(capsule.a, bone.end), dot(capsule.b, bone.end)
+    capsule.family = bone.parent
+    capsule.cut = None if min(at_a, at_b) >= 0.0 or max(at_a, at_b) <= 0.0 else (at_a / (at_a - at_b), at_a < 0.0)
+
+
+def _beyond(capsule, ends):
+    if capsule.cut is None:
+        return capsule, ends
+    share, first_is_behind = capsule.cut
+    middle, radius = lerp(*ends, share), capsule.ra + (capsule.rb - capsule.ra) * share
+    if first_is_behind:
+        return Capsule(capsule.bone, capsule.layer, capsule.a, capsule.b, radius, capsule.rb), (middle, ends[1])
+    return Capsule(capsule.bone, capsule.layer, capsule.a, capsule.b, capsule.ra, radius), (ends[0], middle)
+
+
+def counted(a, a_ends, b, b_ends):
+    """The parts of two capsules that can touch each other."""
+    if a.family is None or a.family != b.family or a.bone == b.bone:
+        return a, a_ends, b, b_ends
+    return (*_beyond(a, a_ends), *_beyond(b, b_ends))
 
 
 def closest(a0, a1, b0, b1):
@@ -80,6 +109,8 @@ def load(rig, table):
     for bone in rig.bones:
         bone.offset = sub(bone.rest, rig.bones[bone.parent].rest) if bone.parent >= 0 else bone.rest
     rig.capsules = [Capsule(r[0], r[1], r[2:5], r[5:8], r[8], r[9], i) for i, r in enumerate(data["capsules"])]
+    for own in rig.capsules:
+        mark_joint(rig, own)
     rig.soles = {name: (rig.index[r[0]], tuple(r[1:4])) for name, r in data.get("soles", {}).items()}
     return rig.capsules
 
@@ -93,6 +124,7 @@ def ends(rig, capsule, pose):
 def axis_depth(a, a_ends, b, b_ends):
     """How deep two capsules lie in each other at the nearest points of their axes. A capsule that is thicker at one end can lie deeper at another
     place, so this is never more than `depth`. The search for a crossing takes it, because it is quick."""
+    a, a_ends, b, b_ends = counted(a, a_ends, b, b_ends)
     s, t = closest(*a_ends, *b_ends)
     return a.ra + (a.rb - a.ra) * s + b.ra + (b.rb - b.ra) * t - length(sub(lerp(*a_ends, s), lerp(*b_ends, t)))
 
@@ -117,6 +149,7 @@ def depth(a, a_ends, b, b_ends, far=-0.03, rounds=24):
 
     A capsule is a row of balls. The gap from a ball of `a` to the whole of `b` has one lowest place along `a`, because both are convex, and thirds find
     it. Two shapes that are farther apart than `far` anyway give a gap that is at most too small, so no touch is missed."""
+    a, a_ends, b, b_ends = counted(a, a_ends, b, b_ends)
     s, t = closest(*a_ends, *b_ends)
     most = max(a.ra, a.rb) + max(b.ra, b.rb) - length(sub(lerp(*a_ends, s), lerp(*b_ends, t)))
     if most < far:
