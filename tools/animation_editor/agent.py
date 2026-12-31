@@ -179,7 +179,7 @@ def every_action_is_answered(bench):
 SETTLES = 30.0  # seconds. No source: 233a4fe9 needed 4 s of work for these steps, and a busy Mac gives a program a tenth of a core
 
 
-@row("X2", "answers", EDITOR)
+@row("X2", "behind", EDITOR)
 def an_edit_behind_a_blocked_pull(bench):
     """Not a row of the plan: a person pulls an arm to a stop and moves a slider at once. The clip must settle, and a second clip must not wait for it."""
     name, told = bench.add("x2"), []
@@ -235,7 +235,7 @@ def thumb_in_palm(rig, clip, pair):
     return frame, best
 
 
-@row("X3", "answers", MIXED)
+@row("X3", "closing", MIXED)
 def a_hand_closes(bench):
     """Not a row of the plan: the arm pose `fists` of the project from a body at rest. The fingers pass the thumb on their way, and no solver holds these two
     apart, so the limit of the book counts (0.01 of the height, GATE-14). A thumb that lies deeper in the fingers is a fault."""
