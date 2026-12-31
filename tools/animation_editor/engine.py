@@ -94,7 +94,32 @@ def still_open(bench, name, step, script):
 
 @row("A11", "camera", INDEPENDENT, parts=4)
 def pulls_without_a_grip(bench):
-    return replayed(bench, bench.mine(regression.DRAGS))
+    """The row asks for the bytes of the source and for nothing else. What the solver says about the clip is told, and row R5 judges the states."""
+    bad, count, same = [], 0, 0
+    for script in bench.mine(regression.DRAGS):
+        before, name = baseline(bench, script), f"plan28_{script}"
+        bench.names.append(name)
+        after = regression.record(bench.editor, bench.assets, script)
+        (bench.out / f"{script}.json").write_text(json.dumps(after, indent=1))
+        for number, (old, new) in enumerate(zip(before, after), 1):
+            count += 1
+            if old["sources"] == new["sources"]:
+                same += 1
+            else:
+                bad.append(f"{script} {number} {json.loads(old['text'])['moves'][0]}: {pull_difference(old, new, name)}")
+            if old["status"] != new["status"] or old["issues"] != new["issues"]:
+                bench.note(f"{script} {number}: {old['status']} with {len(old['issues'])} issues, now {new['status']} with {len(new['issues'])}")
+    if bad:
+        raise Wrong(f"{same} of {count} pulls give the old bytes. " + " | ".join(bad))
+    return f"{count} pulls give the bytes of the baseline", "the source bytes of 80438a32"
+
+
+def pull_difference(old, new, name):
+    """The numbers of the pulled key that differ, the largest difference of an angle first."""
+    keys = [json.loads(next(text for file, text in own["sources"].items() if file.endswith(f"{name}.json")))["keys"][1] for own in (old, new)]
+    a, b = ({**{key: value for key, value in (own.get("body") or {}).items()}, **{f"{hand['hand']} {angle['dof']}": angle["degrees"] for hand in own.get("hands", []) for angle in hand.get("angles", [])}} for own in keys)
+    other = sorted(((abs((a.get(key) or 0) - (b.get(key) or 0)), f"{key} {a.get(key)} is {b.get(key)}") for key in {**a, **b} if a.get(key) != b.get(key)), reverse=True)
+    return ", ".join(text for _, text in other[:3]) or "only the text differs"
 
 
 @row("R5", "old", INDEPENDENT, parts=4)

@@ -1,14 +1,17 @@
 """Rows M: what an agent can do without a mouse."""
 import json
+import math
+import random
 import re
 import threading
 import time
 
 from . import plant
 from .bench import EDITOR, MIXED, Wrong, brief, python, row
-from .collision import both_depths, is_crossing_of, plant_pair
+from .collision import both_depths, is_crossing_of, pair_depth
 from .coverage import BOOK, rows_of
 from .replay import Replay
+from .rig import turned_frame
 from .session import ROOT, Refused
 
 NEW = ("animation_select", "animation_handle", "animation_space", "animation_move", "animation_turn", "animation_camera", "animation_check", "animation_export", "animation_sheet")
@@ -207,6 +210,31 @@ def an_edit_behind_a_blocked_pull(bench):
     return "; ".join(told), f"both clips settle, with less than {SETTLES:.0f} s of work"
 
 
+def thumb_in_palm(rig, clip, pair):
+    """The thumb turned inside of its ranges until it lies as deep in the closed fingers as it goes: first by chance, then by small steps from the best."""
+    frame, dofs = list(clip.at(clip.duration)[0]), [d for own in ("thumb_01_l", "thumb_02_l") for d in rig.bones[rig.index[own]].dofs if d >= 0]
+    choice, found = random.Random(1), (pair_depth(rig, frame, pair), frame)
+    for _ in range(1000):
+        own = list(frame)
+        for d in dofs:
+            low, high = rig.dofs[d][2:]
+            own[d] = low + (high - low) * choice.random()
+        found = max(found, (pair_depth(rig, own, pair), own))
+    (best, frame), step = found, math.radians(4.0)
+    while step > math.radians(0.1):
+        tries = []
+        for d in dofs:
+            for by in (step, -step):
+                own = turned_frame(rig, frame, (d,), by)
+                tries.append((pair_depth(rig, own, pair), own))
+        depth, own = max(tries)
+        if depth > best:
+            best, frame = depth, own
+        else:
+            step /= 2
+    return frame, best
+
+
 @row("X3", "answers", MIXED)
 def a_hand_closes(bench):
     """Not a row of the plan: the arm pose `fists` of the project from a body at rest. The fingers pass the thumb on their way, and no solver holds these two
@@ -221,7 +249,7 @@ def a_hand_closes(bench):
     if crossed:
         raise Wrong(f"the solved clip crosses: {brief(crossed)}")
     copy = plant.copy_of(clip)
-    _, _, at, depth = plant_pair(bench, copy, pair)
+    _, _, at, depth = plant.crossing(rig, copy, pair, known=thumb_in_palm(rig, copy, pair))
     if depth <= limit:
         raise Wrong(f"the driver plants the thumb only {depth * 1000:.1f} mm deep, and the limit is {limit * 1000:.1f}")
     said = bench.judge(copy, "x3planted")["faults"]

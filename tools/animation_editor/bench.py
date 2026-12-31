@@ -252,7 +252,8 @@ def python(command, folder, log, seconds=60.0):
 
 
 def near(a, b, slack):
-    return abs(a - b) <= slack
+    # The state holds numbers of 32 bits: 27.9 comes as 27.8999996, and that lies 0.1 from 28 as the row allows.
+    return abs(a - b) <= slack + 1e-4
 
 
 def degrees_between(a, b):

@@ -11,6 +11,7 @@ STEP = 0.05  # metres, no source: far more than the resolution of a field and sm
 FIELD = 0.001  # metres, authoring/edit.blood `listed` and `rounded` keep three digits of a place
 ANGLE_FIELD = 0.1  # degrees, authoring/edit.blood keeps one digit of an angle
 LOOK_LEVER = 0.25  # metres, authoring/edit.blood
+EYE_MOVES = 0.005  # metres. No source: how far the eye may go while the solver turns the head after a pull at the look
 FREE_LOOK = (0.0, 1.62, -12.0)  # metres, authoring/edit.blood: where the eyes go while no key names a target
 # An arm that touches nothing keeps angles. Each of its seven big joint axes is written to 0.1 degrees, so the place of the palm is known to
 # half of that at 0.6 m, and the axes add up like independent errors.
@@ -138,7 +139,7 @@ def move_grid(bench, local):
             elif reply["blocked_by"]:
                 miss = f"blocked by {reply['blocked_by']} after {[round(x * 100, 1) for x in told]} of {[round(x * 100, 1) for x in wanted]} cm: {reply['blocked_reason']}"
             elif kind == "look":
-                miss = look_miss(place[0], old, key_goal(bench.source(name), kind, posture), wanted)
+                miss = look_miss(place[0], old, key_goal(bench.source(name), kind, posture), wanted, told)
             elif kind == "foot":
                 goal = key_goal(bench.source(name), kind, posture)
                 moved = [goal.get(c, 0.0) - old.get(c, 0.0) for c in "xyz"]
@@ -201,8 +202,9 @@ def leg_travel(rig):
 
 
 def hips_miss(bench, name, old, new, posture, wanted, told):
-    """The goals of the hips: `crouch` as a share of the travel of the legs, `weight` as a share of half the way from one foot to the other. The solver keeps
-    the balance, so the hips of the clip also go where the body needs them, and only the goals are judged here."""
+    """The goals of the hips: `crouch` as a share of the travel of the legs, `weight` as a share of half the way from one foot to the other, and `forward` in
+    metres square to that way, to the front (authoring/stance.blood). The solver keeps the balance, so the hips of the clip also go where the body needs them,
+    and only the goals are judged here."""
     travel = leg_travel(bench.rig())
     left, right = (next(own["at"] for own in posture["feet"] if own["foot"] == side) for side in "lr")
     line = (right[0] - left[0], 0.0, right[1] - left[1])
@@ -210,13 +212,15 @@ def hips_miss(bench, name, old, new, posture, wanted, told):
     down = -(new.get("crouch", 0.0) - old.get("crouch", 0.0)) * travel
     across = (new.get("weight", 0.0) - old.get("weight", 0.0)) * half
     along = scale(unit(line), across)
-    # `body.forward` is the way of the hips along world Z, in metres to the front (plan 28, round 2).
-    ahead = new.get("forward", 0.0) - old.get("forward", 0.0)
-    moved = (along[0], down, along[2] - ahead)
+    # Square to the line of the feet. The body looks along -Z, as `FREE_LOOK` says.
+    square = unit((line[2], 0.0, -line[0]))
+    front = scale(square, 1.0 if square[2] < 0.0 else -1.0)
+    ahead = scale(front, new.get("forward", 0.0) - old.get("forward", 0.0))
+    moved = (along[0] + ahead[0], down, along[2] + ahead[2])
     others = {key for key in new if new.get(key) != old.get(key)} - {"crouch", "weight", "forward"}
     slack = max(0.0005 * travel, 0.005 * half) + FIELD  # crouch is written to 0.001 and weight to 0.01
     if off(moved, wanted) > slack:
-        return f"crouch and weight move the goal by {millimetres(moved)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}" + (f", {sorted(others)} changed too" if others else "")
+        return f"crouch, weight and forward move the goal by {millimetres(moved)} mm, the reply says {millimetres(told)}, wanted {millimetres(wanted)}" + (f", {sorted(others)} changed too" if others else "")
     return ""
 
 
@@ -228,21 +232,26 @@ def millimetres(way):
     return [round(x * 1000, 1) for x in way]
 
 
-def look_miss(eye, old, goal, wanted):
-    """The part of a pull across the gaze turns the way of the eyes, as if it held a stick of `LOOK_LEVER` in front of them. The part along the gaze moves
-    the target nearer or farther by its amount (decision of the coordinator, 2026-12-31)."""
+def look_miss(eye, old, goal, wanted, told):
+    """Across the gaze the handle in front of the eyes moves by the pull, and it lies `LOOK_LEVER` away. Along the gaze the target moves nearer or farther by
+    the metres of the pull, and never nearer than `NEAREST_LOOK`. `applied` tells the two ways added (decision of the coordinator, 2026-12-31)."""
     if not old or not goal:
         return "the key names no look target"
     before, after = (sub([own[c] for c in "xyz"], eye) for own in (old, goal))
     gaze = unit(before)
     along = dot(wanted, gaze)
     across = sub(wanted, scale(gaze, along))
-    end = scale(unit(add(scale(gaze, LOOK_LEVER), across)), LOOK_LEVER)
-    turn = length(sub(scale(unit(after), LOOK_LEVER), end))
-    # The target is written to 1 cm at some metres, and the head follows the eyes while the clip is solved, which moves the eye by a few millimetres.
-    farther = length(after) - length(before) - along
-    if turn > 0.003 or abs(farther) > 0.015:  # no source: 1 cm of the field and half of it again
-        return f"the end of the look lies {turn * 1000:.1f} mm beside its place, and the target went {(length(after) - length(before)) * 100:.1f} cm away for {along * 100:.1f}"
+    # Where the new way of the eyes meets the plane of the handle.
+    way = unit(after)
+    went = sub(scale(way, LOOK_LEVER / max(dot(way, gaze), 0.01)), scale(gaze, LOOK_LEVER))
+    farther = length(after) - length(before)
+    # The target is written to 1 mm. The head follows the eyes while the clip is solved, and moves the eye by a few millimetres: seen from the handle that
+    # is a few millimetres times `LOOK_LEVER` over the distance of the target, and in the distance it is those millimetres.
+    slack = FIELD + EYE_MOVES * LOOK_LEVER / length(before)
+    if off(went, across) > slack or abs(farther - along) > FIELD + EYE_MOVES:
+        return f"the handle went {millimetres(went)} mm across for {millimetres(across)}, and the target {farther * 100:.1f} cm away for {along * 100:.1f}"
+    if off(told, wanted) > FIELD + EYE_MOVES:
+        return f"the reply says {millimetres(told)} mm, wanted {millimetres(wanted)}"
     return ""
 
 
