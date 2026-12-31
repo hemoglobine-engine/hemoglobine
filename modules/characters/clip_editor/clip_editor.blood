@@ -10,9 +10,15 @@ pub struct Drag {
     undo_source: Option<authoring.ClipSource> = .None
     start_source: Option<authoring.ClipSource> = .None
     start_pose: Option<armature.Pose> = .None
-    // The plan of `start_source`, and what its key touches.
-    start_plan: Option<authoring.Plan> = .None
-    stop: Option<ContactStop> = .None
+    shown_plan: Option<authoring.Plan> = .None
+    // The mouse moves, and the owner brings the results of jobs back. Then the tries of a pull are jobs too, and the window never waits for them.
+    pub by_mouse: bool = false
+    // The tries that this drag has made. They are away while a job makes more, and `asked` is its number.
+    desk: Option<PullDesk> = .None
+    asked: Option<u64> = .None
+    // The newest place of the mouse, until it has its answer. The button can be up before that.
+    goal: Option<Pull> = .None
+    is_ending: bool = false
     stopped: Option<StoppedPull> = .None
     priv before: Option<PastSource> = .None
     priv chosen_key: Option<u64> = .None
@@ -360,6 +366,13 @@ priv fn ClipEditor.request(mut editor: ClipEditor, i: u64, kind: JobKind) {
     editor.jobs.push(editor.job(i, kind))
 }
 
+// The number of the job that makes the tries of a pull.
+fn ClipEditor.push_pull(mut editor: ClipEditor, pull: Pull, desk: PullDesk) -> u64 {
+    editor.revision += 1
+    editor.jobs.push(Job { pull: .Some(pull), desk: .Some(desk.clone()), ..editor.job(editor.selected_clip, .Draft) })
+    editor.revision
+}
+
 priv fn ClipEditor.job(editor: ClipEditor, i: u64, kind: JobKind) -> Job {
     let entry: view ClipEntry = editor.clips[i]
     let motion: Option<MotionSource> = if entry.source is .Some(source) { .Some(.Keyframes(source.clone())) } else { entry.motion.clone() }
@@ -419,7 +432,9 @@ priv fn ClipEditor.request_all(mut editor: ClipEditor) {
 
 pub fn ClipEditor.receive(mut editor: ClipEditor, move result: JobResult) needs { std.sys.Fs } {
     let .Some(i) = editor.clips.find_index({ entry => entry.name == result.name }) else { return }
-    if result.batch != editor.batch || result.revision <= editor.clips[i].shown_revision { return }
+    if result.batch != editor.batch { return }
+    if result.desk.is_some() { return editor.receive_pull(move result) }
+    if result.revision <= editor.clips[i].shown_revision { return }
     let JobResult { revision, is_draft, plan, clip, solved_file, issues, faults, limb_ranges, drift, is_balanced, span, error, preview_text, preview_record, .. } = move result
     editor.clips[i].shown_revision = revision
     if plan.is_some() {
@@ -542,7 +557,7 @@ pub fn ClipEditor.find_clip(editor: ClipEditor, name: str) -> Option<u64> { edit
 
 pub fn ClipEditor.select_clip(mut editor: ClipEditor, i: u64) {
     if i == editor.selected_clip || i >= editor.clips.len() { return }
-    editor.end_drag()
+    editor.finish_drag()
     editor.selected_clip = i
     editor.shows_game = false
     editor.shows_bind = false
@@ -692,6 +707,7 @@ priv fn ClipEditor.show_first_keys(mut editor: ClipEditor) -> bool fails { data_
 }
 
 pub fn ClipEditor.begin_control_drag(mut editor: ClipEditor, control: BodyControl) {
+    editor.finish_ending()
     if editor.clips.is_empty() { return }
     // A clip that nobody can change plays on.
     if editor.entry().source.is_none() {
@@ -715,8 +731,9 @@ fn ClipEditor.start_drag(mut editor: ClipEditor, control: Option<BodyControl>) {
     let source = entry.source.clone()
     let was_settled = !entry.needs_solve && !entry.has_unsaved_changes && entry.waiting_file.is_empty()
     let before = entry.past()
+    let entry_plan = entry.plan.clone()
     if source is .Some(own) { if own.nearest_key(editor.time, KEY_SNAP_SECONDS) is .Some(key) { editor.selected_key = .Some(key) } }
-    editor.drag = Drag { control, undo_source: source.clone(), start_source: move source, start_pose: .Some(editor.pose.clone()), before: move before, chosen_key: editor.selected_key, was_settled }
+    editor.drag = Drag { control, undo_source: source.clone(), start_source: move source, start_pose: .Some(editor.pose.clone()), shown_plan: entry_plan, before: move before, chosen_key: editor.selected_key, was_settled }
 }
 
 // The shown pose of a clip whose draft has not come back yet is older than its keys. An agent sends its next action at once.
@@ -755,12 +772,16 @@ fn ClipEditor.find_or_insert_dragged_key(mut editor: ClipEditor) fails { data_ta
 
 fn ClipEditor.move_control(editor: ClipEditor, mut source: authoring.ClipSource, key: u64, pose: armature.Pose, control: BodyControl, offset: math.Vec3) fails { data_tables.DataError } {
     let .Some(plan) = editor.entry().plan else { fail data_tables.make_error("This clip has no pose yet") }
+    move_control(editor.kit, plan, mut source, key, pose, control, offset)?
+}
+
+fn move_control(kit: authoring.Kit, plan: authoring.Plan, mut source: authoring.ClipSource, key: u64, pose: armature.Pose, control: BodyControl, offset: math.Vec3) fails { data_tables.DataError } {
     match control {
-        .Hand(hand) => source.move_hand(editor.kit, plan, key, hand, pose, offset)?
-        .Elbow(hand) => source.move_elbow(editor.kit, key, hand, pose, offset)?
-        .Foot(foot) => source.move_foot(editor.kit, key, foot, offset)?
-        .Hips => source.move_hips(editor.kit, key, pose, offset)?
-        .Look => source.move_look(editor.kit, key, pose, offset)?
+        .Hand(hand) => source.move_hand(kit, plan, key, hand, pose, offset)?
+        .Elbow(hand) => source.move_elbow(kit, key, hand, pose, offset)?
+        .Foot(foot) => source.move_foot(kit, key, foot, offset)?
+        .Hips => source.move_hips(kit, key, pose, offset)?
+        .Look => source.move_look(kit, key, pose, offset)?
     }
 }
 
@@ -781,9 +802,26 @@ fn ClipEditor.show_dragged(mut editor: ClipEditor, source: Option<authoring.Clip
     if editor.drag.before.clone() is .Some(before) { if !same_source(editor.clips[i].source, before.source) { editor.take(before) } }
 }
 
+// Shows a pose from the way of a pull. Its later keys can be old, so the last one gets a whole draft.
+fn ClipEditor.show_answer(mut editor: ClipEditor, answer: PullAnswer, plan: Option<authoring.Plan>, clip: Option<animation.Clip>, is_last: bool) {
+    editor.note_answer(answer)
+    let .Some(source) = answer.source else { return editor.show_dragged(.None) }
+    let i = editor.selected_clip
+    editor.selected_key = .Some(editor.drag.key)
+    if !same_source(editor.clips[i].source, source) { editor.note_source(source) }
+    if clip.is_some() {
+        editor.revision += 1
+        editor.clips[i].shown_revision = editor.revision
+        editor.clips[i].clip = clip.clone()
+        editor.clips[i].plan = plan.clone()
+    }
+    if is_last { editor.request(i, .Draft) }
+}
+
 fn same_source(own: Option<authoring.ClipSource>, other: authoring.ClipSource) -> bool { if own is .Some(source) { std.json.encode(source) == std.json.encode(other) } else { false } }
 
 pub fn ClipEditor.begin_key_drag(mut editor: ClipEditor, key: u64) {
+    editor.finish_ending()
     let source = editor.entry().source.clone()
     let .Some(own) = source.clone() else { return }
     if key >= own.keys.len() { return }
@@ -803,8 +841,17 @@ pub fn ClipEditor.drag_key_to(mut editor: ClipEditor, time: f32) {
     editor.go_to_time(moved_to)
 }
 
-// A drag that has changed nothing leaves no step for the undo.
+// The button is up. When its last place has no answer yet, the drag ends as soon as that comes.
 pub fn ClipEditor.end_drag(mut editor: ClipEditor) {
+    if editor.drag.goal.is_some() && editor.drag.asked.is_some() { editor.drag.is_ending = true } else { editor.finish_drag() }
+}
+
+// Before another change begins, a drag that still waits for its answer gets it here.
+fn ClipEditor.finish_ending(mut editor: ClipEditor) { if editor.drag.is_ending { editor.finish_drag() } }
+
+// A drag that has changed nothing leaves no step for the undo.
+fn ClipEditor.finish_drag(mut editor: ClipEditor) {
+    if editor.drag.goal.is_some() { return editor.answer_last() }
     let i = editor.selected_clip
     if editor.drag.has_moved { if editor.drag.before.clone() is .Some(before) {
         if !same_source(editor.clips[i].source, before.source) { editor.clips[i].push_undo(before) } else if editor.drag.was_settled && editor.clips[i].needs_solve {
@@ -820,12 +867,14 @@ pub fn ClipEditor.end_drag(mut editor: ClipEditor) {
 
 // Escape in a drag: everything is as it was before.
 pub fn ClipEditor.cancel_drag(mut editor: ClipEditor) {
+    editor.drag.goal = .None
     if editor.drag.has_moved { editor.show_dragged(.None) }
-    editor.end_drag()
+    editor.finish_drag()
 }
 
 // A value of the chosen keyframe.
 pub fn ClipEditor.set_value(mut editor: ClipEditor, number: authoring.Number, value: f32) {
+    editor.finish_ending()
     let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
     if source.is_copy(key) && number != .Time { return }
     source.set_number_in(editor.kit, key, number, value) catch { data_tables.DataError { message } => {
@@ -842,6 +891,11 @@ pub fn ClipEditor.set_value(mut editor: ClipEditor, number: authoring.Number, va
 }
 
 priv fn ClipEditor.update_source(mut editor: ClipEditor, source: authoring.ClipSource) {
+    editor.note_source(source)
+    editor.request(editor.selected_clip, .Draft)
+}
+
+priv fn ClipEditor.note_source(mut editor: ClipEditor, source: authoring.ClipSource) {
     let i = editor.selected_clip
     editor.shows_game = false
     editor.clips[i].is_text_whole = false
@@ -850,7 +904,6 @@ priv fn ClipEditor.update_source(mut editor: ClipEditor, source: authoring.ClipS
     editor.clips[i].has_unsaved_changes = true
     editor.clips[i].changed_at = editor.now
     editor.clips[i].needs_solve = true
-    editor.request(i, .Draft)
 }
 
 // The present source with the text of its file.
@@ -884,6 +937,7 @@ fn ClipEditor.commit_edit(mut editor: ClipEditor, source: authoring.ClipSource) 
 pub fn ClipEntry.history_counts(entry: ClipEntry) -> (u64, u64) { (entry.undo_stack.len(), entry.redo_stack.len()) }
 
 pub fn ClipEditor.undo(mut editor: ClipEditor) {
+    editor.finish_ending()
     let i = editor.selected_clip
     let .Some(present) = editor.clips[i].past() else { return }
     let older = editor.clips[i].undo_stack.pop() catch { std.NotFound { .. } => return }
@@ -892,6 +946,7 @@ pub fn ClipEditor.undo(mut editor: ClipEditor) {
 }
 
 pub fn ClipEditor.redo(mut editor: ClipEditor) {
+    editor.finish_ending()
     let i = editor.selected_clip
     let .Some(present) = editor.clips[i].past() else { return }
     let newer = editor.clips[i].redo_stack.pop() catch { std.NotFound { .. } => return }
@@ -910,6 +965,7 @@ priv fn ClipEditor.take(mut editor: ClipEditor, other: PastSource) {
 }
 
 pub fn ClipEditor.set_loop(mut editor: ClipEditor, loops: bool) {
+    editor.finish_ending()
     let .Some(source) = editor.entry().source.clone() else { return }
     if source.keys.is_empty() || source.loops == loops { return }
     let last = source.keys.len() - 1
@@ -926,6 +982,7 @@ pub fn ClipEditor.set_loop(mut editor: ClipEditor, loops: bool) {
 }
 
 pub fn ClipEditor.extend(mut editor: ClipEditor) {
+    editor.finish_ending()
     let .Some(source) = editor.entry().source.clone() else { return }
     let at = if source.loops && !source.keys.is_empty() { source.keys.len() - 1 } else { source.keys.len() }
     if at == 0 { return }
@@ -940,6 +997,7 @@ pub fn ClipEditor.extend(mut editor: ClipEditor) {
 }
 
 pub fn ClipEditor.insert_key(mut editor: ClipEditor) {
+    editor.finish_ending()
     editor.go_to_time(editor.visible_time())
     let .Some(source) = editor.entry().source.clone() else { return }
     let key = source.add_key(editor.kit, editor.time, editor.pose) catch { data_tables.DataError { message } => {
@@ -951,6 +1009,7 @@ pub fn ClipEditor.insert_key(mut editor: ClipEditor) {
 }
 
 pub fn ClipEditor.delete_key(mut editor: ClipEditor) {
+    editor.finish_ending()
     let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
     source.remove_key(editor.kit, key) catch { data_tables.DataError { message } => {
         editor.message = message.clone()
@@ -961,6 +1020,7 @@ pub fn ClipEditor.delete_key(mut editor: ClipEditor) {
 }
 
 pub fn ClipEditor.toggle_pass_through(mut editor: ClipEditor) {
+    editor.finish_ending()
     let (.Some(key), .Some(source)) = (editor.selected_key, editor.entry().source.clone()) else { return }
     if source.is_copy(key) { return }
     let pass = !source.keys[key].pass
@@ -1046,6 +1106,7 @@ priv fn ClipEditor.record_correction(mut editor: ClipEditor, i: u64) needs { std
 
 // Writes what has changed, and lets the solver work on it. A person who still drags is not ready.
 pub fn ClipEditor.save(mut editor: ClipEditor, saves_now: bool) needs { std.sys.Fs } {
+    if saves_now { editor.finish_ending() }
     if !saves_now && editor.drag.has_moved { return }
     for i in 0..editor.clips.len() {
         if !editor.clips[i].needs_solve && !editor.clips[i].has_unsaved_changes { continue }
